@@ -28,3 +28,6 @@ Installed packets retain historical face origins, exposed through `Scene.packet_
 
 ## Reversible Boolean receipts
 `commit_boolean` returns the created object ID and post-commit revision. `toggle_boolean_receipt` reverses visibility and returns a fresh receipt; stale receipts fail without mutation. Object identity and provenance are retained. This is visibility-only undo/redo, not deletion or general transaction rollback; hidden objects remain addressable. Receipts are caller-held values, not authenticated history entries. CI pending.
+
+## Concave-convex fallback
+For exactly one certified convex operand, clip the concave surface against convex halfspaces and partition the convex surface by the opposing triangle supporting planes. Classify fragments, select by Boolean mode, reconcile seams and validate manifold/self-contact. Reject coplanar/unknown fragments and arrangements exceeding 20,000 faces. This is an exhaustive bounded fallback, not a general two-concave solver. Analytical all-mode fixture awaits CI.
