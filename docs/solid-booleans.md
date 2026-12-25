@@ -22,3 +22,6 @@ Rotated acceptance passed CI 51820287046 and merged at a2f9a9e.
 
 ## Diagnostics
 `boolean_report` distinguishes invalid request (0), invalid input topology (1), unresolved operation (2), successful empty (3), and successful solid (4), with signed volumes, face count and optional packet. `Scene.inspect_boolean` adds revision and operand guards. State 2 does not diagnose the exact solver failure. These APIs await CI.
+
+## Installed provenance
+Installed packets retain historical face origins, exposed through `Scene.packet_face_origin` and subsequent geometry packet extraction while topology revision and face count match. Linked instances and subdivided results do not expose this stored mapping. Topology edits invalidate rather than guess attribution; duplicate objects do not inherit it. Historical material IDs are not live material bindings. Mixed-material Boolean installation and undo remain unsupported. CI pending.
