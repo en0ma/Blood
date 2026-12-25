@@ -1,3 +1,6 @@
 # Solid Boolean authoring
 
 Modes: 0 union, 1 intersection, 2 difference A minus B. GeometryPacket.boolean_solid works in a shared coordinate space. Scene.preview_boolean takes an expected revision and evaluates operands in world space without mutating the scene. The preview packet retains UV and source face attribution. Scene.create_boolean recomputes at the guarded revision and installs a new root object, leaving operands unchanged. Empty results and mixed-material installation are rejected; preview remains available. Installed objects do not retain full per-face provenance. The current implementation does not guarantee general crossing-solid success, coplanar ownership, global seam normalization or undo. Unsupported contacts fail closed. Issue #104 tracks production acceptance.
+
+## Convex intersection
+Mode 1 attempts outward-oriented convex halfspace clipping before general fragmentation. Each new cap receives planar UVs and representative supporting-face provenance, not exact opposing triangle UVs. Convexity is checked against all vertices and supporting planes. Empty or lower-dimensional intersections return an empty packet. The crossing-box fixture expects volume 3.375; CI must verify this. General union and difference are unchanged.
