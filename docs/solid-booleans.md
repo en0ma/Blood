@@ -17,3 +17,8 @@ The overlapping 2m cube fixture offset by (0.5,0.5,0.5) passed all three unified
 The convex fallback separates strictly interior, exterior, aligned and opposed surface fragments. Union retains one aligned owner and cancels opposed contact patches; difference retains opposed A patches and reverses strictly interior B patches. Coincident union rejection remains the existing contract. Aligned overlap and face-touching volume fixtures plus scene preview smoke await CI. This is tolerance-based and not a general coplanar arrangement solver.
 
 Coplanar aligned overlap and face touching passed CI 51819815167 and merged at dcb4537. The rotated fixture uses centered 2m square cross sections at 45 degrees, overlap area 8 sqrt(2)-8, and axial overlap 1.75m. All three modes in both operand orders must match analytical volumes and preserve manifold topology and attribution. Rotated acceptance awaits CI.
+
+Rotated acceptance passed CI 51820287046 and merged at a2f9a9e.
+
+## Diagnostics
+`boolean_report` distinguishes invalid request (0), invalid input topology (1), unresolved operation (2), successful empty (3), and successful solid (4), with signed volumes, face count and optional packet. `Scene.inspect_boolean` adds revision and operand guards. State 2 does not diagnose the exact solver failure. These APIs await CI.
