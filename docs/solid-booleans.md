@@ -4,3 +4,6 @@ Modes: 0 union, 1 intersection, 2 difference A minus B. GeometryPacket.boolean_s
 
 ## Convex intersection
 Mode 1 attempts outward-oriented convex halfspace clipping before general fragmentation. Each new cap receives planar UVs and representative supporting-face provenance, not exact opposing triangle UVs. Convexity is checked against all vertices and supporting planes. Empty or lower-dimensional intersections return an empty packet. The crossing-box fixture expects volume 3.375; CI must verify this. General union and difference are unchanged.
+
+## Convex partition
+`GeometryPacket.partition_convex` returns the intersection and disjoint-interior closed exterior cells of A relative to B. Each split is attributed and convexity checked. The exterior cells retain internal shared boundaries; they are not a single manifold difference mesh. The crossing-box fixture expects three exterior cells with total volume 4.625 and intersection volume 3.375. Caps retain representative plane provenance and planar UVs.
