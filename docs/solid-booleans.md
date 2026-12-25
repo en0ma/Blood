@@ -31,3 +31,7 @@ Installed packets retain historical face origins, exposed through `Scene.packet_
 
 ## Concave-convex fallback
 For exactly one certified convex operand, clip the concave surface against convex halfspaces and partition the convex surface by the opposing triangle supporting planes. Classify fragments, select by Boolean mode, reconcile seams and validate manifold/self-contact. Reject coplanar/unknown fragments and arrangements exceeding 20,000 faces. This is an exhaustive bounded fallback, not a general two-concave solver. Analytical all-mode fixture awaits CI.
+
+Concave-convex all-mode fixture passed CI 51821179017 and merged at 3acd58b.
+
+The two-concave transverse fallback partitions both surfaces against opposing supporting planes, classifies, reconstructs and validates. Coplanar/unknown fragments and excessive arrangements remain rejected. The analytical four-cube fixture tests all modes; CI pending. This is not exact-predicate corefinement.
