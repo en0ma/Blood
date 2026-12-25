@@ -80,3 +80,51 @@ PR #146 merged at 6dd5c1d (CI 51840488069 and 51840491695 passed): nested shell 
 ## Scene checkpoint rollback
 
 `Scene.checkpoint` captures the full scene state (objects, materials, lights, hierarchy, provenance, bindings); `Scene.rollback(expected, checkpoint)` atomically restores it. This is physical rollback, not visibility toggling: objects created after the checkpoint cease to exist, their IDs may be reused by later appends, and Boolean receipts issued before the rollback become stale. Rollback requires the current revision and a checkpoint from the current checkpoint generation; success advances the generation, so cloned or older checkpoints cannot roll back again. Revision numbers remain monotonic — the restored scene receives a fresh revision above every previously issued one — and acceleration caches are dropped rather than restored. Checkpoint cost is a full scene clone; there is no incremental journal, no checkpoint persistence/serialization, and no redo stack.
+
+## Measured wall-clock throughput (M01 benchmarks)
+
+Benchmarks live in `boolean_benchmarks.blood` as native `bench_*` functions;
+run them with `blood bench -k boolean` and `blood bench -k topology`
+(`--samples N` controls sample count, `--json` adds allocation stats).
+Fixture construction is setup outside the timed loop; each timed step runs
+the full public `GeometryPacket.boolean_solid` operation (including input
+and output validation) on identical deterministic inputs and folds result
+face count and signed volume into a checksum. A regression test asserts the
+analytical volume of every benchmark fixture, so a fixture that starts
+failing closed is caught by `blood test`, not silently timed. CI runs
+`blood bench --samples 10` on ubuntu-24.04 as a compile/run smoke check
+only; there are no timing assertions, so it cannot flake on runner speed.
+
+Measured 25 Dec 2026 on a 4-vCPU Linux x86_64 VM (AMD EPYC 9D25 host),
+Blood v0.0.22, `blood bench --samples 30` (-O3), three consecutive runs.
+Median ms per operation, shown as the range across the three runs;
+allocations and heap churn are per operation from the `--json` run.
+
+| Fixture | Union | Intersection | Difference | Allocs/op | Heap/op |
+|---|---|---|---|---|---|
+| Crossing convex boxes (2m, offset 0.5) | 2.20–2.49 ms | 0.48–0.49 ms | 1.20–1.22 ms | 6k–15k | 1.8–4.7 MiB |
+| Concave solid vs convex box | 30.7–32.6 ms | 22.8–23.8 ms | 27.9–29.4 ms | 60k–98k | 22–36 MiB |
+| Partially coplanar concave pair | 39.8–42.2 ms | 37.6–39.2 ms | 33.9–34.8 ms | 71k–105k | 28–42 MiB |
+| Two concave operands (transverse) | 108–123 ms | 94–106 ms | 103–118 ms | 238k–329k | 92–123 MiB |
+| 8192-face grid connectivity index | 1.71–1.74 ms | — | — | 16.7k | 36 MiB |
+| 8192-face grid topology edge index | 1.29–1.51 ms | — | — | 8.4k | 34 MiB |
+
+Reading of the numbers, honestly bounded:
+
+- Convex crossing Booleans are interactive (sub-ms to ~2.5 ms). Every path
+  that enters concave arrangement/classification costs one to two orders of
+  magnitude more, and the two-concave transverse path — the fixture that
+  previously hit 30-second test timeouts in unoptimized test builds — is
+  ~0.1 s per operation even at -O3, with ~0.25–0.33M allocations and
+  ~100 MiB of heap churn per operation. Allocation volume in arrangement
+  and classification, not the topology index, is the throughput bottleneck.
+- The 8192-face topology/connectivity index builds in ~1.3–1.7 ms, so
+  indexed topology is not the limiting factor at this scale; its heap churn
+  (34–36 MiB per build) is still large relative to the 12416-edge result.
+- Limitations: fixtures are tiny (12-face boxes; concave operands are
+  two-box unions), setup/scene-commit costs are excluded, numbers come from
+  one shared VM (run-to-run median spread up to ~13% on two-concave), and
+  there is no large-mesh Boolean scaling curve yet. These are measured
+  fixture throughputs, not a production performance guarantee. Scaling
+  fixtures (subdivided operands) and allocation reduction in the transverse
+  arrangement are the follow-ups these numbers point to.
