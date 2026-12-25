@@ -7,3 +7,6 @@ Mode 1 attempts outward-oriented convex halfspace clipping before general fragme
 
 ## Convex partition
 `GeometryPacket.partition_convex` returns the intersection and disjoint-interior closed exterior cells of A relative to B. Each split is attributed and convexity checked. The exterior cells retain internal shared boundaries; they are not a single manifold difference mesh. The crossing-box fixture expects three exterior cells with total volume 4.625 and intersection volume 3.375. Caps retain representative plane provenance and planar UVs.
+
+## Convex boundary reconstruction
+Modes 0 and 2 attempt original-surface clipping, patch selection, cavity winding reversal and T-junction reconciliation before general fragmentation. Coplanar surface ownership is rejected by this path. Original corner UV interpolation and face provenance are retained. Results must pass closed-edge and self-contact checks. Surface partition area is covered by regression; crossing union and difference volumes are not yet verified.
