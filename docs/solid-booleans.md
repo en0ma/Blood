@@ -25,3 +25,6 @@ Rotated acceptance passed CI 51820287046 and merged at a2f9a9e.
 
 ## Installed provenance
 Installed packets retain historical face origins, exposed through `Scene.packet_face_origin` and subsequent geometry packet extraction while topology revision and face count match. Linked instances and subdivided results do not expose this stored mapping. Topology edits invalidate rather than guess attribution; duplicate objects do not inherit it. Historical material IDs are not live material bindings. Mixed-material Boolean installation and undo remain unsupported. CI pending.
+
+## Reversible Boolean receipts
+`commit_boolean` returns the created object ID and post-commit revision. `toggle_boolean_receipt` reverses visibility and returns a fresh receipt; stale receipts fail without mutation. Object identity and provenance are retained. This is visibility-only undo/redo, not deletion or general transaction rollback; hidden objects remain addressable. Receipts are caller-held values, not authenticated history entries. CI pending.
