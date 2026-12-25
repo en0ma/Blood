@@ -35,3 +35,5 @@ For exactly one certified convex operand, clip the concave surface against conve
 Concave-convex all-mode fixture passed CI 51821179017 and merged at 3acd58b.
 
 The two-concave transverse fallback partitions both surfaces against opposing supporting planes, classifies, reconstructs and validates. Coplanar/unknown fragments and excessive arrangements remain rejected. The analytical four-cube fixture tests all modes; CI pending. This is not exact-predicate corefinement.
+
+Two-concave transverse fixture passed CI 51824093768 at 2893051 after prepared solid classifier reuse. Coplanar arrangement fragments now attempt ownership using two-sided normal probes at eight epsilon; aligned patches are retained once for union/intersection, opposed A patches for difference. Ambiguous probes reject. Coincident concave fixture pending CI; partial coplanar overlaps and thin features are not certified.
