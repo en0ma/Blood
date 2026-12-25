@@ -91,9 +91,11 @@ the full public `GeometryPacket.boolean_solid` operation (including input
 and output validation) on identical deterministic inputs and folds result
 face count and signed volume into a checksum. A regression test asserts the
 analytical volume of every benchmark fixture, so a fixture that starts
-failing closed is caught by `blood test`, not silently timed. CI runs
-`blood bench --samples 10` on ubuntu-24.04 as a compile/run smoke check
-only; there are no timing assertions, so it cannot flake on runner speed.
+failing closed is caught by `blood test`, not silently timed. A CI
+`blood bench --samples 10` smoke step is prepared but not yet landed: the
+GitHub App lacks the `workflows` permission, so `.github/workflows/ci.yml`
+cannot be updated through the connector yet. Benchmarks run manually with
+`blood bench` meanwhile; there are no timing assertions anywhere.
 
 Measured 25 Dec 2026 on a 4-vCPU Linux x86_64 VM (AMD EPYC 9D25 host),
 Blood v0.0.22, `blood bench --samples 30` (-O3), three consecutive runs.
@@ -128,3 +130,29 @@ Reading of the numbers, honestly bounded:
   fixture throughputs, not a production performance guarantee. Scaling
   fixtures (subdivided operands) and allocation reduction in the transverse
   arrangement are the follow-ups these numbers point to.
+
+## Constrained planar triangulation
+
+`planar_constrained_triangles(rings, points, segments, epsilon)` generalizes
+the conservative planar domain triangulation used for capped sections: outer
+ring, hole rings, interior points and mandatory constraint segments
+(endpoints indexed by combined ring-then-point vertex order). Constraints
+must lie inside the domain and must not cross ring edges, other constraints
+or vertices; crossing/hole/boundary violations reject. Candidate diagonals
+never cross mandatory or accepted edges, and a result is returned only when
+triangle count (Euler), total area and edge incidence certify a complete
+triangulation — otherwise `.None`, never a partial triangulation.
+`clip_capped` now collects vertices lying in the cap plane inside a section
+(T-junctions from touching features, e.g. a crater apex) and connects them
+into the cap through this path, falling back to the previous ear/annulus/
+domain paths when there are none or certification fails.
+
+Limitations: this is a conservative visible-edge construction, not a
+Delaunay/CDT corefinement with exact predicates. It rejects vertices lying
+on constraint segments (callers must split segments there), constraints
+touching holes, and configurations whose greedy diagonal set does not
+certify. Complexity is quartic in vertex count in the worst case
+(all-pairs diagonals, all-triples extraction), so it is bounded to cap
+sections and similarly small domains, not large-mesh retriangulation.
+Thin features, arbitrary coplanar overlap and exact-predicate robustness
+remain open M01 limitations.
