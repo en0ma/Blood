@@ -111,25 +111,58 @@ allocations and heap churn are per operation from the `--json` run.
 | 8192-face grid connectivity index | 1.71–1.74 ms | — | — | 16.7k | 36 MiB |
 | 8192-face grid topology edge index | 1.29–1.51 ms | — | — | 8.4k | 34 MiB |
 
+Allocation reduction (26 Dec 2026, same VM/toolchain/fixtures/method):
+arrangement partitioning no longer extracts and re-validates a packet per
+face or rebuilds the surface for supporting planes that cross nothing;
+face append/clip write directly into the output packet with fixed-storage
+polygons; classification prepares each solid once (bounds-rejected
+boundary checks, precomputed rays); contact SAT exits on the first
+separating axis and adjacent-contact validation reuses known contact
+results; boundary reconciliation scans with cached face boxes and inserts
+T-junction points in place with candidate-only attribute snapshots.
+Geometry, provenance, determinism and rejection semantics are unchanged
+(the dedicated matrix in `composition_tests.blood` covers analytical
+volumes, offset/scale sweeps, thin/coplanar fixtures, provenance,
+determinism and rejection cases).
+
+| Fixture | Union | Intersection | Difference | Allocs/op | Heap/op |
+|---|---|---|---|---|---|
+| Crossing convex boxes (2m, offset 0.5) | 1.31–1.38 ms | 0.31 ms | 0.69–0.70 ms | 2.6k–3.9k | 1.5–3.5 MiB |
+| Concave solid vs convex box | 20.5–20.7 ms | 14.8–15.0 ms | 18.2–18.7 ms | 9.6k–13.7k | 12–21 MiB |
+| Partially coplanar concave pair | 25.2–25.6 ms | 23.3–23.4 ms | 20.8–30.0 ms | 10.8k–14.1k | 15–24 MiB |
+| Two concave operands (transverse) | 66.6–67.7 ms | 58.9–60.4 ms | 62.6–64.4 ms | 22k–28k | 35–55 MiB |
+
+Two-concave allocations fell roughly 12x (329k to 28k per union) and heap
+churn roughly 2.4x (123 to 52 MiB); wall-clock improved about 1.6x despite
+the shared VM. Remaining cost is classification ray parity, adjacent
+contact validation and boundary reconciliation compute, not allocation.
+
+Robustness fixes landed with the allocation work: boundary fragments that
+are slivers at a seam crossing (samples within epsilon of the other
+surface edge, not coplanar with it) are now decided by ray parity at the
+centroid instead of rejecting the operation, genuine coplanar ownership
+is decided from face-normal alignment, and dispatch validates each solver
+candidate and falls through to the next solver instead of failing when an
+earlier candidate is invalid. Known gaps, rejecting cleanly with report
+state 2 rather than returning invalid solids: two-concave operands at
+diagonal offset 1.2 (boundary ownership unresolved) and rotated
+convex-vs-concave intersection/difference at 45 degrees (arrangement
+candidate fails adjacent-contact validation). Both are pinned by tests in
+`composition_tests.blood` that must flip when fixed.
+
 Reading of the numbers, honestly bounded:
 
-- Convex crossing Booleans are interactive (sub-ms to ~2.5 ms). Every path
-  that enters concave arrangement/classification costs one to two orders of
-  magnitude more, and the two-concave transverse path — the fixture that
-  previously hit 30-second test timeouts in unoptimized test builds — is
-  ~0.1 s per operation even at -O3, with ~0.25–0.33M allocations and
-  ~100 MiB of heap churn per operation. Allocation volume in arrangement
-  and classification, not the topology index, is the throughput bottleneck.
+- Convex crossing Booleans are interactive (sub-ms to ~1.4 ms). Concave
+  arrangement paths cost one to two orders of magnitude more; two-concave
+  transverse is ~60 ms per operation at -O3 on these tiny fixtures.
 - The 8192-face topology/connectivity index builds in ~1.3–1.7 ms, so
   indexed topology is not the limiting factor at this scale; its heap churn
   (34–36 MiB per build) is still large relative to the 12416-edge result.
 - Limitations: fixtures are tiny (12-face boxes; concave operands are
   two-box unions), setup/scene-commit costs are excluded, numbers come from
-  one shared VM (run-to-run median spread up to ~13% on two-concave), and
-  there is no large-mesh Boolean scaling curve yet. These are measured
-  fixture throughputs, not a production performance guarantee. Scaling
-  fixtures (subdivided operands) and allocation reduction in the transverse
-  arrangement are the follow-ups these numbers point to.
+  one shared VM, and there is no large-mesh Boolean scaling curve yet.
+  These are measured fixture throughputs, not a production performance
+  guarantee. Scaling fixtures (subdivided operands) are the follow-up.
 
 ## Constrained planar triangulation
 
