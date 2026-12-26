@@ -6,6 +6,11 @@
   blood_agent.py script examples/district.jsonl
                                           run requests in one session
   blood_agent.py serve                    passthrough to engine serve
+  blood_agent.py project-inspect <path>   validate authored project file
+  blood_agent.py project-save <script> <path>
+                                          run script, atomically save project
+  blood_agent.py project-open <path> [script]
+                                          open project file, then run script
 
 Engine location: $BLOOD_ENGINE, else repo-root app/blood-engine, else
 blood-engine on PATH. Exit code 1 if any response is a JSON-RPC error.
@@ -15,6 +20,7 @@ no arguments renders the reference scene.
 """
 import json
 import os
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +37,13 @@ def main(argv):
         print(__doc__)
         return 0
     mode = argv[0]
+    if mode in ("project-inspect", "project-save", "project-open"):
+        verb = mode.split("-", 1)[1]
+        proc = subprocess.run([find_engine(), "project", verb] + argv[1:],
+                              text=True, capture_output=True)
+        sys.stdout.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        return proc.returncode
     if mode == "serve":
         os.execv(find_engine(), [find_engine(), "serve"])
     engine = Engine()
