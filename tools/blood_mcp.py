@@ -94,14 +94,54 @@ def tool_name(op_name):
     return "blood_" + op_name.replace(".", "_")
 
 
+FILE_TOOL_METHODS = {
+    "blood_project_save_file": "project.save_file",
+    "blood_project_open_file": "project.open_file",
+    "blood_project_inspect_file": "project.inspect_file",
+    "blood_session_journal_save": "session.journal_save",
+    "blood_session_journal_load": "session.journal_load",
+}
+_PATH = {"path": {"type": "string", "description": "Filesystem path"}}
+FILE_TOOLS = [
+    ("blood_project_save_file",
+     "Atomically save the live session's authored project to a file",
+     dict(_PATH), ["path"]),
+    ("blood_project_open_file",
+     "Staged-open an authored project file into the live session",
+     {**_PATH, "expected_revision": {"type": "integer"}},
+     ["path"]),
+    ("blood_project_inspect_file",
+     "Validate an authored project file without touching the scene",
+     dict(_PATH), ["path"]),
+    ("blood_session_journal_save",
+     "Atomically save the blood-session/1 recovery journal to a file",
+     dict(_PATH), ["path"]),
+    ("blood_session_journal_load",
+     "Restore a blood-session/1 journal file (restart recovery)",
+     {**_PATH, "force": {"type": "boolean"},
+      "expected_project_id": {"type": "string"}},
+     ["path"]),
+]
+
+
 class McpServer:
     def __init__(self, engine):
         self.engine = engine
         self.operations = {}  # tool name -> registry entry
 
     def discover(self):
-        resp = self.engine.call("protocol.discover", {"limit": 100})
-        ops = resp["result"]["operations"]
+        # Page through the whole registry: it outgrew one page, and a
+        # truncated tool list silently hides operations from agents.
+        ops = []
+        offset = 0
+        while True:
+            resp = self.engine.call(
+                "protocol.discover", {"offset": offset, "limit": 100})
+            page = resp["result"]["operations"]
+            ops.extend(page)
+            offset += len(page)
+            if not page or offset >= resp["result"]["total"]:
+                break
         self.operations = {tool_name(op["name"]): op for op in ops}
         return ops
 
@@ -125,11 +165,32 @@ class McpServer:
                 "inputSchema": {"type": "object", "properties": props,
                                 "required": required},
             })
+        # Transport file tools (M28 #171): filesystem effects live at
+        # the transport layer (AgentSession.handle_line_fs), not in
+        # the pure registry, so they are added explicitly here.
+        for name, summary, props, required in FILE_TOOLS:
+            tools.append({
+                "name": name,
+                "description": summary,
+                "inputSchema": {"type": "object", "properties": props,
+                                "required": required},
+            })
         return tools
 
     def call_tool(self, name, arguments):
         if not self.operations:
             self.discover()
+        if name in FILE_TOOL_METHODS:
+            params = dict(arguments or {})
+            resp = self.engine.call(FILE_TOOL_METHODS[name], params)
+            if "error" in resp:
+                return {"content": [{"type": "text",
+                                      "text": json.dumps(resp["error"])}],
+                        "isError": True}
+            result = resp["result"]
+            return {"content": [{"type": "text",
+                                  "text": json.dumps(result)}],
+                    "structuredContent": result, "isError": False}
         op = self.operations.get(name)
         if op is None:
             return {"content": [{"type": "text", "text": f"unknown tool: {name}"}],

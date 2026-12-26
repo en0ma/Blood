@@ -39,6 +39,7 @@ pub fn AgentSession.error_count(session: AgentSession) -> u64 { session.errors }
 pub fn AgentSession.shutdown_requested(session: AgentSession) -> bool { session.shutdown }
 pub fn AgentSession.generation(session: AgentSession) -> u64 { session.protocol.generation() }
 pub fn AgentSession.job_count(session: AgentSession) -> u64 { session.protocol.job_count() }
+pub fn AgentSession.stream_count(session: AgentSession) -> u64 { session.protocol.stream_count() }
 
 fn session_error(move id: Json, code: i64, message: str, reason: str, revision: u64) -> str {
     Json.Object([
@@ -108,6 +109,14 @@ pub fn AgentSession.handle_line(mut session: AgentSession, line: str) -> str {
                         JsonField { key: "requests", value: json_number(session.requests) }
                         JsonField { key: "errors", value: json_number(session.errors) }
                         JsonField { key: "shutdown", value: Json.Bool(session.shutdown) }
+                        JsonField { key: "jobs", value: json_number(session.protocol.job_count()) }
+                        JsonField { key: "streams", value: json_number(session.protocol.stream_count()) }
+                        JsonField { key: "session_journal", value: Json.Text(session_journal_format()) }
+                        JsonField { key: "file_operations", value: Json.Array([
+                            Json.Text("project.save_file"), Json.Text("project.open_file"),
+                            Json.Text("project.inspect_file"), Json.Text("session.journal_save"),
+                            Json.Text("session.journal_load")
+                        ]) }
                     ]))
                 }
             }
@@ -134,4 +143,115 @@ pub fn AgentSession.project_save_file(mut session: AgentSession, path: str) -> P
 
 pub fn AgentSession.project_open_file(mut session: AgentSession, path: str) -> ProjectFileResult needs { std.sys.Fs } {
     session.protocol.project_open_file(path)
+}
+
+// Transport-level file operations (M28 #171, MCP file tools): the
+// pure protocol dispatch stays effect-free, so filesystem methods
+// are intercepted here where the Fs capability is explicit. They are
+// deliberately not in the operation registry/discovery -- adapters
+// (MCP) add them as transport tools, and server.info lists them.
+//   project.save_file    {path}                 live session -> file
+//   project.open_file    {path, expected_revision?}
+//   project.inspect_file {path}                 read-only validation
+//   session.journal_save {path}                 blood-session/1 file
+//   session.journal_load {path, force?, expected_project_id?}
+pub fn AgentSession.handle_line_fs(mut session: AgentSession, line: str) -> str needs { std.sys.Fs } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.len() <= json_max_input_bytes() {
+        if json_parse(trimmed.clone()) is .Some(document) {
+            if document.clone().field("method") is .Some(method_json) {
+                if method_json.as_text() is .Some(method) {
+                    if method == "project.save_file" || method == "project.open_file" ||
+                        method == "project.inspect_file" || method == "session.journal_save" ||
+                        method == "session.journal_load" {
+                        return session.handle_file_method(document, method)
+                    }
+                }
+            }
+        }
+    }
+    session.handle_line(line)
+}
+
+fn AgentSession.handle_file_method(mut session: AgentSession, document: Json, method: str) -> str needs { std.sys.Fs } {
+    session.requests += 1
+    let has_id = document.clone().has_field("id")
+    let id = document.clone().field("id") ?? Json.Null
+    if session.shutdown {
+        session.errors += 1
+        if !has_id { return "" }
+        return session_error(id, rpc_invalid_request(), "Invalid Request", "session shut down; start a new server process", session.protocol.revision())
+    }
+    let params = Json.Object([])
+    if document.clone().field("params") is .Some(v) {
+        match v.clone() {
+            .Object(_) => { params = v }
+            _ => {
+                session.errors += 1
+                if !has_id { return "" }
+                return session_error(id, rpc_invalid_params(), "Invalid params", "params must be an object", session.protocol.revision())
+            }
+        }
+    }
+    let path = ""
+    if params.clone().field("path") is .Some(v) {
+        if v.as_text() is .Some(text) { path = text }
+    }
+    if path.len() == 0 {
+        session.errors += 1
+        if !has_id { return "" }
+        return session_error(id, rpc_invalid_params(), "Invalid params", "path is required", session.protocol.revision())
+    }
+    let result: Option<Json> = .None
+    let failure = ""
+    if method == "project.save_file" {
+        let saved = session.protocol.project_save_file(path.clone())
+        if saved.ok { result = .Some(project_file_result_json(saved)) } else { failure = saved.error.clone() }
+    } else if method == "project.inspect_file" {
+        let inspected = project_inspect_file(path.clone())
+        if inspected.ok { result = .Some(project_file_result_json(inspected)) } else { failure = inspected.error.clone() }
+    } else if method == "project.open_file" {
+        if params.clone().field("expected_revision") is .Some(v) {
+            if v.as_u64() is .Some(expected) {
+                if expected != session.protocol.revision() {
+                    failure = "stale expected_revision: expected ${expected}, current ${session.protocol.revision()}"
+                }
+            } else { failure = "expected_revision must be a non-negative integer" }
+        }
+        if failure.len() == 0 {
+            let opened = session.protocol.project_open_file(path.clone())
+            if opened.ok {
+                result = .Some(result_with_field(project_file_result_json(opened), "generation", json_number(session.protocol.generation())))
+            } else { failure = opened.error.clone() }
+        }
+    } else if method == "session.journal_save" {
+        let saved = session.protocol.journal_save_file(path.clone())
+        if saved.ok { result = .Some(journal_file_result_json(saved)) } else { failure = saved.error.clone() }
+    } else {
+        let force = false
+        if params.clone().field("force") is .Some(v) {
+            if v.as_bool() is .Some(flag) { force = flag }
+        }
+        let expected_project: Option<str> = .None
+        if params.clone().field("expected_project_id") is .Some(v) {
+            if v.as_text() is .Some(text) { expected_project = .Some(text) }
+        }
+        let loaded = session.protocol.journal_load_file(path.clone(), force, expected_project)
+        if loaded.ok { result = .Some(journal_file_result_json(loaded)) } else { failure = loaded.error.clone() }
+    }
+    if !has_id { return "" }
+    if result is .Some(value) {
+        return session_result(id, value)
+    }
+    session.errors += 1
+    session_error(id, rpc_rejected(), "Operation rejected", failure, session.protocol.revision())
+}
+
+pub fn AgentSession.journal_save_file(mut session: AgentSession, path: str) -> JournalFileResult needs { std.sys.Fs } {
+    session.protocol.journal_save_file(path)
+}
+
+pub fn AgentSession.journal_load_file(mut session: AgentSession, path: str, force: bool, expected_project_id: Option<str>) -> JournalFileResult needs { std.sys.Fs } {
+    session.protocol.journal_load_file(path, force, expected_project_id)
 }

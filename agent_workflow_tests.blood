@@ -1,0 +1,578 @@
+namespace spatial
+
+// M28 agent workflow depth matrix (#171): session journal restart
+// recovery (branches, idempotency, jobs, counters, cross-project and
+// tamper rejection), observation streaming (window backpressure,
+// checksums, reassembly == one-shot, manifest, stale/cancel),
+// cost reporting, plugin records + sandbox allowlist, persistent
+// project identity, HTTP parser/auth/scope, and transport file ops.
+
+fn aw_params(text: str) -> Json {
+    if json_parse(text.clone()) is .Some(v) { return v }
+    Json.Object([])
+}
+
+fn aw_exec(mut session: ProtocolSession, method: str, params: str) -> (Json, i64) {
+    let outcome = session.execute(method.clone(), aw_params(params.clone()))
+    if outcome.clone().1 is .Some(e) { return (Json.Null, e.code) }
+    if outcome.0 is .Some(result) { return (result, 0) }
+    (Json.Null, -1)
+}
+
+fn aw_u64(value: Json, key: str) -> u64 {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    999999
+}
+
+fn aw_text(value: Json, key: str) -> str {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_text() is .Some(text) { return text }
+    }
+    ""
+}
+
+fn aw_bool(value: Json, key: str) -> bool {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_bool() is .Some(flag) { return flag }
+    }
+    false
+}
+
+// Session with identity, a box (idempotent), a branch with an edit,
+// and a partially-polled render job. Returns snapshot result.
+fn aw_busy_session() -> (ProtocolSession, Json) {
+    let session = ProtocolSession.new()
+    let identity = aw_exec(mut session, "project.set_identity", r#"{"expected_revision":0,"project_id":"blood-project-aw-test"}"#)
+    assert identity.1 == 0
+    let created = aw_exec(mut session, "object.create_box", r#"{"expected_revision":1,"size":[1,1,1],"idempotency_key":"aw-create"}"#)
+    assert created.1 == 0 && aw_u64(created.0.clone(), "object") == 0
+    let saved = aw_exec(mut session, "project.save", "{}")
+    assert saved.1 == 0 && aw_text(saved.0.clone(), "project_id") == "blood-project-aw-test"
+    let branch = aw_exec(mut session, "branch.create", r#"{"name":"candidate","checkout":true}"#)
+    assert branch.1 == 0 && aw_text(branch.0.clone(), "project_id") == "blood-project-aw-test"
+    let branch_edit = aw_exec(mut session, "object.create_box", r#"{"expected_revision":2,"size":[0.5,0.5,0.5],"origin":[2,0,0]}"#)
+    assert branch_edit.1 == 0
+    let checkout = aw_exec(mut session, "branch.checkout", "{}")
+    assert checkout.1 == 0
+    let job = aw_exec(mut session, "job.submit", r#"{"method":"render.image","params":{"width":16,"height":12,"format":"ppm"},"chunk_size":5,"idempotency_key":"aw-job"}"#)
+    assert job.1 == 0 && aw_u64(job.0.clone(), "job") == 1
+    let poll = aw_exec(mut session, "job.poll", r#"{"job":1}"#)
+    assert poll.1 == 0 && aw_text(poll.0.clone(), "state") == "running"
+    let snapshot = aw_exec(mut session, "session.snapshot", "{}")
+    assert snapshot.1 == 0
+    assert aw_text(snapshot.0.clone(), "format") == "blood-session/1"
+    assert aw_u64(snapshot.0.clone(), "branches") == 1
+    assert aw_u64(snapshot.0.clone(), "jobs") == 1
+    assert aw_u64(snapshot.0.clone(), "records") == 2
+    (session, snapshot.0)
+}
+
+fn aw_restore(journal: Json, force: bool) -> (ProtocolSession, Json, i64) {
+    let session = ProtocolSession.new()
+    let outcome = session.execute("session.restore", Json.Object([
+        JsonField { key: "journal", value: journal.clone() }
+        JsonField { key: "force", value: Json.Bool(force) }
+    ]))
+    if outcome.clone().1 is .Some(e) { return (session, Json.Null, e.code) }
+    if outcome.0 is .Some(result) { return (session, result, 0) }
+    (session, Json.Null, -1)
+}
+
+test "journal restart recovers branches idempotency jobs and counters" {
+    let busy = aw_busy_session()
+    let journal = busy.1.clone().field("journal") ?? Json.Null
+    let restored = aw_restore(journal, false)
+    assert restored.2 == 0
+    assert aw_bool(restored.1.clone(), "restored")
+    assert aw_text(restored.1.clone(), "project_id") == "blood-project-aw-test"
+    let session = restored.0
+    // Mainline revision/IDs exact; branch edit isolated on the branch.
+    assert session.revision() == 2
+    assert session.object_count() == 1
+    let branches = aw_exec(mut session, "branch.list", "{}")
+    assert branches.1 == 0
+    if branches.0.clone().field("branches") is .Some(list) {
+        if list.as_array() is .Some(items) {
+            assert items.len() == 1
+            assert aw_text(items[0].clone(), "branch") == "candidate"
+            assert aw_u64(items[0].clone(), "base_revision") == 2
+            assert aw_u64(items[0].clone(), "revision") == 3
+            assert !aw_bool(items[0].clone(), "stale")
+        } else { assert false }
+    } else { assert false }
+    // Idempotent retry after restart replays the committed result
+    // without re-executing (object count and revision unchanged).
+    let retry = aw_exec(mut session, "object.create_box", r#"{"expected_revision":1,"size":[1,1,1],"idempotency_key":"aw-create"}"#)
+    assert retry.1 == 0 && aw_bool(retry.0.clone(), "idempotent_replay")
+    assert aw_u64(retry.0.clone(), "object") == 0
+    assert session.object_count() == 1 && session.revision() == 2
+    // Key reuse with changed input still conflicts after restart.
+    let conflict = aw_exec(mut session, "object.create_box", r#"{"expected_revision":2,"size":[2,2,2],"idempotency_key":"aw-create"}"#)
+    assert conflict.1 == rpc_idempotency_conflict()
+    // Job checkpoint resumed: poll to completion, result present.
+    let status = aw_exec(mut session, "job.status", r#"{"job":1}"#)
+    assert status.1 == 0 && aw_text(status.0.clone(), "state") == "queued"
+    let done = aw_exec(mut session, "job.poll", r#"{"job":1,"chunks":64}"#)
+    assert done.1 == 0 && aw_text(done.0.clone(), "state") == "completed"
+    // Branch commit still works against the restored base revision.
+    let commit = aw_exec(mut session, "branch.commit", r#"{"name":"candidate"}"#)
+    assert commit.1 == 0 && session.object_count() == 2
+    // Handle counters never recycle after restart.
+    let job2 = aw_exec(mut session, "job.submit", r#"{"method":"io.export","params":{"format":"obj"}}"#)
+    assert job2.1 == 0 && aw_u64(job2.0.clone(), "job") == 2
+    let branch2 = aw_exec(mut session, "branch.create", r#"{"name":"next"}"#)
+    assert branch2.1 == 0 && aw_u64(branch2.0.clone(), "handle") == 2
+}
+
+test "journal restore rejects tamper cross-project and dirty live session" {
+    let busy = aw_busy_session()
+    let journal = busy.1.clone().field("journal") ?? Json.Null
+    // Tampered payload: digest mismatch, live session untouched.
+    let tampered_text = journal.clone().encode().replace("candidate", "candXdate")
+    let tampered = aw_params(tampered_text)
+    let rejected = aw_restore(tampered, false)
+    assert rejected.2 == rpc_session_conflict()
+    assert rejected.0.revision() == 0 && rejected.0.object_count() == 0
+    // Cross-project expectation rejects.
+    let session = ProtocolSession.new()
+    let outcome = session.execute("session.restore", Json.Object([
+        JsonField { key: "journal", value: journal.clone() }
+        JsonField { key: "expected_project_id", value: Json.Text("blood-project-other") }
+    ]))
+    assert outcome.1.is_some()
+    if outcome.clone().1 is .Some(e) { assert e.code == rpc_session_conflict() }
+    assert session.object_count() == 0
+    // Dirty live session requires force; force replaces atomically.
+    let dirty = ProtocolSession.new()
+    let created = aw_exec(mut dirty, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#)
+    assert created.1 == 0
+    let refused = dirty.execute("session.restore", Json.Object([
+        JsonField { key: "journal", value: journal.clone() }
+    ]))
+    assert refused.1.is_some()
+    assert dirty.object_count() == 1 && dirty.revision() == 1
+    let forced = dirty.execute("session.restore", Json.Object([
+        JsonField { key: "journal", value: journal.clone() }
+        JsonField { key: "force", value: Json.Bool(true) }
+    ]))
+    assert forced.1.is_none()
+    assert dirty.revision() == 2 && dirty.object_count() == 1
+    assert dirty.project_id() == "blood-project-aw-test"
+    // Malformed journals reject structured.
+    for bad in [r#"{"journal":{}}"#, r#"{"journal":{"manifest":{"format":"blood-session/1","digest":"fnv1a64:0000000000000000"},"payload":{}}}"#, r#"{"journal":"text"}"#] {
+        let fresh = ProtocolSession.new()
+        let outcome2 = aw_exec(mut fresh, "session.restore", bad.clone())
+        assert outcome2.1 != 0
+        assert fresh.object_count() == 0
+    }
+}
+
+test "journal snapshot fails explicitly for unpersistable scene state" {
+    let session = ProtocolSession.new()
+    let world = aw_exec(mut session, "physics.create_world", r#"{"expected_revision":0}"#)
+    assert world.1 == 0
+    let snapshot = aw_exec(mut session, "session.snapshot", "{}")
+    assert snapshot.1 == rpc_rejected()
+    // Session remains fully usable afterwards.
+    let described = aw_exec(mut session, "scene.describe", "{}")
+    assert described.1 == 0
+}
+
+test "cancelled sequence job checkpoint survives journal restart" {
+    let session = ProtocolSession.new()
+    let created = aw_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#)
+    assert created.1 == 0
+    let seq_params = r#"{"frame_count":6,"fps_num":24,"fps_den":1,"width":16,"height":12,"samples":1,"seed":3}"#
+    let oneshot = aw_exec(mut session, "render.sequence", seq_params.clone())
+    assert oneshot.1 == 0
+    let job = aw_exec(mut session, "job.submit", "{\"method\":\"render.sequence\",\"params\":${seq_params},\"chunk_size\":2}")
+    assert job.1 == 0
+    let poll = aw_exec(mut session, "job.poll", r#"{"job":1}"#)
+    assert poll.1 == 0
+    let cancel = aw_exec(mut session, "job.cancel", r#"{"job":1}"#)
+    assert cancel.1 == 0 && aw_text(cancel.0.clone(), "state") == "cancelled"
+    let snapshot = aw_exec(mut session, "session.snapshot", "{}")
+    assert snapshot.1 == 0
+    let journal = snapshot.0.clone().field("journal") ?? Json.Null
+    let restored = aw_restore(journal, false)
+    assert restored.2 == 0
+    let fresh = restored.0
+    let status = aw_exec(mut fresh, "job.status", r#"{"job":1}"#)
+    assert aw_text(status.0.clone(), "state") == "cancelled"
+    let resume = aw_exec(mut fresh, "job.resume", r#"{"job":1}"#)
+    assert resume.1 == 0
+    let done = aw_exec(mut fresh, "job.poll", r#"{"job":1,"chunks":64}"#)
+    assert done.1 == 0 && aw_text(done.0.clone(), "state") == "completed"
+    if done.0.clone().field("result") is .Some(result) {
+        assert aw_text(result.clone(), "manifest_digest") == aw_text(oneshot.0.clone(), "manifest_digest")
+    } else { assert false }
+}
+
+test "observe stream window backpressure checksums and reassembly" {
+    let session = ProtocolSession.new()
+    let created = aw_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#)
+    assert created.1 == 0
+    let observe_params = r#"{"width":16,"height":10,"samples":1,"seed":7,"buffers":["object_ids","depths"]}"#
+    let oneshot = aw_exec(mut session, "observe.buffers", observe_params.clone())
+    assert oneshot.1 == 0
+    let opened = aw_exec(mut session, "stream.open", "{\"kind\":\"observe\",\"params\":${observe_params},\"chunk_units\":3,\"window\":2}")
+    assert opened.1 == 0 && aw_u64(opened.0.clone(), "stream") == 1
+    // Produce two chunks; window (2) is then full.
+    let first = aw_exec(mut session, "stream.next", r#"{"stream":1,"count":2}"#)
+    assert first.1 == 0 && !aw_bool(first.0.clone(), "blocked")
+    let blocked = aw_exec(mut session, "stream.next", r#"{"stream":1,"count":1}"#)
+    assert blocked.1 == 0 && aw_bool(blocked.0.clone(), "blocked")
+    if blocked.0.clone().field("chunks") is .Some(chunks) {
+        if chunks.as_array() is .Some(items) { assert items.len() == 0 } else { assert false }
+    } else { assert false }
+    // Ack frees the window; drain to the manifest, verifying
+    // checksums and reassembling object_ids == one-shot.
+    let ack = aw_exec(mut session, "stream.ack", r#"{"stream":1,"seq":1}"#)
+    assert ack.1 == 0
+    let reassembled: Vec<Json> = []
+    let collect = first.0.clone()
+    let rounds: u64 = 0
+    let manifest_seen = false
+    let pending = collect
+    loop {
+        if pending.clone().field("chunks") is .Some(chunks) {
+            if chunks.as_array() is .Some(items) {
+                for item in move items {
+                    let checksum = aw_text(item.clone(), "checksum")
+                    assert checksum.starts_with("fnv1a64:")
+                    if aw_text(item.clone(), "kind") == "rows" {
+                        if item.clone().field("buffers") is .Some(buffers) {
+                            if buffers.clone().field("object_ids") is .Some(ids) {
+                                if ids.as_array() is .Some(values) {
+                                    for value in move values { reassembled.push(value) }
+                                }
+                            }
+                        }
+                    }
+                    if aw_text(item.clone(), "kind") == "manifest" {
+                        manifest_seen = true
+                        assert aw_u64(item.clone(), "units_total") == 10
+                        assert aw_u64(item.clone(), "data_chunks") == 4
+                    }
+                }
+            }
+        }
+        if manifest_seen { break }
+        rounds += 1
+        assert rounds < 10
+        let next = aw_exec(mut session, "stream.next", r#"{"stream":1,"count":2}"#)
+        assert next.1 == 0
+        // Ack everything produced so far.
+        let produced: u64 = 0
+        if next.0.clone().field("chunks") is .Some(chunks) {
+            if chunks.as_array() is .Some(items) {
+                for item in move items {
+                    let seq = aw_u64(item.clone(), "seq")
+                    if seq >= produced { produced = seq + 1 }
+                }
+            }
+        }
+        if produced > 0 {
+            let acked = aw_exec(mut session, "stream.ack", "{\"stream\":1,\"seq\":${produced - 1}}")
+            assert acked.1 == 0
+        }
+        pending = next.0
+    }
+    assert manifest_seen
+    if oneshot.0.clone().field("object_ids") is .Some(ids) {
+        if ids.as_array() is .Some(values) {
+            assert values.len() == reassembled.len()
+            for i in 0..values.len() {
+                assert values[i].clone().encode() == reassembled[i].clone().encode()
+            }
+        } else { assert false }
+    } else { assert false }
+    // Acking the manifest completed the stream (seq 4).
+    let final_ack = aw_exec(mut session, "stream.ack", r#"{"stream":1,"seq":4}"#)
+    assert final_ack.1 == 0 && aw_text(final_ack.0.clone(), "state") == "completed"
+    let after = aw_exec(mut session, "stream.next", r#"{"stream":1}"#)
+    assert after.1 == 0 && aw_bool(after.0.clone(), "done")
+    assert session.revision() == 1
+}
+
+test "sequence stream frames equal one-shot manifest entries" {
+    let session = ProtocolSession.new()
+    let created = aw_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#)
+    assert created.1 == 0
+    let seq_params = r#"{"frame_count":5,"fps_num":24,"fps_den":1,"width":16,"height":12,"samples":1,"seed":9}"#
+    let oneshot = aw_exec(mut session, "render.sequence", seq_params.clone())
+    assert oneshot.1 == 0
+    let opened = aw_exec(mut session, "stream.open", "{\"kind\":\"sequence\",\"params\":${seq_params},\"chunk_units\":2,\"window\":4}")
+    assert opened.1 == 0
+    let digests: Vec<str> = []
+    let rounds: u64 = 0
+    loop {
+        let next = aw_exec(mut session, "stream.next", r#"{"stream":1,"count":4}"#)
+        assert next.1 == 0
+        let last_seq: i64 = -1
+        let done = false
+        if next.0.clone().field("chunks") is .Some(chunks) {
+            if chunks.as_array() is .Some(items) {
+                for item in move items {
+                    last_seq = aw_u64(item.clone(), "seq").to_f64().to_i64()
+                    if aw_text(item.clone(), "kind") == "frames" {
+                        if item.clone().field("frames") is .Some(frames) {
+                            if frames.as_array() is .Some(entries) {
+                                for entry in move entries {
+                                    digests.push(aw_text(entry.clone(), "digest"))
+                                }
+                            }
+                        }
+                    }
+                    if aw_text(item.clone(), "kind") == "manifest" { done = true }
+                }
+            }
+        }
+        if last_seq >= 0 {
+            let acked = aw_exec(mut session, "stream.ack", "{\"stream\":1,\"seq\":${last_seq}}")
+            assert acked.1 == 0
+        }
+        if done { break }
+        rounds += 1
+        assert rounds < 10
+    }
+    assert digests.len() == 5
+    if oneshot.0.clone().field("frames") is .Some(frames) {
+        if frames.as_array() is .Some(entries) {
+            assert entries.len() == 5
+            for i in 0..5 {
+                assert aw_text(entries[i].clone(), "digest") == digests[i]
+            }
+        } else { assert false }
+    } else { assert false }
+}
+
+test "stream stale cancel and rejection matrix" {
+    let session = ProtocolSession.new()
+    let created = aw_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#)
+    assert created.1 == 0
+    // Rejections: bad kind, temporal, window bounds, unknown handle.
+    assert aw_exec(mut session, "stream.open", r#"{"kind":"audio"}"#).1 == rpc_invalid_params()
+    assert aw_exec(mut session, "stream.open", r#"{"kind":"observe","params":{"width":8,"height":8,"shutter_seconds":0.5,"animation":0}}"#).1 == rpc_invalid_params()
+    assert aw_exec(mut session, "stream.open", r#"{"kind":"observe","window":99}"#).1 == rpc_invalid_params()
+    assert aw_exec(mut session, "stream.open", r#"{"kind":"observe","max_units":2,"params":{"height":64}}"#).1 == rpc_rejected()
+    assert aw_exec(mut session, "stream.next", r#"{"stream":99}"#).1 == rpc_stream_not_found()
+    assert aw_exec(mut session, "stream.ack", r#"{"stream":99,"seq":0}"#).1 == rpc_stream_not_found()
+    // Cancel discards buffered chunks; next conflicts; scene untouched.
+    let opened = aw_exec(mut session, "stream.open", r#"{"kind":"observe","params":{"width":8,"height":8},"chunk_units":2}"#)
+    assert opened.1 == 0
+    let next = aw_exec(mut session, "stream.next", r#"{"stream":1}"#)
+    assert next.1 == 0
+    let ack_future = aw_exec(mut session, "stream.ack", r#"{"stream":1,"seq":9}"#)
+    assert ack_future.1 == rpc_invalid_params()
+    let cancel = aw_exec(mut session, "stream.cancel", r#"{"stream":1}"#)
+    assert cancel.1 == 0 && aw_text(cancel.0.clone(), "state") == "cancelled"
+    assert aw_exec(mut session, "stream.next", r#"{"stream":1}"#).1 == rpc_stream_conflict()
+    assert session.revision() == 1
+    // Generation change (project.open) makes an open stream stale.
+    let opened2 = aw_exec(mut session, "stream.open", r#"{"kind":"observe","params":{"width":8,"height":8},"chunk_units":2}"#)
+    assert opened2.1 == 0
+    let saved = aw_exec(mut session, "project.save", "{}")
+    assert saved.1 == 0
+    let document = aw_text(saved.0.clone(), "document")
+    let reopened = session.execute("project.open", Json.Object([
+        JsonField { key: "expected_revision", value: json_number(1) }
+        JsonField { key: "data", value: Json.Text(document) }
+    ]))
+    assert reopened.1.is_none()
+    assert aw_exec(mut session, "stream.next", r#"{"stream":2}"#).1 == rpc_stream_conflict()
+    let listed = aw_exec(mut session, "stream.list", "{}")
+    assert listed.1 == 0 && aw_u64(listed.0.clone(), "count") == 2
+}
+
+test "session cost counters track operations jobs streams journal" {
+    let session = ProtocolSession.new()
+    let created = aw_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1],"idempotency_key":"cost-1"}"#)
+    assert created.1 == 0
+    let retry = aw_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1],"idempotency_key":"cost-1"}"#)
+    assert aw_bool(retry.0.clone(), "idempotent_replay")
+    let job = aw_exec(mut session, "job.submit", r#"{"method":"io.export","params":{"format":"obj"}}"#)
+    assert job.1 == 0
+    let opened = aw_exec(mut session, "stream.open", r#"{"kind":"observe","params":{"width":8,"height":4},"chunk_units":4}"#)
+    assert opened.1 == 0
+    let next = aw_exec(mut session, "stream.next", r#"{"stream":1,"count":2}"#)
+    assert next.1 == 0
+    let snapshot = aw_exec(mut session, "session.snapshot", "{}")
+    assert snapshot.1 == 0
+    let cost = aw_exec(mut session, "session.cost", "{}")
+    assert cost.1 == 0
+    if cost.0.clone().field("cost") is .Some(counters) {
+        assert aw_u64(counters.clone(), "mutations") >= 3
+        assert aw_u64(counters.clone(), "idempotent_replays") == 1
+        assert aw_u64(counters.clone(), "jobs_submitted") == 1
+        assert aw_u64(counters.clone(), "stream_chunks") == 2
+        assert aw_u64(counters.clone(), "stream_bytes") > 0
+        assert aw_u64(counters.clone(), "journal_snapshots") == 1
+        assert aw_u64(counters.clone(), "operations") >= 6
+    } else { assert false }
+    assert aw_u64(cost.0.clone(), "active_jobs") == 1
+    assert aw_u64(cost.0.clone(), "open_streams") == 1
+}
+
+test "plugin records capability allowlist data and project round-trip" {
+    let session = ProtocolSession.new()
+    let registered = aw_exec(mut session, "plugin.register", r#"{"expected_revision":0,"name":"acme.scatter","version":"1.2.0","schema":3,"capabilities":["read_scene","mutate_scene"],"data":{"density":4}}"#)
+    assert registered.1 == 0
+    // Unknown capability rejects: the sandbox never grants it.
+    let evil = aw_exec(mut session, "plugin.register", r#"{"expected_revision":1,"name":"evil","capabilities":["shell"]}"#)
+    assert evil.1 == rpc_invalid_params()
+    // Duplicate without replace rejects; replace updates.
+    let duplicate = aw_exec(mut session, "plugin.register", r#"{"expected_revision":1,"name":"acme.scatter"}"#)
+    assert duplicate.1 == rpc_rejected()
+    let replaced = aw_exec(mut session, "plugin.register", r#"{"expected_revision":1,"name":"acme.scatter","version":"1.3.0","capabilities":["read_scene"],"replace":true}"#)
+    assert replaced.1 == 0
+    let data = aw_exec(mut session, "plugin.data", r#"{"expected_revision":2,"name":"acme.scatter","key":"seed","value":42}"#)
+    assert data.1 == 0
+    let inspected = aw_exec(mut session, "plugin.inspect", r#"{"name":"acme.scatter"}"#)
+    assert inspected.1 == 0
+    if inspected.0.clone().field("plugin") is .Some(plugin) {
+        assert aw_text(plugin.clone(), "version") == "1.3.0"
+        assert !aw_bool(plugin.clone(), "executes_code")
+        if plugin.clone().field("data") is .Some(plugin_data) {
+            assert aw_u64(plugin_data.clone(), "seed") == 42
+        } else { assert false }
+    } else { assert false }
+    // Round-trip through authored project save/open.
+    let saved = aw_exec(mut session, "project.save", "{}")
+    assert saved.1 == 0
+    let document = aw_text(saved.0.clone(), "document")
+    let fresh = ProtocolSession.new()
+    let opened = fresh.execute("project.open", Json.Object([
+        JsonField { key: "expected_revision", value: json_number(0) }
+        JsonField { key: "data", value: Json.Text(document) }
+    ]))
+    assert opened.1.is_none()
+    let listed = aw_exec(mut fresh, "plugin.list", "{}")
+    assert listed.1 == 0 && aw_u64(listed.0.clone(), "plugin_count") == 1
+    // Remove + missing inspect.
+    let revision = fresh.revision()
+    let removed = aw_exec(mut fresh, "plugin.remove", "{\"expected_revision\":${revision},\"name\":\"acme.scatter\"}")
+    assert removed.1 == 0
+    assert aw_exec(mut fresh, "plugin.inspect", r#"{"name":"acme.scatter"}"#).1 == rpc_rejected()
+    assert aw_exec(mut fresh, "plugin.data", "{\"expected_revision\":${fresh.revision()},\"name\":\"ghost\",\"key\":\"k\",\"value\":1}").1 == rpc_rejected()
+}
+
+test "persistent project identity survives edits and reopen fork needs force" {
+    let session = ProtocolSession.new()
+    let before = aw_exec(mut session, "project.identity", "{}")
+    assert before.1 == 0 && !aw_bool(before.0.clone(), "adopted")
+    let created = aw_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#)
+    assert created.1 == 0
+    let derived = aw_exec(mut session, "project.save", "{}")
+    assert aw_text(derived.0.clone(), "project_id").starts_with("blood-project-fnv1a64:")
+    let adopted = aw_exec(mut session, "project.set_identity", r#"{"expected_revision":1,"project_id":"studio:shot-010"}"#)
+    assert adopted.1 == 0
+    let edited = aw_exec(mut session, "object.create_box", r#"{"expected_revision":2,"size":[0.5,0.5,0.5],"origin":[2,0,0]}"#)
+    assert edited.1 == 0
+    let saved = aw_exec(mut session, "project.save", "{}")
+    assert aw_text(saved.0.clone(), "project_id") == "studio:shot-010"
+    // Digest still tracks content.
+    assert aw_text(saved.0.clone(), "digest") != aw_text(derived.0.clone(), "digest")
+    // Fork without force rejects; identity unchanged.
+    let fork = aw_exec(mut session, "project.set_identity", r#"{"expected_revision":3,"project_id":"studio:shot-011"}"#)
+    assert fork.1 == rpc_rejected()
+    let identity = aw_exec(mut session, "project.identity", "{}")
+    assert aw_text(identity.0.clone(), "project_id") == "studio:shot-010"
+    // Reopen adopts the manifest identity in a fresh session.
+    let document = aw_text(saved.0.clone(), "document")
+    let fresh = ProtocolSession.new()
+    let opened = fresh.execute("project.open", Json.Object([
+        JsonField { key: "expected_revision", value: json_number(0) }
+        JsonField { key: "data", value: Json.Text(document) }
+    ]))
+    assert opened.1.is_none()
+    let reopened_identity = aw_exec(mut fresh, "project.identity", "{}")
+    assert aw_text(reopened_identity.0.clone(), "project_id") == "studio:shot-010"
+    assert fresh.project_id() == "studio:shot-010"
+    // Invalid identities reject.
+    assert aw_exec(mut fresh, "project.set_identity", "{\"expected_revision\":${fresh.revision()},\"project_id\":\"bad id!\"}").1 == rpc_invalid_params()
+}
+
+test "http parser bearer auth project scope and response writer" {
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"scene.describe"}"#
+    let raw = "POST /rpc HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer s3cret-token\r\nx-blood-project: studio:shot-010\r\ncontent-length: ${body.len()}\r\n\r\n${body}"
+    let parsed = http_parse_request(raw) ?? { assert false; return }
+    assert parsed.method == "POST" && parsed.path == "/rpc" && parsed.body == body
+    assert http_authorize(parsed.clone(), "s3cret-token", "studio:shot-010") == 200
+    assert http_authorize(parsed.clone(), "wrong-token", "studio:shot-010") == 401
+    assert http_authorize(parsed.clone(), "", "studio:shot-010") == 401
+    assert http_authorize(parsed.clone(), "s3cret-token", "studio:other") == 403
+    assert http_authorize(parsed.clone(), "s3cret-token", "") == 200
+    // Missing project header under a scoped token is forbidden.
+    let unscoped = http_parse_request("GET /health HTTP/1.1\r\nauthorization: Bearer s3cret-token\r\n\r\n") ?? { assert false; return }
+    assert http_authorize(unscoped.clone(), "s3cret-token", "studio:shot-010") == 403
+    assert http_authorize(unscoped.clone(), "s3cret-token", "") == 200
+    // No token at all: unauthorized, never open.
+    let anonymous = http_parse_request("GET /health HTTP/1.1\r\n\r\n") ?? { assert false; return }
+    assert http_authorize(anonymous, "s3cret-token", "") == 401
+    // Malformed requests reject: chunked, length mismatch, bad method,
+    // duplicate headers, oversized body declaration.
+    assert http_parse_request("POST /rpc HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n").is_none()
+    assert http_parse_request("POST /rpc HTTP/1.1\r\ncontent-length: 5\r\n\r\n{}").is_none()
+    assert http_parse_request("DELETE /rpc HTTP/1.1\r\n\r\n").is_none()
+    assert http_parse_request("GET / HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n").is_none()
+    assert http_parse_request("POST /rpc HTTP/1.1\r\ncontent-length: 2097152\r\n\r\n").is_none()
+    assert http_parse_request("not http at all").is_none()
+    let response = http_response(401, r#"{"error":"unauthorized"}"#)
+    assert response.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+    assert response.contains("content-length: 24\r\n")
+    assert response.ends_with(r#"{"error":"unauthorized"}"#)
+}
+
+test "transport file operations save open inspect and journal via MemFs" {
+    provide { std.sys.MemFs } {
+        let made = try { std.sys.Fs.make_dir_all("/work")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert made
+        let session = AgentSession.new()
+        let created = session.handle_line_fs(r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1],"idempotency_key":"file-1"}}"#)
+        assert !created.contains("\"error\"")
+        let saved = session.handle_line_fs(r#"{"jsonrpc":"2.0","id":2,"method":"project.save_file","params":{"path":"/work/shot.blood"}}"#)
+        assert saved.contains("\"ok\":true")
+        let inspected = session.handle_line_fs(r#"{"jsonrpc":"2.0","id":3,"method":"project.inspect_file","params":{"path":"/work/shot.blood"}}"#)
+        assert inspected.contains("\"ok\":true") && inspected.contains("\"objects\":1")
+        let journal_saved = session.handle_line_fs(r#"{"jsonrpc":"2.0","id":4,"method":"session.journal_save","params":{"path":"/work/session.journal"}}"#)
+        assert journal_saved.contains("\"ok\":true")
+        // Fresh process-equivalent: journal load restores idempotency.
+        let fresh = AgentSession.new()
+        let loaded = fresh.handle_line_fs(r#"{"jsonrpc":"2.0","id":1,"method":"session.journal_load","params":{"path":"/work/session.journal"}}"#)
+        assert loaded.contains("\"ok\":true")
+        assert fresh.object_count() == 1 && fresh.revision() == 1
+        let retry = fresh.handle_line_fs(r#"{"jsonrpc":"2.0","id":2,"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1],"idempotency_key":"file-1"}}"#)
+        assert retry.contains("idempotent_replay")
+        assert fresh.object_count() == 1
+        // Project file open into another fresh session.
+        let other = AgentSession.new()
+        let opened = other.handle_line_fs(r#"{"jsonrpc":"2.0","id":1,"method":"project.open_file","params":{"path":"/work/shot.blood","expected_revision":0}}"#)
+        assert opened.contains("\"ok\":true") && other.object_count() == 1
+        // Missing file and missing path reject structured.
+        let missing = other.handle_line_fs(r#"{"jsonrpc":"2.0","id":2,"method":"project.inspect_file","params":{"path":"/work/nope.blood"}}"#)
+        assert missing.contains("\"error\"")
+        let no_path = other.handle_line_fs(r#"{"jsonrpc":"2.0","id":3,"method":"project.save_file","params":{}}"#)
+        assert no_path.contains("\"error\"")
+    }
+}
+
+test "discover advertises workflow operations and capabilities" {
+    let session = ProtocolSession.new()
+    let discovered = aw_exec(mut session, "protocol.discover", "{}")
+    assert discovered.1 == 0
+    assert aw_u64(discovered.0.clone(), "total") >= 145
+    let text = discovered.0.clone().encode()
+    for name in ["session.snapshot", "session.restore", "session.cost", "stream.open", "stream.next", "stream.ack", "plugin.register", "project.set_identity"] {
+        assert text.contains(name.clone())
+    }
+    if discovered.0.clone().field("session") is .Some(capabilities) {
+        assert aw_bool(capabilities.clone(), "restart_recovery")
+        assert aw_bool(capabilities.clone(), "observation_streaming")
+        assert aw_text(capabilities.clone(), "session_journal") == "blood-session/1"
+    } else { assert false }
+}

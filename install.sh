@@ -52,6 +52,8 @@ install -m 755 "$ROOT/tools/blood_mcp.py" "$PREFIX/bin/blood-mcp"
 install -m 755 "$ROOT/tools/blood_agent.py" "$PREFIX/bin/blood-agent"
 # blood-agent imports blood_mcp from its own directory; keep a copy beside it.
 install -m 644 "$ROOT/tools/blood_mcp.py" "$PREFIX/bin/blood_mcp.py"
+install -m 755 "$ROOT/tools/blood_http.py" "$PREFIX/bin/blood-http"
+install -m 644 "$ROOT/tools/blood_http.py" "$PREFIX/bin/blood_http.py"
 cp "$ROOT"/examples/*.jsonl "$PREFIX/share/blood/examples/"
 
 echo
@@ -59,6 +61,7 @@ echo "installed:"
 echo "  $PREFIX/bin/blood-engine   (try: blood-engine discover)"
 echo "  $PREFIX/bin/blood-mcp      (MCP stdio server)"
 echo "  $PREFIX/bin/blood-agent    (try: blood-agent script $PREFIX/share/blood/examples/district.jsonl)"
+echo "  $PREFIX/bin/blood-http     (authenticated HTTP; needs BLOOD_HTTP_TOKEN)"
 echo
 echo "MCP client config snippet:"
 cat <<EOF

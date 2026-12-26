@@ -19,7 +19,8 @@ namespace spatial
 //   method+scene+branch+params (key excluded). Identical retry replays
 //   the stored result without re-executing or re-checking revisions;
 //   key reuse with different input is a structured conflict. Records
-//   are in-memory (restart recovery is a later #171 step), capped FIFO.
+//   capped FIFO and journaled in blood-session/1, so a retry after
+//   a lost response replays its committed result after restart.
 // - Save/open naming stays reserved for authored project documents
 //   (#116); there is no snapshot scene.save/load here.
 
@@ -306,6 +307,11 @@ pub struct ProtocolSession {
     priv jobs: Vec<JobState>
     priv next_job_handle: u64
     priv next_slot_uid: u64
+    // M28 (#171): observation streams and deterministic cost counters
+    // (agent_workflow.blood).
+    priv streams: Vec<StreamState>
+    priv next_stream_handle: u64
+    priv cost: CostCounters
 }
 
 fn work_state_new() -> WorkState {
@@ -323,13 +329,15 @@ fn slot_new(uid: u64, name: str) -> SceneSlot {
 pub fn ProtocolSession.new() -> ProtocolSession {
     ProtocolSession {
         slots: [slot_new(1, "default")], active: 0, records: [],
-        jobs: [], next_job_handle: 1, next_slot_uid: 2
+        jobs: [], next_job_handle: 1, next_slot_uid: 2,
+        streams: [], next_stream_handle: 1, cost: cost_counters_new()
     }
 }
 
 pub fn ProtocolSession.scene_count(session: ProtocolSession) -> u64 { session.slots.len() }
 pub fn ProtocolSession.idempotency_record_count(session: ProtocolSession) -> u64 { session.records.len() }
 pub fn ProtocolSession.job_count(session: ProtocolSession) -> u64 { session.jobs.len() }
+pub fn ProtocolSession.stream_count(session: ProtocolSession) -> u64 { session.streams.len() }
 pub fn ProtocolSession.active_scene_name(session: ProtocolSession) -> str { session.slots[session.active].name.clone() }
 pub fn ProtocolSession.generation(session: ProtocolSession) -> u64 { session.slots[session.active].generation }
 pub fn ProtocolSession.project_id(session: ProtocolSession) -> str { session.slots[session.active].project_id.clone() }
@@ -569,12 +577,14 @@ fn is_session_op(method: str) -> bool {
     method == "scene.create" || method == "scene.list" || method == "scene.select" ||
     method == "scene.delete" || method == "branch.create" || method == "branch.list" ||
     method == "branch.checkout" || method == "branch.commit" || method == "branch.discard" ||
-    is_job_op(method)
+    is_job_op(method) || is_workflow_session_op(method)
 }
 
 fn session_op_mutates(method: str) -> bool {
     method != "scene.list" && method != "branch.list" &&
-    method != "job.status" && method != "job.list"
+    method != "job.status" && method != "job.list" &&
+    method != "session.snapshot" && method != "session.cost" &&
+    method != "stream.list"
 }
 
 // Session-registry and branch operations. `slot_at` is the routed slot;
@@ -583,6 +593,12 @@ fn execute_session_op(mut session: ProtocolSession, slot_at: u64, branch_at: Opt
     if is_job_op(method.clone()) {
         return execute_job_op(mut session, slot_at, branch_at, method, params)
     }
+    if is_stream_op(method.clone()) {
+        return execute_stream_op(mut session, slot_at, branch_at, method, params)
+    }
+    if method == "session.snapshot" { return execute_session_snapshot(mut session, params) }
+    if method == "session.restore" { return execute_session_restore(mut session, params) }
+    if method == "session.cost" { return execute_session_cost(session, params) }
     if method == "scene.list" {
         if check_known_fields(params.clone(), []) is .Some(e) { return (.None, .Some(e)) }
         let scenes: Vec<Json> = []
@@ -851,10 +867,10 @@ pub fn ProtocolSession.execute(mut session: ProtocolSession, method: str, params
                 return (.None, .Some(invalid_params("branch must be a branch name string or null")))
             }
         }
-    } else if (!is_session_op(method.clone()) || method == "job.submit") && method != "project.open" {
+    } else if (!is_session_op(method.clone()) || method == "job.submit" || method == "stream.open") && method != "project.open" {
         branch_name = session.slots[slot_at].active_branch.clone()
     }
-    if is_session_op(method.clone()) && branch_explicit && method != "job.submit" {
+    if is_session_op(method.clone()) && branch_explicit && method != "job.submit" && method != "stream.open" {
         return (.None, .Some(invalid_params("branch routing does not apply to ${method}; pass name instead")))
     }
     if method == "project.open" && branch_name.is_some() {
@@ -898,6 +914,8 @@ pub fn ProtocolSession.execute(mut session: ProtocolSession, method: str, params
         for record in session.records {
             if record.key == key {
                 if record.fingerprint == fingerprint {
+                    session.cost.operations += 1
+                    session.cost.idempotent_replays += 1
                     return (.Some(result_with_field(record.result.clone(), "idempotent_replay", Json.Bool(true))), .None)
                 }
                 return (.None, .Some(protocol_error(rpc_idempotency_conflict(), "Idempotency conflict",
@@ -914,7 +932,9 @@ pub fn ProtocolSession.execute(mut session: ProtocolSession, method: str, params
     } else {
         outcome = execute_on_state(mut session.slots[slot_at].main, method.clone(), routed)
     }
+    session.cost.operations += 1
     if outcome.1.is_none() {
+        if mutates { session.cost.mutations += 1 }
         // Generation/project identity bookkeeping for authored documents.
         if method == "project.open" {
             session.slots[slot_at].generation += 1
