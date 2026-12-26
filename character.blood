@@ -1,0 +1,701 @@
+namespace spatial
+
+// M24 character depth (issue #167): corrective/facial blend shapes with
+// pose-space drivers, IK/FK blending, parent/point/orient/aim
+// constraints (contact locks), geodesic auto-weights, rebind after
+// topology edits, weight replacement, and rest-relative retargeting
+// between rigs of different proportions. Layered on the M07 rig asset
+// (rig.blood); authored persistence lives in project.blood.
+//
+// Deformation order is fixed and documented: bind vertices, then
+// blend-shape deltas (weight * driver factor), then skinning
+// (linear or dual-quaternion with blended scale). Constraints solve
+// on the skeleton after every pose/IK commit, in stack order, so a
+// planted foot/hand lock holds through animation edits; the residual
+// after solving is reported, never hidden.
+
+pub fn character_max_shapes() -> u64 { 256 }
+pub fn character_max_constraints() -> u64 { 256 }
+
+fn char_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn char_identity_q() -> Quaternion { Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+fn char_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn char_length(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn char_clamp01(v: f64) -> f64 { v.max(0.0).min(1.0) }
+
+fn char_quat_angle(q: Quaternion) -> Option<f64> {
+    if q.unit() is .Some(unit) {
+        return .Some(2.0 * unit.w.abs().min(1.0).acos())
+    }
+    .None
+}
+
+fn char_quat_inverse(q: Quaternion) -> Quaternion {
+    Quaternion { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+/// Driver factor of a blend shape in [0, 1]: 1 for undriven shapes;
+/// for a driven (corrective) shape, the driver joint's pose rotation
+/// angle ramped over [0, driver_angle]. .None on invalid input.
+pub fn blend_shape_driver_factor(shape: BlendShape, skeleton: Skeleton) -> Option<f64> {
+    if shape.driver_joint is .Some(driver) {
+        if !(shape.driver_angle.is_finite() && shape.driver_angle > 0.0) { return .None }
+        if skeleton.joint(driver) is .Some(joint) {
+            if char_quat_angle(joint.pose_rotation) is .Some(angle) {
+                return .Some(char_clamp01(angle / shape.driver_angle))
+            }
+        }
+        return .None
+    }
+    .Some(1.0)
+}
+
+pub fn BlendShape.valid(shape: BlendShape, vertex_count: u64, joint_count: u64) -> bool {
+    if shape.deltas.len() != vertex_count { return false }
+    for i in 0..shape.deltas.len() {
+        if !char_finite(shape.deltas[i]) { return false }
+    }
+    if shape.driver_joint is .Some(driver) {
+        if driver >= joint_count { return false }
+        if !(shape.driver_angle.is_finite() && shape.driver_angle > 0.0 && shape.driver_angle <= std.f64.PI) {
+            return false
+        }
+    }
+    true
+}
+
+/// Skin bind points with blend shapes applied first (documented
+/// deformation order). Weights must be finite; negative weights are
+/// allowed (inverted corrective), magnitude bounded to [-4, 4] so a
+/// corrupt authored record cannot explode geometry silently.
+pub fn skin_points_shaped(points: Vec<Vec3>, skeleton: Skeleton, weights: SkinWeights, mode: u64, shapes: Vec<BlendShape>, shape_weights: Vec<f64>) -> Option<Vec<Vec3>> {
+    if shapes.len() != shape_weights.len() || shapes.len() > character_max_shapes() { return .None }
+    let shaped: Vec<Vec3> = []
+    for v in 0..points.len() {
+        if !char_finite(points[v]) { return .None }
+        shaped.push(points[v])
+    }
+    for i in 0..shapes.len() {
+        let weight = shape_weights[i]
+        if !(weight.is_finite() && weight >= -4.0 && weight <= 4.0) { return .None }
+        if !shapes[i].valid(points.len(), skeleton.joint_count()) { return .None }
+        if blend_shape_driver_factor(shapes[i].clone(), skeleton) is .Some(factor) {
+            let amount = weight * factor
+            if amount != 0.0 {
+                for v in 0..points.len() {
+                    shaped[v] = shaped[v].add(shapes[i].deltas[v].scale(amount))
+                }
+            }
+        } else { return .None }
+    }
+    skin_points(shaped, skeleton, weights, mode)
+}
+
+/// Geodesic auto-weights: distance from each vertex to each joint is
+/// measured along the mesh surface (Dijkstra over face edges, seeded
+/// at the vertex nearest the joint origin with the Euclidean
+/// joint-to-vertex distance), so influence does not bleed through
+/// empty space between limbs the way Euclidean auto-weights do.
+/// Vertices in components disconnected from a joint's seed fall back
+/// to Euclidean distance for that joint (documented). Deterministic:
+/// ties break by vertex ID, then joint ID in normalization.
+pub fn skin_weights_geodesic(mesh: Mesh, skeleton: Skeleton, max_influences: u64, power: f64) -> Option<SkinWeights> {
+    if !(power.is_finite() && power > 0.0) { return .None }
+    let vertex_count = mesh.vertex_count()
+    if vertex_count == 0 || vertex_count > 65536 { return .None }
+    if skeleton.rest_worlds() is .Some(worlds) {
+        // Undirected edge adjacency with edge lengths.
+        let adjacency: Vec<Vec<u64>> = []
+        let edge_lengths: Vec<Vec<f64>> = []
+        for v in 0..vertex_count {
+            adjacency.push([])
+            edge_lengths.push([])
+        }
+        let positions: Vec<Vec3> = []
+        for v in 0..vertex_count {
+            if mesh.vertex(v) is .Some(p) {
+                if !char_finite(p) { return .None }
+                positions.push(p)
+            } else { return .None }
+        }
+        for f in 0..mesh.face_count() {
+            if mesh.face(f) is .Some(face) {
+                let corners = [face.a, face.b, face.c]
+                for e in 0..3 {
+                    let a = corners[e]
+                    let b = corners[(e + 1) % 3]
+                    let length = char_length(positions[a].sub(positions[b]))
+                    let seen = false
+                    for k in 0..adjacency[a].len() {
+                        if adjacency[a][k] == b { seen = true }
+                    }
+                    if !seen {
+                        adjacency[a].push(b)
+                        edge_lengths[a].push(length)
+                        adjacency[b].push(a)
+                        edge_lengths[b].push(length)
+                    }
+                }
+            } else { return .None }
+        }
+        // Per-joint surface distance field.
+        let fields: Vec<Vec<f64>> = []
+        for j in 0..worlds.len() {
+            let origin = worlds[j].origin
+            let seed: u64 = 0
+            let seed_distance = char_length(positions[0].sub(origin))
+            for v in 1..vertex_count {
+                let d = char_length(positions[v].sub(origin))
+                if d < seed_distance { seed = v; seed_distance = d }
+            }
+            let dist: Vec<f64> = []
+            let done: Vec<bool> = []
+            for v in 0..vertex_count {
+                dist.push(1.0 / 0.0)
+                done.push(false)
+            }
+            dist[seed] = seed_distance
+            // Dijkstra with linear-scan extraction (bounded vertex
+            // count; deterministic lowest-ID tie-break).
+            for _ in 0..vertex_count {
+                let current: Option<u64> = .None
+                let best = 1.0 / 0.0
+                for v in 0..vertex_count {
+                    if !done[v] && dist[v] < best {
+                        best = dist[v]
+                        current = .Some(v)
+                    }
+                }
+                if current is .Some(u) {
+                    done[u] = true
+                    for k in 0..adjacency[u].len() {
+                        let w = adjacency[u][k]
+                        let candidate = dist[u] + edge_lengths[u][k]
+                        if candidate < dist[w] { dist[w] = candidate }
+                    }
+                } else { break }
+            }
+            for v in 0..vertex_count {
+                if !dist[v].is_finite() {
+                    dist[v] = char_length(positions[v].sub(origin))
+                }
+            }
+            fields.push(move dist)
+        }
+        let per_vertex: Vec<Vec<SkinInfluence>> = []
+        for v in 0..vertex_count {
+            let raw: Vec<SkinInfluence> = []
+            for j in 0..worlds.len() {
+                let weight = 1.0 / (fields[j][v] + 0.000001).pow(power)
+                raw.push(SkinInfluence { joint: j, weight: weight })
+            }
+            if skin_normalize_influences(raw, worlds.len(), max_influences) is .Some(list) {
+                per_vertex.push(move list)
+            } else { return .None }
+        }
+        return .Some(SkinWeights { per_vertex: per_vertex })
+    }
+    .None
+}
+
+/// Blend between the current FK pose and an IK solution for the same
+/// chain: blend 0 keeps FK exactly, blend 1 is the full IK pose, and
+/// intermediate values slerp every joint, so switching is continuous.
+/// Two-bone analytic IK is used for 3-joint chains when a pole is
+/// given, FABRIK otherwise. Returns the final end distance to target.
+pub fn Skeleton.solve_ik_fk_blend(mut s: Skeleton, root: u64, end: u64, target: Vec3, pole: Vec3, blend: f64) -> Option<f64> {
+    if !(blend.is_finite() && blend >= 0.0 && blend <= 1.0) { return .None }
+    if !char_finite(target) || !char_finite(pole) { return .None }
+    let fk_pose = s.pose()
+    let ik_skeleton = s.clone()
+    let chain_len: u64 = 0
+    let cursor = end
+    while true {
+        chain_len += 1
+        if cursor == root { break }
+        if ik_skeleton.joint(cursor) is .Some(joint) {
+            if joint.parent is .Some(p) {
+                cursor = p
+            } else { return .None }
+        } else { return .None }
+        if chain_len > ik_skeleton.joint_count() { return .None }
+    }
+    let solved: Option<f64> = .None
+    if chain_len == 3 {
+        solved = ik_skeleton.solve_two_bone(root, target, pole)
+    } else {
+        solved = ik_skeleton.solve_fabrik(root, end, target, 64, 0.000000001)
+    }
+    if solved.is_none() { return .None }
+    if pose_blend(fk_pose, ik_skeleton.pose(), blend) is .Some(blended) {
+        let staged = s.clone()
+        if !staged.apply_pose(blended) { return .None }
+        if staged.joint_world(end) is .Some(world) {
+            let error = char_length(world.origin.sub(target))
+            s = move staged
+            return .Some(error)
+        }
+    }
+    .None
+}
+
+pub fn RigConstraint.valid(constraint: RigConstraint, joint_count: u64) -> bool {
+    if constraint.kind > rig_constraint_aim() { return false }
+    if constraint.joint >= joint_count { return false }
+    if !(constraint.weight.is_finite() && constraint.weight >= 0.0 && constraint.weight <= 1.0) { return false }
+    if !char_finite(constraint.target_position) || !char_finite(constraint.offset_position) { return false }
+    if constraint.target_rotation.unit().is_none() || constraint.offset_rotation.unit().is_none() { return false }
+    if constraint.target_joint is .Some(target) {
+        if target >= joint_count || target == constraint.joint { return false }
+    }
+    if constraint.kind == rig_constraint_parent() && constraint.target_joint.is_none() { return false }
+    if constraint.kind == rig_constraint_aim() {
+        if !char_finite(constraint.aim_axis) || constraint.aim_axis.dot(constraint.aim_axis) <= 0.0 { return false }
+    }
+    true
+}
+
+fn char_world_rotation(s: Skeleton, joint: u64) -> Option<Quaternion> {
+    if s.joint_world(joint) is .Some(world) {
+        return rig_quat_from_basis(world.x, world.y, world.z)
+    }
+    .None
+}
+
+/// Solve the constraint stack in order on this skeleton. Returns the
+/// maximum residual after solving (meters for point/parent, radians
+/// for orient/aim), or .None if any constraint is invalid or cannot
+/// solve. Atomic: the skeleton is unchanged on failure.
+pub fn Skeleton.apply_constraints(mut s: Skeleton, constraints: Vec<RigConstraint>) -> Option<f64> {
+    if constraints.len() > character_max_constraints() { return .None }
+    for i in 0..constraints.len() {
+        if !constraints[i].valid(s.joint_count()) { return .None }
+    }
+    let staged = s.clone()
+    let max_residual: f64 = 0.0
+    for i in 0..constraints.len() {
+        let constraint = constraints[i].clone()
+        if constraint.weight == 0.0 { continue }
+        if constraint.kind == rig_constraint_point() || constraint.kind == rig_constraint_parent() {
+            let desired = constraint.target_position
+            if constraint.kind == rig_constraint_parent() {
+                if constraint.target_joint is .Some(target) {
+                    if staged.joint_world(target) is .Some(target_world) {
+                        if constraint.maintain_offset {
+                            desired = target_world.point(constraint.offset_position)
+                        } else {
+                            desired = target_world.origin
+                        }
+                    } else { return .None }
+                } else { return .None }
+            }
+            if staged.joint_world(constraint.joint) is .Some(world) {
+                let delta_world = desired.sub(world.origin).scale(constraint.weight)
+                if char_length(delta_world) > 0.0 {
+                    // World delta -> pose_translation delta:
+                    // origin change = parent_world * rest_local * d.
+                    if staged.joint(constraint.joint) is .Some(joint) {
+                        let parent_world = Transform {
+                            x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+                            y: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+                            z: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+                            origin: char_zero()
+                        }
+                        if joint.parent is .Some(p) {
+                            if staged.joint_world(p) is .Some(pw) {
+                                parent_world = pw
+                            } else { return .None }
+                        }
+                        if parent_world.inverse() is .Some(parent_inverse) {
+                            if joint.rest_local.inverse() is .Some(rest_inverse) {
+                                let d = rest_inverse.vector(parent_inverse.vector(delta_world))
+                                if !staged.set_pose(constraint.joint, joint.pose_rotation, joint.pose_translation.add(d)) {
+                                    return .None
+                                }
+                            } else { return .None }
+                        } else { return .None }
+                    } else { return .None }
+                }
+            } else { return .None }
+        }
+        if constraint.kind == rig_constraint_orient() || constraint.kind == rig_constraint_parent() {
+            let desired_q = constraint.target_rotation
+            if constraint.target_joint is .Some(target) {
+                if char_world_rotation(staged, target) is .Some(target_q) {
+                    if constraint.kind == rig_constraint_parent() && constraint.maintain_offset {
+                        desired_q = target_q.compose(constraint.offset_rotation)
+                    } else if constraint.kind == rig_constraint_orient() {
+                        desired_q = target_q
+                    }
+                } else { return .None }
+            }
+            if char_world_rotation(staged, constraint.joint) is .Some(current_q) {
+                if Quaternion.slerp(current_q, desired_q, constraint.weight) is .Some(blended_q) {
+                    if !rig_set_world_rotation(mut staged, constraint.joint, blended_q) { return .None }
+                } else { return .None }
+            } else { return .None }
+        }
+        if constraint.kind == rig_constraint_aim() {
+            if staged.joint_world(constraint.joint) is .Some(world) {
+                let to_target = constraint.target_position.sub(world.origin)
+                if char_length(to_target) < 0.000000000001 { return .None }
+                let current_axis = world.vector(constraint.aim_axis)
+                if rig_swing(current_axis, to_target) is .Some(swing) {
+                    if Quaternion.slerp(char_identity_q(), swing, constraint.weight) is .Some(partial) {
+                        if char_world_rotation(staged, constraint.joint) is .Some(current_q) {
+                            if !rig_set_world_rotation(mut staged, constraint.joint, partial.compose(current_q)) {
+                                return .None
+                            }
+                        } else { return .None }
+                    } else { return .None }
+                } else { return .None }
+            } else { return .None }
+        }
+        // Residual after this constraint solved.
+        if constraint.kind == rig_constraint_point() || constraint.kind == rig_constraint_parent() {
+            let desired = constraint.target_position
+            if constraint.kind == rig_constraint_parent() {
+                if constraint.target_joint is .Some(target) {
+                    if staged.joint_world(target) is .Some(target_world) {
+                        if constraint.maintain_offset {
+                            desired = target_world.point(constraint.offset_position)
+                        } else {
+                            desired = target_world.origin
+                        }
+                    } else { return .None }
+                }
+            }
+            if staged.joint_world(constraint.joint) is .Some(world) {
+                max_residual = max_residual.max(char_length(world.origin.sub(desired)))
+            } else { return .None }
+        } else if constraint.kind == rig_constraint_aim() {
+            if staged.joint_world(constraint.joint) is .Some(world) {
+                if world.vector(constraint.aim_axis).unit() is .Some(axis) {
+                    if constraint.target_position.sub(world.origin).unit() is .Some(direction) {
+                        max_residual = max_residual.max(axis.dot(direction).max(-1.0).min(1.0).acos())
+                    } else { return .None }
+                } else { return .None }
+            } else { return .None }
+        } else {
+            let desired_q = constraint.target_rotation
+            if constraint.target_joint is .Some(target) {
+                if char_world_rotation(staged, target) is .Some(target_q) {
+                    desired_q = target_q
+                } else { return .None }
+            }
+            if char_world_rotation(staged, constraint.joint) is .Some(current_q) {
+                if char_quat_angle(char_quat_inverse(current_q).compose(desired_q)) is .Some(angle) {
+                    max_residual = max_residual.max(angle)
+                } else { return .None }
+            } else { return .None }
+        }
+    }
+    s = move staged
+    .Some(max_residual)
+}
+
+/// Source-to-destination joint role mapping for retargeting.
+pub struct RetargetMap {
+    pub source_joints: Vec<u64>
+    pub dest_joints: Vec<u64>
+}
+
+pub fn RetargetMap.valid(map: RetargetMap, source_count: u64, dest_count: u64) -> bool {
+    if map.source_joints.len() == 0 || map.source_joints.len() != map.dest_joints.len() { return false }
+    for i in 0..map.source_joints.len() {
+        if map.source_joints[i] >= source_count || map.dest_joints[i] >= dest_count { return false }
+        for j in 0..i {
+            if map.dest_joints[j] == map.dest_joints[i] { return false }
+            if map.source_joints[j] == map.source_joints[i] { return false }
+        }
+    }
+    true
+}
+
+/// Proportion ratio between two rigs over the mapped joints: summed
+/// rest bone lengths (joint to parent) of destination over source.
+/// Used to scale root translation when retargeting a walk between
+/// proportions. .None when either side has no measurable bones.
+pub fn retarget_root_scale(source: Skeleton, dest: Skeleton, map: RetargetMap) -> Option<f64> {
+    if !map.valid(source.joint_count(), dest.joint_count()) { return .None }
+    if source.rest_worlds() is .Some(source_worlds) {
+        if dest.rest_worlds() is .Some(dest_worlds) {
+            let source_total = 0.0
+            let dest_total = 0.0
+            for i in 0..map.source_joints.len() {
+                if source.joint(map.source_joints[i]) is .Some(joint) {
+                    if joint.parent is .Some(p) {
+                        source_total += char_length(source_worlds[map.source_joints[i]].origin.sub(source_worlds[p].origin))
+                    }
+                }
+                if dest.joint(map.dest_joints[i]) is .Some(joint) {
+                    if joint.parent is .Some(p) {
+                        dest_total += char_length(dest_worlds[map.dest_joints[i]].origin.sub(dest_worlds[p].origin))
+                    }
+                }
+            }
+            if source_total > 0.0 && dest_total > 0.0 {
+                return .Some(dest_total / source_total)
+            }
+        }
+    }
+    .None
+}
+
+/// Retarget the source skeleton's current pose onto the destination
+/// skeleton, returning the destination pose (destination skeleton is
+/// not mutated). Rotations transfer rest-relative in world space:
+/// dest_world = source_world * source_rest_world^-1 * dest_rest_world,
+/// so identical rest orientations reproduce the source pose exactly
+/// and different rest orientations keep the motion's world meaning.
+/// Destination joint limits clamp on apply. The mapped root's pose
+/// translation scales by `root_scale` (see retarget_root_scale).
+/// Unmapped destination joints keep their current pose.
+pub fn retarget_pose(source: Skeleton, dest: Skeleton, map: RetargetMap, root_scale: f64) -> Option<Pose> {
+    if !map.valid(source.joint_count(), dest.joint_count()) { return .None }
+    if !(root_scale.is_finite() && root_scale > 0.0) { return .None }
+    if source.pose_worlds() is .Some(source_worlds) {
+        if source.rest_worlds() is .Some(source_rest) {
+            if dest.rest_worlds() is .Some(dest_rest) {
+                let staged = dest.clone()
+                // Apply in destination joint order so parents settle
+                // before children convert world rotations to deltas.
+                for d in 0..dest.joint_count() {
+                    let mapped: Option<u64> = .None
+                    for i in 0..map.dest_joints.len() {
+                        if map.dest_joints[i] == d { mapped = .Some(map.source_joints[i]) }
+                    }
+                    if mapped is .Some(src) {
+                        if rig_quat_from_basis(source_worlds[src].x, source_worlds[src].y, source_worlds[src].z) is .Some(source_q) {
+                            if rig_quat_from_basis(source_rest[src].x, source_rest[src].y, source_rest[src].z) is .Some(source_rest_q) {
+                                if rig_quat_from_basis(dest_rest[d].x, dest_rest[d].y, dest_rest[d].z) is .Some(dest_rest_q) {
+                                    let desired_world_q = source_q.compose(char_quat_inverse(source_rest_q)).compose(dest_rest_q)
+                                    if !rig_set_world_rotation(mut staged, d, desired_world_q) { return .None }
+                                } else { return .None }
+                            } else { return .None }
+                        } else { return .None }
+                        // Root translation: mapped joints whose source
+                        // joint is a root carry scaled translation.
+                        if source.joint(src) is .Some(source_joint) {
+                            if source_joint.parent.is_none() {
+                                if staged.joint(d) is .Some(dest_joint) {
+                                    if !staged.set_pose(d, dest_joint.pose_rotation, source_joint.pose_translation.scale(root_scale)) {
+                                        return .None
+                                    }
+                                } else { return .None }
+                            }
+                        } else { return .None }
+                    }
+                }
+                return .Some(staged.pose())
+            }
+        }
+    }
+    .None
+}
+
+// --- Scene-level character operations (revision-guarded, atomic) ---
+
+fn char_commit_asset(mut s: Scene, expected: u64, id: u64, asset: RigAsset) -> bool {
+    if expected != s.revision || id >= s.rigs.len() { return false }
+    let staged = s.clone()
+    staged.rigs[id] = asset.clone()
+    staged.rigs[id].evaluations += 1
+    let committed = staged.rigs[id].clone()
+    if rig_refresh_output(mut staged, committed) {
+        staged.revision += 1
+        staged.geometry_revision += 1
+        s = move staged
+        return true
+    }
+    false
+}
+
+pub fn Scene.rig_shape_count(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.rigs.len() { return .None }
+    .Some(s.rigs[id].shapes.len())
+}
+
+pub fn Scene.rig_shape_weight(s: Scene, id: u64, shape: u64) -> Option<f64> {
+    if id >= s.rigs.len() || shape >= s.rigs[id].shape_weights.len() { return .None }
+    .Some(s.rigs[id].shape_weights[shape])
+}
+
+pub fn Scene.rig_constraint_count(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.rigs.len() { return .None }
+    .Some(s.rigs[id].constraints.len())
+}
+
+pub fn Scene.rig_mode(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.rigs.len() { return .None }
+    .Some(s.rigs[id].mode)
+}
+
+/// Add a corrective/facial blend shape to a rig. Deltas are per bind
+/// vertex; the shape starts at weight 0 so adding it never changes
+/// the current deformation.
+pub fn Scene.add_blend_shape(mut s: Scene, expected: u64, id: u64, shape: BlendShape) -> Option<u64> {
+    if expected != s.revision || id >= s.rigs.len() { return .None }
+    if s.rigs[id].shapes.len() >= character_max_shapes() { return .None }
+    if !shape.valid(s.rigs[id].bind_vertices.len(), s.rigs[id].skeleton.joint_count()) { return .None }
+    let asset = s.rigs[id].clone()
+    asset.shapes.push(shape.clone())
+    asset.shape_weights.push(0.0)
+    let shape_id = asset.shapes.len() - 1
+    if char_commit_asset(mut s, expected, id, asset) {
+        return .Some(shape_id)
+    }
+    .None
+}
+
+pub fn Scene.set_blend_shape_weight(mut s: Scene, expected: u64, id: u64, shape: u64, weight: f64) -> bool {
+    if expected != s.revision || id >= s.rigs.len() || shape >= s.rigs[id].shapes.len() { return false }
+    if !(weight.is_finite() && weight >= -4.0 && weight <= 4.0) { return false }
+    let asset = s.rigs[id].clone()
+    asset.shape_weights[shape] = weight
+    char_commit_asset(mut s, expected, id, asset)
+}
+
+/// Add a constraint to a rig's stack and solve immediately. With
+/// maintain_offset on a parent constraint, the current relative
+/// offset to the target joint is captured. Returns the residual
+/// after solving.
+pub fn Scene.add_rig_constraint(mut s: Scene, expected: u64, id: u64, constraint: RigConstraint) -> Option<f64> {
+    if expected != s.revision || id >= s.rigs.len() { return .None }
+    if s.rigs[id].constraints.len() >= character_max_constraints() { return .None }
+    let asset = s.rigs[id].clone()
+    let stored = constraint.clone()
+    if stored.maintain_offset && stored.kind == rig_constraint_parent() {
+        if stored.target_joint is .Some(target) {
+            if asset.skeleton.joint_world(target) is .Some(target_world) {
+                if asset.skeleton.joint_world(stored.joint) is .Some(joint_world) {
+                    if target_world.inverse() is .Some(target_inverse) {
+                        stored.offset_position = target_inverse.point(joint_world.origin)
+                    } else { return .None }
+                    if char_world_rotation(asset.skeleton.clone(), target) is .Some(target_q) {
+                        if char_world_rotation(asset.skeleton.clone(), stored.joint) is .Some(joint_q) {
+                            stored.offset_rotation = char_quat_inverse(target_q).compose(joint_q)
+                        } else { return .None }
+                    } else { return .None }
+                } else { return .None }
+            } else { return .None }
+        } else { return .None }
+    }
+    if !stored.valid(asset.skeleton.joint_count()) { return .None }
+    asset.constraints.push(stored)
+    let skeleton = asset.skeleton.clone()
+    if skeleton.apply_constraints(asset.constraints.clone()) is .Some(residual) {
+        asset.skeleton = skeleton
+        if char_commit_asset(mut s, expected, id, asset) {
+            return .Some(residual)
+        }
+    }
+    .None
+}
+
+/// Re-solve a rig's constraint stack at its current pose (e.g. after
+/// the constraint target moved) and re-skin. Returns the residual.
+pub fn Scene.apply_rig_constraints(mut s: Scene, expected: u64, id: u64) -> Option<f64> {
+    if expected != s.revision || id >= s.rigs.len() { return .None }
+    let skeleton = s.rigs[id].skeleton.clone()
+    if skeleton.apply_constraints(s.rigs[id].constraints.clone()) is .Some(residual) {
+        if rig_commit(mut s, expected, id, skeleton) {
+            return .Some(residual)
+        }
+    }
+    .None
+}
+
+/// IK/FK blended solve on a rig chain and re-skin. Returns the final
+/// end distance to target.
+pub fn Scene.solve_rig_ik_fk(mut s: Scene, expected: u64, id: u64, root: u64, end: u64, target: Vec3, pole: Vec3, blend: f64) -> Option<f64> {
+    if expected != s.revision || id >= s.rigs.len() { return .None }
+    let skeleton = s.rigs[id].skeleton.clone()
+    if skeleton.solve_ik_fk_blend(root, end, target, pole, blend) is .Some(error) {
+        if rig_commit(mut s, expected, id, skeleton) {
+            return .Some(error)
+        }
+    }
+    .None
+}
+
+/// Replace a rig's skin weights (weight painting as one atomic edit).
+pub fn Scene.set_rig_weights(mut s: Scene, expected: u64, id: u64, weights: SkinWeights) -> bool {
+    if expected != s.revision || id >= s.rigs.len() { return false }
+    if weights.vertex_count() != s.rigs[id].bind_vertices.len() { return false }
+    if !weights.valid(s.rigs[id].skeleton.joint_count(), rig_max_influences()) { return false }
+    let asset = s.rigs[id].clone()
+    asset.weights = weights.clone()
+    char_commit_asset(mut s, expected, id, asset)
+}
+
+/// Rebind a rig after source topology edits: recapture bind vertices
+/// from the source object's current authored mesh, rebuild the output
+/// object with the new topology (stable rig/output IDs, materials and
+/// UVs copied from the source), and install the supplied weights
+/// (which must cover the new vertex count). Blend shapes must already
+/// match the new vertex count or the rebind rejects atomically —
+/// shapes are authored data and are never silently dropped/resized.
+pub fn Scene.rebind_rig(mut s: Scene, expected: u64, id: u64, weights: SkinWeights) -> bool {
+    if expected != s.revision || id >= s.rigs.len() { return false }
+    let asset = s.rigs[id].clone()
+    if asset.source >= s.objects.len() || asset.output >= s.objects.len() { return false }
+    let bind_vertices: Vec<Vec3> = []
+    for v in 0..s.objects[asset.source].mesh.vertex_count() {
+        if s.objects[asset.source].mesh.vertex(v) is .Some(p) {
+            bind_vertices.push(p)
+        } else { return false }
+    }
+    if bind_vertices.len() == 0 || weights.vertex_count() != bind_vertices.len() { return false }
+    if !weights.valid(asset.skeleton.joint_count(), rig_max_influences()) { return false }
+    for i in 0..asset.shapes.len() {
+        if asset.shapes[i].deltas.len() != bind_vertices.len() { return false }
+    }
+    let staged = s.clone()
+    staged.objects[asset.output].mesh = staged.objects[asset.source].mesh.clone()
+    staged.objects[asset.output].material = staged.objects[asset.source].material
+    staged.objects[asset.output].face_materials = staged.objects[asset.source].face_materials.clone()
+    staged.objects[asset.output].uv = staged.objects[asset.source].uv.clone()
+    staged.objects[asset.output].base_uv = staged.objects[asset.source].base_uv.clone()
+    staged.objects[asset.output].smooth = staged.objects[asset.source].smooth
+    staged.objects[asset.output].smooth_angle = staged.objects[asset.source].smooth_angle
+    staged.objects[asset.output].mesh_revision += 1
+    staged.objects[asset.output].topology_revision += 1
+    staged.objects[asset.output].local_cache = .None
+    let rebound = asset.clone()
+    rebound.bind_vertices = bind_vertices
+    rebound.weights = weights.clone()
+    rebound.evaluations += 1
+    staged.rigs[id] = rebound.clone()
+    if rig_refresh_output(mut staged, rebound) {
+        staged.revision += 1
+        staged.geometry_revision += 1
+        s = move staged
+        return true
+    }
+    false
+}
+
+/// Retarget one rig's current pose onto another rig in the same scene
+/// and re-skin the destination. `root_scale` of .None derives the
+/// proportion ratio from mapped rest bone lengths. Returns the root
+/// scale used.
+pub fn Scene.retarget_rig(mut s: Scene, expected: u64, source_id: u64, dest_id: u64, map: RetargetMap, root_scale: Option<f64>) -> Option<f64> {
+    if expected != s.revision || source_id >= s.rigs.len() || dest_id >= s.rigs.len() { return .None }
+    if source_id == dest_id { return .None }
+    let scale = 1.0
+    if root_scale is .Some(given) {
+        scale = given
+    } else if retarget_root_scale(s.rigs[source_id].skeleton.clone(), s.rigs[dest_id].skeleton.clone(), map.clone()) is .Some(derived) {
+        scale = derived
+    } else { return .None }
+    if retarget_pose(s.rigs[source_id].skeleton.clone(), s.rigs[dest_id].skeleton.clone(), map, scale) is .Some(pose) {
+        let skeleton = s.rigs[dest_id].skeleton.clone()
+        if skeleton.apply_pose(pose) {
+            if rig_commit(mut s, expected, dest_id, skeleton) {
+                return .Some(scale)
+            }
+        }
+    }
+    .None
+}
