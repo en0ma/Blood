@@ -1,0 +1,376 @@
+namespace spatial
+
+// M23 fluids slice 2 matrix (issue #166): tile-sparse smoke
+// round-trip/savings/rejection, divergence/residual rejection with
+// rollback, adaptive pressure sweeps, two-way rigid coupling for
+// smoke and liquid, narrow-band level-set surface, volume shadow
+// march + multiple scattering, refinement indicators, authored
+// round-trip of slice-2 state, and the protocol surface.
+
+fn fl2_vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+fn fl2_dt() -> f64 { 1.0 / 60.0 }
+
+fn fl2_plume() -> SmokeGrid {
+    if SmokeGrid.new(12, 18, 12, fl2_vec(-0.75, 0.0, -0.75), 0.125, fl2_dt()) is .Some(g) {
+        assert g.set_physics(2.0, 0.0, 1.5, 0.02, 0.05)
+        assert g.add_source(FluidSource.new(fl2_vec(0.0, 0.2, 0.0), 0.3, 2.0, 3.0, 0.0, fl2_vec(0.0, 0.8, 0.0))).is_some()
+        g.reset()
+        return move g
+    }
+    assert false
+    fl2_plume()
+}
+
+fn fl2_liquid() -> LiquidSim {
+    if LiquidSim.new(14, 14, 14, fl2_vec(-0.875, 0.0, -0.875), 0.125, fl2_dt()) is .Some(s) {
+        assert s.fill_box(fl2_vec(-0.5, 0.6, -0.5), fl2_vec(0.5, 1.4, 0.5), 0.125, fl2_vec(0.0, 0.0, 0.0)).is_some()
+        return move s
+    }
+    assert false
+    fl2_liquid()
+}
+
+fn fl2_call(mut scene: Scene, text: str) -> Json {
+    let response = protocol_dispatch(mut scene, text.clone())
+    if json_parse(response) is .Some(v) { return v }
+    Json.Null
+}
+
+test "fluid2 sparse tiles round trip exactly" {
+    let g = fl2_plume()
+    assert g.step_n(45)
+    let sparse = g.sparse_tiles(0.0)
+    assert sparse.active_tiles() > 0
+    assert sparse.active_tiles() <= sparse.total_tiles()
+    let target = fl2_plume()
+    target.tick = g.tick
+    assert sparse.apply(mut target)
+    assert target.digest() == g.digest()
+    // Continuation from the reconstructed state matches.
+    assert g.step_n(10)
+    assert target.step_n(10)
+    assert target.digest() == g.digest()
+}
+
+test "fluid2 sparse tiles save storage on localized smoke" {
+    if SmokeGrid.new(32, 32, 32, fl2_vec(-2.0, 0.0, -2.0), 0.125, fl2_dt()) is .Some(g) {
+        g.reset()
+        assert g.set_cell(16, 4, 16, 1.0, 2.0, 0.5)
+        assert g.set_cell(17, 4, 16, 0.5, 1.0, 0.0)
+        assert g.set_cell(16, 5, 16, 0.25, 0.5, 0.0)
+        let sparse = g.sparse_tiles(0.0)
+        assert sparse.active_tiles() <= 2
+        assert sparse.total_tiles() == 512
+        assert sparse.savings_ratio() > 0.9
+        assert sparse.memory_bytes() < sparse.dense_floats() * 8 / 4
+        // Epsilon pruning drops faint tiles by design.
+        let pruned = g.sparse_tiles(10.0)
+        assert pruned.active_tiles() == 0
+        // Empty domain stores nothing.
+        let empty = SmokeGrid.new(16, 16, 16, fl2_vec(0.0, 0.0, 0.0), 0.125, fl2_dt())
+        if empty is .Some(e) {
+            e.reset()
+            assert e.sparse_tiles(0.0).active_tiles() == 0
+        } else { assert false }
+    } else { assert false }
+}
+
+test "fluid2 sparse apply rejects atomically" {
+    let g = fl2_plume()
+    assert g.step_n(20)
+    let sparse = g.sparse_tiles(0.0)
+    let target = fl2_plume()
+    assert target.step_n(5)
+    let before = target.digest()
+    // Duplicate tile rejects, target untouched.
+    let dup = sparse.clone()
+    if dup.tiles.len() > 0 {
+        dup.tiles.push(dup.tiles[0].clone())
+        assert !dup.apply(mut target)
+        assert target.digest() == before
+    }
+    // Geometry mismatch rejects.
+    if SmokeGrid.new(8, 8, 8, fl2_vec(-0.75, 0.0, -0.75), 0.125, fl2_dt()) is .Some(other) {
+        assert !sparse.apply(mut other)
+    } else { assert false }
+    // Corrupt tile shape rejects.
+    let corrupt = sparse.clone()
+    if corrupt.tiles.len() > 0 {
+        corrupt.tiles[0].density.push(1.0)
+        assert !corrupt.apply(mut target)
+        assert target.digest() == before
+    }
+}
+
+test "fluid2 smoke residual limit rejects and rolls back" {
+    let g = fl2_plume()
+    let before = g.digest()
+    assert g.set_solver_limits(0.0, 0.000000001, 0)
+    assert !g.step()
+    assert g.tick == 0
+    assert g.rejected_steps == 1
+    assert g.digest() == before
+    // Clearing the limit lets the same step through.
+    assert g.set_solver_limits(0.0, 0.0, 0)
+    assert g.step()
+    assert g.tick == 1
+    // Invalid limits reject at authoring time.
+    assert !g.set_solver_limits(-1.0, 0.0, 0)
+    assert !g.set_solver_limits(0.0, 0.0, 1001)
+    assert !g.set_coupling(5.0)
+}
+
+test "fluid2 adaptive pressure sweeps meet residual target" {
+    let fixed = fl2_plume()
+    assert fixed.set_pressure_iterations(1)
+    assert fixed.step_n(10)
+    let adaptive = fl2_plume()
+    assert adaptive.set_pressure_iterations(1)
+    assert adaptive.set_solver_limits(0.0, 0.01, 400)
+    assert adaptive.step_n(10)
+    let d = adaptive.diagnostics()
+    assert d.pressure_iterations > 1
+    assert d.residual < fixed.diagnostics().residual
+    assert d.residual <= 0.05
+    assert d.rejected_steps == 0
+}
+
+test "fluid2 liquid divergence limit rejects and rolls back" {
+    let s = fl2_liquid()
+    let before = s.digest()
+    assert s.set_solver_limits(0.000000001, 0.0, 0)
+    assert !s.step()
+    assert s.tick == 0
+    assert s.rejected_steps == 1
+    assert s.digest() == before
+    assert s.set_solver_limits(0.0, 0.0, 0)
+    assert s.step()
+    assert !s.set_level_band(0.0)
+    assert !s.set_level_band(9.0)
+    assert s.set_level_band(3.0)
+    assert !s.set_coupling(1.0, 0.0)
+}
+
+fn fl2_coupled_smoke(dynamic: bool) -> SmokeGrid {
+        if SmokeGrid.new(16, 12, 16, fl2_vec(-1.0, 0.0, -1.0), 0.125, fl2_dt()) is .Some(g) {
+            assert g.set_physics(0.0, 0.0, 0.0, 0.0, 0.0)
+            assert g.add_source(FluidSource.new(fl2_vec(-0.5, 0.75, 0.0), 0.45, 1.0, 0.0, 0.0, fl2_vec(2.5, 0.0, 0.0))).is_some()
+            let solid = FluidSolid.sphere(fl2_vec(0.25, 0.75, 0.0), 0.3)
+            if dynamic { assert solid.set_mass(0.05) }
+            assert g.add_solid(solid).is_some()
+            g.reset()
+            return move g
+        }
+    assert false
+    fl2_plume()
+}
+
+test "fluid2 smoke two way coupling moves dynamic solid" {
+    let dynamic = fl2_coupled_smoke(true)
+    let kinematic = fl2_coupled_smoke(false)
+    assert dynamic.step_n(60)
+    assert kinematic.step_n(60)
+    // Flow pushes the light solid downstream; kinematic never moves.
+    assert dynamic.solids[0].center.x > 0.25 + 0.01
+    assert dynamic.solids[0].velocity.x > 0.0
+    assert kinematic.solids[0].center.x == 0.25
+    assert kinematic.solids[0].velocity.x == 0.0
+    // Cache bake/restore carries dynamic solid state.
+    assert dynamic.cache_bake()
+    let center_x = dynamic.solids[0].center.x
+    assert dynamic.step_n(30)
+    assert dynamic.cache_restore(60)
+    assert dynamic.solids[0].center.x == center_x
+}
+
+fn fl2_coupled_liquid(dynamic: bool) -> LiquidSim {
+        if LiquidSim.new(14, 14, 14, fl2_vec(-0.875, 0.0, -0.875), 0.125, fl2_dt()) is .Some(s) {
+            let solid = FluidSolid.box(fl2_vec(0.0, 0.55, 0.0), fl2_vec(0.6, 0.15, 0.6))
+            if dynamic { assert solid.set_mass(0.1) }
+            assert s.add_solid(solid).is_some()
+            assert s.set_coupling(4.0, 10.0)
+            assert s.fill_box(fl2_vec(-0.5, 0.78, -0.5), fl2_vec(0.5, 1.28, 0.5), 0.125, fl2_vec(0.0, -1.5, 0.0)).is_some()
+            return move s
+        }
+    assert false
+    fl2_liquid()
+}
+
+test "fluid2 liquid two way coupling pushes dynamic solid" {
+    let dynamic = fl2_coupled_liquid(true)
+    let kinematic = fl2_coupled_liquid(false)
+    assert dynamic.step_n(90)
+    assert kinematic.step_n(90)
+    // Falling liquid drives the light platform down.
+    assert dynamic.solids[0].center.y < 0.55 - 0.005
+    assert dynamic.solids[0].velocity.y < 0.0
+    assert kinematic.solids[0].center.y == 0.55
+    assert dynamic.particle_count() == kinematic.particle_count()
+}
+
+test "fluid2 level set signs band volume and mesh" {
+    let s = fl2_liquid()
+    assert s.set_level_band(2.0)
+    let band = 2.0 * s.cell
+    // Inside the fill the signed distance is negative, far outside
+    // it saturates at the band width.
+    assert s.level_set_sample(fl2_vec(0.0, 1.0, 0.0)) < 0.0
+    let far = s.level_set_sample(fl2_vec(0.0, 1.7, 0.0))
+    assert far > 0.0
+    assert far <= band + 0.000001
+    let phi = s.level_set_field()
+    assert phi.len() == 15 * 15 * 15
+    for i in 0..phi.len() {
+        assert phi[i] >= -band - 0.000001
+        assert phi[i] <= band + 0.000001
+    }
+    assert s.level_set_band_nodes() > 0
+    assert s.level_set_band_nodes() < phi.len()
+    let volume = s.level_set_volume()
+    assert volume > 0.2
+    assert volume < 2.0
+    if s.level_set_mesh() is .Some(mesh) {
+        assert mesh.face_count() > 50
+        assert mesh.signed_volume() > 0.1
+    } else { assert false }
+    // Stepping keeps the level set coherent.
+    assert s.step_n(30)
+    assert s.level_set_volume() > 0.1
+    if s.level_set_mesh() is .Some(mesh) {
+        assert mesh.face_count() > 20
+    } else { assert false }
+}
+
+test "fluid2 volume shadow march darkens and multiple scatter fills" {
+    let g = fl2_plume()
+    assert g.step_n(60)
+    let plain = VolumeRenderSettings.default()
+    let shadowed = VolumeRenderSettings.default()
+    shadowed.shadow_steps = 16
+    let filled = VolumeRenderSettings.default()
+    filled.shadow_steps = 16
+    filled.multiple_scatter = 1.5
+    let origin = fl2_vec(0.0, 0.8, 3.0)
+    let direction = fl2_vec(0.0, 0.0, -1.0)
+    if g.render_ray(origin, direction, 10.0, plain) is .Some(a) {
+        if g.render_ray(origin, direction, 10.0, shadowed) is .Some(b) {
+            // Same absorption path, less direct scatter.
+            assert b.transmittance == a.transmittance
+            assert b.color.x + b.color.y + b.color.z < a.color.x + a.color.y + a.color.z
+            if g.render_ray(origin, direction, 10.0, filled) is .Some(c) {
+                assert c.color.x + c.color.y + c.color.z > b.color.x + b.color.y + b.color.z
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    // Invalid slice-2 settings reject.
+    let bad = VolumeRenderSettings.default()
+    bad.shadow_steps = 65
+    assert !bad.valid()
+    assert g.render_ray(origin, direction, 10.0, bad).is_none()
+    let bad2 = VolumeRenderSettings.default()
+    bad2.multiple_scatter = -0.5
+    assert !bad2.valid()
+}
+
+test "fluid2 refinement indicators flag active tiles" {
+    let g = fl2_plume()
+    assert g.step_n(45)
+    let levels = g.refinement_levels(0.25, 1.0)
+    assert levels.len() == 3 * 5 * 3
+    let summary = g.refinement_summary()
+    assert summary.0 > 0
+    assert summary.1 <= summary.0
+    let calm = SmokeGrid.new(16, 16, 16, fl2_vec(0.0, 0.0, 0.0), 0.125, fl2_dt())
+    if calm is .Some(c) {
+        c.reset()
+        assert c.refinement_summary().0 == 0
+    } else { assert false }
+    let s = fl2_liquid()
+    let liquid_levels = s.refinement_levels()
+    assert liquid_levels.len() == 4 * 4 * 4
+    for i in 0..liquid_levels.len() {
+        assert liquid_levels[i] <= 2
+    }
+}
+
+test "fluid2 authored round trip preserves slice2 state" {
+    let s = Scene.new()
+    let smoke = fl2_plume()
+    assert smoke.set_solver_limits(0.5, 0.25, 200)
+    assert smoke.set_coupling(1.5)
+    let volume = VolumeRenderSettings.default()
+    volume.shadow_steps = 12
+    volume.multiple_scatter = 0.75
+    if s.add_smoke(s.revision(), move smoke).is_none() { assert false }
+    assert s.smoke_set_volume(s.revision(), 0, volume)
+    let liquid = fl2_liquid()
+    assert liquid.set_solver_limits(0.5, 0.25, 200)
+    assert liquid.set_coupling(1.5, 2.0)
+    assert liquid.set_level_band(3.0)
+    let platform = FluidSolid.box(fl2_vec(0.0, 0.3, 0.0), fl2_vec(0.6, 0.15, 0.6))
+    assert platform.set_mass(0.5)
+    assert liquid.add_solid(platform).is_some()
+    if s.add_liquid(s.revision(), move liquid).is_none() { assert false }
+    assert s.smoke_step(s.revision(), 0, 30)
+    assert s.liquid_step(s.revision(), 0, 30)
+    assert s.smoke_cache(s.revision(), 0, false, 0)
+    let saved = s.project_save(.None, 24, 1)
+    assert saved.ok
+    assert saved.text.contains("\"slice2\"")
+    assert saved.text.contains("\"mass\"")
+    assert saved.text.contains("\"shadow_steps\"")
+    let reopened = Scene.new()
+    assert reopened.project_open(reopened.revision(), saved.text.clone()).ok
+    if s.smoke_digest(0) is .Some(a) {
+        if reopened.smoke_digest(0) is .Some(b) { assert a == b } else { assert false }
+    } else { assert false }
+    if s.liquid_digest(0) is .Some(a) {
+        if reopened.liquid_digest(0) is .Some(b) { assert a == b } else { assert false }
+    } else { assert false }
+    // Continuation identical, including coupled solid motion.
+    assert s.smoke_step(s.revision(), 0, 15)
+    assert reopened.smoke_step(reopened.revision(), 0, 15)
+    assert s.liquid_step(s.revision(), 0, 15)
+    assert reopened.liquid_step(reopened.revision(), 0, 15)
+    if s.liquid_digest(0) is .Some(a) {
+        if reopened.liquid_digest(0) is .Some(b) { assert a == b } else { assert false }
+    } else { assert false }
+    // Default slice-2 state stays out of the document.
+    let plain = Scene.new()
+    if plain.add_smoke(plain.revision(), move fl2_plume()).is_none() { assert false }
+    assert !plain.project_save(.None, 24, 1).text.contains("\"slice2\"")
+}
+
+test "fluid2 protocol surface end to end" {
+    let s = Scene.new()
+    let created = fl2_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fluid.create_smoke\",\"params\":{\"expected_revision\":0,\"divergence_limit\":0.5,\"residual_limit\":0.25,\"adaptive_max_iterations\":200,\"shadow_steps\":8,\"multiple_scatter\":0.5,\"source\":{\"center\":[0,0.2,0],\"density_rate\":2,\"temperature_rate\":3,\"velocity\":[0,0.8,0]}}}")
+    assert created.clone().field("error").is_none()
+    if created.clone().field("result") is .Some(result) {
+        assert result.clone().field("active_tiles").is_some()
+        assert result.clone().field("sparse_memory_bytes").is_some()
+        assert result.field("rejected_steps").is_some()
+    } else { assert false }
+    let stepped = fl2_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"fluid.step\",\"params\":{\"expected_revision\":${s.revision()},\"kind\":\"smoke\",\"id\":0,\"steps\":20}}")
+    assert stepped.clone().field("error").is_none()
+    let liquid = fl2_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"fluid.create_liquid\",\"params\":{\"expected_revision\":${s.revision()},\"level_band\":3,\"liquid_density\":2}}")
+    assert liquid.clone().field("error").is_none()
+    if liquid.clone().field("result") is .Some(result) {
+        assert result.clone().field("level_band_nodes").is_some()
+        assert result.field("level_set_volume").is_some()
+    } else { assert false }
+    let solid = fl2_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"fluid.add_solid\",\"params\":{\"expected_revision\":${s.revision()},\"kind\":\"liquid\",\"id\":0,\"shape\":\"box\",\"center\":[0,0.3,0],\"half_extents\":[0.6,0.15,0.6],\"mass\":0.5}}")
+    assert solid.clone().field("error").is_none()
+    // Rejections: negative limit, bad band, negative mass, unknown field.
+    let bad_limit = fl2_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"fluid.create_smoke\",\"params\":{\"expected_revision\":${s.revision()},\"divergence_limit\":-1}}")
+    assert bad_limit.clone().field("error").is_some()
+    let bad_band = fl2_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"fluid.create_liquid\",\"params\":{\"expected_revision\":${s.revision()},\"level_band\":99}}")
+    assert bad_band.clone().field("error").is_some()
+    let bad_mass = fl2_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"fluid.add_solid\",\"params\":{\"expected_revision\":${s.revision()},\"kind\":\"smoke\",\"id\":0,\"shape\":\"sphere\",\"mass\":-2}}")
+    assert bad_mass.clone().field("error").is_some()
+    let unknown = fl2_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"fluid.create_smoke\",\"params\":{\"expected_revision\":${s.revision()},\"bogus\":1}}")
+    assert unknown.clone().field("error").is_some()
+    let discovered = protocol_dispatch(mut s, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"protocol.discover\",\"params\":{}}")
+    assert discovered.contains("divergence_limit")
+    assert discovered.contains("level_band")
+    assert discovered.contains("shadow_steps")
+}
