@@ -1352,79 +1352,17 @@ pub fn png_encode_rgb(width: u64, height: u64, texels: Vec<Vec3>) -> Option<Vec<
     .Some(move out)
 }
 
-/// Decode 8-bit PNG (gray/RGB/RGBA, non-interlaced, compressed or
-/// stored IDAT). Returns linear texels. png_decode_any additionally
-/// accepts palette, gray+alpha and 16-bit.
+/// Decode PNG (gray/RGB/RGBA/palette/gray+alpha, 8/16-bit,
+/// interlaced Adam7 or not, compressed or stored IDAT) via the
+/// materials parser. Returns linear texels.
 pub fn png_decode_rgb(bytes: Vec<u8>) -> Option<(u64, u64, Vec<Vec3>)> {
     if bytes.len() > io_max_input_bytes() || bytes.len() < 33 { return .None }
-    let signature: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
-    for i in 0..8 {
-        if bytes[i] != signature[i] { return .None }
-    }
-    let width: u64 = 0
-    let height: u64 = 0
-    let channels: u64 = 0
-    let idat: Vec<u8> = []
-    let pos: u64 = 8
-    let saw_iend = false
-    while pos + 12 <= bytes.len() {
-        let length = ixd_read_uint(bytes, pos, 4, true) ?? return .None
-        if pos + 12 + length > bytes.len() { return .None }
-        let kind = try { std.text.from_utf8([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])? } catch { std.Malformed { .. } => return .None }
-        let body: Vec<u8> = []
-        for i in 0..4 + length { body.push(bytes[pos + 4 + i]) }
-        let crc = ixd_read_uint(bytes, pos + 8 + length, 4, true) ?? return .None
-        if ixd_crc32(body) != crc { return .None }
-        if kind == "IHDR" {
-            if length != 13 { return .None }
-            width = ixd_read_uint(bytes, pos + 8, 4, true) ?? return .None
-            height = ixd_read_uint(bytes, pos + 12, 4, true) ?? return .None
-            if bytes[pos + 16] != 8 { return .None }
-            let color_type = bytes[pos + 17]
-            channels = if color_type == 0 { 1 } else if color_type == 2 { 3 } else if color_type == 6 { 4 } else { return .None }
-            if bytes[pos + 18] != 0 || bytes[pos + 19] != 0 || bytes[pos + 20] != 0 { return .None }
-        } else if kind == "IDAT" {
-            for i in 0..length { idat.push(bytes[pos + 8 + i]) }
-        } else if kind == "IEND" {
-            saw_iend = true
-            break
-        }
-        pos += 12 + length
-    }
-    if !saw_iend || width == 0 || height == 0 || width > 4096 || height > 4096 { return .None }
-    if idat.len() < 6 { return .None }
-    // Compressed or stored IDAT (M27 slice 2): full DEFLATE inflate
-    // with the exact expected output bound.
-    let raw = zlib_decompress(idat, height * (width * channels + 1)) ?? return .None
-    let stride = width * channels
-    if raw.len() != height * (stride + 1) { return .None }
-    let pixels: Vec<u8> = []
-    for y in 0..height {
-        let filter = raw[y * (stride + 1)]
-        if filter > 4 { return .None }
-        for x in 0..stride {
-            let value = raw[y * (stride + 1) + 1 + x].to_u64()
-            let left = if x >= channels { pixels[y * stride + x - channels].to_u64() } else { 0 }
-            let up = if y > 0 { pixels[(y - 1) * stride + x].to_u64() } else { 0 }
-            let up_left = if x >= channels && y > 0 { pixels[(y - 1) * stride + x - channels].to_u64() } else { 0 }
-            let predictor = if filter == 0 { 0 } else if filter == 1 { left } else if filter == 2 { up } else if filter == 3 { (left + up) / 2 } else {
-                let p = left.to_i64() + up.to_i64() - up_left.to_i64()
-                let pa = (p - left.to_i64()).abs()
-                let pb = (p - up.to_i64()).abs()
-                let pc = (p - up_left.to_i64()).abs()
-                if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { up_left }
-            }
-            pixels.push(((value + predictor) % 256).to_u8())
-        }
-    }
+    let image = parse_png(bytes, true) ?? return .None
     let texels: Vec<Vec3> = []
-    for i in 0..width * height {
-        let r = pixels[i * channels].to_f64() / 255.0
-        let g = if channels >= 3 { pixels[i * channels + 1].to_f64() / 255.0 } else { r }
-        let b = if channels >= 3 { pixels[i * channels + 2].to_f64() / 255.0 } else { r }
-        texels.push(Vec3 { x: srgb_decode(r), y: srgb_decode(g), z: srgb_decode(b) })
+    for i in 0..image.width * image.height {
+        texels.push(image.texel(i) ?? return .None)
     }
-    .Some((width, height, move texels))
+    .Some((image.width, image.height, move texels))
 }
 
 // glTF depth import: cameras, base-color textures, skins, animation
@@ -1902,6 +1840,234 @@ fn ixd_gltf_apply_animations(mut s: Scene, root: Json, buffers: Vec<Vec<u8>>, or
     true
 }
 
+// --- KHR layered materials (M15 slice 2) -----------------------------------
+// Evaluated MaterialLayers travel as standard glTF extensions:
+// clearcoat -> KHR_materials_clearcoat, sheen -> KHR_materials_sheen,
+// transmission -> KHR_materials_transmission + KHR_materials_ior,
+// transmission tint -> KHR_materials_volume attenuationColor,
+// subsurface -> KHR_materials_diffuse_transmission (factor/color)
+// with the BSSRDF radius as KHR_materials_volume thicknessFactor,
+// anisotropy -> KHR_materials_anisotropy (strength = |anisotropy|,
+// a negative stretch folds into a quarter-turn rotation).
+// Displacement has no KHR form and is a documented export loss
+// (bake it with material.displace first). Export evaluates the
+// graph at UV (0,0), normal/view +z: image-driven layered channels
+// export their value at that point, like base color. Import builds
+// a constant-output shade graph per material carrying extensions,
+// so the layered channels shade and round-trip; materials without
+// extensions get no graph. Texture fields inside these extensions
+// reject the import atomically rather than dropping silently.
+
+fn ixd_khr_number(obj: Json, name: str, fallback: f64) -> (f64, bool) {
+    if obj.clone().field(name) is .Some(v) {
+        if v.as_f64() is .Some(n) { return (n, n.is_finite()) }
+        return (fallback, false)
+    }
+    (fallback, true)
+}
+
+fn ixd_khr_color(obj: Json, name: str, fallback: Vec3) -> (Vec3, bool) {
+    if obj.clone().field(name) is .Some(v) {
+        let parts = v.as_array() ?? return (fallback, false)
+        if parts.len() != 3 { return (fallback, false) }
+        let channels: Vec<f64> = []
+        for i in 0..3 {
+            let n = parts[i].clone().as_f64() ?? return (fallback, false)
+            if !n.is_finite() { return (fallback, false) }
+            channels.push(n)
+        }
+        return (Vec3 { x: channels[0], y: channels[1], z: channels[2] }, true)
+    }
+    (fallback, true)
+}
+
+fn ixd_khr_has_texture(obj: Json) -> bool {
+    let names = ["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture",
+        "sheenColorTexture", "sheenRoughnessTexture", "transmissionTexture",
+        "thicknessTexture", "diffuseTransmissionTexture", "diffuseTransmissionColorTexture",
+        "anisotropyTexture"]
+    for i in 0..names.len() {
+        if obj.clone().field(names[i]).is_some() { return true }
+    }
+    false
+}
+
+/// Extensions object for one material's evaluated layers, plus the
+/// extension names used. .None when no layered channel is active.
+fn ixd_khr_extensions(s: Scene, material: u64) -> (Option<Json>, Vec<str>) {
+    let used: Vec<str> = []
+    let ctx = ShadeContext.new(Uv { u: 0.0, v: 0.0 },
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    let evaluated = s.shaded_material(material, ctx) ?? return (.None, used)
+    let layers = evaluated.layers
+    if layers.is_default() { return (.None, used) }
+    let fields: Vec<JsonField> = []
+    if layers.clearcoat > 0.0 {
+        fields.push(ixd_json_field("KHR_materials_clearcoat", Json.Object([
+            ixd_json_field("clearcoatFactor", Json.Number(layers.clearcoat))
+            ixd_json_field("clearcoatRoughnessFactor", Json.Number(layers.clearcoat_roughness))
+        ])))
+        used.push("KHR_materials_clearcoat")
+    }
+    if layers.sheen.x > 0.0 || layers.sheen.y > 0.0 || layers.sheen.z > 0.0 {
+        fields.push(ixd_json_field("KHR_materials_sheen", Json.Object([
+            ixd_json_field("sheenColorFactor", io_json_nums([layers.sheen.x, layers.sheen.y, layers.sheen.z]))
+            ixd_json_field("sheenRoughnessFactor", Json.Number(layers.sheen_roughness))
+        ])))
+        used.push("KHR_materials_sheen")
+    }
+    if layers.transmission > 0.0 {
+        fields.push(ixd_json_field("KHR_materials_transmission", Json.Object([
+            ixd_json_field("transmissionFactor", Json.Number(layers.transmission))
+        ])))
+        used.push("KHR_materials_transmission")
+        fields.push(ixd_json_field("KHR_materials_ior", Json.Object([
+            ixd_json_field("ior", Json.Number(layers.ior))
+        ])))
+        used.push("KHR_materials_ior")
+    }
+    let volume: Vec<JsonField> = []
+    if layers.subsurface > 0.0 {
+        fields.push(ixd_json_field("KHR_materials_diffuse_transmission", Json.Object([
+            ixd_json_field("diffuseTransmissionFactor", Json.Number(layers.subsurface))
+            ixd_json_field("diffuseTransmissionColorFactor",
+                io_json_nums([layers.subsurface_color.x, layers.subsurface_color.y, layers.subsurface_color.z]))
+        ])))
+        used.push("KHR_materials_diffuse_transmission")
+        volume.push(ixd_json_field("thicknessFactor", Json.Number(layers.subsurface_radius)))
+    }
+    if layers.transmission > 0.0
+        && (layers.transmission_tint.x != 1.0 || layers.transmission_tint.y != 1.0 || layers.transmission_tint.z != 1.0) {
+        volume.push(ixd_json_field("attenuationColor",
+            io_json_nums([layers.transmission_tint.x, layers.transmission_tint.y, layers.transmission_tint.z])))
+    }
+    if volume.len() > 0 {
+        fields.push(ixd_json_field("KHR_materials_volume", Json.Object(move volume)))
+        used.push("KHR_materials_volume")
+    }
+    if layers.anisotropy != 0.0 {
+        let rotation = layers.anisotropy_rotation
+            + if layers.anisotropy < 0.0 { std.f64.PI / 2.0 } else { 0.0 }
+        fields.push(ixd_json_field("KHR_materials_anisotropy", Json.Object([
+            ixd_json_field("anisotropyStrength", Json.Number(layers.anisotropy.abs()))
+            ixd_json_field("anisotropyRotation", Json.Number(rotation))
+        ])))
+        used.push("KHR_materials_anisotropy")
+    }
+    if fields.len() == 0 { return (.None, used) }
+    (.Some(Json.Object(move fields)), used)
+}
+
+/// Import KHR layered extensions as constant-output shade graphs.
+/// Runs on the staged scene; any out-of-range factor or texture
+/// field rejects the whole import with the live scene unchanged.
+fn ixd_gltf_apply_layered(mut s: Scene, root: Json, first_material: u64) -> bool {
+    let materials_value = root.clone().field("materials") ?? return true
+    let materials = materials_value.as_array() ?? return false
+    for m in 0..materials.len() {
+        let extensions = materials[m].clone().field("extensions") ?? continue
+        let layers = MaterialLayers.none()
+        let driven = false
+        if extensions.clone().field("KHR_materials_clearcoat") is .Some(ext) {
+            if ixd_khr_has_texture(ext.clone()) { return false }
+            let (factor, ok1) = ixd_khr_number(ext.clone(), "clearcoatFactor", 0.0)
+            let (rough, ok2) = ixd_khr_number(ext, "clearcoatRoughnessFactor", 0.0)
+            if !ok1 || !ok2 || factor < 0.0 || factor > 1.0 || rough < 0.0 || rough > 1.0 { return false }
+            layers.clearcoat = factor
+            layers.clearcoat_roughness = rough
+            driven = true
+        }
+        if extensions.clone().field("KHR_materials_sheen") is .Some(ext) {
+            if ixd_khr_has_texture(ext.clone()) { return false }
+            let (color, ok1) = ixd_khr_color(ext.clone(), "sheenColorFactor", Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+            let (rough, ok2) = ixd_khr_number(ext, "sheenRoughnessFactor", 0.0)
+            if !ok1 || !ok2 || rough < 0.0 || rough > 1.0 { return false }
+            layers.sheen = color
+            layers.sheen_roughness = rough
+            driven = true
+        }
+        if extensions.clone().field("KHR_materials_transmission") is .Some(ext) {
+            if ixd_khr_has_texture(ext.clone()) { return false }
+            let (factor, ok) = ixd_khr_number(ext, "transmissionFactor", 0.0)
+            if !ok || factor < 0.0 || factor > 1.0 { return false }
+            layers.transmission = factor
+            driven = true
+        }
+        if extensions.clone().field("KHR_materials_ior") is .Some(ext) {
+            let (ior, ok) = ixd_khr_number(ext, "ior", 1.5)
+            if !ok || ior < 1.0 || ior > 10.0 { return false }
+            layers.ior = ior
+            driven = true
+        }
+        if extensions.clone().field("KHR_materials_diffuse_transmission") is .Some(ext) {
+            if ixd_khr_has_texture(ext.clone()) { return false }
+            let (factor, ok1) = ixd_khr_number(ext.clone(), "diffuseTransmissionFactor", 0.0)
+            let (color, ok2) = ixd_khr_color(ext, "diffuseTransmissionColorFactor", Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+            if !ok1 || !ok2 || factor < 0.0 || factor > 1.0 { return false }
+            layers.subsurface = factor
+            layers.subsurface_color = color
+            driven = true
+        }
+        if extensions.clone().field("KHR_materials_volume") is .Some(ext) {
+            if ixd_khr_has_texture(ext.clone()) { return false }
+            if ext.clone().field("thicknessFactor").is_some() {
+                let (thickness, ok) = ixd_khr_number(ext.clone(), "thicknessFactor", 0.0)
+                if !ok || thickness < 0.0 { return false }
+                // External thickness is in world units; the BSSRDF
+                // radius is authored in [0, 1], so clamp (documented).
+                layers.subsurface_radius = thickness.min(1.0)
+                driven = true
+            }
+            if ext.clone().field("attenuationColor").is_some() {
+                let (tint, ok) = ixd_khr_color(ext, "attenuationColor", Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+                if !ok { return false }
+                layers.transmission_tint = tint
+                driven = true
+            }
+        }
+        if extensions.clone().field("KHR_materials_anisotropy") is .Some(ext) {
+            if ixd_khr_has_texture(ext.clone()) { return false }
+            let (strength, ok1) = ixd_khr_number(ext.clone(), "anisotropyStrength", 0.0)
+            let (rotation, ok2) = ixd_khr_number(ext, "anisotropyRotation", 0.0)
+            if !ok1 || !ok2 || strength < 0.0 || strength > 1.0 { return false }
+            layers.anisotropy = strength
+            layers.anisotropy_rotation = rotation
+            driven = true
+        }
+        if !driven { continue }
+        if !layers.valid() { return false }
+        let target = first_material + m
+        let fallback = s.material(target) ?? return false
+        let graph = ShadeGraph.new(fallback)
+        graph.nodes.push(ShadeNode.scalar(layers.clearcoat))
+        graph.outputs.clearcoat = .Some(0)
+        graph.nodes.push(ShadeNode.scalar(layers.clearcoat_roughness))
+        graph.outputs.clearcoat_roughness = .Some(1)
+        graph.nodes.push(ShadeNode.constant(layers.sheen))
+        graph.outputs.sheen = .Some(2)
+        graph.nodes.push(ShadeNode.scalar(layers.sheen_roughness))
+        graph.outputs.sheen_roughness = .Some(3)
+        graph.nodes.push(ShadeNode.scalar(layers.transmission))
+        graph.outputs.transmission = .Some(4)
+        graph.nodes.push(ShadeNode.scalar(layers.ior))
+        graph.outputs.ior = .Some(5)
+        graph.nodes.push(ShadeNode.constant(layers.transmission_tint))
+        graph.outputs.transmission_tint = .Some(6)
+        graph.nodes.push(ShadeNode.scalar(layers.subsurface))
+        graph.outputs.subsurface = .Some(7)
+        graph.nodes.push(ShadeNode.constant(layers.subsurface_color))
+        graph.outputs.subsurface_color = .Some(8)
+        graph.nodes.push(ShadeNode.scalar(layers.subsurface_radius))
+        graph.outputs.subsurface_radius = .Some(9)
+        graph.nodes.push(ShadeNode.scalar(layers.anisotropy))
+        graph.outputs.anisotropy = .Some(10)
+        graph.nodes.push(ShadeNode.scalar(layers.anisotropy_rotation))
+        graph.outputs.anisotropy_rotation = .Some(11)
+        if !s.set_material_graph(s.revision(), target, .Some(graph)) { return false }
+    }
+    true
+}
+
 /// Import glTF with external resources and depth features (cameras,
 /// textures, skins, animation). Atomic: any failure leaves the
 /// scene unchanged.
@@ -1915,6 +2081,7 @@ pub fn Scene.import_gltf_resources(mut s: Scene, text: str, names: Vec<str>, pay
     let report = staged.import_gltf(embedded) ?? return .None
     if !ixd_gltf_apply_cameras(mut staged, root.clone(), order.clone(), report.first_object) { return .None }
     if !ixd_gltf_apply_textures(mut staged, root.clone(), buffers.clone(), names, payloads, report.first_material) { return .None }
+    if !ixd_gltf_apply_layered(mut staged, root.clone(), report.first_material) { return .None }
     if !ixd_gltf_apply_skins(mut staged, root.clone(), buffers.clone(), order.clone(), report.first_object) { return .None }
     let first_light = staged.light_count()
     let light_count = ixd_gltf_apply_lights(mut staged, root.clone(), order.clone(), report.first_object) ?? return .None
@@ -2077,6 +2244,20 @@ pub fn Scene.export_gltf_depth(s: Scene) -> Option<str> {
                 ixd_json_field("texCoord", json_number(0))
             ]))
             materials[m] = ixd_json_set(material, "pbrMetallicRoughness", updated_pbr)
+        }
+    }
+
+    // Layered materials as KHR extensions (M15 slice 2).
+    let khr_used: Vec<str> = []
+    for m in 0..materials.len() {
+        let (extensions, names) = ixd_khr_extensions(s, m)
+        if extensions is .Some(ext) {
+            materials[m] = ixd_json_set(materials[m].clone(), "extensions", ext)
+            for i in 0..names.len() {
+                let seen = false
+                for j in 0..khr_used.len() { if khr_used[j] == names[i] { seen = true } }
+                if !seen { khr_used.push(names[i].clone()) }
+            }
         }
     }
 
@@ -2372,6 +2553,7 @@ pub fn Scene.export_gltf_depth(s: Scene) -> Option<str> {
     let extensions_used: Vec<Json> = []
     if s.light_count() > 0 { extensions_used.push(Json.Text("KHR_lights_punctual")) }
     if uses_pointer { extensions_used.push(Json.Text("KHR_animation_pointer")) }
+    for i in 0..khr_used.len() { extensions_used.push(Json.Text(khr_used[i].clone())) }
     if extensions_used.len() > 0 {
         out = ixd_json_set(out, "extensionsUsed", Json.Array(move extensions_used))
     }

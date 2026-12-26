@@ -249,6 +249,77 @@ class CliModes(unittest.TestCase):
                          "sprites_ribbons")
         self.assertEqual(len(out[7]["result"]["frames"]), 4)
 
+    def test_materials_slice2_ops(self):
+        # M15 slice 2 (#158): mip lod/trilinear material.evaluate,
+        # tessellated material.displace, KHR layered glTF round trip
+        # through io.export/io.import in a fresh process.
+        def call(i, method, params=None):
+            return json.dumps({"jsonrpc": "2.0", "id": i,
+                               "method": method, "params": params or {}})
+        pixels = [[1, 1, 1] if (x + y) % 2 == 0 else [0, 0, 0]
+                  for y in range(4) for x in range(4)]
+        lines = [
+            call(1, "material.create",
+                 {"expected_revision": 0, "base": [0.6, 0.3, 0.2],
+                  "roughness": 0.4}),
+            call(2, "material.set_graph",
+                 {"expected_revision": 1, "material": 0,
+                  "nodes": [{"kind": "image", "image": 0, "wrap_u": 0,
+                             "wrap_v": 0, "linear": False},
+                            {"kind": "scalar", "scalar": 0.8},
+                            {"kind": "scalar", "scalar": 0.5},
+                            {"kind": "constant", "value": [1, 0.3, 0.2]}],
+                  "outputs": {"base": 0, "clearcoat": 1,
+                              "subsurface": 2, "subsurface_color": 3},
+                  "images": [{"width": 4, "height": 4,
+                              "pixels": pixels}]}),
+            call(3, "material.evaluate",
+                 {"material": 0, "uv": [0.125, 0.125]}),
+            call(4, "material.evaluate",
+                 {"material": 0, "uv": [0.125, 0.125], "lod": 2,
+                  "trilinear": True}),
+            call(5, "object.create_box",
+                 {"expected_revision": 2, "size": [2, 2, 2]}),
+            call(6, "uv.unwrap",
+                 {"expected_revision": 3, "object": 0, "method": 1}),
+            call(7, "material.set_graph",
+                 {"expected_revision": 4, "material": 0,
+                  "nodes": [{"kind": "scalar", "scalar": 0.8},
+                            {"kind": "scalar", "scalar": 0.1}],
+                  "outputs": {"clearcoat": 0, "displacement": 1},
+                  "displacement_bound": 0.5}),
+            call(8, "material.displace",
+                 {"expected_revision": 5, "object": 0, "material": 0,
+                  "tessellation": 1}),
+            call(9, "io.export", {"format": "gltf"}),
+        ]
+        proc = run_engine(["serve"], "\n".join(lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertIn("result", entry, entry)
+        self.assertAlmostEqual(out[2]["result"]["base"][0], 1.0)
+        self.assertAlmostEqual(out[3]["result"]["base"][0], 0.5)
+        self.assertAlmostEqual(
+            out[2]["result"]["layers"]["clearcoat"], 0.8)
+        gltf = out[8]["result"]["data"]
+        self.assertIn("KHR_materials_clearcoat", gltf)
+        self.assertIn("extensionsUsed", gltf)
+        # Re-import in a fresh process; layered graph comes back.
+        lines2 = [
+            call(1, "io.import",
+                 {"expected_revision": 0, "format": "gltf",
+                  "data": gltf}),
+            call(2, "material.evaluate", {"material": 0}),
+        ]
+        proc2 = run_engine(["serve"], "\n".join(lines2) + "\n")
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        out2 = [json.loads(l) for l in proc2.stdout.splitlines()]
+        for entry in out2:
+            self.assertIn("result", entry, entry)
+        self.assertAlmostEqual(
+            out2[1]["result"]["layers"]["clearcoat"], 0.8)
+
     def test_gate_b_title_fixture(self):
         # Gate B (#172/#168): 120-frame 5s title, chunked sequence
         # job + mid-sequence save/reopen + defect/repair + retime.
