@@ -72,3 +72,72 @@ quad face); malformed-input matrix asserting scene/revision untouched;
 append ID remapping; determinism across all formats; 40-object
 analytical counts; protocol `io.export`/`io.import` end to end with
 stale-revision and unknown-format rejection.
+
+## M27 depth (issue #170)
+
+Implemented in `interchange_depth.blood`, wired into the protocol
+(`io.export`/`io.import`/`io.losses`) and the `main.blood` smoke.
+
+- **glTF depth.** Export (`export_gltf_depth`, protocol `gltf`) adds
+  physical cameras, base-colour textures (embedded PNG bufferViews +
+  samplers), skins (joint nodes, inverse-bind matrices,
+  `JOINTS_0`/`WEIGHTS_0`) and node animation (translation/rotation/
+  scale, LINEAR; material/light channels are reported as loss, not
+  exported). `export_gltf_external` (protocol `gltf_external`) returns
+  the JSON plus a `scene.bin` buffer payload. Import
+  (`import_gltf_resources`, protocol `resources: {name: base64}`)
+  resolves external buffers/images by URI or basename, rejecting
+  absolute/`..`/scheme/backslash URIs, and applies cameras, textures,
+  skins (inverse-bind validated against the skeleton rest pose;
+  bind-pose mismatch rejects) and LINEAR/STEP animation
+  (CUBICSPLINE rejects). Import is staged-clone atomic: any failure
+  leaves the scene bit-identical.
+- **USDA subset.** `export_usda`/`import_usda` (protocol `usda`):
+  `#usda 1.0`, metres, Y-up, Material/UsdPreviewSurface, Xform+Mesh
+  with `primvars:st`, visibility, material binding and Camera
+  (focal/aperture in USD tenths-of-mm). Unknown prim types and
+  non-Y upAxis reject; unknown attributes are ignored. No
+  timeSamples/authored curves yet.
+- **Sampled cache.** `blood-cache/1` (`export_cache`,
+  `import_cache_frame`, protocol `cache`): evaluated positions and
+  per-frame origin sampled on a staged clone (live revision
+  untouched), topology/materials stored once; a chosen frame
+  materializes as objects. Frame import only — no baked per-vertex
+  animation asset yet.
+- **Binary PLY** (`export_ply_binary`/`import_ply_binary`, protocol
+  `ply_binary`): little-endian export; import accepts LE/BE and all
+  scalar types, exact-consumption checked, malformed input atomic.
+- **STL welding** (`import_stl_welded(epsilon)`, protocol
+  `stl_welded`): exact or grid-quantized vertex welding (cell-boundary
+  approximation documented in code); degenerate faces drop, empty
+  results reject.
+- **EXR channel IO** (`exr_encode_channels`/`exr_decode_channels`):
+  uncompressed scanline, arbitrary channel names/order, half/float/
+  uint, alpha and ID channels, data-window offsets. Compressed EXR
+  is not read.
+- **PNG subset** (`png_encode_rgb`/`png_decode_rgb`): stored-zlib
+  encode; decode of 8-bit gray/RGB/RGBA non-interlaced with all five
+  filters and CRC verification. Compressed IDAT from other encoders
+  rejects explicitly.
+- **Asset library and packaging.** `AssetLibrary` registry with
+  FNV-1a64 digests (`asset_digest`), safe-name validation, dedupe on
+  name+version+digest with conflict rejection, PNG-signature-checked
+  thumbnails (digest stored; no render-generated thumbnail yet),
+  deterministic dependency closure (missing/cyclic rejects), and
+  `blood-package/1` manifests verified by digest/size/dependency
+  closure. `Scene.package_project` externalizes image payloads and a
+  `bindings.json` dependency because `blood-project/1` rejects scene
+  images; re-importing a package as a whole is not yet supported.
+- **Loss report and strict mode.** `io_loss_report(format)` (protocol
+  `io.losses`) lists per-format losses; `io_strict_ok` is true only
+  for `scene_json` and `blood-cache`. FBX import (`import_fbx`)
+  rejects explicitly: it is a proprietary SDK format, so the
+  documented strategy is glTF/USD interchange instead.
+
+Evidence: `interchange_depth_tests.blood` (14 tests) — asset
+library/package clean-directory verification, loss report + FBX
+rejection, binary PLY round-trip + big-endian fixture, STL welding,
+EXR channels, PNG subset, glTF external buffer + unsafe-URI
+rejection, glTF camera/animation/texture/skin round-trips, USDA
+round-trip, sampled cache, protocol formats/losses; malformed inputs
+assert the scene is untouched.
