@@ -1,12 +1,15 @@
-# Rendering (M10 + M16 slices 1-2)
+# Rendering (M10 + M16 slices 1-3)
 
 Status: sampled PBR direct-light renderer with synchronized observation
 buffers and agent protocol operations, plus M16 slice 1 temporal
 motion blur, aperture depth of field and the motion-vector AOV on
 sequence frames (M16 slice 1), plus path-traced global illumination,
 component AOVs, ACES color management and HDR delivery (M16 slice 2,
-issue #159). Neither #113 nor #159 closes any acceptance checkbox on
-these slices alone; volumetrics and denoising are later M16 slices.
+issue #159), plus emissive-mesh/portal sampling, adaptive allocation,
+cryptomatte coverage, AOV-guided denoising, GI combined with temporal
+motion blur and physical cameras, and GI job chunking (M16 slice 3).
+Neither #113 nor #159 closes any acceptance checkbox on these slices
+alone; volumetrics in the GI path and guiding are later M16 slices.
 
 ## What exists
 
@@ -60,9 +63,43 @@ these slices alone; volumetrics and denoising are later M16 slices.
   energy conservation), and error/standard-error fall with path
   samples against a 512-path reference. Protocol: `gi_bounces` /
   `gi_samples` on `render.image`/`observe.buffers` (total paths
-  <= 1048576), component buffers, `format: hdr|exr`, `curve: aces`;
-  GI does not combine with temporal options or physical cameras yet
-  and GI jobs reject at submit (bounded one-shot work).
+  <= 1048576), component buffers, `format: hdr|exr`, `curve: aces`.
+- GI depth (M16 slice 3, `gi.blood` + `render_depth3.blood`):
+  emissive mesh triangles and portal rectangles (`GiPortal`,
+  single-sided, normal `cross(half_u, half_v)`) are next-event
+  sampled by power at every path vertex, replacing emission gather
+  at bounce >= 1 so nothing double counts (graph emission is
+  evaluated at the triangle centroid; scan/list caps fall back to
+  gather rather than biasing). Adaptive allocation runs pilot
+  rounds then doubling rounds until the luminance standard error
+  meets `target_error * (1 + mean)` or the path budget ends;
+  `sample_counts` reports paths actually used per pixel.
+  Cryptomatte-style ranked coverage (4 entries/pixel, object and
+  material IDs with primary-sample coverage fractions, -1/0
+  padding, `cryptomatte_hash` for float mattes). Denoising is a
+  deterministic AOV-guided variance-aware a-trous bilateral filter
+  (same object/material only, normal/depth guides, range sigma from
+  the pixel's standard error; components filtered with shared
+  weights so the partition survives; strength 0 is identity).
+  Physical-camera GI carries distortion, thin-lens aperture
+  samples, exposure gain and vignette; temporal GI path-traces
+  every stratified subframe (animation/cloners/rig evaluated
+  absolutely, per-subframe seed decorrelation from quantized center
+  time, pooled variance, merged cryptomatte, motion AOV). GI
+  `render.image`/`observe.buffers` jobs chunk by rows (physical
+  camera, portals, adaptive and denoise-at-assembly included) and
+  assemble identically to one-shot, including cancel/resume and
+  session-journal replay; temporal GI jobs still reject (one-shot
+  or `render.sequence`). Protocol: `gi_emissive_sampling`,
+  `gi_adaptive`, `gi_target_error`, `gi_denoise`,
+  `gi_denoise_radius`, `gi_denoise_strength`, `gi_portals`, plus
+  `sample_counts` / `cryptomatte_*` observe buffers; the protocol
+  path budget includes aperture and temporal multipliers. Evidence
+  in `render_depth3_tests.blood` (emissive/portal energy, no
+  double count vs gather, adaptive pilot/budget, cryptomatte
+  sums/ranking, denoise MSE vs 256-path reference and edge
+  preservation, exposure ratio, motion/scrub/static equivalence,
+  job one-shot byte equality).
 - Protocol: `render.image` returns a base64 PNG/PPM plus stats;
   `observe.buffers` returns selected AOV arrays (`object_ids`,
   `material_ids`, `depths`, `normals`, `coverage`, linear `rgb`).
@@ -125,10 +162,12 @@ these slices alone; volumetrics and denoising are later M16 slices.
 
 ## Limitations
 
-- Volumetrics, cryptomatte-style mattes, denoising/guiding,
-  emissive-mesh and portal light sampling, rough-refraction blur and
-  absorption volumes remain M16; the GI path is a plain seeded path
-  tracer (no adaptive sampling). Motion blur is uniform shutter
+- Volumetrics in the GI path, guiding, rough-refraction blur and
+  absorption volumes remain M16. The denoiser is a single-frame
+  bilateral filter (no temporal accumulation or learned model);
+  cryptomatte coverage is primary-sample area only (no secondary
+  IDs); emissive radiance is constant per triangle. Motion blur is
+  uniform shutter
   sampling (no rolling shutter); deforming topology tracks the
   barycentric point on the evaluated triangle until per-vertex
   velocity lands. Camera rigs are native-only in temporal renders
@@ -139,7 +178,7 @@ these slices alone; volumetrics and denoising are later M16 slices.
 - Transmission/dielectric transport is wired into the GI path
   (authored `Transmission` records refract/reflect by Fresnel
   roulette); the still `render_image` path remains opaque.
-- Uniform sampling only: no adaptive sampling, no denoiser, CPU only.
+- CPU only; no path guiding or learned denoising.
   Primary, shadow, environment-occlusion and reflection rays trace
   through the TLAS/BLAS hierarchy (built once per render call);
   `render_image_reference` keeps the brute-force trace as the
