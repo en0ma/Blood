@@ -79,7 +79,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/modeling.md` — modeling operations and remaps (M02)
 - `docs/deformers.md` — deformer stack, sculpt layers, array/symmetry generators (M19)
 - `docs/mograph.md` — cloners, distributions, effectors and fields (M04)
-- `docs/rigging.md` — skeletons, skin weights, FK/IK and skinning (M07)
+- `docs/rigging.md` — skeletons, skin weights, FK/IK, blend shapes, constraints, retargeting (M07/M24)
 - `docs/rendering.md` — sampled PBR rendering, lights, cameras, AOVs, render/observe protocol ops (M10)
 - `docs/cameras.md` — physical camera, lens distortion, depth of field, exposure, rigs and takes (M17)
 - `docs/dynamics.md` — rigid-body dynamics, colliders, solver and scene binding (M08)

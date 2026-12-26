@@ -910,7 +910,7 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             revision_param(true)
             param("object", "integer", true, "Source object ID whose authored mesh is the bind geometry")
             param("joints", "array", true, "Joints in parent-first order: [{parent: integer|null, origin: vec3, rotation: Euler vec3, limit: {axis, min, max}}] in source local space")
-            param("weights", "array|string", false, "\"auto\" (default, inverse bone-segment distance) or per-vertex [[joint, weight], ...] lists, normalized by the engine")
+            param("weights", "array|string", false, "\"auto\" (default, Euclidean inverse-distance), \"geodesic\" (surface-distance, no bleed between limbs) or per-vertex [[joint, weight], ...] lists, normalized by the engine")
             param("max_influences", "integer", false, "Max influences per vertex, 1..=8 (default 4)")
             param("power", "number", false, "Auto-weight inverse-distance power > 0 (default 2)")
             param("skin_mode", "string", false, "linear (default) or dual_quaternion")
@@ -934,6 +934,54 @@ pub fn operation_registry() -> Vec<OperationSpec> {
         spec("rig.inspect", false, "Rig source/output objects, evaluation count and per-joint parent + world position", [
             revision_param(false)
             param("rig", "integer", true, "Rig ID")
+        ])
+        spec("rig.blend_shape", true, "Add a corrective/facial blend shape (sparse per-vertex bind-space deltas, optional pose-space driver joint); starts at weight 0", [
+            revision_param(true)
+            param("rig", "integer", true, "Rig ID")
+            param("deltas", "array", true, "Sparse deltas [[vertex, dx, dy, dz], ...] in bind space; unlisted vertices are zero")
+            param("driver_joint", "integer", false, "Driver joint ID: factor ramps with its pose rotation angle (corrective shape)")
+            param("driver_angle", "number", false, "Driver angle in radians at full factor, (0, pi] (default 1.0; requires driver_joint)")
+        ])
+        spec("rig.blend_weight", true, "Set a blend shape weight in [-4, 4] and re-skin (driver factor still applies)", [
+            revision_param(true)
+            param("rig", "integer", true, "Rig ID")
+            param("shape", "integer", true, "Blend shape ID within the rig")
+            param("weight", "number", true, "Weight in [-4, 4]")
+        ])
+        spec("rig.constraint", true, "Add a parent/point/orient/aim constraint to a rig stack and solve immediately; stack re-solves after every pose/IK commit; reports residual", [
+            revision_param(true)
+            param("rig", "integer", true, "Rig ID")
+            param("kind", "string", true, "parent | point | orient | aim")
+            param("joint", "integer", true, "Constrained joint ID")
+            param("target_joint", "integer", false, "Target joint ID (required for parent; orient follows it when given)")
+            param("target_position", "vec3", false, "World target position in source local space (point/aim)")
+            param("target_rotation", "vec3", false, "Euler XYZ radians target world orientation (orient without target_joint)")
+            param("aim_axis", "vec3", false, "Joint local axis aimed at the target (default 0,1,0)")
+            param("weight", "number", false, "Blend weight 0..1 (default 1)")
+            param("maintain_offset", "boolean", false, "Parent only: keep the current offset to the target joint (default false)")
+        ])
+        spec("rig.ik_fk", true, "IK/FK blended solve: blend 0 keeps the FK pose, 1 is full IK, intermediate slerps every joint; reports end error", [
+            revision_param(true)
+            param("rig", "integer", true, "Rig ID")
+            param("root", "integer", true, "Chain root joint ID")
+            param("end", "integer", true, "Chain end joint ID")
+            param("target", "vec3", true, "Target position in source local space")
+            param("pole", "vec3", false, "Pole position for two-bone chains (default 0,0,1)")
+            param("blend", "number", true, "IK blend 0..1")
+        ])
+        spec("rig.rebind", true, "Rebind a rig after source topology edits: recapture bind vertices, rebuild output topology, install auto/geodesic/explicit weights", [
+            revision_param(true)
+            param("rig", "integer", true, "Rig ID")
+            param("weights", "array|string", false, "\"geodesic\" (default, surface-distance auto weights), \"auto\" (Euclidean) or explicit per-vertex [[joint, weight], ...] lists")
+            param("max_influences", "integer", false, "Max influences per vertex, 1..=8 (default 4)")
+            param("power", "number", false, "Auto-weight inverse-distance power > 0 (default 2)")
+        ])
+        spec("rig.retarget", true, "Retarget one rig's current pose onto another rig rest-relative in world space; root translation scales by proportion ratio unless given", [
+            revision_param(true)
+            param("source_rig", "integer", true, "Source rig ID (pose donor)")
+            param("dest_rig", "integer", true, "Destination rig ID")
+            param("pairs", "array", true, "Joint role pairs [[source_joint, dest_joint], ...]; each side unique")
+            param("root_scale", "number", false, "Root translation scale > 0 (default: derived from mapped rest bone lengths)")
         ])
         spec("animate.create", true, "Create an empty animation asset; bind parameter stacks to it, then evaluate at times", [
             revision_param(true)
@@ -5272,8 +5320,12 @@ fn execute_create_rig(mut s: Scene, params: Json) -> (Option<Json>, Option<Proto
     let weights = SkinWeights.new([])
     if params.clone().field("weights") is .Some(v) {
         if v.clone().as_text() is .Some(name) {
-            if name != "auto" { return (.None, .Some(invalid_params("weights must be \"auto\" or an explicit per-vertex array"))) }
-            if skin_weights_auto(s.objects[object].mesh.clone(), skeleton, max_influences, power) is .Some(auto) {
+            if name != "auto" && name != "geodesic" { return (.None, .Some(invalid_params("weights must be \"auto\", \"geodesic\" or an explicit per-vertex array"))) }
+            let computed = skin_weights_auto(s.objects[object].mesh.clone(), skeleton, max_influences, power)
+            if name == "geodesic" {
+                computed = skin_weights_geodesic(s.objects[object].mesh.clone(), skeleton, max_influences, power)
+            }
+            if computed is .Some(auto) {
                 weights = auto
             } else { return (.None, .Some(rejected("automatic weights failed; scene unchanged"))) }
         } else if v.as_array() is .Some(per_vertex) {
@@ -5415,15 +5467,343 @@ fn execute_inspect_rig(s: Scene, params: Json) -> (Option<Json>, Option<Protocol
         if s.rig_source(rig) is .Some(found) { source = found }
         let evaluations: u64 = 0
         if s.rig_evaluations(rig) is .Some(found) { evaluations = found }
+        let shape_count: u64 = 0
+        if s.rig_shape_count(rig) is .Some(found) { shape_count = found }
+        let shape_weights: Vec<Json> = []
+        for shape in 0..shape_count {
+            if s.rig_shape_weight(rig, shape) is .Some(weight) {
+                shape_weights.push(Json.Number(weight))
+            }
+        }
+        let constraint_count: u64 = 0
+        if s.rig_constraint_count(rig) is .Some(found) { constraint_count = found }
+        let mode_name = "linear"
+        if s.rig_mode(rig) is .Some(mode) {
+            if mode == rig_skin_dual_quaternion() { mode_name = "dual_quaternion" }
+        }
         return (.Some(result_with_revision(s, [
             JsonField { key: "rig", value: json_number(rig) }
             JsonField { key: "source", value: json_number(source) }
             JsonField { key: "output", value: json_number(output) }
             JsonField { key: "evaluations", value: json_number(evaluations) }
+            JsonField { key: "skin_mode", value: Json.Text(mode_name) }
+            JsonField { key: "blend_shapes", value: json_number(shape_count) }
+            JsonField { key: "blend_weights", value: Json.Array(shape_weights) }
+            JsonField { key: "constraints", value: json_number(constraint_count) }
             JsonField { key: "joints", value: Json.Array(joints) }
         ])), .None)
     }
     (.None, .Some(rejected("rig has no skeleton")))
+}
+
+// Character depth operations (M24 #167): blend shapes, constraints,
+// IK/FK blending, rebind and retargeting over the rig asset.
+
+fn rig_id_field(s: Scene, params: Json, name: str) -> Option<u64> {
+    if params.clone().field(name) is .Some(v) {
+        if v.as_u64() is .Some(id) {
+            if id < s.rig_count() { return .Some(id) }
+        }
+    }
+    .None
+}
+
+fn execute_blend_shape_rig(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params, ["expected_revision", "rig", "deltas", "driver_joint", "driver_angle"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, true) is .Some(e) { return (.None, .Some(e)) }
+    let rig: u64 = 0
+    if rig_id_field(s, params, "rig") is .Some(id) { rig = id } else { return (.None, .Some(invalid_params("rig must be an existing rig ID"))) }
+    let source: u64 = 0
+    if s.rig_source(rig) is .Some(found) { source = found }
+    let vertex_count = s.objects[source].mesh.vertex_count()
+    // Bind vertex count can differ from the source mesh after a
+    // topology edit; sparse deltas address bind vertices, bounded by
+    // the output mesh which always matches the bind count.
+    let output: u64 = 0
+    if s.rig_output(rig) is .Some(found) { output = found }
+    vertex_count = s.objects[output].mesh.vertex_count()
+    let deltas: Vec<Vec3> = []
+    for v in 0..vertex_count { deltas.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 }) }
+    if params.clone().field("deltas") is .Some(v) {
+        if v.as_array() is .Some(entries) {
+            for i in 0..entries.len() {
+                if entries[i].clone().as_array() is .Some(entry) {
+                    if entry.len() == 4 {
+                        if entry[0].clone().as_u64() is .Some(vertex) {
+                            if vertex < vertex_count {
+                                if finite_number(entry[1].clone()) is .Some(dx) {
+                                    if finite_number(entry[2].clone()) is .Some(dy) {
+                                        if finite_number(entry[3].clone()) is .Some(dz) {
+                                            deltas[vertex] = Vec3 { x: dx, y: dy, z: dz }
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return (.None, .Some(invalid_params("deltas entries must be [vertex, dx, dy, dz] with vertex in bind range")))
+            }
+        } else { return (.None, .Some(invalid_params("deltas must be an array"))) }
+    } else { return (.None, .Some(invalid_params("deltas is required"))) }
+    let driver_joint: Option<u64> = .None
+    if params.clone().field("driver_joint") is .Some(v) {
+        if v.as_u64() is .Some(joint) { driver_joint = .Some(joint) } else { return (.None, .Some(invalid_params("driver_joint must be a non-negative integer"))) }
+    }
+    let driver_angle: f64 = 1.0
+    if params.clone().field("driver_angle") is .Some(v) {
+        if finite_number(v) is .Some(n) { driver_angle = n } else { return (.None, .Some(invalid_params("driver_angle must be a finite number"))) }
+    }
+    let shape = BlendShape { deltas: deltas, driver_joint: driver_joint, driver_angle: driver_angle }
+    if s.add_blend_shape(s.revision(), rig, shape) is .Some(shape_id) {
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "rig", value: json_number(rig) }
+            JsonField { key: "shape", value: json_number(shape_id) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("blend shape rejected (driver joint/angle invalid or shape limit); scene unchanged")))
+}
+
+fn execute_blend_weight_rig(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params, ["expected_revision", "rig", "shape", "weight"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, true) is .Some(e) { return (.None, .Some(e)) }
+    let rig: u64 = 0
+    if rig_id_field(s, params, "rig") is .Some(id) { rig = id } else { return (.None, .Some(invalid_params("rig must be an existing rig ID"))) }
+    let shape: u64 = 0
+    if params.clone().field("shape") is .Some(v) {
+        if v.as_u64() is .Some(id) { shape = id } else { return (.None, .Some(invalid_params("shape must be a non-negative integer"))) }
+    } else { return (.None, .Some(invalid_params("shape is required"))) }
+    let weight: f64 = 0.0
+    if params.clone().field("weight") is .Some(v) {
+        if finite_number(v) is .Some(n) { weight = n } else { return (.None, .Some(invalid_params("weight must be a finite number"))) }
+    } else { return (.None, .Some(invalid_params("weight is required"))) }
+    if s.set_blend_shape_weight(s.revision(), rig, shape, weight) {
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "rig", value: json_number(rig) }
+            JsonField { key: "shape", value: json_number(shape) }
+            JsonField { key: "weight", value: Json.Number(weight) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("blend weight rejected (unknown shape or weight outside [-4, 4]); scene unchanged")))
+}
+
+fn execute_constraint_rig(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params, ["expected_revision", "rig", "kind", "joint", "target_joint", "target_position", "target_rotation", "aim_axis", "weight", "maintain_offset"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, true) is .Some(e) { return (.None, .Some(e)) }
+    let rig: u64 = 0
+    if rig_id_field(s, params, "rig") is .Some(id) { rig = id } else { return (.None, .Some(invalid_params("rig must be an existing rig ID"))) }
+    let kind_name = ""
+    if params.clone().field("kind") is .Some(v) {
+        if v.as_text() is .Some(name) { kind_name = name.clone() } else { return (.None, .Some(invalid_params("kind must be a string"))) }
+    } else { return (.None, .Some(invalid_params("kind is required"))) }
+    let kind: u64 = 0
+    if kind_name == "parent" { kind = rig_constraint_parent() }
+    else if kind_name == "point" { kind = rig_constraint_point() }
+    else if kind_name == "orient" { kind = rig_constraint_orient() }
+    else if kind_name == "aim" { kind = rig_constraint_aim() }
+    else { return (.None, .Some(invalid_params("kind must be parent, point, orient or aim"))) }
+    let joint: u64 = 0
+    if params.clone().field("joint") is .Some(v) {
+        if v.as_u64() is .Some(id) { joint = id } else { return (.None, .Some(invalid_params("joint must be a non-negative integer"))) }
+    } else { return (.None, .Some(invalid_params("joint is required"))) }
+    let target_joint: Option<u64> = .None
+    if params.clone().field("target_joint") is .Some(v) {
+        if v.as_u64() is .Some(id) { target_joint = .Some(id) } else { return (.None, .Some(invalid_params("target_joint must be a non-negative integer"))) }
+    }
+    let target_position = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("target_position") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { target_position = decoded } else { return (.None, .Some(invalid_params("target_position must be a vec3"))) }
+    }
+    let target_rotation = Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    if params.clone().field("target_rotation") is .Some(v) {
+        if decode_vec3(v) is .Some(euler) {
+            if decode_euler_quaternion(euler) is .Some(q) { target_rotation = q } else { return (.None, .Some(invalid_params("target_rotation is invalid"))) }
+        } else { return (.None, .Some(invalid_params("target_rotation must be Euler vec3 radians XYZ"))) }
+    }
+    let aim_axis = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    if params.clone().field("aim_axis") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { aim_axis = decoded } else { return (.None, .Some(invalid_params("aim_axis must be a vec3"))) }
+    }
+    let weight: f64 = 1.0
+    if params.clone().field("weight") is .Some(v) {
+        if finite_number(v) is .Some(n) { weight = n } else { return (.None, .Some(invalid_params("weight must be a finite number"))) }
+    }
+    let maintain_offset = false
+    if params.clone().field("maintain_offset") is .Some(v) {
+        if v.as_bool() is .Some(flag) { maintain_offset = flag } else { return (.None, .Some(invalid_params("maintain_offset must be a boolean"))) }
+    }
+    let constraint = RigConstraint {
+        kind: kind, joint: joint, target_joint: target_joint,
+        target_position: target_position, target_rotation: target_rotation,
+        aim_axis: aim_axis, weight: weight, maintain_offset: maintain_offset,
+        offset_position: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        offset_rotation: Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    }
+    if s.add_rig_constraint(s.revision(), rig, constraint) is .Some(residual) {
+        let count: u64 = 0
+        if s.rig_constraint_count(rig) is .Some(found) { count = found }
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "rig", value: json_number(rig) }
+            JsonField { key: "kind", value: Json.Text(kind_name) }
+            JsonField { key: "constraints", value: json_number(count) }
+            JsonField { key: "residual", value: Json.Number(residual) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("constraint rejected (invalid joint/target/weight or unsolvable); scene unchanged")))
+}
+
+fn execute_ik_fk_rig(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params, ["expected_revision", "rig", "root", "end", "target", "pole", "blend"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, true) is .Some(e) { return (.None, .Some(e)) }
+    let rig: u64 = 0
+    if rig_id_field(s, params, "rig") is .Some(id) { rig = id } else { return (.None, .Some(invalid_params("rig must be an existing rig ID"))) }
+    let root: u64 = 0
+    if params.clone().field("root") is .Some(v) {
+        if v.as_u64() is .Some(id) { root = id } else { return (.None, .Some(invalid_params("root must be a non-negative integer"))) }
+    } else { return (.None, .Some(invalid_params("root is required"))) }
+    let end: u64 = 0
+    if params.clone().field("end") is .Some(v) {
+        if v.as_u64() is .Some(id) { end = id } else { return (.None, .Some(invalid_params("end must be a non-negative integer"))) }
+    } else { return (.None, .Some(invalid_params("end is required"))) }
+    let target = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("target") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { target = decoded } else { return (.None, .Some(invalid_params("target must be a vec3"))) }
+    } else { return (.None, .Some(invalid_params("target is required"))) }
+    let pole = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    if params.clone().field("pole") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { pole = decoded } else { return (.None, .Some(invalid_params("pole must be a vec3"))) }
+    }
+    let blend: f64 = 0.0
+    if params.clone().field("blend") is .Some(v) {
+        if finite_number(v) is .Some(n) { blend = n } else { return (.None, .Some(invalid_params("blend must be a finite number"))) }
+    } else { return (.None, .Some(invalid_params("blend is required"))) }
+    if s.solve_rig_ik_fk(s.revision(), rig, root, end, target, pole, blend) is .Some(error) {
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "rig", value: json_number(rig) }
+            JsonField { key: "blend", value: Json.Number(blend) }
+            JsonField { key: "error", value: Json.Number(error) }
+            JsonField { key: "reached", value: Json.Bool(error <= 0.000001) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("IK/FK blend rejected (invalid chain, target or blend outside 0..1); scene unchanged")))
+}
+
+fn execute_rebind_rig(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params, ["expected_revision", "rig", "weights", "max_influences", "power"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, true) is .Some(e) { return (.None, .Some(e)) }
+    let rig: u64 = 0
+    if rig_id_field(s, params, "rig") is .Some(id) { rig = id } else { return (.None, .Some(invalid_params("rig must be an existing rig ID"))) }
+    let max_influences: u64 = 4
+    if params.clone().field("max_influences") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n >= 1 && n <= rig_max_influences() { max_influences = n } else { return (.None, .Some(invalid_params("max_influences must be within 1..=8"))) }
+        } else { return (.None, .Some(invalid_params("max_influences must be a non-negative integer"))) }
+    }
+    let power: f64 = 2.0
+    if params.clone().field("power") is .Some(v) {
+        if finite_number(v) is .Some(n) {
+            if n > 0.0 { power = n } else { return (.None, .Some(invalid_params("power must be > 0"))) }
+        } else { return (.None, .Some(invalid_params("power must be a finite number"))) }
+    }
+    let source: u64 = 0
+    if s.rig_source(rig) is .Some(found) { source = found }
+    let skeleton = Skeleton.new()
+    if s.rig_skeleton(rig) is .Some(found) { skeleton = found }
+    let weights = SkinWeights.new([])
+    let weights_name = "geodesic"
+    if params.clone().field("weights") is .Some(v) {
+        if v.clone().as_text() is .Some(name) {
+            if name != "auto" && name != "geodesic" { return (.None, .Some(invalid_params("weights must be \"auto\", \"geodesic\" or an explicit per-vertex array"))) }
+            weights_name = name.clone()
+            let computed = skin_weights_geodesic(s.objects[source].mesh.clone(), skeleton, max_influences, power)
+            if name == "auto" {
+                computed = skin_weights_auto(s.objects[source].mesh.clone(), skeleton, max_influences, power)
+            }
+            if computed is .Some(auto) {
+                weights = auto
+            } else { return (.None, .Some(rejected("automatic weights failed; scene unchanged"))) }
+        } else if v.as_array() is .Some(per_vertex) {
+            weights_name = "explicit"
+            let lists: Vec<Vec<SkinInfluence>> = []
+            for vertex in 0..per_vertex.len() {
+                if per_vertex[vertex].clone().as_array() is .Some(entries) {
+                    let raw: Vec<SkinInfluence> = []
+                    for i in 0..entries.len() {
+                        if entries[i].clone().as_array() is .Some(pair) {
+                            if pair.len() == 2 {
+                                if pair[0].clone().as_u64() is .Some(joint) {
+                                    if finite_number(pair[1].clone()) is .Some(weight) {
+                                        raw.push(SkinInfluence { joint: joint, weight: weight })
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                        return (.None, .Some(invalid_params("weights entries must be [joint, weight] pairs")))
+                    }
+                    if skin_normalize_influences(raw, skeleton.joint_count(), max_influences) is .Some(list) {
+                        lists.push(move list)
+                    } else { return (.None, .Some(invalid_params("weights for a vertex are empty or reference unknown joints"))) }
+                } else { return (.None, .Some(invalid_params("weights must be a per-vertex array of [joint, weight] pairs"))) }
+            }
+            weights = SkinWeights.new(move lists)
+        } else { return (.None, .Some(invalid_params("weights must be \"auto\", \"geodesic\" or an explicit per-vertex array"))) }
+    } else {
+        if skin_weights_geodesic(s.objects[source].mesh.clone(), skeleton, max_influences, power) is .Some(auto) {
+            weights = auto
+        } else { return (.None, .Some(rejected("geodesic weights failed; scene unchanged"))) }
+    }
+    if s.rebind_rig(s.revision(), rig, weights) {
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "rig", value: json_number(rig) }
+            JsonField { key: "weights", value: Json.Text(weights_name) }
+            JsonField { key: "vertices", value: json_number(s.objects[source].mesh.vertex_count()) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("rebind rejected (weights must cover the new topology; blend shapes must match its vertex count); scene unchanged")))
+}
+
+fn execute_retarget_rig(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params, ["expected_revision", "source_rig", "dest_rig", "pairs", "root_scale"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, true) is .Some(e) { return (.None, .Some(e)) }
+    let source_rig: u64 = 0
+    if rig_id_field(s, params, "source_rig") is .Some(id) { source_rig = id } else { return (.None, .Some(invalid_params("source_rig must be an existing rig ID"))) }
+    let dest_rig: u64 = 0
+    if rig_id_field(s, params, "dest_rig") is .Some(id) { dest_rig = id } else { return (.None, .Some(invalid_params("dest_rig must be an existing rig ID"))) }
+    let source_joints: Vec<u64> = []
+    let dest_joints: Vec<u64> = []
+    if params.clone().field("pairs") is .Some(v) {
+        if v.as_array() is .Some(entries) {
+            for i in 0..entries.len() {
+                if entries[i].clone().as_array() is .Some(pair) {
+                    if pair.len() == 2 {
+                        if pair[0].clone().as_u64() is .Some(src) {
+                            if pair[1].clone().as_u64() is .Some(dst) {
+                                source_joints.push(src)
+                                dest_joints.push(dst)
+                                continue
+                            }
+                        }
+                    }
+                }
+                return (.None, .Some(invalid_params("pairs entries must be [source_joint, dest_joint]")))
+            }
+        } else { return (.None, .Some(invalid_params("pairs must be an array"))) }
+    } else { return (.None, .Some(invalid_params("pairs is required"))) }
+    let root_scale: Option<f64> = .None
+    if params.clone().field("root_scale") is .Some(v) {
+        if finite_number(v) is .Some(n) { root_scale = .Some(n) } else { return (.None, .Some(invalid_params("root_scale must be a finite number"))) }
+    }
+    let map = RetargetMap { source_joints: source_joints, dest_joints: dest_joints }
+    if s.retarget_rig(s.revision(), source_rig, dest_rig, map, root_scale) is .Some(scale) {
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "source_rig", value: json_number(source_rig) }
+            JsonField { key: "dest_rig", value: json_number(dest_rig) }
+            JsonField { key: "root_scale", value: Json.Number(scale) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("retarget rejected (invalid/duplicate joint pairs, same rig, or bad root_scale); scene unchanged")))
 }
 
 // --- Interchange operations (M13) -------------------------------------------
@@ -6518,6 +6898,12 @@ fn execute_mutation(mut s: Scene, method: str, params: Json) -> (Option<Json>, O
     else if method == "rig.create" { outcome = execute_create_rig(mut s, params) }
     else if method == "rig.pose" { outcome = execute_pose_rig(mut s, params) }
     else if method == "rig.ik" { outcome = execute_ik_rig(mut s, params) }
+    else if method == "rig.blend_shape" { outcome = execute_blend_shape_rig(mut s, params) }
+    else if method == "rig.blend_weight" { outcome = execute_blend_weight_rig(mut s, params) }
+    else if method == "rig.constraint" { outcome = execute_constraint_rig(mut s, params) }
+    else if method == "rig.ik_fk" { outcome = execute_ik_fk_rig(mut s, params) }
+    else if method == "rig.rebind" { outcome = execute_rebind_rig(mut s, params) }
+    else if method == "rig.retarget" { outcome = execute_retarget_rig(mut s, params) }
     else if method == "physics.create_world" { outcome = execute_create_physics_world(mut s, params) }
     else if method == "physics.add_body" { outcome = execute_add_physics_body(mut s, params) }
     else if method == "physics.step" { outcome = execute_physics_step(mut s, params) }

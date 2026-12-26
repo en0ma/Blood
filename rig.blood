@@ -461,9 +461,13 @@ fn rig_rotate(q: Quaternion, p: Vec3) -> Vec3 {
 }
 
 /// Deform bind-space points by the skeleton pose. Linear blend blends
-/// skin matrices; dual quaternion blends rigid transforms (scale in skin
-/// matrices is stripped by basis normalization, documented limitation).
-/// Returns .None on any invalid input; never partial results.
+/// skin matrices; dual quaternion blends rigid transforms plus a
+/// weight-blended per-axis scale extracted from skin-matrix basis
+/// lengths and applied in bind space before the rigid blend (M24).
+/// That is exact for a single influence whose skin-matrix columns are
+/// orthogonal (the usual TRS hierarchy case, including non-uniform
+/// rest scale conjugated by pose rotation) and a smooth approximation
+/// under shear. Returns .None on any invalid input; never partial.
 pub fn skin_points(points: Vec<Vec3>, skeleton: Skeleton, weights: SkinWeights, mode: u64) -> Option<Vec<Vec3>> {
     if mode != rig_skin_linear() && mode != rig_skin_dual_quaternion() { return .None }
     if points.len() != weights.vertex_count() { return .None }
@@ -524,6 +528,20 @@ pub fn skin_points(points: Vec<Vec3>, skeleton: Skeleton, weights: SkinWeights, 
                         w: dual.w + dq.w * w
                     }
                 }
+                // M24 non-uniform scale: blend basis-length scales and
+                // apply in bind space before the rigid dual-quaternion
+                // blend, so scaled joints keep their volume instead of
+                // being normalized away.
+                let blended_scale = rig_zero()
+                for i in 0..list.len() {
+                    let influence = list[i]
+                    let m = matrices[influence.joint]
+                    blended_scale = blended_scale.add(Vec3 {
+                        x: rig_length(m.x)
+                        y: rig_length(m.y)
+                        z: rig_length(m.z)
+                    }.scale(influence.weight))
+                }
                 if real.unit() is .Some(unit_real) {
                     let norm = (real.x * real.x + real.y * real.y + real.z * real.z + real.w * real.w).sqrt()
                     let scaled_dual = Quaternion {
@@ -536,7 +554,8 @@ pub fn skin_points(points: Vec<Vec3>, skeleton: Skeleton, weights: SkinWeights, 
                     let conj = Quaternion { x: -unit_real.x, y: -unit_real.y, z: -unit_real.z, w: unit_real.w }
                     let t_quat = scaled_dual.compose(conj)
                     let translation = Vec3 { x: 2.0 * t_quat.x, y: 2.0 * t_quat.y, z: 2.0 * t_quat.z }
-                    out.push(rig_rotate(unit_real, p).add(translation))
+                    let scaled_p = Vec3 { x: p.x * blended_scale.x, y: p.y * blended_scale.y, z: p.z * blended_scale.z }
+                    out.push(rig_rotate(unit_real, scaled_p).add(translation))
                 } else { return .None }
             }
         }
@@ -780,6 +799,42 @@ pub fn Skeleton.solve_fabrik(mut s: Skeleton, root: u64, end: u64, target: Vec3,
     .None
 }
 
+/// Corrective / facial blend shape (M24, #167): per-bind-vertex deltas
+/// in bind space, applied before skinning as
+/// `bind + sum(weight_i * driver_factor_i * delta_i)`. A driver joint
+/// makes the shape pose-space corrective: the factor ramps 0..1 as the
+/// driver joint's pose rotation angle goes 0..driver_angle radians.
+pub struct BlendShape {
+    pub deltas: Vec<Vec3>
+    pub driver_joint: Option<u64>
+    pub driver_angle: f64
+}
+
+pub fn rig_constraint_parent() -> u64 { 0 }
+pub fn rig_constraint_point() -> u64 { 1 }
+pub fn rig_constraint_orient() -> u64 { 2 }
+pub fn rig_constraint_aim() -> u64 { 3 }
+
+/// One rig constraint (M24): parent (position+orientation follow a
+/// target joint, optionally maintaining the offset captured when the
+/// constraint was added), point (joint origin toward a world target,
+/// e.g. a planted foot/hand lock), orient (joint world orientation
+/// toward a target rotation or target joint), aim (joint local axis
+/// toward a world target). `weight` blends 0..1. Constraints apply in
+/// stack order after every pose/IK commit; residuals are reported.
+pub struct RigConstraint {
+    pub kind: u64
+    pub joint: u64
+    pub target_joint: Option<u64>
+    pub target_position: Vec3
+    pub target_rotation: Quaternion
+    pub aim_axis: Vec3
+    pub weight: f64
+    pub maintain_offset: bool
+    pub offset_position: Vec3
+    pub offset_rotation: Quaternion
+}
+
 pub struct RigAsset {
     priv skeleton: Skeleton
     priv source: u64
@@ -788,10 +843,13 @@ pub struct RigAsset {
     priv bind_vertices: Vec<Vec3>
     priv mode: u64
     priv evaluations: u64
+    priv shapes: Vec<BlendShape>
+    priv shape_weights: Vec<f64>
+    priv constraints: Vec<RigConstraint>
 }
 
 fn rig_refresh_output(mut staged: Scene, asset: RigAsset) -> bool {
-    if skin_points(asset.bind_vertices.clone(), asset.skeleton.clone(), asset.weights.clone(), asset.mode) is .Some(deformed) {
+    if skin_points_shaped(asset.bind_vertices.clone(), asset.skeleton.clone(), asset.weights.clone(), asset.mode, asset.shapes.clone(), asset.shape_weights.clone()) is .Some(deformed) {
         if asset.output >= staged.objects.len() { return false }
         if staged.objects[asset.output].mesh.vertex_count() != deformed.len() { return false }
         for v in 0..deformed.len() {
@@ -839,6 +897,9 @@ pub fn Scene.add_rig(mut s: Scene, expected: u64, source: u64, skeleton: Skeleto
                 bind_vertices: bind_vertices
                 mode: mode
                 evaluations: 1
+                shapes: []
+                shape_weights: []
+                constraints: []
             }
             if rig_refresh_output(mut staged, asset.clone()) {
                 let id = staged.rigs.len()
@@ -855,8 +916,15 @@ pub fn Scene.add_rig(mut s: Scene, expected: u64, source: u64, skeleton: Skeleto
 
 fn rig_commit(mut s: Scene, expected: u64, id: u64, skeleton: Skeleton) -> bool {
     if expected != s.revision || id >= s.rigs.len() { return false }
+    // M24: the constraint stack solves after every pose/IK commit, so
+    // contact locks hold through animation edits. A constraint that
+    // cannot solve rejects the whole commit atomically.
+    let solved = skeleton.clone()
+    if s.rigs[id].constraints.len() > 0 {
+        if solved.apply_constraints(s.rigs[id].constraints.clone()).is_none() { return false }
+    }
     let staged = s.clone()
-    staged.rigs[id].skeleton = skeleton.clone()
+    staged.rigs[id].skeleton = solved.clone()
     staged.rigs[id].evaluations += 1
     let asset = staged.rigs[id].clone()
     if rig_refresh_output(mut staged, asset) {
