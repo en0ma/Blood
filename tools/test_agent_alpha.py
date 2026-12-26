@@ -232,7 +232,7 @@ class CliModes(unittest.TestCase):
             self.assertGreater(
                 data["evidence"]["document"]["bytes"], 1048576)
             self.assertEqual(data["evidence"]["defect"]
-                             ["pixels_after"], 0)
+                             ["role_pixels_after"], 0)
             self.assertGreater(
                 data["evidence"]["renders"]["hero"]
                 ["mean_rgb_volumes"],
@@ -240,6 +240,47 @@ class CliModes(unittest.TestCase):
                 ["mean_rgb_no_volumes"])
             with open(render, "rb") as fh:
                 self.assertEqual(fh.read(8), b"\x89PNG\r\n\x1a\n")
+
+
+    def test_broadcast_title_fixture(self):
+        # M29 broadcast/title design (#172): filled-font lower
+        # third, safe areas, spline LIVE bug, 48-frame title
+        # sequence, chunked job, reopen + role defect/repair.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = os.path.join(tmp, "report.json")
+            render = os.path.join(tmp, "final.png")
+            hdr = os.path.join(tmp, "final.hdr")
+            proc = subprocess.run(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", "broadcast_title.py"),
+                 "--engine", ENGINE, "--report", report,
+                 "--render", render, "--hdr", hdr],
+                capture_output=True, text=True, timeout=180)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(report) as fh:
+                data = json.load(fh)
+            self.assertEqual(data["schema"], "broadcast-title/1")
+            self.assertEqual(data["status"], "pass")
+            self.assertGreater(data["assertions"], 400)
+            self.assertEqual(
+                data["evidence"]["full"]["distinct_digests"], 48)
+            self.assertEqual(data["evidence"]["object_ids"],
+                             list(range(16)))
+            self.assertEqual(data["evidence"]["defect"]["object"], 13)
+            self.assertEqual(data["evidence"]["defect"]
+                             ["role_pixels_after"], 0)
+            self.assertEqual(
+                data["evidence"]["baseline"]["png_sha256"],
+                data["evidence"]["final"]["png_sha256"])
+            self.assertEqual(
+                data["evidence"]["baseline"]["hdr_sha256"],
+                data["evidence"]["final"]["hdr_sha256"])
+            self.assertGreater(
+                data["evidence"]["motion_blur"]["max_motion_px"], 0)
+            with open(render, "rb") as fh:
+                self.assertEqual(fh.read(8), b"\x89PNG\r\n\x1a\n")
+            with open(hdr, "rb") as fh:
+                self.assertEqual(fh.read(2), b"#?")
 
 
     def test_product_viz_fixture(self):
