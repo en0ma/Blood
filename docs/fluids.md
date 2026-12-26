@@ -89,29 +89,85 @@ in `protocol.blood`; coverage in `fluids_tests.blood`.
   the same path, so job and one-shot manifests match. Fluids in
   temporal (motion-blur/DoF) sequences reject for now.
 
+## Slice 2 depth (#166)
+
+- **Tile-sparse smoke storage** (`fluids2.blood`): the domain is
+  partitioned into 4x4x4 tiles; only tiles whose scalars deviate
+  from ambient defaults or whose face velocities are non-zero are
+  stored. `SmokeGrid.sparse_tiles(epsilon)` reports active/total
+  tiles, stored vs dense floats, memory bytes and savings ratio;
+  `SparseSmoke.apply` reconstructs exactly at epsilon 0 (continuation
+  digest-identical) and rejects duplicate/corrupt/mismatched tiles
+  atomically. Epsilon above 0 prunes faint wisps by design. The
+  solver itself still steps dense fields; sparse tiles are the
+  storage/transport representation and the refinement substrate.
+- **Solver rejection + adaptive pressure**: `set_solver_limits(
+  divergence_limit, residual_limit, adaptive_max_iterations)` on
+  smoke and liquid. With limits set, the Jacobi projection keeps
+  sweeping past the base iteration count (true residual checked
+  every 5 sweeps) up to the adaptive cap until both limits are met.
+  A step that still exceeds a limit is rejected and rolled back to
+  the previous committed tick (solids included); `rejected_steps`
+  and `pressure_iterations_used` are reported in diagnostics and
+  `fluid.inspect`. No limits = slice-1 fixed solve, byte-identical.
+- **Two-way rigid coupling**: a `FluidSolid` with `mass > 0` is
+  dynamic. Smoke flow near its surface transfers momentum to it
+  (weighted by cell volume and density, delta clamped); liquid
+  push-out transfers the positional-correction impulse scaled by
+  `liquid_density`. Dynamic solids integrate and re-rasterize each
+  substep; cache frames carry their state so seek/replay and
+  authored save/open continue identically. Mass 0 stays kinematic.
+  Coupling is impulse-based, not a constraint solve against the
+  rigid-body world.
+- **Narrow-band level-set liquid surface**: signed distance
+  `phi = (iso - density) / |grad density|` at grid nodes, clamped
+  to +/- `level_band` cells (default 2, range (0,8]). Negative
+  inside, zero at the surface, saturated far field.
+  `level_set_mesh` extracts the zero crossing, `level_set_volume`
+  integrates the inside fraction, `level_set_sample` trilinearly
+  samples phi, and band-node counts are reported.
+- **Volume shadow march + multiple scattering**:
+  `VolumeRenderSettings.shadow_steps` marches Beer-Lambert optical
+  depth toward the light per sample so dense cores self-shadow;
+  `multiple_scatter` adds an ambient fill strongest where direct
+  light is extinguished but density is present. Both default off,
+  preserving slice-1 renders exactly.
+- **Adaptive refinement indicators**: per-tile levels (0/1/2) from
+  density/temperature gradients and speed for smoke, particle
+  crowding for liquid. These report where a sparse solver would
+  refine; the dense solver does not yet refine.
+- Authored `blood-project/1` records carry slice-2 state only when
+  non-default (`slice2` object, solid `mass`, volume
+  `shadow_steps`/`multiple_scatter`), so slice-1 documents stay
+  byte-identical.
+
 ## Protocol
 
 `fluid.create_smoke`, `fluid.create_liquid`, `fluid.step`,
 `fluid.inspect` (mass/temperature/fuel or volume drift, divergence,
 residual, substeps, digest), `fluid.seek`, `fluid.cache`
 (bake/restore), `fluid.add_source` (add or edit by `source_id`),
-`fluid.add_solid` (sphere/box). All mutations are revision-guarded
+`fluid.add_solid` (sphere/box, optional `mass` for two-way
+coupling). Creation accepts solver limits, adaptive cap, coupling,
+shadow march, multiple scattering, liquid density and level band;
+inspect reports rejected steps, pressure sweeps used, sparse tile
+stats and level-set stats. All mutations are revision-guarded
 and atomic; rejections leave the scene unchanged.
 
 ## Limits and gaps
 
-- Dense grids, not sparse active tiles; authored restart state is
-  dense fields, not sparse tiles. Memory is reported by
-  `SmokeGrid.memory_bytes` including cache.
-- Jacobi projection with fixed iterations; residual/divergence are
-  reported but a nonconvergent solve is not rejected on a threshold
-  (only non-finite state rolls back).
-- Liquid is PIC/FLIP, not SPH; surface reconstruction is a kernel
-  density iso-surface, not a narrow-band level set. No two-way
-  coupling with rigid bodies; solids are kinematic boundaries.
-- Volume rendering is single-scatter gradient shading + emission;
-  no light-attenuation shadow march, multiple scattering or
-  spectral transport. No GPU, no adaptive refinement.
+- The solver steps dense fields; sparse tiles are storage/transport
+  and refinement indicators, not yet a sparse stepping solver.
+  Authored restart state remains dense fields.
+- Jacobi projection (adaptive sweeps + threshold rejection in
+  slice 2); no multigrid or conjugate-gradient solver.
+- Liquid is PIC/FLIP, not SPH; the level set is derived from
+  kernel density each query, not advected/reinitialized as its own
+  field. Two-way coupling is impulse-based against fluid solids,
+  not constraint-coupled to the rigid-body world.
+- Volume rendering adds a shadow march and multiple-scatter fill
+  to single-scatter gradient shading; no spectral transport, no
+  GPU, refinement indicators do not yet drive adaptive grids.
 - Grid caps (64/axis, 262,144 cells) and the 65,536-particle cap
   are unmeasured at the ceiling; see `docs/performance.md` for
   measured fixture costs. Dedicated-hardware p95 remains open
