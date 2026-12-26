@@ -3,7 +3,7 @@
 Joint hierarchies, bind poses, skin weights, FK/IK and skinning for
 character work, driven through the same typed, revision-guarded
 operations as the rest of the engine. Implementation: `rig.blood` (M07) and `character.blood` (M24, #167);
-tests: `rig_tests.blood`, `character_depth_tests.blood`.
+tests: `rig_tests.blood`, `character_depth_tests.blood`, `character2_tests.blood`.
 
 ## Model
 
@@ -98,19 +98,59 @@ skin mode), `rig.pose`, `rig.ik` (reports `error` and `reached`),
   `rig.ik_fk`, `rig.rebind`, `rig.retarget`, plus `"geodesic"` weights
   in `rig.create` and shape/constraint counts in `rig.inspect`.
 
+## Character depth slice 2 (M24, #167)
+
+- **Rig-pose animation channels**: channel `30 + joint*6 + component`
+  (0..2 pose rotation Euler XYZ radians, 3..5 pose translation),
+  target = rig ID; protocol `animate.bind` with `channel:
+  "rig.rotation.x"` etc. plus `joint`. Evaluating an animation
+  re-solves each touched rig's constraint stack and re-skins inside
+  the same atomic evaluation, so `render.sequence` animates
+  characters per frame with no agent posing (the character-short
+  gap). Drivers may also write rig channels.
+- **BVH/mocap import**: bounded parser (`bvh_parse`, 16 MiB / 100k
+  frames), ROOT/JOINT/End Site, any channel subset/order, rotations
+  in degrees composed in listed order, root position absolute,
+  non-root position additive, unit `scale`. `rig.bvh_import` turns a
+  clip into Euler-unwrapped linear rig-channel keys on a new
+  animation asset (`joint_map`, skip = rig joint count for end
+  sites). `rig.contacts` detects planted intervals (height + speed
+  thresholds, gap merge, min length) from clip joint tracks.
+- **Muscles + skin sliding**: bind-space segment deformer driven by
+  insertion-joint contraction; radial belly bulge
+  (`sin(pi*t)` profile) plus slide along the segment, smooth
+  falloff, applied before skinning. Kinematic approximation, not
+  volume-preserving simulation.
+- **Pose-space deformer volumes**: normalized Gaussian RBF over
+  driver-joint pose samples (exact at samples), masked by a
+  bind-space sphere with smooth falloff.
+- **Templates**: humanoid (24 joints), quadruped (20), biped (17),
+  scaled by height, with joint names and mirror pairs
+  (`rig.template` creates a weighted rig in one op).
+- **Weight strokes**: Jacobi smoothing over mesh adjacency and
+  mirror-copy across `x = plane_x` through joint pairs, both atomic
+  (`rig.smooth_weights`, `rig.mirror_weights`).
+- **Scene-object constraint targets**: `target_object` on
+  parent/point/orient/aim constraints resolves from the object's
+  world transform at every solve (parent maintain-offset captures
+  the object-relative offset); the rig output object itself rejects
+  as a target. Muscles, pose volumes and object targets persist in
+  `blood-project/1`, emitted only when present.
+
 ## Limitations
 
 - Bind vertices are captured at `add_rig`; topology edits need an
   explicit `rig.rebind` (blend shapes are never silently resized).
 - The output object does not follow source transform changes until
   `evaluate_rig` refreshes it.
-- No muscle/skin sliding, pose-space deformer volumes beyond
-  driver-ramped blend shapes, or weight smoothing/volume preservation.
-- Constraints target joints/positions in rig space, not scene objects;
-  no pole-vector scene objects. Constraint order is stack order; no
+- Muscle bulge/slide and pose volumes are kinematic bind-space
+  approximations: no volume preservation, no collision between
+  muscles, RBF interpolation is normalized (Shepard), not a solved
+  linear system, and samples are authored per-vertex deltas.
+- No pole-vector scene objects. Constraint order is stack order; no
   iterative multi-pass solving for conflicting locks (residual shows it).
-- Retargeting maps joint roles explicitly; no BVH/mocap import yet,
-  no contact-interval detection (locks are authored), no facial
-  landmark solver. Character templates are data the agent authors,
-  not a bundled library.
+- BVH import is one clip per animation asset with linear keys (no
+  key reduction, no FBX/mocap streaming); contact detection is
+  threshold-based on one joint track. No facial landmark solver.
+  Template proportions are starting points, not anatomical data.
 - Dual-quaternion scale handling is approximate under shear (see above).
