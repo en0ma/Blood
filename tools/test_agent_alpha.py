@@ -198,6 +198,56 @@ class CliModes(unittest.TestCase):
         self.assertGreater(out[10]["result"]["faces"], 20)
         self.assertEqual(out[11]["result"]["creases"], [])
 
+    def test_particle_slice2_ops(self):
+        # M21 slice 2 (#164): sprite render mode, live source flag,
+        # compressed cache diagnostics, temporal sequence with
+        # particles (rejected before slice 2).
+        def call(i, method, params=None):
+            return json.dumps({"jsonrpc": "2.0", "id": i,
+                               "method": method, "params": params or {}})
+        lines = [
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [8, 0.2, 8],
+                  "origin": [0, -0.1, 0]}),
+            call(2, "sim.create_particles",
+                 {"expected_revision": 1, "origin": [0, 1, 0],
+                  "rate": 300, "render_mode": "sprites",
+                  "live_source": False, "sprite_scale": 1.5,
+                  "trail_length": 16}),
+            call(3, "sim.step",
+                 {"expected_revision": 2, "kind": "particles",
+                  "id": 0, "steps": 60}),
+            call(4, "sim.particle_cache",
+                 {"expected_revision": 3, "id": 0, "action": "bake"}),
+            call(5, "sim.inspect", {"kind": "particles", "id": 0}),
+            call(6, "sim.particle_materialize",
+                 {"expected_revision": 4, "id": 0,
+                  "mode": "sprites_ribbons", "ribbon_width": 0.05}),
+            call(7, "render.image",
+                 {"width": 32, "height": 24, "particles": [0],
+                  "time": 1.0,
+                  "camera": {"eye": [0, 1.2, 7], "target": [0, 0.8, 0]}}),
+            call(8, "render.sequence",
+                 {"start_frame": 12, "frame_count": 4, "fps_num": 24,
+                  "fps_den": 1, "width": 32, "height": 24,
+                  "particles": [0], "shutter_seconds": 0.02,
+                  "temporal_samples": 4,
+                  "camera": {"eye": [0, 1.2, 7], "target": [0, 0.8, 0]}}),
+        ]
+        proc = run_engine(["serve"], "\n".join(lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertIn("result", entry, entry)
+        self.assertEqual(out[4]["result"]["render_mode"], "sprites")
+        self.assertFalse(out[4]["result"]["live_source"])
+        self.assertGreater(out[4]["result"]["cache_compressed_bytes"], 0)
+        self.assertLess(out[4]["result"]["cache_compressed_bytes"],
+                        out[4]["result"]["cache_raw_bytes"])
+        self.assertGreater(out[4]["result"]["ribbon_vertices"], 0)
+        self.assertEqual(out[5]["result"]["render_mode"],
+                         "sprites_ribbons")
+        self.assertEqual(len(out[7]["result"]["frames"]), 4)
 
     def test_gate_b_title_fixture(self):
         # Gate B (#172/#168): 120-frame 5s title, chunked sequence
@@ -496,7 +546,6 @@ class MographDepth2(unittest.TestCase):
             proc.wait(timeout=60)
 
 
-<<<<<<< HEAD
     def test_fluids_slice2_sparse_levelset_coupling(self):
         proc = subprocess.Popen([ENGINE, "serve"], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, text=True)
@@ -543,7 +592,6 @@ class MographDepth2(unittest.TestCase):
         finally:
             proc.stdin.close()
             proc.wait(timeout=60)
-=======
 class Character2(unittest.TestCase):
     """M24 slice 2 (#167) over the real serve transport."""
 
@@ -600,7 +648,6 @@ class Character2(unittest.TestCase):
         self.assertEqual(out[3]["result"]["bindings"], 18)
         self.assertEqual(len(out[5]["result"]["intervals"]), 1)
         self.assertEqual(out[7]["result"]["muscles"], 1)
->>>>>>> 2ea8bca (M24 character slice 2: rig-pose channels, BVH import/contacts, muscles, pose volumes, templates, weight strokes, object constraint targets (Refs #167))
 
 
 class ProjectFileTransport(unittest.TestCase):

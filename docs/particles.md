@@ -1,9 +1,11 @@
 # Particles depth (M21, issue #164)
 
 Deterministic particle systems extending the M09 emitter
-(`docs/simulation.md`). Implementation: `particles.blood` over the
-`ParticleSystem` asset in `softsim.blood`; protocol surface in
-`protocol.blood`; coverage in `particle_depth_tests.blood`.
+(`docs/simulation.md`). Implementation: `particles.blood` + `particles2.blood` (slice 2:
+live sources, sprites/ribbons, rotational colliders, compressed
+cache, temporal particles) over the `ParticleSystem` asset in
+`softsim.blood`; protocol surface in `protocol.blood`; coverage
+in `particle_depth_tests.blood` + `particle2_tests.blood`.
 
 ## Identity and determinism
 
@@ -39,12 +41,12 @@ Conservation per tick: `alive' = alive + births - deaths` and
 
 - `point` — origin + cone spread around `direction`.
 - `surface` — area-weighted sampling of a scene object's evaluated
-  world triangles (baked at configure time; degenerate triangles
-  excluded, zero-area sources reject); direction along the face
-  normal.
+  world triangles (degenerate triangles excluded, zero-area
+  sources reject); direction along the face normal. Live by
+  default (below).
 - `volume` — uniform in `origin ± volume_half` (validated bounds).
-- `spline` — arc-length-uniform along a scene spline (baked
-  polyline); direction along the tangent.
+- `spline` — arc-length-uniform along a scene spline; direction
+  along the tangent. Live by default (below).
 
 ## Forces and interaction
 
@@ -63,8 +65,14 @@ world triangles baked from an object, re-baked on every scene
 step so moving objects sweep against particles. The segment test
 is swept (fast particles do not tunnel through thin geometry);
 penetration resolves by closest-point push-out. Restitution and
-friction apply to velocity relative to the collider's estimated
-translation velocity.
+friction apply to velocity relative to the collider's surface
+velocity: estimated translation plus rotation,
+`v + omega x (point - origin)`. Angular velocity is estimated
+from the object's world-basis change between scene steps
+(`omega = sum(cross(col_old, col_new)) / (2 * span)` over
+normalized columns; exact for small steps, under-reads finite
+rotation by `sin(theta)/theta`, scale normalized out), so a
+rotating paddle drags particles tangentially.
 
 ## Attributes and rendering
 
@@ -94,6 +102,99 @@ like M20 clone colors. Scene steps/seeks keep instances in sync.
   restarted from a saved project at frame 120 matches the
   uninterrupted run's digest, counters and trails.
 
+## Slice 2: live sources, sprites, ribbons, compression, temporal
+
+### Live emitter sources
+
+Surface and spline sources are **live by default**
+(`live_source: true`): every scene step/seek re-bakes the source
+from its scene object/spline before stepping, so moving the
+source object or replacing the spline moves births. Unchanged
+geometry is a no-op and keeps the restart cache valid; changed
+geometry invalidates the cache (baked frames were emitted from
+the old geometry). A source that no longer resolves (deleted or
+degenerate) fails the step atomically instead of emitting from
+stale geometry. `live_source: false` restores frozen
+bake-at-configure behaviour. Seek replay uses current scene
+geometry for all replay ticks; animation-driven source movement
+is sampled at the evaluation/subframe time, not per historical
+tick. Direct `ParticleSystem.step()` without a scene does not
+refresh.
+
+### Render modes: instances, sprites, ribbons
+
+`render_mode` is `instances` (slice 1 linked-instance pool),
+`sprites`, `ribbons`, or `sprites_ribbons`. Non-instance modes
+hide the instance pool so particles are never drawn twice;
+returning to `instances` re-materializes. Shading parameters:
+`sprite_scale` (half extent = radius x scale), `sprite_opacity`,
+`sprite_softness`, `ribbon_width` (metres), `ribbon_opacity`,
+`ribbon_fade` (tail alpha factor). Mode/shading changes do not
+touch simulation state or the cache; invalid values reject
+without mutation.
+
+- **Sprites** are a renderer compositing pass: camera-facing soft
+  discs, depth-tested against center-ray AOV depth (+0.001 bias),
+  blended far-to-near into RGB/direct/coverage. Object/material/
+  face AOVs remain geometry center-ray identity (like volume
+  compositing); sprite-only pixels do not become valid object
+  pixels, and GI component AOVs do not include sprite
+  contribution. `ParticleSystem.sprites(eye, up)` also returns
+  rotated camera-facing quads (corners, right/up axes) for
+  agent-side textured quads; the built-in renderer draws
+  untextured soft discs. Physical-camera lens distortion is
+  ignored for sprites/ribbons (equivalent render camera).
+- **Ribbons**: `ParticleSystem.ribbons(eye)` returns strip
+  geometry per trail (2 vertices/point tail-to-head, width
+  tapering to 25% at the tail, alpha fading to `ribbon_fade`,
+  per-vertex color/alpha/uv, strip length; dead trails keep
+  `color_end`). The renderer composites screen-space thick
+  segments with a soft edge, interpolated depth, and the same
+  depth/AOV contract as sprites.
+- Composite work is bounded before drawing: estimated splat
+  pixels <= 67,108,864 and particles <= 262,144, else the whole
+  composite rejects and draws nothing. Unknown/duplicate system
+  IDs reject; instance-mode systems are ignored by the composite.
+
+### Compressed cache
+
+Cache frames compress losslessly as `BPC1` v2: counters/IDs as
+varints, every f64 field stream byte-plane PackBits over exact
+bit patterns (sign/exponent/high-mantissa planes repeat heavily
+in simulation state; low mantissa bytes stay near raw). Extreme
+values (subnormals, -0, 1e300) round-trip bit-exactly; malformed,
+truncated, oversized or trailing-byte input rejects, with the
+same count/range validation as the flat authored form. Authored
+projects store `cache_compressed` (base64) when every frame
+compresses, flat frames otherwise; both forms non-empty rejects.
+Slice-2 config persists as a `slice2` record only when
+non-default, and mesh-collider angular state only when non-zero,
+so earlier documents stay byte-identical. `sim.inspect` reports
+`cache_compressed_bytes` vs `cache_raw_bytes` (0 compressed when
+any frame cannot compress). The live state frame remains flat.
+
+### Particles in temporal rendering
+
+Temporal (motion-blur/DoF) frames and sequences accept
+`particles: [ids]`: systems evaluate absolutely at the center
+time, every shutter subframe, and shutter open/close (animation,
+then cloners, then particles). Instanced particles motion-blur
+through the joint spatial x aperture x temporal ray samples;
+sprite/ribbon systems composite per subframe weighted
+`1/subframe_count` against center depth (a nonlinear-alpha
+approximation). Negative shutter times clamp particle evaluation
+to t=0 (no state before the timeline start), keeping a centered
+shutter on frame 0 renderable and scrub-exact. Sequential,
+chunked and scrubbed temporal frames agree digest-for-digest.
+Motion-vector tracked points come from instance-pool objects;
+pool slots may represent different particles at shutter open vs
+close. Temporal GI with particles rejects explicitly, as do
+row-chunked render jobs and observation streams naming particles
+(no silent omission); temporal sequence jobs chunk by frames
+with particles. Still/GI/physical/volume `render.image` and
+`observe.buffers` accept `particles` + `time`, evaluating on a
+staged clone so the live scene is untouched.
+
 ## Bounds
 
 Cap ≤ 1,000,000 alive; burst ≤ 1,000,000; forces ≤ 64; mesh
@@ -105,19 +206,20 @@ without mutation.
 
 ## Limitations
 
-- Particles in a temporal (motion-blur/DoF) sequence are rejected
-  explicitly at the protocol layer until temporal sampling evaluates
-  particle state per shutter sample; still sequences evaluate
-  particles per frame.
-
-- Surface/spline sources bake at configure time; editing the
-  source object afterwards does not move the emitter until it is
-  reconfigured (mesh colliders do re-bake per scene step).
 - Neighbor interaction is repulsion only (no cohesion/flocking
   alignment, no particle-particle collision response).
-- Trails are point history, not rendered ribbons; instanced
-  geometry is the render path (no sprite/point rendering).
-- Collider velocity is the rigid-translation estimate from origin
-  motion; rotational surface velocity is not modeled.
-- Cache frames store full particle arrays (no compression);
-  the 64 MiB project bound applies.
+- Sprites are untextured soft discs in the built-in renderer
+  (textured quads are agent-side via `sprites()`); no
+  per-particle AOV identity — object/material/face buffers stay
+  geometry center-ray identity.
+- Temporal GI with particles, and particles in row-chunked
+  render jobs / observation streams, reject explicitly.
+- Sprite/ribbon compositing ignores lens distortion and tests
+  depth at pixel centers, so grazing-angle bleed/occlusion is
+  possible; temporal sprite alpha is a per-subframe approximation
+  against center depth.
+- Live-source seek replay uses current geometry for all ticks;
+  per-tick historical source poses are not recorded.
+- Compressed cache is lossless but bounded by f64 mantissa
+  entropy: smooth state compresses below raw, random state stays
+  near raw. The 64 MiB project bound applies.
