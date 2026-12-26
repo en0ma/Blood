@@ -67,6 +67,8 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/architecture.md` — architecture, spatial contract, delivery gates
 - `docs/solid-booleans.md` — Boolean implementation notes and evidence log
 - `docs/uv-attributes.md` — UV unwrap/packing, attribute domains and propagation (M03)
+- `docs/modeling.md` — modeling operations and remaps (M02)
+- `docs/mograph.md` — cloners, distributions, effectors and fields (M04)
 - `docs/agent-authoring.md`, `docs/agent-protocol.md` — agent interface design
 - `docs/primitives.md`, `docs/semantic-world.md`, `docs/core-boundary.md`
 
