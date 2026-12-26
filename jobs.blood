@@ -1,0 +1,619 @@
+namespace spatial
+
+// Gate A background jobs (#171 job handles, #115 registry/cost): long
+// operations as cooperative, chunked jobs inside the single-process
+// session. Honest model, stated plainly:
+//
+// - There is no worker thread. job.poll advances the job by a bounded
+//   number of deterministic work units (render rows, simulation /
+//   physics steps, or one whole unit for evaluate/export/animate) and
+//   returns progress. job.status is a pure read. Between polls the
+//   session stays responsive to edits, observation and cancellation.
+// - A job pins a snapshot of its target scene/branch at submit, bound
+//   to (scene slot identity, project_id, generation, branch handle,
+//   base_revision). Read-only jobs (render.image, observe.buffers,
+//   io.export) observe the pinned snapshot even if the live scene
+//   moves. Mutating jobs (sim.step, physics.step, scene.evaluate,
+//   animate.evaluate, mograph.evaluate) stage on the pinned clone and
+//   commit atomically as one undoable step only if the live target is
+//   still at base_revision in the same generation; otherwise the job
+//   fails closed and the live scene is untouched.
+// - Cancel stops at a chunk boundary, discards no checkpoint, and
+//   leaves the live scene exactly as it was; resume continues from
+//   the retained checkpoint. Chunked execution is deterministic:
+//   render rows assemble byte-identically to a one-shot render, and
+//   stepped simulation/physics chunks replay the same fixed steps.
+// - A project.open (generation change), scene-slot replacement or
+//   branch discard makes outstanding jobs stale: poll/resume fail
+//   closed with a job conflict, status reports stale, cancel/list
+//   still work so cleanup is always possible.
+// - Cost is reported, not guessed from wall time: deterministic work
+//   units (pixels x samples, steps, evaluated faces), units done,
+//   chunks executed, pinned object/face counts and result bytes.
+//   max_units is an upfront budget: a job whose total exceeds it
+//   rejects at submit instead of exhausting mid-flight.
+// - Handles are session-lifetime (restart recovery is a later #171
+//   step). job.submit honours idempotency_key through the session
+//   layer: an identical retry returns the original handle.
+
+pub fn job_max_jobs() -> u64 { 64 }
+pub fn job_max_chunks_per_poll() -> u64 { 64 }
+pub fn rpc_job_not_found() -> i64 { -32008 }
+pub fn rpc_job_conflict() -> i64 { -32009 }
+
+fn job_supported(method: str) -> bool {
+    method == "render.image" || method == "observe.buffers" ||
+    method == "io.export" || method == "sim.step" ||
+    method == "physics.step" || method == "scene.evaluate" ||
+    method == "animate.evaluate" || method == "mograph.evaluate"
+}
+
+fn job_mutates(method: str) -> bool {
+    method == "sim.step" || method == "physics.step" ||
+    method == "scene.evaluate" || method == "animate.evaluate" ||
+    method == "mograph.evaluate"
+}
+
+fn job_unit_name(method: str) -> str {
+    if method == "render.image" || method == "observe.buffers" { return "rows" }
+    if method == "sim.step" || method == "physics.step" { return "steps" }
+    "operation"
+}
+
+struct JobState {
+    priv handle: u64
+    priv method: str
+    priv params: Json
+    priv state: str
+    priv slot_uid: u64
+    priv slot_name: str
+    priv project_id: str
+    priv generation: u64
+    priv branch_name: Option<str>
+    priv branch_handle: u64
+    priv base_revision: u64
+    priv staged: Scene
+    priv units_total: u64
+    priv units_done: u64
+    priv chunk_size: u64
+    priv chunks: u64
+    priv work_per_unit: u64
+    priv pinned_objects: u64
+    priv pinned_faces: u64
+    priv pixels: Vec<Pixel>
+    priv coverage: Vec<f64>
+    priv result: Option<Json>
+    priv error_code: i64
+    priv error_reason: str
+}
+
+fn job_conflict(reason: str) -> ProtocolError {
+    protocol_error(rpc_job_conflict(), "Job conflict", reason)
+}
+
+fn job_not_found(handle: u64) -> ProtocolError {
+    protocol_error(rpc_job_not_found(), "Job not found", "no job with handle ${handle} in this session")
+}
+
+fn job_index(session: ProtocolSession, handle: u64) -> Option<u64> {
+    for i in 0..session.jobs.len() {
+        if session.jobs[i].handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+// The live target a job would commit to / observe identity against.
+// .None when the slot was replaced/deleted or the branch is gone.
+fn job_target(session: ProtocolSession, job: JobState) -> Option<(u64, Option<u64>)> {
+    for i in 0..session.slots.len() {
+        if session.slots[i].uid == job.slot_uid {
+            if job.branch_name is .Some(name) {
+                let slot = session.slots[i].clone()
+                if branch_index(slot.clone(), name.clone()) is .Some(index) {
+                    if slot.branches[index].handle == job.branch_handle {
+                        return .Some((i, .Some(index)))
+                    }
+                }
+                return .None
+            }
+            return .Some((i, .None))
+        }
+    }
+    .None
+}
+
+fn job_stale(session: ProtocolSession, job: JobState) -> bool {
+    if job_target(session, job.clone()) is .Some(target) {
+        return session.slots[target.0].generation != job.generation
+    }
+    true
+}
+
+fn job_handle_json(session: ProtocolSession, job: JobState, include_result: bool) -> Json {
+    let branch = Json.Null
+    if job.branch_name is .Some(name) { branch = Json.Text(name.clone()) }
+    let progress = 1.0
+    if job.units_total > 0 {
+        progress = job.units_done.to_f64() / job.units_total.to_f64()
+    }
+    let result_bytes: u64 = 0
+    if job.result is .Some(result) { result_bytes = result.clone().encode().len() }
+    let fields: Vec<JsonField> = [
+        JsonField { key: "job", value: json_number(job.handle) }
+        JsonField { key: "handle", value: json_number(job.handle) }
+        JsonField { key: "method", value: Json.Text(job.method.clone()) }
+        JsonField { key: "state", value: Json.Text(job.state.clone()) }
+        JsonField { key: "scene", value: Json.Text(job.slot_name.clone()) }
+        JsonField { key: "branch", value: branch }
+        JsonField { key: "project_id", value: Json.Text(job.project_id.clone()) }
+        JsonField { key: "generation", value: json_number(job.generation) }
+        JsonField { key: "base_revision", value: json_number(job.base_revision) }
+        JsonField { key: "mutates", value: Json.Bool(job_mutates(job.method.clone())) }
+        JsonField { key: "stale", value: Json.Bool(job_stale(session, job.clone())) }
+        JsonField { key: "progress", value: Json.Number(progress) }
+        JsonField { key: "cost", value: Json.Object([
+            JsonField { key: "unit", value: Json.Text(job_unit_name(job.method.clone())) }
+            JsonField { key: "units_total", value: json_number(job.units_total) }
+            JsonField { key: "units_done", value: json_number(job.units_done) }
+            JsonField { key: "chunk_size", value: json_number(job.chunk_size) }
+            JsonField { key: "chunks", value: json_number(job.chunks) }
+            JsonField { key: "estimated_work", value: json_number(job.units_total * job.work_per_unit) }
+            JsonField { key: "work_done", value: json_number(job.units_done * job.work_per_unit) }
+            JsonField { key: "pinned_objects", value: json_number(job.pinned_objects) }
+            JsonField { key: "pinned_faces", value: json_number(job.pinned_faces) }
+            JsonField { key: "result_bytes", value: json_number(result_bytes) }
+        ]) }
+    ]
+    if job.state == "failed" {
+        fields.push(JsonField { key: "error", value: Json.Object([
+            JsonField { key: "code", value: Json.Number(job.error_code.to_f64()) }
+            JsonField { key: "kind", value: Json.Text(error_kind(job.error_code)) }
+            JsonField { key: "reason", value: Json.Text(job.error_reason.clone()) }
+            JsonField { key: "retryable", value: Json.Bool(error_retryable(job.error_code)) }
+        ]) })
+    }
+    if include_result && job.state == "completed" {
+        if job.result is .Some(result) {
+            fields.push(JsonField { key: "result", value: result.clone() })
+        }
+    }
+    Json.Object(fields)
+}
+
+fn job_fail(mut session: ProtocolSession, at: u64, error: ProtocolError) {
+    session.jobs[at].state = "failed"
+    session.jobs[at].error_code = error.code
+    session.jobs[at].error_reason = error.reason.clone()
+    session.jobs[at].pixels = []
+    session.jobs[at].coverage = []
+}
+
+fn job_handle_param(params: Json) -> (Option<u64>, Option<ProtocolError>) {
+    if params.clone().field("job") is .Some(v) {
+        if v.as_u64() is .Some(handle) { return (.Some(handle), .None) }
+        return (.None, .Some(invalid_params("job must be a job handle integer")))
+    }
+    if params.clone().field("handle") is .Some(v) {
+        if v.as_u64() is .Some(handle) { return (.Some(handle), .None) }
+        return (.None, .Some(invalid_params("handle must be a job handle integer")))
+    }
+    (.None, .Some(invalid_params("job handle is required")))
+}
+
+// Total deterministic units + work per unit, validated at submit so a
+// malformed job rejects immediately instead of failing mid-flight.
+fn job_plan(method: str, params: Json, pinned: Scene) -> (u64, u64, Option<ProtocolError>) {
+    if method == "render.image" || method == "observe.buffers" {
+        let decoded = decode_render_request(pinned, params.clone())
+        if decoded.clone().1 is .Some(e) { return (0, 0, .Some(e)) }
+        if decoded.0 is .Some(request) {
+            let settings = request.settings
+            return (settings.height, settings.width * settings.samples, .None)
+        }
+        return (0, 0, .Some(rejected("render request rejected")))
+    }
+    if method == "sim.step" || method == "physics.step" {
+        let steps: u64 = 1
+        if params.clone().field("steps") is .Some(v) {
+            if v.as_u64() is .Some(n) { steps = n } else {
+                return (0, 0, .Some(invalid_params("steps must be a non-negative integer")))
+            }
+        }
+        if steps == 0 || steps > 100000 {
+            return (0, 0, .Some(invalid_params("steps must be 1..100000 for a job")))
+        }
+        // Dry-validate target selection on the pinned scene by checking
+        // the same fields the operation will check, without stepping.
+        if method == "sim.step" {
+            if check_known_fields(params.clone(), ["expected_revision", "kind", "id", "steps", "bake"]) is .Some(e) {
+                return (0, 0, .Some(e))
+            }
+            if !sim_kind_id(pinned, params.clone()).2 {
+                return (0, 0, .Some(invalid_params("kind must be cloth|soft_body|particles and id an existing system ID")))
+            }
+        } else {
+            if check_known_fields(params.clone(), ["expected_revision", "world", "steps"]) is .Some(e) {
+                return (0, 0, .Some(e))
+            }
+            let world_ok = false
+            if params.clone().field("world") is .Some(v) {
+                if v.as_u64() is .Some(id) {
+                    if id < pinned.physics_world_count() { world_ok = true }
+                }
+            }
+            if !world_ok {
+                return (0, 0, .Some(invalid_params("world must be an existing physics world ID")))
+            }
+        }
+        return (steps, 1, .None)
+    }
+    if method == "io.export" {
+        if check_known_fields(params.clone(), ["expected_revision", "format"]) is .Some(e) {
+            return (0, 0, .Some(e))
+        }
+        if io_format_param(params.clone()).is_none() {
+            return (0, 0, .Some(invalid_params("format must be obj|gltf|stl_ascii|stl_binary|ply|scene_json")))
+        }
+        return (1, job_pinned_faces(pinned), .None)
+    }
+    // scene.evaluate / animate.evaluate / mograph.evaluate: one unit.
+    (1, job_pinned_faces(pinned), .None)
+}
+
+fn job_pinned_faces(pinned: Scene) -> u64 {
+    let faces: u64 = 0
+    for id in 0..pinned.object_count() {
+        if !pinned.object_deleted(id) {
+            faces += pinned.evaluated_face_count(id)
+        }
+    }
+    faces
+}
+
+fn job_submit(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64>, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["method", "params", "chunk_size", "max_units"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let method = ""
+    if params.clone().field("method") is .Some(v) {
+        if v.as_text() is .Some(name) { method = name } else {
+            return (.None, .Some(invalid_params("method must be a string")))
+        }
+    } else {
+        return (.None, .Some(invalid_params("method is required")))
+    }
+    if !job_supported(method.clone()) {
+        return (.None, .Some(invalid_params("job method must be render.image|observe.buffers|io.export|sim.step|physics.step|scene.evaluate|animate.evaluate|mograph.evaluate; got ${method}")))
+    }
+    let inner = Json.Object([])
+    if params.clone().field("params") is .Some(v) {
+        match v.clone() {
+            .Object(_) => { inner = v }
+            _ => { return (.None, .Some(invalid_params("params must be an object"))) }
+        }
+    }
+    for routing in ["scene", "branch", "idempotency_key"] {
+        if inner.has_field(routing) {
+            return (.None, .Some(invalid_params("job params must not carry routing field ${routing}; route the job.submit itself")))
+        }
+    }
+    let active: u64 = 0
+    for job in session.jobs {
+        if job.state == "queued" || job.state == "running" || job.state == "cancelled" {
+            active += 1
+        }
+    }
+    if active >= job_max_jobs() {
+        return (.None, .Some(rejected("active job limit (64) reached; cancel or finish a job first")))
+    }
+    let slot = session.slots[slot_at].clone()
+    let pinned = slot.main.scene.clone()
+    let branch_name: Option<str> = .None
+    let branch_handle: u64 = 0
+    if branch_at is .Some(index) {
+        pinned = slot.branches[index].state.scene.clone()
+        branch_name = .Some(slot.branches[index].name.clone())
+        branch_handle = slot.branches[index].handle
+    }
+    // An explicit expected_revision guards the pinned revision.
+    if revision_guard(pinned, inner.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let plan = job_plan(method.clone(), inner.clone(), pinned)
+    if plan.2 is .Some(e) { return (.None, .Some(e)) }
+    let chunk_size: u64 = 0
+    if params.clone().field("chunk_size") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n == 0 || n > 100000 {
+                return (.None, .Some(invalid_params("chunk_size must be 1..100000")))
+            }
+            chunk_size = n
+        } else {
+            return (.None, .Some(invalid_params("chunk_size must be a non-negative integer")))
+        }
+    }
+    if chunk_size == 0 {
+        if method == "render.image" || method == "observe.buffers" { chunk_size = 8 }
+        else if method == "sim.step" || method == "physics.step" { chunk_size = 16 }
+        else { chunk_size = 1 }
+    }
+    if params.clone().field("max_units") is .Some(v) {
+        if v.as_u64() is .Some(budget) {
+            if plan.0 > budget {
+                return (.None, .Some(rejected("job needs ${plan.0} ${job_unit_name(method.clone())} but max_units budget is ${budget}; raise the budget or shrink the job")))
+            }
+        } else {
+            return (.None, .Some(invalid_params("max_units must be a non-negative integer")))
+        }
+    }
+    let job = JobState {
+        handle: session.next_job_handle
+        method: method.clone()
+        params: inner
+        state: "queued"
+        slot_uid: slot.uid
+        slot_name: slot.name.clone()
+        project_id: slot.project_id.clone()
+        generation: slot.generation
+        branch_name: branch_name
+        branch_handle: branch_handle
+        base_revision: pinned.revision()
+        staged: pinned.clone()
+        units_total: plan.0
+        units_done: 0
+        chunk_size: chunk_size
+        chunks: 0
+        work_per_unit: plan.1
+        pinned_objects: pinned.live_object_count()
+        pinned_faces: job_pinned_faces(pinned)
+        pixels: []
+        coverage: []
+        result: .None
+        error_code: 0
+        error_reason: ""
+    }
+    session.next_job_handle += 1
+    session.jobs.push(job.clone())
+    (.Some(job_handle_json(session, job, false)), .None)
+}
+
+// Execute one chunk. Returns an error only for job-level failures that
+// are recorded on the job; the caller reports status either way.
+fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
+    let job = session.jobs[at].clone()
+    let remaining = job.units_total - job.units_done
+    let take = job.chunk_size
+    if take > remaining { take = remaining }
+    if job.method == "render.image" || job.method == "observe.buffers" {
+        let decoded = decode_render_request(job.staged, job.params.clone())
+        if decoded.clone().1 is .Some(e) { job_fail(mut session, at, e); return }
+        if decoded.0 is .Some(request) {
+            let y0 = job.units_done
+            let y1 = y0 + take
+            if job.staged.render_image_rows(request.camera, request.lights.clone(), request.settings, y0, y1) is .Some(rows) {
+                for i in 0..rows.pixels.len() {
+                    session.jobs[at].pixels.push(rows.pixels[i])
+                    session.jobs[at].coverage.push(rows.coverage[i])
+                }
+                session.jobs[at].units_done = y1
+                session.jobs[at].chunks += 1
+                if y1 >= job.units_total {
+                    let settings = request.settings
+                    let image = RenderImage {
+                        revision: job.base_revision
+                        width: settings.width
+                        height: settings.height
+                        samples: settings.samples
+                        seed: settings.seed
+                        pixels: session.jobs[at].pixels.clone()
+                        coverage: session.jobs[at].coverage.clone()
+                        display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+                    }
+                    let encoded = render_result_json(job.staged, image, request.camera, job.params.clone(), job.method == "observe.buffers")
+                    if encoded.clone().1 is .Some(e) { job_fail(mut session, at, e); return }
+                    session.jobs[at].result = encoded.0
+                    session.jobs[at].state = "completed"
+                    session.jobs[at].pixels = []
+                    session.jobs[at].coverage = []
+                }
+                return
+            }
+            job_fail(mut session, at, rejected("render chunk rejected (invalid evaluated scene or settings)"))
+            return
+        }
+        job_fail(mut session, at, rejected("render request rejected"))
+        return
+    }
+    if job.method == "sim.step" || job.method == "physics.step" {
+        let staged = session.jobs[at].staged.clone()
+        let chunk_params = result_with_field(
+            result_with_field(job.params.clone(), "steps", json_number(take)),
+            "expected_revision", json_number(staged.revision()))
+        let outcome = operation_execute(mut staged, job.method.clone(), chunk_params)
+        if outcome.clone().1 is .Some(e) { job_fail(mut session, at, e); return }
+        session.jobs[at].staged = staged
+        session.jobs[at].units_done += take
+        session.jobs[at].chunks += 1
+        if session.jobs[at].units_done >= job.units_total {
+            // Report total steps, not the final chunk size.
+            let result = outcome.0 ?? Json.Object([])
+            session.jobs[at].result = .Some(result_with_field(result, "steps", json_number(job.units_total)))
+            job_commit(mut session, at)
+        }
+        return
+    }
+    // Single-unit kinds run whole on the pinned/staged scene.
+    let staged = session.jobs[at].staged.clone()
+    let unit_params = job.params.clone()
+    if job_mutates(job.method.clone()) {
+        unit_params = result_with_field(unit_params, "expected_revision", json_number(staged.revision()))
+    }
+    let outcome = operation_execute(mut staged, job.method.clone(), unit_params)
+    if outcome.clone().1 is .Some(e) { job_fail(mut session, at, e); return }
+    session.jobs[at].staged = staged
+    session.jobs[at].units_done = job.units_total
+    session.jobs[at].chunks += 1
+    session.jobs[at].result = outcome.0
+    if job_mutates(job.method.clone()) {
+        job_commit(mut session, at)
+    } else {
+        session.jobs[at].state = "completed"
+    }
+}
+
+// Commit a finished mutating job atomically, or fail it closed.
+fn job_commit(mut session: ProtocolSession, at: u64) {
+    let job = session.jobs[at].clone()
+    if job_target(session, job.clone()) is .Some(target) {
+        let slot = session.slots[target.0].clone()
+        if slot.generation != job.generation {
+            job_fail(mut session, at, job_conflict("job ${job.handle} was pinned at project generation ${job.generation}; current generation is ${slot.generation} (project was reopened); staged work discarded, live scene untouched"))
+            return
+        }
+        let live = slot.main.scene.clone()
+        if target.1 is .Some(index) { live = slot.branches[index].state.scene.clone() }
+        if live.revision() != job.base_revision {
+            job_fail(mut session, at, job_conflict("job ${job.handle} was pinned at revision ${job.base_revision}; live target is at revision ${live.revision()}; staged work discarded, live scene untouched"))
+            return
+        }
+        let snapshot = live.clone()
+        let committed = job.staged.clone()
+        // Staged chunk revisions were never exposed; the commit is
+        // exactly one revision step from the pinned base.
+        let next = live.revision() + 1
+        committed.revision = next
+        committed.geometry_revision = live.geometry_revision + 1
+        committed.placement_revision = live.placement_revision + 1
+        committed.checkpoint_generation = live.checkpoint_generation + 1
+        committed.history_generation = live.history_generation + 1
+        committed.cached_bvh = .None
+        committed.cached_tlas = .None
+        committed.dirty_objects = []
+        if target.1 is .Some(index) {
+            session.slots[target.0].branches[index].state.scene = move committed
+            push_undo(mut session.slots[target.0].branches[index].state, move snapshot)
+        } else {
+            session.slots[target.0].main.scene = move committed
+            push_undo(mut session.slots[target.0].main, move snapshot)
+        }
+        if session.jobs[at].result is .Some(result) {
+            session.jobs[at].result = .Some(result_with_field(result, "revision", json_number(next)))
+        }
+        session.jobs[at].state = "completed"
+        return
+    }
+    job_fail(mut session, at, job_conflict("job ${job.handle} target scene/branch no longer exists; staged work discarded, live scene untouched"))
+}
+
+fn job_poll(mut session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["job", "handle", "chunks"]) is .Some(e) { return (.None, .Some(e)) }
+    let named = job_handle_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let handle = named.0 ?? return (.None, .Some(invalid_params("job handle is required")))
+    let chunks: u64 = 1
+    if params.clone().field("chunks") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n == 0 || n > job_max_chunks_per_poll() {
+                return (.None, .Some(invalid_params("chunks must be 1..64")))
+            }
+            chunks = n
+        } else {
+            return (.None, .Some(invalid_params("chunks must be a non-negative integer")))
+        }
+    }
+    if job_index(session, handle) is .Some(at) {
+        let job = session.jobs[at].clone()
+        if job.state == "completed" || job.state == "failed" {
+            return (.Some(job_handle_json(session, job, true)), .None)
+        }
+        if job.state == "cancelled" {
+            return (.None, .Some(job_conflict("job ${handle} is cancelled; job.resume it before polling")))
+        }
+        if job_stale(session, job.clone()) {
+            job_fail(mut session, at, job_conflict("job ${handle} was pinned at project generation ${job.generation} and its target changed (reopen, slot replacement or branch discard); staged work discarded, live scene untouched"))
+            return (.Some(job_handle_json(session, session.jobs[at].clone(), true)), .None)
+        }
+        session.jobs[at].state = "running"
+        let advanced: u64 = 0
+        while advanced < chunks && session.jobs[at].state == "running" {
+            job_advance_chunk(mut session, at)
+            advanced += 1
+        }
+        return (.Some(job_handle_json(session, session.jobs[at].clone(), true)), .None)
+    }
+    (.None, .Some(job_not_found(handle)))
+}
+
+fn job_status(session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["job", "handle"]) is .Some(e) { return (.None, .Some(e)) }
+    let named = job_handle_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let handle = named.0 ?? return (.None, .Some(invalid_params("job handle is required")))
+    if job_index(session, handle) is .Some(at) {
+        return (.Some(job_handle_json(session, session.jobs[at].clone(), true)), .None)
+    }
+    (.None, .Some(job_not_found(handle)))
+}
+
+fn job_cancel(mut session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["job", "handle"]) is .Some(e) { return (.None, .Some(e)) }
+    let named = job_handle_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let handle = named.0 ?? return (.None, .Some(invalid_params("job handle is required")))
+    if job_index(session, handle) is .Some(at) {
+        let state = session.jobs[at].state.clone()
+        if state == "completed" || state == "failed" {
+            return (.None, .Some(job_conflict("job ${handle} is already ${state}; it cannot be cancelled")))
+        }
+        // Checkpoint retained for resume; live scene was never touched.
+        session.jobs[at].state = "cancelled"
+        return (.Some(job_handle_json(session, session.jobs[at].clone(), false)), .None)
+    }
+    (.None, .Some(job_not_found(handle)))
+}
+
+fn job_resume(mut session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["job", "handle"]) is .Some(e) { return (.None, .Some(e)) }
+    let named = job_handle_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let handle = named.0 ?? return (.None, .Some(invalid_params("job handle is required")))
+    if job_index(session, handle) is .Some(at) {
+        let job = session.jobs[at].clone()
+        if job.state == "completed" || job.state == "failed" {
+            return (.None, .Some(job_conflict("job ${handle} is already ${job.state}; it cannot be resumed")))
+        }
+        if job_stale(session, job.clone()) {
+            job_fail(mut session, at, job_conflict("job ${handle} was pinned at project generation ${job.generation} and its target changed (reopen, slot replacement or branch discard); staged work discarded, live scene untouched"))
+            return (.None, .Some(job_conflict("job ${handle} is stale (project generation changed); it cannot be resumed")))
+        }
+        if job.state == "cancelled" {
+            session.jobs[at].state = "queued"
+        }
+        return (.Some(job_handle_json(session, session.jobs[at].clone(), false)), .None)
+    }
+    (.None, .Some(job_not_found(handle)))
+}
+
+fn job_list(session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), []) is .Some(e) { return (.None, .Some(e)) }
+    let jobs: Vec<Json> = []
+    for job in session.jobs {
+        jobs.push(job_handle_json(session, job, false))
+    }
+    (.Some(Json.Object([
+        JsonField { key: "jobs", value: Json.Array(jobs) }
+        JsonField { key: "count", value: json_number(session.jobs.len()) }
+    ])), .None)
+}
+
+fn is_job_op(method: str) -> bool {
+    method == "job.submit" || method == "job.poll" || method == "job.status" ||
+    method == "job.cancel" || method == "job.resume" || method == "job.list"
+}
+
+fn execute_job_op(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64>, method: str, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if method == "job.submit" { return job_submit(mut session, slot_at, branch_at, params) }
+    if method == "job.poll" { return job_poll(mut session, params) }
+    if method == "job.status" { return job_status(session, params) }
+    if method == "job.cancel" { return job_cancel(mut session, params) }
+    if method == "job.resume" { return job_resume(mut session, params) }
+    job_list(session, params)
+}

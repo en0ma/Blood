@@ -10,7 +10,8 @@ authored format.
 
 ## What round-trips
 
-- Source meshes (vertices/faces), hierarchy, visibility, local
+- Source meshes (vertices/faces), hierarchy, visibility, delete
+  tombstones (IDs stay retired after reopen), local
   transforms, linked-instance sources, per-face materials, corner UVs
   (authored and base), modifier stacks with fields/modes, subdivision
   level, smooth shading, selections.
@@ -62,9 +63,12 @@ fresh monotonic revision above both the live and source revisions,
 and a new checkpoint generation, so stale writes and receipts from
 before the open cannot target it.
 
-`scene.undo` (agent-session level, depth 32) restores the scene from
-before the last mutating operation — including an edit made after
-reopening — under a fresh monotonic revision.
+`scene.undo`/`scene.redo` (agent-session level) restore the scene
+from before the last mutating operation — including an edit made
+after reopening — under a fresh monotonic revision. Each successful
+open also advances the session project generation, so preview
+branches created before the open conflict fail-closed instead of
+committing onto the reopened project (see `docs/agent-protocol.md`).
 
 ## Evidence
 
@@ -77,6 +81,10 @@ modifier/subdivision round-trip, missing-reference and duplicate-ID
 rejection. `examples/turntable.jsonl` builds the Gate A fixture
 through protocol ops only and saves it; `tools/test_agent_alpha.py`
 reopens that document in a fresh engine process, edits, and undoes.
+`tools/gate_a_turntable.py` extends this to the full Gate A loop
+(branch preview, defect detect/repair, commit race, undo/redo,
+render/observation evidence, measurements); see
+`docs/gate-a-turntable.md`.
 
 ## Limitations
 

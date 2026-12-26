@@ -1,0 +1,510 @@
+namespace spatial
+
+// Gate A background jobs matrix (#171/#115): cooperative chunked
+// lifecycle, cancel atomicity, resume equivalence vs uninterrupted
+// execution, generation race after reopen, commit conflict when the
+// live target moved, budget rejection, idempotent submit, branch
+// targeting, cost reporting, rejection matrix and determinism.
+
+fn jb_params(text: str) -> Json {
+    if json_parse(text.clone()) is .Some(v) { return v }
+    Json.Object([])
+}
+
+fn jb_exec(mut session: ProtocolSession, method: str, params: str) -> (Json, i64) {
+    let outcome = session.execute(method.clone(), jb_params(params.clone()))
+    if outcome.clone().1 is .Some(e) { return (Json.Null, e.code) }
+    if outcome.0 is .Some(result) { return (result, 0) }
+    (Json.Null, -1)
+}
+
+fn jb_u64(value: Json, key: str) -> u64 {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    999999
+}
+
+fn jb_text(value: Json, key: str) -> str {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_text() is .Some(text) { return text }
+    }
+    ""
+}
+
+fn jb_bool(value: Json, key: str) -> bool {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_bool() is .Some(flag) { return flag }
+    }
+    false
+}
+
+fn jb_cost(value: Json, key: str) -> u64 {
+    if value.clone().field("cost") is .Some(cost) {
+        return jb_u64(cost, key)
+    }
+    999999
+}
+
+fn jb_result(value: Json) -> Json {
+    if value.clone().field("result") is .Some(result) { return result }
+    Json.Null
+}
+
+// Session with one box at revision 1.
+fn jb_box_session() -> ProtocolSession {
+    let session = ProtocolSession.new()
+    let created = jb_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#)
+    assert created.1 == 0
+    session
+}
+
+fn jb_poll_until_done(mut session: ProtocolSession, handle: u64) -> Json {
+    let last = Json.Null
+    for i in 0..200 {
+        let outcome = jb_exec(mut session, "job.poll", "{\"job\":${handle},\"chunks\":64}")
+        assert outcome.1 == 0
+        last = outcome.0
+        let state = jb_text(last.clone(), "state")
+        if state == "completed" || state == "failed" { return last }
+    }
+    assert false
+    last
+}
+
+test "render job lifecycle progresses by rows and matches one-shot bytes" {
+    let session = jb_box_session()
+    let direct = jb_exec(mut session, "render.image", r#"{"width":16,"height":12,"samples":2,"seed":7,"format":"ppm"}"#)
+    assert direct.1 == 0
+    let submitted = jb_exec(mut session, "job.submit", r#"{"method":"render.image","params":{"width":16,"height":12,"samples":2,"seed":7,"format":"ppm"},"chunk_size":5}"#)
+    assert submitted.1 == 0
+    assert jb_text(submitted.0.clone(), "state") == "queued"
+    assert jb_u64(submitted.0.clone(), "generation") == 1
+    assert jb_u64(submitted.0.clone(), "base_revision") == 1
+    assert jb_cost(submitted.0.clone(), "units_total") == 12
+    assert jb_cost(submitted.0.clone(), "estimated_work") == 16 * 12 * 2
+    assert jb_cost(submitted.0.clone(), "pinned_objects") == 1
+    assert jb_cost(submitted.0.clone(), "pinned_faces") == 12
+    let handle = jb_u64(submitted.0.clone(), "job")
+    // Status is a pure read: no progress without poll.
+    let status = jb_exec(mut session, "job.status", "{\"job\":${handle}}")
+    assert jb_cost(status.0.clone(), "units_done") == 0
+    let first = jb_exec(mut session, "job.poll", "{\"job\":${handle}}")
+    assert jb_text(first.0.clone(), "state") == "running"
+    assert jb_cost(first.0.clone(), "units_done") == 5
+    assert jb_cost(first.0.clone(), "work_done") == 5 * 16 * 2
+    let done = jb_poll_until_done(mut session, handle)
+    assert jb_text(done.clone(), "state") == "completed"
+    assert jb_cost(done.clone(), "units_done") == 12
+    assert jb_cost(done.clone(), "chunks") == 3
+    assert jb_cost(done.clone(), "result_bytes") > 0
+    // Chunked assembly is byte-identical to the uninterrupted render.
+    assert jb_text(jb_result(done.clone()), "image_base64") == jb_text(direct.0.clone(), "image_base64")
+    assert jb_u64(jb_result(done.clone()), "revision") == 1
+    // Polling a completed job is idempotent; live scene never moved.
+    let again = jb_exec(mut session, "job.poll", "{\"job\":${handle}}")
+    assert jb_text(again.0.clone(), "state") == "completed"
+    assert session.revision() == 1
+}
+
+test "observe job buffers match one-shot observation" {
+    let session = jb_box_session()
+    let direct = jb_exec(mut session, "observe.buffers", r#"{"width":8,"height":6,"buffers":["object_ids","depths"]}"#)
+    assert direct.1 == 0
+    let submitted = jb_exec(mut session, "job.submit", r#"{"method":"observe.buffers","params":{"width":8,"height":6,"buffers":["object_ids","depths"]},"chunk_size":2}"#)
+    assert submitted.1 == 0
+    let done = jb_poll_until_done(mut session, jb_u64(submitted.0.clone(), "job"))
+    assert jb_text(done.clone(), "state") == "completed"
+    assert jb_result(done.clone()).encode() == direct.0.clone().encode()
+}
+
+test "cancel leaves scene untouched and resume finishes identical work" {
+    let session = ProtocolSession.new()
+    let created = jb_exec(mut session, "sim.create_particles", r#"{"expected_revision":0,"seed":42}"#)
+    assert created.1 == 0
+    let submitted = jb_exec(mut session, "job.submit", r#"{"method":"sim.step","params":{"kind":"particles","id":0,"steps":30},"chunk_size":10}"#)
+    assert submitted.1 == 0
+    let handle = jb_u64(submitted.0.clone(), "job")
+    let first = jb_exec(mut session, "job.poll", "{\"job\":${handle}}")
+    assert jb_cost(first.0.clone(), "units_done") == 10
+    // Staged stepping has not touched the live scene.
+    assert session.revision() == 1
+    let cancelled = jb_exec(mut session, "job.cancel", "{\"job\":${handle}}")
+    assert cancelled.1 == 0 && jb_text(cancelled.0.clone(), "state") == "cancelled"
+    assert session.revision() == 1
+    // Polling a cancelled job conflicts; cancel again is idempotent.
+    let blocked = jb_exec(mut session, "job.poll", "{\"job\":${handle}}")
+    assert blocked.1 == rpc_job_conflict()
+    let recancel = jb_exec(mut session, "job.cancel", "{\"job\":${handle}}")
+    assert recancel.1 == 0
+    let resumed = jb_exec(mut session, "job.resume", "{\"job\":${handle}}")
+    assert resumed.1 == 0 && jb_text(resumed.0.clone(), "state") == "queued"
+    assert jb_cost(resumed.0.clone(), "units_done") == 10
+    let done = jb_poll_until_done(mut session, handle)
+    assert jb_text(done.clone(), "state") == "completed"
+    assert jb_u64(jb_result(done.clone()), "steps") == 30
+    // One undoable commit step for the whole job.
+    assert session.revision() == 2
+    assert jb_u64(jb_result(done.clone()), "revision") == 2
+    let inspected = jb_exec(mut session, "sim.inspect", r#"{"kind":"particles","id":0}"#)
+    let job_time = jb_result(done.clone()).field("time")
+    assert job_time.is_some()
+    // Undo returns to the pre-job state.
+    let undone = jb_exec(mut session, "scene.undo", r#"{"expected_revision":2}"#)
+    assert undone.1 == 0 && jb_bool(undone.0.clone(), "undone")
+    let after = jb_exec(mut session, "sim.inspect", r#"{"kind":"particles","id":0}"#)
+    assert after.0.clone().encode() != inspected.0.clone().encode()
+}
+
+test "chunked sim job equals uninterrupted step" {
+    let chunked = ProtocolSession.new()
+    let whole = ProtocolSession.new()
+    assert jb_exec(mut chunked, "sim.create_particles", r#"{"expected_revision":0,"seed":9}"#).1 == 0
+    assert jb_exec(mut whole, "sim.create_particles", r#"{"expected_revision":0,"seed":9}"#).1 == 0
+    let stepped = jb_exec(mut whole, "sim.step", r#"{"expected_revision":1,"kind":"particles","id":0,"steps":45}"#)
+    assert stepped.1 == 0
+    let submitted = jb_exec(mut chunked, "job.submit", r#"{"method":"sim.step","params":{"kind":"particles","id":0,"steps":45},"chunk_size":7}"#)
+    let done = jb_poll_until_done(mut chunked, jb_u64(submitted.0.clone(), "job"))
+    assert jb_text(done.clone(), "state") == "completed"
+    let a = jb_exec(mut chunked, "sim.inspect", r#"{"kind":"particles","id":0}"#)
+    let b = jb_exec(mut whole, "sim.inspect", r#"{"kind":"particles","id":0}"#)
+    // Same sampled positions/diagnostics; revisions differ by design
+    // (one job commit vs one direct step both land at revision 2).
+    assert a.0.clone().encode() == b.0.clone().encode()
+    assert chunked.revision() == whole.revision()
+}
+
+fn jb_physics_session() -> ProtocolSession {
+    let session = jb_box_session()
+    let world = jb_exec(mut session, "physics.create_world", "{\"expected_revision\":${session.revision()}}")
+    assert world.1 == 0
+    let plane = jb_exec(mut session, "physics.add_body", "{\"expected_revision\":${session.revision()},\"world\":0,\"shape\":\"plane\",\"dynamic\":false}")
+    assert plane.1 == 0
+    let crate = jb_exec(mut session, "physics.add_body", "{\"expected_revision\":${session.revision()},\"world\":0,\"object\":0,\"shape\":\"box\",\"half_extents\":[0.5,0.5,0.5],\"mass\":2}")
+    assert crate.1 == 0
+    session
+}
+
+test "physics job commits once and matches direct stepping" {
+    let chunked = jb_physics_session()
+    let whole = jb_physics_session()
+    let base = whole.revision()
+    let stepped = jb_exec(mut whole, "physics.step", "{\"expected_revision\":${base},\"world\":0,\"steps\":40}")
+    assert stepped.1 == 0
+    let submitted = jb_exec(mut chunked, "job.submit", r#"{"method":"physics.step","params":{"world":0,"steps":40},"chunk_size":9}"#)
+    assert submitted.1 == 0
+    let done = jb_poll_until_done(mut chunked, jb_u64(submitted.0.clone(), "job"))
+    assert jb_text(done.clone(), "state") == "completed"
+    assert chunked.revision() == base + 1
+    let pose_a = jb_exec(mut chunked, "object.inspect", r#"{"object":0}"#)
+    let pose_b = jb_exec(mut whole, "object.inspect", r#"{"object":0}"#)
+    // Pose identical; revision differs by design (job commit is one
+    // step, direct physics.step also bumps per bound body write-back).
+    if pose_a.0.clone().field("world") is .Some(world_a) {
+        if pose_b.0.clone().field("world") is .Some(world_b) {
+            assert world_a.encode() == world_b.encode()
+        } else { assert false }
+    } else { assert false }
+}
+
+test "mutating job fails closed when live target moved" {
+    let session = ProtocolSession.new()
+    let created = jb_exec(mut session, "sim.create_particles", r#"{"expected_revision":0,"seed":3}"#)
+    assert created.1 == 0
+    let submitted = jb_exec(mut session, "job.submit", r#"{"method":"sim.step","params":{"kind":"particles","id":0,"steps":20},"chunk_size":20}"#)
+    let handle = jb_u64(submitted.0.clone(), "job")
+    // Live edit after pin: commit must conflict, edit preserved.
+    let edit = jb_exec(mut session, "object.create_box", r#"{"expected_revision":1,"size":[1,1,1]}"#)
+    assert edit.1 == 0 && session.revision() == 2
+    let done = jb_poll_until_done(mut session, handle)
+    assert jb_text(done.clone(), "state") == "failed"
+    if done.clone().field("error") is .Some(error) {
+        assert jb_text(error.clone(), "kind") == "job_conflict"
+        assert jb_bool(error.clone(), "retryable")
+    } else { assert false }
+    assert session.revision() == 2 && session.object_count() == 1
+    // Terminal jobs reject cancel/resume.
+    assert jb_exec(mut session, "job.cancel", "{\"job\":${handle}}").1 == rpc_job_conflict()
+    assert jb_exec(mut session, "job.resume", "{\"job\":${handle}}").1 == rpc_job_conflict()
+}
+
+test "generation race after reopen fails job closed" {
+    let session = jb_box_session()
+    let saved = jb_exec(mut session, "project.save", r#"{}"#)
+    assert saved.1 == 0
+    let document = jb_text(saved.0.clone(), "document")
+    assert document.len() > 0
+    let submitted = jb_exec(mut session, "job.submit", r#"{"method":"render.image","params":{"width":8,"height":8},"chunk_size":4}"#)
+    let handle = jb_u64(submitted.0.clone(), "job")
+    let first = jb_exec(mut session, "job.poll", "{\"job\":${handle}}")
+    assert jb_text(first.0.clone(), "state") == "running"
+    let opened = session.execute("project.open", Json.Object([
+        JsonField { key: "expected_revision", value: json_number(session.revision()) }
+        JsonField { key: "data", value: Json.Text(document) }
+    ]))
+    assert opened.1.is_none()
+    assert session.generation() == 2
+    let status = jb_exec(mut session, "job.status", "{\"job\":${handle}}")
+    assert jb_bool(status.0.clone(), "stale")
+    let polled = jb_exec(mut session, "job.poll", "{\"job\":${handle}}")
+    assert polled.1 == 0 && jb_text(polled.0.clone(), "state") == "failed"
+    if polled.0.clone().field("error") is .Some(error) {
+        assert jb_text(error.clone(), "kind") == "job_conflict"
+    } else { assert false }
+    // A fresh job in the new generation works.
+    let fresh = jb_exec(mut session, "job.submit", r#"{"method":"render.image","params":{"width":4,"height":4}}"#)
+    assert fresh.1 == 0 && jb_u64(fresh.0.clone(), "generation") == 2
+    let done = jb_poll_until_done(mut session, jb_u64(fresh.0.clone(), "job"))
+    assert jb_text(done.clone(), "state") == "completed"
+}
+
+test "cancelled job cannot resume after reopen" {
+    let session = jb_box_session()
+    let saved = jb_exec(mut session, "project.save", r#"{}"#)
+    let document = jb_text(saved.0.clone(), "document")
+    let submitted = jb_exec(mut session, "job.submit", r#"{"method":"io.export","params":{"format":"obj"}}"#)
+    let handle = jb_u64(submitted.0.clone(), "job")
+    assert jb_exec(mut session, "job.cancel", "{\"job\":${handle}}").1 == 0
+    let opened = session.execute("project.open", Json.Object([
+        JsonField { key: "expected_revision", value: json_number(session.revision()) }
+        JsonField { key: "data", value: Json.Text(document) }
+    ]))
+    assert opened.1.is_none()
+    assert jb_exec(mut session, "job.resume", "{\"job\":${handle}}").1 == rpc_job_conflict()
+    let status = jb_exec(mut session, "job.status", "{\"job\":${handle}}")
+    assert jb_text(status.0.clone(), "state") == "failed"
+}
+
+test "export and evaluate jobs report cost and commit semantics" {
+    let session = jb_box_session()
+    let exported = jb_exec(mut session, "job.submit", r#"{"method":"io.export","params":{"format":"obj"}}"#)
+    assert exported.1 == 0
+    assert jb_cost(exported.0.clone(), "units_total") == 1
+    assert jb_cost(exported.0.clone(), "estimated_work") == 12
+    let done = jb_poll_until_done(mut session, jb_u64(exported.0.clone(), "job"))
+    assert jb_text(done.clone(), "state") == "completed"
+    assert jb_text(jb_result(done.clone()), "format") == "obj"
+    assert jb_u64(jb_result(done.clone()), "bytes") > 0
+    assert session.revision() == 1
+    let evaluated = jb_exec(mut session, "job.submit", r#"{"method":"scene.evaluate","params":{"time":0.5,"full":true}}"#)
+    assert evaluated.1 == 0 && jb_bool(evaluated.0.clone(), "mutates")
+    let eval_done = jb_poll_until_done(mut session, jb_u64(evaluated.0.clone(), "job"))
+    assert jb_text(eval_done.clone(), "state") == "completed"
+    assert session.revision() == 2
+}
+
+test "branch job commits to branch only" {
+    let session = jb_box_session()
+    let branch = jb_exec(mut session, "branch.create", r#"{"name":"preview"}"#)
+    assert branch.1 == 0
+    let submitted = jb_exec(mut session, "job.submit", r#"{"branch":"preview","method":"scene.evaluate","params":{"full":true}}"#)
+    assert submitted.1 == 0
+    assert jb_text(submitted.0.clone(), "branch") == "preview"
+    let done = jb_poll_until_done(mut session, jb_u64(submitted.0.clone(), "job"))
+    assert jb_text(done.clone(), "state") == "completed"
+    // Mainline untouched; branch revision advanced by the commit.
+    assert session.revision() == 1
+    let branches = jb_exec(mut session, "branch.list", r#"{}"#)
+    if branches.0.clone().field("branches") is .Some(list) {
+        if list.as_array() is .Some(items) {
+            assert items.len() == 1
+            assert jb_u64(items[0].clone(), "revision") == 2
+        } else { assert false }
+    } else { assert false }
+    // Discarding the branch makes a new branch job impossible to submit
+    // against it, and a pinned job stale.
+    let pinned = jb_exec(mut session, "job.submit", r#"{"branch":"preview","method":"render.image","params":{"width":4,"height":4}}"#)
+    assert pinned.1 == 0
+    assert jb_exec(mut session, "branch.discard", r#"{"name":"preview"}"#).1 == 0
+    let pinned_handle = jb_u64(pinned.0.clone(), "job")
+    let polled = jb_exec(mut session, "job.poll", "{\"job\":${pinned_handle}}")
+    assert jb_text(polled.0.clone(), "state") == "failed"
+}
+
+test "idempotent submit replays handle without duplicating job" {
+    let session = jb_box_session()
+    let params = r#"{"method":"render.image","params":{"width":4,"height":4},"idempotency_key":"render-1"}"#
+    let first = jb_exec(mut session, "job.submit", params.clone())
+    assert first.1 == 0
+    let replay = jb_exec(mut session, "job.submit", params.clone())
+    assert replay.1 == 0
+    assert jb_u64(replay.0.clone(), "job") == jb_u64(first.0.clone(), "job")
+    assert jb_bool(replay.0.clone(), "idempotent_replay")
+    assert session.job_count() == 1
+    let conflict = jb_exec(mut session, "job.submit", r#"{"method":"render.image","params":{"width":8,"height":4},"idempotency_key":"render-1"}"#)
+    assert conflict.1 == rpc_idempotency_conflict()
+    assert session.job_count() == 1
+}
+
+test "budget and validation reject at submit" {
+    let session = jb_box_session()
+    let over = jb_exec(mut session, "job.submit", r#"{"method":"render.image","params":{"width":64,"height":64},"max_units":10}"#)
+    assert over.1 == rpc_rejected()
+    let within = jb_exec(mut session, "job.submit", r#"{"method":"render.image","params":{"width":64,"height":64},"max_units":64}"#)
+    assert within.1 == 0
+    let cases = [
+        r#"{"method":"object.create_box","params":{"size":[1,1,1]}}"#
+        r#"{"method":"job.submit","params":{}}"#
+        r#"{"params":{}}"#
+        r#"{"method":"render.image","params":{"width":9999}}"#
+        r#"{"method":"render.image","params":{"scene":"default"}}"#
+        r#"{"method":"sim.step","params":{"kind":"fluid","id":0,"steps":5}}"#
+        r#"{"method":"sim.step","params":{"kind":"particles","id":0,"steps":0}}"#
+        r#"{"method":"physics.step","params":{"world":9,"steps":5}}"#
+        r#"{"method":"io.export","params":{"format":"fbx"}}"#
+        r#"{"method":"render.image","chunk_size":0}"#
+        r#"{"method":"render.image","bogus":1}"#
+        r#"{"method":"render.image","params":{"expected_revision":99}}"#
+    ]
+    for params in cases {
+        let outcome = jb_exec(mut session, "job.submit", params.clone())
+        assert outcome.1 != 0
+    }
+    assert session.job_count() == 1
+    assert session.revision() == 1
+}
+
+test "unknown handles and poll bounds reject structured" {
+    let session = jb_box_session()
+    assert jb_exec(mut session, "job.status", r#"{"job":99}"#).1 == rpc_job_not_found()
+    assert jb_exec(mut session, "job.poll", r#"{"job":99}"#).1 == rpc_job_not_found()
+    assert jb_exec(mut session, "job.cancel", r#"{"job":99}"#).1 == rpc_job_not_found()
+    assert jb_exec(mut session, "job.resume", r#"{"job":99}"#).1 == rpc_job_not_found()
+    assert jb_exec(mut session, "job.status", r#"{}"#).1 == rpc_invalid_params()
+    let submitted = jb_exec(mut session, "job.submit", r#"{"method":"io.export","params":{"format":"ply"}}"#)
+    let handle = jb_u64(submitted.0.clone(), "job")
+    assert jb_exec(mut session, "job.poll", "{\"job\":${handle},\"chunks\":0}").1 == rpc_invalid_params()
+    assert jb_exec(mut session, "job.poll", "{\"job\":${handle},\"chunks\":65}").1 == rpc_invalid_params()
+    // Job ops reject inside transaction.batch and stateless dispatch.
+    let batched = jb_exec(mut session, "transaction.batch", r#"{"expected_revision":1,"operations":[{"method":"job.submit","params":{"method":"io.export"}}]}"#)
+    assert batched.1 == rpc_invalid_params()
+    let scene = Scene.new()
+    let stateless = operation_execute(mut scene, "job.submit", jb_params(r#"{"method":"io.export"}"#))
+    assert stateless.1.is_some()
+}
+
+test "job list and discover advertise jobs and cost" {
+    let session = jb_box_session()
+    let a = jb_exec(mut session, "job.submit", r#"{"method":"io.export","params":{"format":"obj"}}"#)
+    let b = jb_exec(mut session, "job.submit", r#"{"method":"render.image","params":{"width":4,"height":4}}"#)
+    assert a.1 == 0 && b.1 == 0
+    assert jb_u64(b.0.clone(), "job") == jb_u64(a.0.clone(), "job") + 1
+    let listed = jb_exec(mut session, "job.list", r#"{}"#)
+    assert jb_u64(listed.0.clone(), "count") == 2
+    let discover = jb_exec(mut session, "protocol.discover", r#"{"limit":200}"#)
+    assert discover.1 == 0
+    if discover.0.clone().field("session") is .Some(info) {
+        assert jb_bool(info.clone(), "jobs")
+        assert jb_bool(info.clone(), "cost_reporting")
+    } else { assert false }
+    if discover.0.clone().field("operations") is .Some(ops) {
+        let found: u64 = 0
+        if ops.as_array() is .Some(items) {
+            for item in items {
+                let name = jb_text(item.clone(), "name")
+                if name == "job.submit" || name == "job.poll" || name == "job.status" ||
+                   name == "job.cancel" || name == "job.resume" || name == "job.list" {
+                    found += 1
+                }
+            }
+        }
+        assert found == 6
+    } else { assert false }
+}
+
+test "read-only job observes pinned snapshot after live edit" {
+    let session = jb_box_session()
+    let submitted = jb_exec(mut session, "job.submit", r#"{"method":"observe.buffers","params":{"width":8,"height":8,"buffers":["object_ids"]},"chunk_size":4}"#)
+    let handle = jb_u64(submitted.0.clone(), "job")
+    let first = jb_exec(mut session, "job.poll", "{\"job\":${handle}}")
+    assert jb_cost(first.0.clone(), "units_done") == 4
+    // Hide the box live; the pinned observation still sees it.
+    let edit = jb_exec(mut session, "object.set_visible", r#"{"expected_revision":1,"object":0,"visible":false}"#)
+    assert edit.1 == 0
+    let done = jb_poll_until_done(mut session, handle)
+    assert jb_text(done.clone(), "state") == "completed"
+    assert jb_u64(jb_result(done.clone()), "revision") == 1
+    assert jb_u64(jb_result(done.clone()), "valid_pixels") > 0
+}
+
+fn jb_deterministic_run() -> str {
+    let session = jb_box_session()
+    let submitted = jb_exec(mut session, "job.submit", r#"{"method":"render.image","params":{"width":12,"height":10,"samples":4,"seed":123,"format":"png"},"chunk_size":3}"#)
+    assert submitted.1 == 0
+    let done = jb_poll_until_done(mut session, jb_u64(submitted.0.clone(), "job"))
+    assert jb_text(done.clone(), "state") == "completed"
+    done.encode()
+}
+
+test "job execution is deterministic across sessions" {
+    assert jb_deterministic_run() == jb_deterministic_run()
+}
+
+test "active job limit rejects beyond bound" {
+    let session = jb_box_session()
+    for i in 0..64 {
+        let submitted = jb_exec(mut session, "job.submit", r#"{"method":"io.export","params":{"format":"obj"}}"#)
+        assert submitted.1 == 0
+    }
+    let over = jb_exec(mut session, "job.submit", r#"{"method":"io.export","params":{"format":"obj"}}"#)
+    assert over.1 == rpc_rejected()
+    // Finishing one frees capacity.
+    let done = jb_poll_until_done(mut session, 1)
+    assert jb_text(done.clone(), "state") == "completed"
+    let after = jb_exec(mut session, "job.submit", r#"{"method":"io.export","params":{"format":"obj"}}"#)
+    assert after.1 == 0
+}
+
+test "render job chunk size sweep is invariant" {
+    let session = jb_box_session()
+    let direct = jb_exec(mut session, "render.image", r#"{"width":10,"height":9,"samples":2,"seed":5,"format":"ppm"}"#)
+    assert direct.1 == 0
+    let direct_image = jb_text(direct.0.clone(), "image_base64")
+    for chunk in [1u64, 3, 9, 100] {
+        let submitted = jb_exec(mut session, "job.submit", "{\"method\":\"render.image\",\"params\":{\"width\":10,\"height\":9,\"samples\":2,\"seed\":5,\"format\":\"ppm\"},\"chunk_size\":${chunk}}")
+        assert submitted.1 == 0
+        let done = jb_poll_until_done(mut session, jb_u64(submitted.0.clone(), "job"))
+        assert jb_text(done.clone(), "state") == "completed"
+        assert jb_text(jb_result(done.clone()), "image_base64") == direct_image
+        assert jb_cost(done.clone(), "units_done") == 9
+    }
+}
+
+test "job targets named scene slot and dies with it" {
+    let session = jb_box_session()
+    let created = jb_exec(mut session, "scene.create", r#"{"name":"other","select":true}"#)
+    assert created.1 == 0
+    let box = jb_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[2,2,2]}"#)
+    assert box.1 == 0
+    // Job pinned to default slot while other is active.
+    let submitted = jb_exec(mut session, "job.submit", r#"{"scene":"default","method":"scene.evaluate","params":{"full":true}}"#)
+    assert submitted.1 == 0
+    assert jb_text(submitted.0.clone(), "scene") == "default"
+    let done = jb_poll_until_done(mut session, jb_u64(submitted.0.clone(), "job"))
+    assert jb_text(done.clone(), "state") == "completed"
+    // Active slot revision untouched by the default-slot commit.
+    assert session.revision() == 1
+    // Delete default (not active) -> pinned job goes stale, even if a
+    // same-named slot is recreated (slot identity, not name).
+    let pinned = jb_exec(mut session, "job.submit", r#"{"scene":"default","method":"io.export","params":{"format":"obj"}}"#)
+    assert pinned.1 == 0
+    assert jb_exec(mut session, "scene.delete", r#"{"name":"default"}"#).1 == 0
+    assert jb_exec(mut session, "scene.create", r#"{"name":"default"}"#).1 == 0
+    let pinned_handle = jb_u64(pinned.0.clone(), "job")
+    let polled = jb_exec(mut session, "job.poll", "{\"job\":${pinned_handle}}")
+    assert polled.1 != 0 || jb_text(polled.0.clone(), "state") == "failed"
+}
+
+test "cancel before first poll then resume completes" {
+    let session = jb_box_session()
+    let submitted = jb_exec(mut session, "job.submit", r#"{"method":"io.export","params":{"format":"gltf"}}"#)
+    let handle = jb_u64(submitted.0.clone(), "job")
+    let cancelled = jb_exec(mut session, "job.cancel", "{\"job\":${handle}}")
+    assert jb_text(cancelled.0.clone(), "state") == "cancelled"
+    assert jb_cost(cancelled.0.clone(), "units_done") == 0
+    assert jb_exec(mut session, "job.resume", "{\"job\":${handle}}").1 == 0
+    let done = jb_poll_until_done(mut session, handle)
+    assert jb_text(done.clone(), "state") == "completed"
+    assert jb_text(jb_result(done.clone()), "format") == "gltf"
+    assert session.revision() == 1
+}
