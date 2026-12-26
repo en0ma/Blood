@@ -1,0 +1,717 @@
+namespace spatial
+
+// M16 rendering depth, slice 1 (issue #159): temporal motion blur
+// and thin-lens depth of field on sequence frames, with a motion
+// vector AOV. GI, volumetrics, denoising and HDR delivery are later
+// M16 slices; this slice is the shutter/aperture sampling layer the
+// #159 specification calls for ("sample lens aperture and shutter
+// via #160", "motion vectors" AOV, "known focus and shutter motion"
+// verification).
+//
+// Model:
+// - A frame exposes over a shutter interval of shutter_seconds,
+//   placed by shutter_phase: 0.5 (default) centers the interval on
+//   the frame time, 1.0 opens at the frame time, 0.0 closes at it.
+//   Temporal samples are stratified over the interval with a seeded
+//   Halton jitter, so a fixed seed reproduces identical subframe
+//   times and identical bytes, and different seeds decorrelate.
+// - At every subframe time the animation, cloners and camera rig
+//   are evaluated absolutely (never integrated), the cached TLAS
+//   is prepared/refit, and the frame is shaded through the same
+//   direct/environment/reflection model as render_image /
+//   render_physical_camera. Spatial (pixel), aperture (lens disk)
+//   and temporal samples form one joint sample set per pixel; the
+//   linear radiance average over the joint set is the pixel value,
+//   so exposure energy is conserved by construction (the average
+//   of subframe radiances, never a sum).
+// - Depth of field is the #160 thin-lens model: aperture samples
+//   spread over the entrance-pupil disk (golden-angle spiral,
+//   rotated per subframe) through PhysicalCamera.lens_ray, so the
+//   f-stop and focus distance authored on the camera decide the
+//   blur; aperture_samples = 1 is the chief ray (pinhole).
+// - Synchronized AOVs (object/material/face/depth/normals) come
+//   from the pixel-center chief ray at the frame time, exactly as
+//   in the still paths. The motion AOV tracks that center surface
+//   point (object/face/barycentric) to the shutter-open and
+//   shutter-close instants and reports the projected displacement
+//   in pixels over the interval; background and points that leave
+//   the near/far range or lose their face are invalid, never
+//   guessed. Deforming topology (skinning, cloth) tracks the
+//   barycentric point on the evaluated triangle, which is the
+//   documented approximation until per-vertex velocity lands.
+// - Degenerate equivalences are exact, not approximate: shutter 0
+//   (or one temporal sample) with one aperture sample delegates to
+//   Scene.render_physical_camera at the frame time, byte-identical
+//   to the current frame; a time-invariant scene (no animation,
+//   cloners or rig) renders one still and replicates it, so static
+//   motion blur equals the still exactly. Motion vectors are still
+//   reported for a single temporal sample over a nonzero shutter.
+
+/// Joint per-pixel sample budget for one temporal frame
+/// (spatial x aperture x temporal), matching the still budget
+/// shape: 256x256 at 64 joint samples is the protocol ceiling.
+pub fn temporal_max_joint_samples() -> u64 { 64 }
+
+@derive(Copy)
+pub struct TemporalSpec {
+    /// Shutter-open duration in seconds; 0 is an instant exposure.
+    pub shutter_seconds: f64
+    /// 0 = interval closes at frame time, 0.5 = centered,
+    /// 1 = opens at frame time.
+    pub shutter_phase: f64
+    /// Stratified subframe samples, 1..64.
+    pub temporal_samples: u64
+    /// Lens-disk samples for depth of field, 1..64 (1 = pinhole).
+    pub aperture_samples: u64
+    pub seed: u64
+}
+
+pub fn TemporalSpec.new(shutter_seconds: f64, temporal_samples: u64, aperture_samples: u64, seed: u64) -> TemporalSpec {
+    TemporalSpec {
+        shutter_seconds: shutter_seconds
+        shutter_phase: 0.5
+        temporal_samples: temporal_samples
+        aperture_samples: aperture_samples
+        seed: seed
+    }
+}
+
+/// Shutter from the physical camera (angle + fps, #160).
+pub fn TemporalSpec.from_camera(camera: PhysicalCamera, temporal_samples: u64, aperture_samples: u64, seed: u64) -> TemporalSpec {
+    TemporalSpec.new(camera.shutter_seconds(), temporal_samples, aperture_samples, seed)
+}
+
+/// Shutter from an angle at a frame rate: 180 degrees at 24 fps
+/// exposes for 1/48 s. Invalid angle/fps produce an invalid spec.
+pub fn TemporalSpec.from_shutter_angle(angle_deg: f64, fps: f64, temporal_samples: u64, aperture_samples: u64, seed: u64) -> TemporalSpec {
+    let shutter = -1.0
+    if angle_deg.is_finite() && fps.is_finite() && angle_deg >= 0.0 && fps > 0.0 {
+        shutter = angle_deg / 360.0 / fps
+    }
+    TemporalSpec.new(shutter, temporal_samples, aperture_samples, seed)
+}
+
+pub fn TemporalSpec.valid(spec: TemporalSpec) -> bool {
+    if !spec.shutter_seconds.is_finite() || spec.shutter_seconds < 0.0 || spec.shutter_seconds > 3600.0 {
+        return false
+    }
+    if !spec.shutter_phase.is_finite() || spec.shutter_phase < 0.0 || spec.shutter_phase > 1.0 {
+        return false
+    }
+    if spec.temporal_samples == 0 || spec.temporal_samples > 64 {
+        return false
+    }
+    if spec.aperture_samples == 0 || spec.aperture_samples > 64 {
+        return false
+    }
+    true
+}
+
+pub fn TemporalSpec.shutter_open(spec: TemporalSpec, center_time: f64) -> f64 {
+    center_time + (spec.shutter_phase - 1.0) * spec.shutter_seconds
+}
+
+pub fn TemporalSpec.shutter_close(spec: TemporalSpec, center_time: f64) -> f64 {
+    center_time + spec.shutter_phase * spec.shutter_seconds
+}
+
+fn rd_halton(index: u64, base: u64) -> f64 {
+    let result = 0.0
+    let fraction = 1.0
+    let i = index
+    for step in 0..32 {
+        if i == 0 { break }
+        fraction = fraction / base.to_f64()
+        result += fraction * (i % base).to_f64()
+        i = i / base
+    }
+    result
+}
+
+/// Deterministic seeded subframe time for temporal sample `index`
+/// of the frame at `center_time`: stratified over the shutter
+/// interval with Halton jitter rotated by the seed. A zero shutter
+/// or a single temporal sample sits exactly on the frame time.
+pub fn TemporalSpec.subframe_time(spec: TemporalSpec, center_time: f64, index: u64) -> Option<f64> {
+    if !spec.valid() || !center_time.is_finite() || index >= spec.temporal_samples {
+        return .None
+    }
+    if spec.shutter_seconds == 0.0 || spec.temporal_samples == 1 {
+        return .Some(center_time)
+    }
+    let jitter = rd_halton(index + 1 + (spec.seed % 251) * 64, 2) + (spec.seed % 97).to_f64() / 97.0
+    let fraction = (index.to_f64() + (jitter - jitter.floor())) / spec.temporal_samples.to_f64()
+    .Some(spec.shutter_open(center_time) + fraction * spec.shutter_seconds)
+}
+
+pub fn TemporalSpec.subframe_times(spec: TemporalSpec, center_time: f64) -> Option<Vec<f64>> {
+    if !spec.valid() || !center_time.is_finite() {
+        return .None
+    }
+    let times: Vec<f64> = []
+    for i in 0..spec.temporal_samples {
+        if spec.subframe_time(center_time, i) is .Some(time) {
+            times.push(time)
+        } else {
+            return .None
+        }
+    }
+    .Some(move times)
+}
+
+/// Joint samples per pixel for a still-settings spatial count.
+pub fn TemporalSpec.joint_samples(spec: TemporalSpec, spatial_samples: u64) -> u64 {
+    spatial_samples * spec.temporal_samples * spec.aperture_samples
+}
+
+@derive(Copy)
+pub struct MotionVector {
+    /// Projected displacement in pixels over the shutter interval
+    /// (close minus open), image coordinates, y down.
+    pub dx: f64
+    pub dy: f64
+    pub valid: bool
+}
+
+pub fn MotionVector.magnitude(motion: MotionVector) -> f64 {
+    (motion.dx * motion.dx + motion.dy * motion.dy).sqrt()
+}
+
+/// Pixel velocity; zero for an instant shutter or invalid motion.
+pub fn MotionVector.velocity(motion: MotionVector, shutter_seconds: f64) -> (f64, f64) {
+    if !motion.valid || !(shutter_seconds > 0.0) || !shutter_seconds.is_finite() {
+        return (0.0, 0.0)
+    }
+    (motion.dx / shutter_seconds, motion.dy / shutter_seconds)
+}
+
+pub struct TemporalImage {
+    pub image: RenderImage
+    /// Per-pixel motion AOV, row-major, aligned with image.pixels.
+    pub motion: Vec<MotionVector>
+    pub center_time: f64
+    pub shutter_open: f64
+    pub shutter_close: f64
+    pub temporal_samples: u64
+    pub aperture_samples: u64
+    /// Subframe times actually evaluated (one entry for the exact
+    /// degenerate/static paths).
+    pub subframe_times: Vec<f64>
+    /// Joint samples averaged per pixel.
+    pub evaluated_samples: u64
+}
+
+pub fn TemporalImage.motion_valid_count(frame: TemporalImage) -> u64 {
+    let count: u64 = 0
+    for i in 0..frame.motion.len() {
+        if frame.motion[i].valid { count += 1 }
+    }
+    count
+}
+
+pub fn TemporalImage.mean_motion_px(frame: TemporalImage) -> f64 {
+    let sum = 0.0
+    let count: u64 = 0
+    for i in 0..frame.motion.len() {
+        if frame.motion[i].valid {
+            sum += frame.motion[i].magnitude()
+            count += 1
+        }
+    }
+    if count == 0 { return 0.0 }
+    sum / count.to_f64()
+}
+
+pub fn TemporalImage.max_motion_px(frame: TemporalImage) -> f64 {
+    let best = 0.0
+    for i in 0..frame.motion.len() {
+        if frame.motion[i].valid {
+            let magnitude = frame.motion[i].magnitude()
+            if magnitude > best { best = magnitude }
+        }
+    }
+    best
+}
+
+pub fn TemporalImage.motion_at(frame: TemporalImage, x: u64, y: u64) -> Option<MotionVector> {
+    if x >= frame.image.width || y >= frame.image.height {
+        return .None
+    }
+    let index = y * frame.image.width + x
+    if index >= frame.motion.len() {
+        return .None
+    }
+    .Some(frame.motion[index])
+}
+
+/// Physical camera equivalent to a RenderCamera for temporal
+/// rendering: same rays (square pixels), unit exposure gain, no
+/// distortion/vignette, focus at the target distance. Aperture
+/// samples through it produce depth of field around the target.
+pub fn physical_camera_from_render(camera: RenderCamera, width: u64, height: u64) -> Option<PhysicalCamera> {
+    if !camera.valid() || camera.projection != 0 || width == 0 || height == 0 {
+        return .None
+    }
+    let physical = PhysicalCamera.default(camera.eye, camera.target, camera.up)
+    physical.focal_mm = camera.focal_mm
+    physical.sensor_width_mm = camera.sensor_width_mm
+    physical.sensor_height_mm = camera.sensor_width_mm * height.to_f64() / width.to_f64()
+    let delta = camera.target.sub(camera.eye)
+    let distance = delta.dot(delta).sqrt()
+    if distance * 1000.0 > physical.focal_mm {
+        physical.focus_distance_m = distance
+    }
+    physical.near = camera.near
+    physical.far = camera.far
+    if physical.valid() { .Some(physical) } else { .None }
+}
+
+fn rd_evaluate(mut s: Scene, time: f64, animation: Option<u64>, cloners: Vec<u64>) -> bool {
+    if animation is .Some(id) {
+        if !s.evaluate_animation(s.revision(), id, time) { return false }
+    }
+    for i in 0..cloners.len() {
+        if !s.evaluate_cloner(s.revision(), cloners[i], time) { return false }
+    }
+    true
+}
+
+fn rd_camera_at(camera: PhysicalCamera, rig: Option<CameraRig>, time: f64) -> Option<PhysicalCamera> {
+    if rig is .Some(found) {
+        return found.evaluate(time)
+    }
+    .Some(camera)
+}
+
+fn rd_spatial_offset(seed: u64, sample: u64, samples: u64) -> (f64, f64) {
+    if samples <= 1 { return (0.5, 0.5) }
+    let index = sample + 1 + (seed % 251) * 64
+    let u = rd_halton(index, 2) + (seed % 97).to_f64() / 97.0
+    let v = rd_halton(index, 3) + (seed % 89).to_f64() / 89.0
+    (u - u.floor(), v - v.floor())
+}
+
+struct RdCenterHit {
+    priv valid: bool
+    priv object: u64
+    priv face: u64
+    priv u: f64
+    priv v: f64
+}
+
+fn rd_tracked_point(s: Scene, hit: RdCenterHit) -> Option<Vec3> {
+    if s.world_triangle(hit.object, hit.face) is .Some(triangle) {
+        let w = 1.0 - hit.u - hit.v
+        return .Some(triangle.a.scale(w).add(triangle.b.scale(hit.u)).add(triangle.c.scale(hit.v)))
+    }
+    .None
+}
+
+/// Render one temporal frame: motion blur over the shutter
+/// interval plus aperture depth of field, with synchronized AOVs
+/// and the motion vector AOV. The scene value is advanced through
+/// absolute evaluations (center, subframes, shutter open/close);
+/// callers that must preserve authored state pass a clone, exactly
+/// as with render_sequence. `rig`, when given, is evaluated at
+/// every subframe and shutter-boundary time; a rig rejects
+/// negative times, so a centered shutter on frame 0 with a rig
+/// needs shutter_phase 1 (or a later start frame).
+pub fn Scene.render_temporal_frame(mut s: Scene, center_time: f64, camera: PhysicalCamera, rig: Option<CameraRig>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, animation: Option<u64>, cloners: Vec<u64>) -> Option<TemporalImage> {
+    if !temporal.valid() || !camera.valid() || !settings.valid() || !center_time.is_finite() {
+        return .None
+    }
+    if temporal.joint_samples(settings.samples) > temporal_max_joint_samples() * 64 {
+        return .None
+    }
+    if settings.width * settings.height * temporal.joint_samples(settings.samples) > 4194304 * 4 {
+        return .None
+    }
+    if rig is .Some(found) {
+        if !found.valid() { return .None }
+    }
+    if animation is .Some(id) {
+        if id >= s.animation_count() { return .None }
+    }
+    for i in 0..cloners.len() {
+        if cloners[i] >= s.cloner_count() { return .None }
+        for j in 0..i {
+            if cloners[j] == cloners[i] { return .None }
+        }
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    let time_varying = animation.is_some() || cloners.len() > 0 || rig.is_some()
+    // Center evaluation: AOVs and the tracked surface points.
+    if !rd_evaluate(mut s, center_time, animation, cloners.clone()) { return .None }
+    let center_camera = rd_camera_at(camera, rig.clone(), center_time) ?? return .None
+    if !s.visible_evaluation_valid() { return .None }
+    let prepared = s.prepare_object_hierarchy()
+    let center_tree: Option<SceneAcceleration> = if prepared { s.cached_hierarchy() } else { .None }
+    let center_hits: Vec<RdCenterHit> = []
+    for y in 0..settings.height {
+        for x in 0..settings.width {
+            let hit = RdCenterHit { valid: false, object: 0, face: 0, u: 0.0, v: 0.0 }
+            if center_camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                if s.trace_ray_tree(center_tree, ray, center_camera.near, center_camera.far) is .Some(found) {
+                    hit.valid = true
+                    hit.object = found.object
+                    hit.face = found.face
+                    hit.u = found.hit.u
+                    hit.v = found.hit.v
+                }
+            }
+            center_hits.push(hit)
+        }
+    }
+    // Effective temporal count: exact degenerate/static paths
+    // evaluate one still instead of averaging identical subframes.
+    let effective_temporal: u64 = if temporal.shutter_seconds == 0.0 || temporal.temporal_samples == 1 || !time_varying {
+        1
+    } else {
+        temporal.temporal_samples
+    }
+    let subframe_times: Vec<f64> = []
+    if effective_temporal == 1 {
+        subframe_times.push(center_time)
+    } else {
+        let all = temporal.subframe_times(center_time) ?? return .None
+        for i in 0..all.len() { subframe_times.push(all[i]) }
+    }
+    let image: Option<RenderImage> = .None
+    let evaluated_samples: u64 = settings.samples
+    if temporal.aperture_samples == 1 && effective_temporal == 1 {
+        // Byte-identical to the current physical-camera frame.
+        image = s.render_physical_camera(center_camera, lights.clone(), settings)
+        if image.is_none() { return .None }
+    } else {
+        let joint = settings.samples * temporal.aperture_samples * effective_temporal
+        evaluated_samples = joint
+        let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let sums: Vec<Vec3> = []
+        let hit_counts: Vec<u64> = []
+        let lit_counts: Vec<u64> = []
+        let shadowed_counts: Vec<u64> = []
+        for i in 0..settings.width * settings.height {
+            sums.push(zero)
+            hit_counts.push(0)
+            lit_counts.push(0)
+            shadowed_counts.push(0)
+        }
+        let strata: u64 = if joint >= 16 { 4 } else if joint >= 4 { 2 } else { 1 }
+        for sub in 0..effective_temporal {
+            let time = subframe_times[sub]
+            if effective_temporal > 1 || time_varying {
+                if !rd_evaluate(mut s, time, animation, cloners) { return .None }
+            }
+            let sub_camera = rd_camera_at(camera, rig, time) ?? return .None
+            let render_camera = sub_camera.to_render_camera() ?? return .None
+            if !s.visible_evaluation_valid() { return .None }
+            let sub_prepared = s.prepare_object_hierarchy()
+            let tree: Option<SceneAcceleration> = if sub_prepared { s.cached_hierarchy() } else { .None }
+            let active = render_active_lights(s, lights)
+            let gain = sub_camera.exposure_gain()
+            for y in 0..settings.height {
+                for x in 0..settings.width {
+                    let pixel_index = y * settings.width + x
+                    let vignette = sub_camera.vignette_factor(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5)
+                    for aperture in 0..temporal.aperture_samples {
+                        for spatial_sample in 0..settings.samples {
+                            let joint_index = spatial_sample + settings.samples * (aperture + temporal.aperture_samples * sub)
+                            let offset = rd_spatial_offset(settings.seed, joint_index, joint)
+                            let u = x.to_f64() + offset.0
+                            let v = y.to_f64() + offset.1
+                            let ray = sub_camera.ray(settings.width, settings.height, u, v)
+                            if temporal.aperture_samples > 1 {
+                                if aperture_disk_sample(aperture, temporal.aperture_samples) is .Some(disk) {
+                                    // Rotate the disk pattern per
+                                    // subframe so aperture and
+                                    // temporal samples decorrelate.
+                                    let angle = sub.to_f64() * 2.399963229728653
+                                    let du = disk.0 * angle.cos() - disk.1 * angle.sin()
+                                    let dv = disk.0 * angle.sin() + disk.1 * angle.cos()
+                                    ray = sub_camera.lens_ray(settings.width, settings.height, u, v, du, dv)
+                                }
+                            }
+                            if ray is .Some(found) {
+                                let shade = s.render_shade_ray_tree(tree, found, render_camera, active, settings, strata)
+                                sums[pixel_index] = sums[pixel_index].add(shade.0.scale(gain * vignette))
+                                if shade.1 { hit_counts[pixel_index] += 1 }
+                                lit_counts[pixel_index] += shade.2
+                                shadowed_counts[pixel_index] += shade.3
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Center AOVs from a chief-ray still at the frame time;
+        // rgb/coverage/lit/shadowed are replaced by the joint
+        // temporal-aperture average. Re-evaluate the center first:
+        // the accumulation loop left the scene at the last subframe.
+        if !rd_evaluate(mut s, center_time, animation, cloners.clone()) { return .None }
+        let center_settings = settings
+        center_settings.samples = 1
+        if s.render_physical_camera(center_camera, lights.clone(), center_settings) is .Some(center_image) {
+            let pixels: Vec<Pixel> = []
+            let coverage: Vec<f64> = []
+            for i in 0..center_image.pixels.len() {
+                let pixel = center_image.pixels[i]
+                pixel.rgb = sums[i].scale(1.0 / joint.to_f64())
+                pixel.lit = lit_counts[i]
+                pixel.shadowed = shadowed_counts[i]
+                pixels.push(pixel)
+                coverage.push(hit_counts[i].to_f64() / joint.to_f64())
+            }
+            image = .Some(RenderImage {
+                revision: center_image.revision
+                width: settings.width
+                height: settings.height
+                samples: joint
+                seed: settings.seed
+                pixels: pixels
+                coverage: coverage
+                display: center_image.display
+            })
+        } else {
+            return .None
+        }
+    }
+    // Motion AOV: tracked center points at shutter open vs close.
+    let motion: Vec<MotionVector> = []
+    if temporal.shutter_seconds == 0.0 || !time_varying {
+        for i in 0..center_hits.len() {
+            motion.push(MotionVector { dx: 0.0, dy: 0.0, valid: center_hits[i].valid })
+        }
+    } else {
+        let open_time = temporal.shutter_open(center_time)
+        let close_time = temporal.shutter_close(center_time)
+        if !rd_evaluate(mut s, open_time, animation, cloners.clone()) { return .None }
+        let open_camera = rd_camera_at(camera, rig.clone(), open_time) ?? return .None
+        let open_points: Vec<Option<(f64, f64)>> = []
+        for i in 0..center_hits.len() {
+            let projected: Option<(f64, f64)> = .None
+            if center_hits[i].valid {
+                if rd_tracked_point(s, center_hits[i]) is .Some(point) {
+                    if open_camera.project(point, settings.width, settings.height) is .Some(projection) {
+                        projected = .Some((projection.u, projection.v))
+                    }
+                }
+            }
+            open_points.push(projected)
+        }
+        if !rd_evaluate(mut s, close_time, animation, cloners.clone()) { return .None }
+        let close_camera = rd_camera_at(camera, rig.clone(), close_time) ?? return .None
+        for i in 0..center_hits.len() {
+            let vector = MotionVector { dx: 0.0, dy: 0.0, valid: false }
+            if open_points[i] is .Some(open_uv) {
+                if rd_tracked_point(s, center_hits[i]) is .Some(point) {
+                    if close_camera.project(point, settings.width, settings.height) is .Some(projection) {
+                        vector.dx = projection.u - open_uv.0
+                        vector.dy = projection.v - open_uv.1
+                        vector.valid = true
+                    }
+                }
+            }
+            motion.push(vector)
+        }
+    }
+    if image is .Some(rendered) {
+        return .Some(TemporalImage {
+            image: rendered
+            motion: motion
+            center_time: center_time
+            shutter_open: temporal.shutter_open(center_time)
+            shutter_close: temporal.shutter_close(center_time)
+            temporal_samples: temporal.temporal_samples
+            aperture_samples: temporal.aperture_samples
+            subframe_times: subframe_times
+            evaluated_samples: evaluated_samples
+        })
+    }
+    .None
+}
+
+// --- Temporal sequence manifest ----------------------------------------------
+
+pub struct TemporalFrameManifest {
+    pub entry: FrameManifest
+    /// Temporal-aware digest: mixes the frame AOV digest with the
+    /// motion AOV and shutter/aperture settings. Degenerate
+    /// shutter-0 pinhole frames digest exactly as current frames.
+    pub digest: u64
+    pub motion_valid_pixels: u64
+    pub mean_motion_px: f64
+    pub max_motion_px: f64
+    pub shutter_open: f64
+    pub shutter_close: f64
+    pub temporal_samples: u64
+    pub aperture_samples: u64
+    pub evaluated_samples: u64
+}
+
+pub struct TemporalSequenceResult {
+    pub start_frame: u64
+    pub frame_count: u64
+    pub fps_num: u64
+    pub fps_den: u64
+    pub width: u64
+    pub height: u64
+    pub samples: u64
+    pub seed: u64
+    pub frames: Vec<TemporalFrameManifest>
+    pub manifest_digest: u64
+    pub total_valid_pixels: u64
+    pub hierarchy_builds: u64
+    pub hierarchy_refits: u64
+}
+
+fn rd_mix(acc: u64, value: u64) -> u64 {
+    (acc ^ value).wrapping_mul(1099511628211u64)
+}
+
+fn rd_quantize(v: f64) -> u64 {
+    if !v.is_finite() { return 18446744073709551615u64 }
+    let scaled = (v + 10000.0) * 1000000.0
+    if scaled <= 0.0 { return 0 }
+    if scaled >= 18000000000000000000.0 { return 18000000000000000000u64 }
+    scaled.to_u64()
+}
+
+fn rd_frame_digest(frame: TemporalImage, entry: FrameManifest, temporal: TemporalSpec) -> u64 {
+    if temporal.shutter_seconds == 0.0 && temporal.aperture_samples == 1 {
+        return entry.digest
+    }
+    let acc = entry.digest
+    acc = rd_mix(acc, rd_quantize(temporal.shutter_seconds))
+    acc = rd_mix(acc, rd_quantize(temporal.shutter_phase))
+    acc = rd_mix(acc, temporal.temporal_samples)
+    acc = rd_mix(acc, temporal.aperture_samples)
+    acc = rd_mix(acc, temporal.seed)
+    for i in 0..frame.motion.len() {
+        acc = rd_mix(acc, if frame.motion[i].valid { 1 } else { 0 })
+        if frame.motion[i].valid {
+            acc = rd_mix(acc, rd_quantize(frame.motion[i].dx))
+            acc = rd_mix(acc, rd_quantize(frame.motion[i].dy))
+        }
+    }
+    acc
+}
+
+/// Manifest digest over ordered temporal frame entries.
+pub fn temporal_manifest_digest(frames: Vec<TemporalFrameManifest>) -> u64 {
+    let acc: u64 = 14695981039346656037u64
+    acc = rd_mix(acc, frames.len())
+    for i in 0..frames.len() {
+        acc = rd_mix(acc, frames[i].entry.frame)
+        acc = rd_mix(acc, frames[i].entry.time_num)
+        acc = rd_mix(acc, frames[i].entry.time_den)
+        acc = rd_mix(acc, frames[i].digest)
+    }
+    acc
+}
+
+fn rd_distinct(values: Vec<i64>) -> u64 {
+    let seen: Vec<i64> = []
+    for i in 0..values.len() {
+        if values[i] >= 0 {
+            let found = false
+            for j in 0..seen.len() {
+                if seen[j] == values[i] { found = true }
+            }
+            if !found { seen.push(values[i]) }
+        }
+    }
+    seen.len()
+}
+
+/// Temporal counterpart of Scene.render_sequence_range: frames
+/// [first_index, first_index + count) with shutter/aperture
+/// sampling per frame. The temporal seed is offset by the frame
+/// number, so chunked, scrubbed and sequential renders of a frame
+/// agree exactly while consecutive frames decorrelate.
+pub fn Scene.render_sequence_temporal_range(mut s: Scene, spec: SequenceSpec, first_index: u64, count: u64, camera: PhysicalCamera, rig: Option<CameraRig>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, animation: Option<u64>, cloners: Vec<u64>) -> Option<Vec<TemporalFrameManifest>> {
+    if !spec.valid() || !camera.valid() || !settings.valid() || !temporal.valid() { return .None }
+    if count == 0 || first_index >= spec.frame_count || count > spec.frame_count - first_index { return .None }
+    if count * settings.width * settings.height * temporal.joint_samples(settings.samples) > sequence_max_samples() { return .None }
+    if animation is .Some(id) {
+        if id >= s.animation_count() { return .None }
+    }
+    for i in 0..cloners.len() {
+        if cloners[i] >= s.cloner_count() { return .None }
+        for j in 0..i {
+            if cloners[j] == cloners[i] { return .None }
+        }
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    let entries: Vec<TemporalFrameManifest> = []
+    for offset in 0..count {
+        let index = first_index + offset
+        let rational = spec.frame_time_rational(index) ?? return .None
+        let time = spec.frame_time(index) ?? return .None
+        let frame_temporal = temporal
+        frame_temporal.seed = temporal.seed % 1000003 + spec.start_frame + index
+        let frame = s.render_temporal_frame(time, camera, rig, lights, settings, frame_temporal, animation, cloners) ?? return .None
+        let stats = frame.image.stats()
+        let entry = FrameManifest {
+            index: index
+            frame: spec.start_frame + index
+            time_num: rational.0
+            time_den: rational.1
+            time: time
+            digest: frame_digest(frame.image.clone(), spec.start_frame + index, rational.0, rational.1)
+            valid_pixels: stats.valid_pixels
+            coverage: stats.coverage
+            mean_rgb: stats.mean_rgb
+            min_depth: stats.min_depth
+            max_depth: stats.max_depth
+            objects_present: rd_distinct(frame.image.object_ids())
+            materials_present: rd_distinct(frame.image.material_ids())
+            lit: stats.lit
+            shadowed: stats.shadowed
+            hierarchy_builds: s.object_hierarchy_builds()
+            hierarchy_refits: s.object_hierarchy_refits()
+        }
+        entries.push(TemporalFrameManifest {
+            digest: rd_frame_digest(frame.clone(), entry.clone(), frame_temporal)
+            entry: entry
+            motion_valid_pixels: frame.motion_valid_count()
+            mean_motion_px: frame.mean_motion_px()
+            max_motion_px: frame.max_motion_px()
+            shutter_open: frame.shutter_open
+            shutter_close: frame.shutter_close
+            temporal_samples: temporal.temporal_samples
+            aperture_samples: temporal.aperture_samples
+            evaluated_samples: frame.evaluated_samples
+        })
+    }
+    .Some(move entries)
+}
+
+/// Render the whole temporal sequence and fold the manifest.
+pub fn Scene.render_sequence_temporal(mut s: Scene, spec: SequenceSpec, camera: PhysicalCamera, rig: Option<CameraRig>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, animation: Option<u64>, cloners: Vec<u64>) -> Option<TemporalSequenceResult> {
+    if s.render_sequence_temporal_range(spec, 0, spec.frame_count, camera, rig, lights, settings, temporal, animation, cloners) is .Some(frames) {
+        let total_valid: u64 = 0
+        for i in 0..frames.len() {
+            total_valid += frames[i].entry.valid_pixels
+        }
+        return .Some(TemporalSequenceResult {
+            start_frame: spec.start_frame
+            frame_count: spec.frame_count
+            fps_num: spec.fps_num
+            fps_den: spec.fps_den
+            width: settings.width
+            height: settings.height
+            samples: settings.samples
+            seed: settings.seed
+            manifest_digest: temporal_manifest_digest(frames.clone())
+            frames: frames
+            total_valid_pixels: total_valid
+            hierarchy_builds: s.object_hierarchy_builds()
+            hierarchy_refits: s.object_hierarchy_refits()
+        })
+    }
+    .None
+}

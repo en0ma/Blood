@@ -91,8 +91,10 @@ reject.
 - Thin-lens model only: no bokeh shape/blades, chromatic aberration,
   focus breathing, or lens flare.
 - Distortion coefficients are authored, not calibrated from images.
-- Motion blur is shutter metadata; temporal sampling belongs to M16.
-  No rolling shutter.
+- Shutter angle/fps drive M16 temporal sampling
+  (`render_depth.blood`): motion blur over the shutter interval and
+  aperture depth of field on sequence frames, with a motion-vector
+  AOV. No rolling shutter.
 - Stereo and 360 are ray/project models; dedicated stereo/360 render
   outputs are not wired yet.
 - Camera takes are not serialized by interchange formats yet (M27;

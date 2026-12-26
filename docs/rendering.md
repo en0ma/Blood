@@ -1,8 +1,11 @@
-# Rendering (M10)
+# Rendering (M10 + M16 slice 1)
 
 Status: sampled PBR direct-light renderer with synchronized observation
-buffers and agent protocol operations. Issue #113 stays open; this slice
-does not close any acceptance checkbox on its own.
+buffers and agent protocol operations, plus M16 slice 1 temporal
+motion blur, aperture depth of field and the motion-vector AOV on
+sequence frames (issue #159). Neither #113 nor #159 closes any
+acceptance checkbox on this slice alone; GI, volumetrics, denoising
+and HDR delivery are later M16 slices.
 
 ## What exists
 
@@ -50,6 +53,35 @@ does not close any acceptance checkbox on its own.
   frames) and returns a per-frame AOV manifest with digests instead
   of frame images; the same request runs as a frame-chunked
   cooperative job. See `docs/gate-b-title.md`.
+- Temporal rendering (M16 slice 1, `render_depth.blood`): a frame
+  exposes over a shutter interval (`TemporalSpec`: shutter seconds
+  or camera angle/fps, shutter phase 0..1 with 0.5 centered,
+  stratified seeded subframe times). Animation, cloners and camera
+  rigs are evaluated absolutely at every subframe; spatial,
+  aperture (thin-lens disk, #160 f-stop/focus) and temporal samples
+  form one joint sample set whose linear average is the pixel, so
+  exposure energy is conserved by construction. AOVs stay on the
+  pixel-center chief ray at the frame time; the motion AOV tracks
+  that surface point (object/face/barycentric) between shutter open
+  and close and reports projected pixel displacement, invalid on
+  background or when the face/depth range is lost. Exact
+  equivalences are pinned in `render_depth_tests.blood`: shutter 0
+  (or one temporal sample) with one aperture sample is
+  byte-identical to the current physical-camera frame, a
+  time-invariant scene's motion blur equals its still, blurred
+  emissive energy matches the still within sampling tolerance, and
+  motion vectors match analytical projected velocity. Protocol:
+  `render.sequence` accepts `physical_camera`/`camera_id` plus
+  `shutter_seconds`, `shutter_phase`, `temporal_samples`,
+  `aperture_samples` (manifest gains motion statistics and a
+  temporal digest; frame-chunked jobs identical to one-shot);
+  `render.image`/`observe.buffers` accept the same options plus
+  `time`/`animation`/`cloners`, and `observe.buffers` gains the
+  `motion_vectors` + `motion_valid` buffers. Temporal single-frame
+  jobs reject at submit (bounded one-shot work; long temporal work
+  chunks as a sequence job). Note the still physical path spreads
+  its spatial samples over the aperture disk, so the degenerate
+  delegate inherits that sample semantics exactly.
 
 ## Conventions
 
@@ -71,8 +103,13 @@ does not close any acceptance checkbox on its own.
 ## Limitations
 
 - No global illumination beyond environment terms and one mirror
-  bounce; GI, volumetrics, motion blur, depth of field, render passes
-  beyond the AOV set above and denoising are M16.
+  bounce; GI, volumetrics, render passes beyond the AOV set above
+  (diffuse/specular/cryptomatte-style mattes), denoising and HDR
+  (EXR-style) delivery remain M16. Motion blur is uniform shutter
+  sampling (no rolling shutter); deforming topology tracks the
+  barycentric point on the evaluated triangle until per-vertex
+  velocity lands. Camera rigs are native-only in temporal renders
+  (no protocol rig parameter yet).
 - Area lights use stratified point sampling, not LTC; spot/area
   contribution to the one-bounce reflection term is not included
   (direct term only).
