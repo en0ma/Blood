@@ -292,10 +292,13 @@ classification. `Triangle.exact_side_signs` reports the exact sign of
 each vertex against the other triangle's plane plus a classification
 (0 disjoint-by-plane, 1 transverse straddle, 2 exactly coplanar,
 3 one-sided straddle/touching, 4 on-plane vertex only), decided by
-`orient3d_sign` with no epsilon. `Triangle.contact` recognizes exact
-coplanarity at any scale in addition to the epsilon path, and the
-intersection-segment construction treats exact on-plane vertices as
-segment endpoints and exact straddles as crossings.
+`orient3d_sign` with no epsilon. `Triangle.contact` and the
+intersection-segment construction consult exact signs when coordinate
+scale makes the absolute epsilon unreliable (scale > 1e4) and a vertex
+is near the other plane — exact on-plane vertices become segment
+endpoints and exact straddles count as crossings — while ordinary-scale
+pairs keep the fast epsilon path (exact expansion arithmetic on every
+flush pair measured ~100x slower on concave Booleans).
 `Mesh.corefinement_report` runs the BVH candidate search and censuses
 candidate pairs by exact class (transverse / coplanar / touching /
 unresolved / unknown faces), which is the auditable input to Boolean
