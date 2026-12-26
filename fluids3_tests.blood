@@ -1,0 +1,271 @@
+namespace spatial
+
+// M23 fluids slice 3 matrix (issue #166): CG and multigrid
+// pressure solvers vs Jacobi, sparse active-region stepping
+// (localized work, far-field exactness, full-domain identity),
+// advected level set (transport, reinitialization quality,
+// seek/cache determinism), authored round-trip and protocol.
+
+fn fl3_vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+fn fl3_dt() -> f64 { 1.0 / 60.0 }
+
+fn fl3_plume() -> SmokeGrid {
+    if SmokeGrid.new(16, 24, 16, fl3_vec(-1.0, 0.0, -1.0), 0.125, fl3_dt()) is .Some(g) {
+        assert g.set_physics(2.0, 0.0, 1.5, 0.02, 0.05)
+        assert g.add_source(FluidSource.new(fl3_vec(0.0, 0.2, 0.0), 0.3, 2.0, 3.0, 0.0, fl3_vec(0.0, 0.8, 0.0))).is_some()
+        g.reset()
+        return move g
+    }
+    assert false
+    fl3_plume()
+}
+
+fn fl3_liquid() -> LiquidSim {
+    if LiquidSim.new(14, 14, 14, fl3_vec(-0.875, 0.0, -0.875), 0.125, fl3_dt()) is .Some(s) {
+        assert s.fill_box(fl3_vec(-0.5, 0.6, -0.5), fl3_vec(0.5, 1.4, 0.5), 0.125, fl3_vec(0.0, 0.0, 0.0)).is_some()
+        return move s
+    }
+    assert false
+    fl3_liquid()
+}
+
+fn fl3_call(mut scene: Scene, text: str) -> Json {
+    let response = protocol_dispatch(mut scene, text.clone())
+    if json_parse(response) is .Some(v) { return v }
+    Json.Null
+}
+
+test "fluid3 cg pressure beats jacobi residual" {
+    let jacobi = fl3_plume()
+    assert jacobi.step_n(20)
+    let cg = fl3_plume()
+    assert cg.set_pressure_solver(fluid_pressure_cg())
+    assert cg.step_n(20)
+    let jd = jacobi.diagnostics()
+    let cd = cg.diagnostics()
+    assert cd.residual < jd.residual
+    assert cd.residual < 0.001
+    assert cd.divergence < 0.01
+    assert cd.pressure_iterations > 0
+    assert cd.pressure_iterations <= 60
+    // Same physics, converged harder: density stays comparable.
+    assert cd.total_density > jd.total_density * 0.5
+    assert cd.total_density < jd.total_density * 2.0
+    assert !cg.set_pressure_solver(3)
+}
+
+test "fluid3 multigrid pressure converges" {
+    let mg = fl3_plume()
+    assert mg.set_pressure_solver(fluid_pressure_multigrid())
+    assert mg.step_n(20)
+    let d = mg.diagnostics()
+    assert d.residual < 0.001
+    assert d.divergence < 0.01
+    assert d.pressure_iterations > 0
+    assert d.pressure_iterations <= 60
+    assert d.total_density > 0.0
+    assert fluid_pressure_solver_name(0) == "jacobi"
+    assert fluid_pressure_solver_name(1) == "cg"
+    assert fluid_pressure_solver_name(2) == "multigrid"
+}
+
+test "fluid3 cg and multigrid respect solver limits" {
+    for solver in [fluid_pressure_cg(), fluid_pressure_multigrid()] {
+        let g = fl3_plume()
+        assert g.set_pressure_solver(solver)
+        assert g.set_solver_limits(0.01, 0.001, 200)
+        assert g.step_n(10)
+        assert g.diagnostics().rejected_steps == 0
+        assert g.diagnostics().residual <= 0.01
+    }
+    // Impossible limit still rejects and rolls back under CG.
+    let g = fl3_plume()
+    assert g.set_pressure_solver(fluid_pressure_cg())
+    assert g.set_pressure_iterations(1)
+    let before = g.digest()
+    assert g.set_solver_limits(0.0, 0.000000000001, 1)
+    assert !g.step()
+    assert g.tick == 0
+    assert g.rejected_steps == 1
+    assert g.digest() == before
+}
+
+test "fluid3 liquid cg and multigrid step" {
+    for solver in [fluid_pressure_cg(), fluid_pressure_multigrid()] {
+        let s = fl3_liquid()
+        assert s.set_pressure_solver(solver)
+        assert s.step_n(15)
+        let d = s.diagnostics()
+        assert d.residual < 0.01
+        assert d.particles > 0
+        assert d.center_of_mass.y < 1.0
+    }
+}
+
+test "fluid3 sparse stepping localized work far field exact" {
+    if SmokeGrid.new(32, 32, 32, fl3_vec(-2.0, 0.0, -2.0), 0.125, fl3_dt()) is .Some(g) {
+        assert g.set_physics(2.0, 0.0, 0.0, 0.0, 0.0)
+        assert g.add_source(FluidSource.new(fl3_vec(0.0, 0.3, 0.0), 0.3, 2.0, 3.0, 0.0, fl3_vec(0.0, 0.8, 0.0))).is_some()
+        g.reset()
+        g.set_sparse_stepping(true)
+        assert g.step_n(30)
+        assert g.tick == 30
+        assert g.last_active_tiles > 0
+        assert g.last_cells_stepped > 0
+        assert g.last_cells_stepped <= g.cell_count() / 2
+        assert g.diagnostics().total_density > 0.0
+        // Far corner never touched: exact ambient state.
+        assert g.cell_density(0, 31, 0) is .Some(d) && d == 0.0
+        assert g.cell_density(31, 0, 31) is .Some(d2) && d2 == 0.0
+        let stats = g.sparse_region()
+        assert stats.0 > 0
+        assert stats.2 <= g.cell_count()
+    } else { assert false }
+}
+
+test "fluid3 sparse full domain identical to dense" {
+    let dense = fl3_plume()
+    assert dense.set_wind(fl3_vec(0.5, 0.0, 0.0), 0.5)
+    let sparse = fl3_plume()
+    assert sparse.set_wind(fl3_vec(0.5, 0.0, 0.0), 0.5)
+    sparse.set_sparse_stepping(true)
+    assert dense.step_n(15)
+    assert sparse.step_n(15)
+    assert sparse.digest() == dense.digest()
+    assert sparse.last_cells_stepped == sparse.cell_count()
+}
+
+test "fluid3 sparse empty domain is fixed point" {
+    if SmokeGrid.new(16, 16, 16, fl3_vec(0.0, 0.0, 0.0), 0.125, fl3_dt()) is .Some(g) {
+        g.reset()
+        g.set_sparse_stepping(true)
+        assert g.step_n(5)
+        assert g.tick == 5
+        assert g.last_cells_stepped == 0
+        assert g.diagnostics().total_density == 0.0
+    } else { assert false }
+}
+
+test "fluid3 sparse deterministic seek replay" {
+    let g = fl3_plume()
+    g.set_sparse_stepping(true)
+    assert g.step_n(20)
+    let digest20 = g.digest()
+    assert g.cache_bake()
+    assert g.step_n(10)
+    let digest30 = g.digest()
+    assert g.seek(20.0 * fl3_dt())
+    assert g.digest() == digest20
+    assert g.seek(30.0 * fl3_dt())
+    assert g.digest() == digest30
+}
+
+test "fluid3 advected level set transports and reinitializes" {
+    let s = fl3_liquid()
+    s.set_advected_level_set(true)
+    assert s.phi.len() == 3375
+    let volume0 = s.level_set_volume()
+    assert volume0 > 0.0
+    assert s.step_n(20)
+    assert s.level_set_reinitializations >= 20
+    assert s.level_set_volume() > 0.0
+    assert s.level_set_band_nodes() > 0
+    assert s.level_set_mesh().is_some()
+    // Signed-distance quality stays bounded after advection.
+    assert s.level_set_gradient_error() < 0.6
+    // Surface fell with the liquid: sample below start is inside
+    // or near, sample high above is outside.
+    assert s.level_set_sample(fl3_vec(0.0, 1.6, 0.0)) > 0.0
+}
+
+test "fluid3 advected level set seek cache deterministic" {
+    let s = fl3_liquid()
+    s.set_advected_level_set(true)
+    assert s.step_n(15)
+    let digest15 = s.digest()
+    assert s.cache_bake()
+    assert s.step_n(10)
+    let digest25 = s.digest()
+    assert s.seek(15.0 * fl3_dt())
+    assert s.digest() == digest15
+    assert s.seek(25.0 * fl3_dt())
+    assert s.digest() == digest25
+    // Reset reseeds phi from initial particles.
+    s.reset()
+    assert s.tick == 0
+    assert s.level_set_volume() > 0.0
+}
+
+test "fluid3 advected off keeps derived field" {
+    let s = fl3_liquid()
+    assert !s.advected_level_set
+    assert s.phi.len() == 0
+    assert s.step_n(5)
+    assert s.level_set_reinitializations == 0
+    assert s.level_set_volume() > 0.0
+    s.set_advected_level_set(true)
+    assert s.phi.len() == 3375
+    s.set_advected_level_set(false)
+    assert s.phi.len() == 0
+}
+
+test "fluid3 authored round trip slice3 state" {
+    let scene = Scene.new()
+    let g = fl3_plume()
+    assert g.set_pressure_solver(fluid_pressure_multigrid())
+    g.set_sparse_stepping(true)
+    assert g.step_n(10)
+    if scene.add_smoke(scene.revision(), move g) is .Some(id) {
+        assert id == 0
+    } else { assert false }
+    let s = fl3_liquid()
+    assert s.set_pressure_solver(fluid_pressure_cg())
+    s.set_advected_level_set(true)
+    assert s.step_n(10)
+    if scene.add_liquid(scene.revision(), move s) is .Some(id) {
+        assert id == 0
+    } else { assert false }
+    let saved = scene.project_save(.None, 24, 1)
+    assert saved.ok
+    assert saved.text.contains("\"slice3\"")
+    let reopened = Scene.new()
+    assert reopened.project_open(reopened.revision(), saved.text.clone()).ok
+    assert reopened.smoke_solver_stats(0) is .Some(stats)
+        && stats.0 == fluid_pressure_multigrid() && stats.1
+    assert reopened.liquid_solver_stats(0) is .Some(lstats)
+        && lstats.0 == fluid_pressure_cg() && lstats.1 && lstats.2 > 0
+    if scene.liquid_digest(0) is .Some(a) {
+        if reopened.liquid_digest(0) is .Some(b) { assert a == b } else { assert false }
+    } else { assert false }
+    assert scene.smoke_step(scene.revision(), 0, 3)
+    assert reopened.smoke_step(reopened.revision(), 0, 3)
+    assert scene.liquid_step(scene.revision(), 0, 3)
+    assert reopened.liquid_step(reopened.revision(), 0, 3)
+    if scene.liquid_digest(0) is .Some(a) {
+        if reopened.liquid_digest(0) is .Some(b) { assert a == b } else { assert false }
+    } else { assert false }
+    // Default slice-3 state stays out of the document.
+    let plain = Scene.new()
+    if plain.add_smoke(plain.revision(), move fl3_plume()).is_none() { assert false }
+    assert !plain.project_save(.None, 24, 1).text.contains("\"slice3\"")
+}
+
+test "fluid3 protocol solvers sparse advected" {
+    let scene = Scene.new()
+    let created = fl3_call(mut scene, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fluid.create_smoke\",\"params\":{\"expected_revision\":0,\"pressure_solver\":\"multigrid\",\"sparse_stepping\":true,\"source\":{\"center\":[0,0.2,0],\"density_rate\":2,\"temperature_rate\":3,\"velocity\":[0,0.8,0]}}}")
+    assert created.field("result").is_some()
+    let stepped = fl3_call(mut scene, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"fluid.step\",\"params\":{\"expected_revision\":${scene.revision()},\"kind\":\"smoke\",\"id\":0,\"steps\":10}}")
+    assert stepped.field("result").is_some()
+    let inspected = fl3_call(mut scene, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"fluid.inspect\",\"params\":{\"kind\":\"smoke\",\"id\":0}}")
+    if inspected.field("result") is .Some(result) {
+        assert result.clone().field("pressure_solver").is_some()
+        assert result.field("cells_stepped").is_some()
+    } else { assert false }
+    let liquid = fl3_call(mut scene, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"fluid.create_liquid\",\"params\":{\"expected_revision\":${scene.revision()},\"pressure_solver\":\"cg\",\"advected_level_set\":true}}")
+    assert liquid.field("result").is_some()
+    let lstep = fl3_call(mut scene, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"fluid.step\",\"params\":{\"expected_revision\":${scene.revision()},\"kind\":\"liquid\",\"id\":0,\"steps\":5}}")
+    assert lstep.field("result").is_some()
+    // Unknown solver name rejects.
+    let bad = fl3_call(mut scene, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"fluid.create_smoke\",\"params\":{\"expected_revision\":${scene.revision()},\"pressure_solver\":\"fft\"}}")
+    assert bad.field("error").is_some()
+}

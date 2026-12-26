@@ -1,0 +1,310 @@
+namespace spatial
+
+// M23 fluids slice 3 (issue #166): sparse active-region stepping
+// for smoke. CG / multigrid pressure solvers and the advected
+// level set live in fluids.blood; this module adds the sparse
+// stepper on top of the slice-2 tile representation.
+//
+// Sparse stepping semantics (exact contract): the active set is
+// every 4x4x4 tile holding scalars/face velocity above 1e-2
+// (projection tails below that stay frozen),
+// velocity, plus tiles intersecting an enabled source, plus tiles
+// intersecting a moving/dynamic solid. Wind drag toward a non-zero
+// wind activates the whole domain (it acts everywhere). The step
+// runs the unchanged dense solver on the active tiles' bounding
+// box expanded by one halo tile; cells outside keep their exact
+// ambient/zero state. The bounding-box edge is a Neumann wall for
+// the pressure projection, so sparse stepping is an active-region
+// approximation of the global projection — documented, with work
+// counters (last_active_tiles / last_cells_stepped) reported so
+// agents can see what was actually stepped. When the active box
+// covers the whole domain the step is bit-identical to dense.
+
+pub fn fluid_pressure_solver_name(solver: u64) -> str {
+    if solver == fluid_pressure_cg() { return "cg" }
+    if solver == fluid_pressure_multigrid() { return "multigrid" }
+    "jacobi"
+}
+
+fn fl3_tile_range(min_value: f64, max_value: f64, origin: f64, cell: f64, tiles: u64) -> (u64, u64) {
+    let lo = ((min_value - origin) / cell).floor()
+    let hi = ((max_value - origin) / cell).floor()
+    let lo_tile = if lo <= 0.0 { 0 } else { fl_umin((lo / fluid_tile_size().to_f64()).floor().to_u64(), tiles - 1) }
+    let hi_tile = if hi <= 0.0 { 0 } else { fl_umin((hi / fluid_tile_size().to_f64()).floor().to_u64(), tiles - 1) }
+    (lo_tile, fl_umax(lo_tile, hi_tile))
+}
+
+/// (active tiles, total tiles, bounding-box cells that would step).
+pub fn SmokeGrid.sparse_region(g: SmokeGrid) -> (u64, u64, u64) {
+    let box_region = fl3_active_box(g)
+    let sparse = g.sparse_tiles(0.0)
+    (box_region.6, sparse.total_tiles(), box_region.3 * box_region.4 * box_region.5)
+}
+
+// (x0, y0, z0, nx, ny, nz, active_tiles) in cells, halo included.
+fn fl3_active_box(g: SmokeGrid) -> (u64, u64, u64, u64, u64, u64, u64) {
+    let tiles_x = (g.nx + fluid_tile_size() - 1) / fluid_tile_size()
+    let tiles_y = (g.ny + fluid_tile_size() - 1) / fluid_tile_size()
+    let tiles_z = (g.nz + fluid_tile_size() - 1) / fluid_tile_size()
+    if g.drag > 0.0 && (g.wind.x != 0.0 || g.wind.y != 0.0 || g.wind.z != 0.0) {
+        return (0, 0, 0, g.nx, g.ny, g.nz, tiles_x * tiles_y * tiles_z)
+    }
+    let sparse = g.sparse_tiles(0.01)
+    let active = sparse.active_tiles()
+    let min_tx = tiles_x
+    let min_ty = tiles_y
+    let min_tz = tiles_z
+    let max_tx: u64 = 0
+    let max_ty: u64 = 0
+    let max_tz: u64 = 0
+    let found = false
+    for i in 0..sparse.tiles.len() {
+        let tile = sparse.tiles[i].clone()
+        found = true
+        if tile.tx < min_tx { min_tx = tile.tx }
+        if tile.ty < min_ty { min_ty = tile.ty }
+        if tile.tz < min_tz { min_tz = tile.tz }
+        if tile.tx > max_tx { max_tx = tile.tx }
+        if tile.ty > max_ty { max_ty = tile.ty }
+        if tile.tz > max_tz { max_tz = tile.tz }
+    }
+    for i in 0..g.sources.len() {
+        let source = g.sources[i]
+        if !source.enabled { continue }
+        let xr = fl3_tile_range(source.center.x - source.radius, source.center.x + source.radius, g.origin.x, g.cell, tiles_x)
+        let yr = fl3_tile_range(source.center.y - source.radius, source.center.y + source.radius, g.origin.y, g.cell, tiles_y)
+        let zr = fl3_tile_range(source.center.z - source.radius, source.center.z + source.radius, g.origin.z, g.cell, tiles_z)
+        found = true
+        active += (xr.1 - xr.0 + 1) * (yr.1 - yr.0 + 1) * (zr.1 - zr.0 + 1)
+        if xr.0 < min_tx { min_tx = xr.0 }
+        if yr.0 < min_ty { min_ty = yr.0 }
+        if zr.0 < min_tz { min_tz = zr.0 }
+        if xr.1 > max_tx { max_tx = xr.1 }
+        if yr.1 > max_ty { max_ty = yr.1 }
+        if zr.1 > max_tz { max_tz = zr.1 }
+    }
+    for i in 0..g.solids.len() {
+        let solid = g.solids[i]
+        if solid.mass <= 0.0 && solid.velocity.x == 0.0 && solid.velocity.y == 0.0 && solid.velocity.z == 0.0 {
+            continue
+        }
+        let extent = if solid.kind == 0 {
+            Vec3 { x: solid.radius, y: solid.radius, z: solid.radius }
+        } else {
+            solid.half
+        }
+        let xr = fl3_tile_range(solid.center.x - extent.x, solid.center.x + extent.x, g.origin.x, g.cell, tiles_x)
+        let yr = fl3_tile_range(solid.center.y - extent.y, solid.center.y + extent.y, g.origin.y, g.cell, tiles_y)
+        let zr = fl3_tile_range(solid.center.z - extent.z, solid.center.z + extent.z, g.origin.z, g.cell, tiles_z)
+        found = true
+        if xr.0 < min_tx { min_tx = xr.0 }
+        if yr.0 < min_ty { min_ty = yr.0 }
+        if zr.0 < min_tz { min_tz = zr.0 }
+        if xr.1 > max_tx { max_tx = xr.1 }
+        if yr.1 > max_ty { max_ty = yr.1 }
+        if zr.1 > max_tz { max_tz = zr.1 }
+    }
+    if !found {
+        return (0, 0, 0, 0, 0, 0, 0)
+    }
+    // One halo tile each side, clamped to the domain.
+    let halo_min_tx = if min_tx > 0 { min_tx - 1 } else { 0 }
+    let halo_min_ty = if min_ty > 0 { min_ty - 1 } else { 0 }
+    let halo_min_tz = if min_tz > 0 { min_tz - 1 } else { 0 }
+    let halo_max_tx = fl_umin(max_tx + 1, tiles_x - 1)
+    let halo_max_ty = fl_umin(max_ty + 1, tiles_y - 1)
+    let halo_max_tz = fl_umin(max_tz + 1, tiles_z - 1)
+    let x0 = halo_min_tx * fluid_tile_size()
+    let y0 = halo_min_ty * fluid_tile_size()
+    let z0 = halo_min_tz * fluid_tile_size()
+    let x1 = fl_umin((halo_max_tx + 1) * fluid_tile_size(), g.nx)
+    let y1 = fl_umin((halo_max_ty + 1) * fluid_tile_size(), g.ny)
+    let z1 = fl_umin((halo_max_tz + 1) * fluid_tile_size(), g.nz)
+    (x0, y0, z0, x1 - x0, y1 - y0, z1 - z0, active)
+}
+
+/// One sparse step. See the module contract above.
+pub fn SmokeGrid.step_sparse(mut g: SmokeGrid) -> bool {
+    if !g.valid() { return false }
+    let box_region = fl3_active_box(g)
+    g.last_active_tiles = box_region.6
+    if box_region.3 == 0 {
+        // Nothing active anywhere: ambient state is a fixed point.
+        g.last_cells_stepped = 0
+        g.last_divergence = 0.0
+        g.last_residual = 0.0
+        g.last_substeps = 1
+        g.last_pressure_iterations = 0
+        g.tick += 1
+        return true
+    }
+    if box_region.0 == 0 && box_region.1 == 0 && box_region.2 == 0
+        && box_region.3 == g.nx && box_region.4 == g.ny && box_region.5 == g.nz {
+        g.last_cells_stepped = g.cell_count()
+        g.sparse_stepping = false
+        let ok = g.step()
+        g.sparse_stepping = true
+        return ok
+    }
+    let x0 = box_region.0
+    let y0 = box_region.1
+    let z0 = box_region.2
+    let snx = box_region.3
+    let sny = box_region.4
+    let snz = box_region.5
+    let sub_origin = Vec3 {
+        x: g.origin.x + x0.to_f64() * g.cell
+        y: g.origin.y + y0.to_f64() * g.cell
+        z: g.origin.z + z0.to_f64() * g.cell
+    }
+    if SmokeGrid.new(snx, sny, snz, sub_origin, g.cell, g.dt) is .Some(sub) {
+        sub.buoyancy = g.buoyancy
+        sub.smoke_weight = g.smoke_weight
+        sub.vorticity = g.vorticity
+        sub.dissipation = g.dissipation
+        sub.cooling = g.cooling
+        sub.ambient = g.ambient
+        sub.ignition = g.ignition
+        sub.burn_rate = g.burn_rate
+        sub.heat_release = g.heat_release
+        sub.smoke_yield = g.smoke_yield
+        sub.wind = g.wind
+        sub.drag = g.drag
+        sub.pressure_iterations = g.pressure_iterations
+        sub.pressure_solver = g.pressure_solver
+        sub.divergence_limit = g.divergence_limit
+        sub.residual_limit = g.residual_limit
+        sub.adaptive_max_iterations = g.adaptive_max_iterations
+        sub.coupling_strength = g.coupling_strength
+        sub.tick = g.tick
+        sub.emitted_density = g.emitted_density
+        sub.burned_fuel = g.burned_fuel
+        sub.sources = g.sources.clone()
+        sub.solids = g.solids.clone()
+        sub.solid = fl_rasterize_solids(sub.solids.clone(), snx, sny, snz, sub_origin, g.cell)
+        for k in 0..snz {
+            for j in 0..sny {
+                for i in 0..snx {
+                    let from = fl_cell(g.nx, g.ny, x0 + i, y0 + j, z0 + k)
+                    let to = fl_cell(snx, sny, i, j, k)
+                    sub.density[to] = g.density[from]
+                    sub.temperature[to] = g.temperature[from]
+                    sub.fuel[to] = g.fuel[from]
+                    sub.pressure[to] = g.pressure[from]
+                }
+            }
+        }
+        for k in 0..snz {
+            for j in 0..sny {
+                for i in 0..snx + 1 {
+                    sub.u[fl_u(snx, sny, i, j, k)] = g.u[fl_u(g.nx, g.ny, x0 + i, y0 + j, z0 + k)]
+                }
+            }
+        }
+        for k in 0..snz {
+            for j in 0..sny + 1 {
+                for i in 0..snx {
+                    sub.v[fl_v(snx, sny, i, j, k)] = g.v[fl_v(g.nx, g.ny, x0 + i, y0 + j, z0 + k)]
+                }
+            }
+        }
+        for k in 0..snz + 1 {
+            for j in 0..sny {
+                for i in 0..snx {
+                    sub.w[fl_w(snx, sny, i, j, k)] = g.w[fl_w(g.nx, g.ny, x0 + i, y0 + j, z0 + k)]
+                }
+            }
+        }
+        if !sub.step() {
+            if sub.rejected_steps > 0 { g.rejected_steps += 1 }
+            return false
+        }
+        for k in 0..snz {
+            for j in 0..sny {
+                for i in 0..snx {
+                    let from = fl_cell(snx, sny, i, j, k)
+                    let to = fl_cell(g.nx, g.ny, x0 + i, y0 + j, z0 + k)
+                    g.density[to] = sub.density[from]
+                    g.temperature[to] = sub.temperature[from]
+                    g.fuel[to] = sub.fuel[from]
+                    g.pressure[to] = sub.pressure[from]
+                }
+            }
+        }
+        for k in 0..snz {
+            for j in 0..sny {
+                for i in 0..snx + 1 {
+                    g.u[fl_u(g.nx, g.ny, x0 + i, y0 + j, z0 + k)] = sub.u[fl_u(snx, sny, i, j, k)]
+                }
+            }
+        }
+        for k in 0..snz {
+            for j in 0..sny + 1 {
+                for i in 0..snx {
+                    g.v[fl_v(g.nx, g.ny, x0 + i, y0 + j, z0 + k)] = sub.v[fl_v(snx, sny, i, j, k)]
+                }
+            }
+        }
+        for k in 0..snz + 1 {
+            for j in 0..sny {
+                for i in 0..snx {
+                    g.w[fl_w(g.nx, g.ny, x0 + i, y0 + j, z0 + k)] = sub.w[fl_w(snx, sny, i, j, k)]
+                }
+            }
+        }
+        g.solids = sub.solids.clone()
+        g.solid = fl_rasterize_solids(g.solids.clone(), g.nx, g.ny, g.nz, g.origin, g.cell)
+        g.emitted_density = sub.emitted_density
+        g.burned_fuel = sub.burned_fuel
+        g.last_divergence = sub.last_divergence
+        g.last_residual = sub.last_residual
+        g.last_substeps = sub.last_substeps
+        g.last_pressure_iterations = sub.last_pressure_iterations
+        g.last_cells_stepped = snx * sny * snz
+        g.tick = sub.tick
+        return true
+    }
+    false
+}
+
+/// Mean | |grad phi| - 1 | over narrow-band nodes: the signed
+/// distance quality of the carried (or derived) level set.
+pub fn LiquidSim.level_set_gradient_error(s: LiquidSim) -> f64 {
+    let phi = s.level_set_field()
+    let nx = s.nx + 1
+    let ny = s.ny + 1
+    let nz = s.nz + 1
+    let band = s.level_band * s.cell
+    let total = 0.0
+    let count: u64 = 0
+    for k in 1..nz - 1 {
+        for j in 1..ny - 1 {
+            for i in 1..nx - 1 {
+                let c = fl_cell(nx, ny, i, j, k)
+                if phi[c].abs() >= band { continue }
+                let gx = (phi[fl_cell(nx, ny, i + 1, j, k)] - phi[fl_cell(nx, ny, i - 1, j, k)]) / (2.0 * s.cell)
+                let gy = (phi[fl_cell(nx, ny, i, j + 1, k)] - phi[fl_cell(nx, ny, i, j - 1, k)]) / (2.0 * s.cell)
+                let gz = (phi[fl_cell(nx, ny, i, j, k + 1)] - phi[fl_cell(nx, ny, i, j, k - 1)]) / (2.0 * s.cell)
+                let magnitude = (gx * gx + gy * gy + gz * gz).sqrt()
+                total += (magnitude - 1.0).abs()
+                count += 1
+            }
+        }
+    }
+    if count == 0 { 0.0 } else { total / count.to_f64() }
+}
+
+/// (pressure solver, sparse stepping, active tiles, cells stepped).
+pub fn Scene.smoke_solver_stats(s: Scene, id: u64) -> Option<(u64, bool, u64, u64)> {
+    if id >= s.smoke_grids.len() { return .None }
+    let g = s.smoke_grids[id].grid.clone()
+    .Some((g.pressure_solver, g.sparse_stepping, g.last_active_tiles, g.last_cells_stepped))
+}
+
+/// (pressure solver, advected level set, reinitializations,
+/// gradient error) for a liquid asset.
+pub fn Scene.liquid_solver_stats(s: Scene, id: u64) -> Option<(u64, bool, u64, f64)> {
+    if id >= s.liquid_sims.len() { return .None }
+    let sim = s.liquid_sims[id].sim.clone()
+    .Some((sim.pressure_solver, sim.advected_level_set, sim.level_set_reinitializations, sim.level_set_gradient_error()))
+}
