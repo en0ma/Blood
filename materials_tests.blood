@@ -1,0 +1,573 @@
+namespace spatial
+
+// M15 materials/node shading/textures coverage: analytical node
+// evaluation, graph validation/cycle rejection, procedural
+// determinism, PPM import + sampling wrap/filter, compile/cache
+// equivalence, presets, scene integration and protocol end-to-end.
+
+fn mtest_vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+fn mtest_close(a: f64, b: f64) -> bool { (a - b).abs() <= 0.000001 }
+fn mtest_ctx(u: f64, v: f64) -> ShadeContext {
+    ShadeContext.new(Uv { u: u, v: v }, mtest_vec(0.0, 0.0, 1.0), mtest_vec(0.0, 0.0, 1.0))
+}
+fn mtest_fallback() -> Material {
+    Material { base: mtest_vec(0.5, 0.5, 0.5), roughness: 0.5, metallic: 0.0, emission: mtest_vec(0.0, 0.0, 0.0) }
+}
+fn mtest_call(mut s: Scene, text: str) -> Json {
+    let response = protocol_dispatch(mut s, text.clone())
+    if json_parse(response) is .Some(v) { return v }
+    Json.Null
+}
+fn mtest_result(move response: Json) -> Json {
+    if response.field("result") is .Some(v) { return v }
+    Json.Null
+}
+fn mtest_error(move response: Json) -> i64 {
+    if response.field("error") is .Some(e) {
+        if e.field("code") is .Some(c) {
+            if c.as_f64() is .Some(n) { return n.to_i64() }
+        }
+    }
+    0
+}
+
+test "constant scalar and math nodes evaluate analytically" {
+    let graph = ShadeGraph.new(mtest_fallback())
+    graph.nodes = [
+        ShadeNode.constant(mtest_vec(0.2, 0.4, 0.6))
+        ShadeNode.constant(mtest_vec(0.1, 0.2, 0.3))
+        ShadeNode.binary(shade_node_add(), 0, 1)
+        ShadeNode.binary(shade_node_multiply(), 2, 1)
+        ShadeNode.scalar(0.25)
+        ShadeNode.mix(0, 1, .Some(4), 0.0)
+        ShadeNode.unary(shade_node_invert(), 0, 0.0, 1.0)
+        ShadeNode.unary(shade_node_luminance(), 0, 0.0, 1.0)
+        ShadeNode.unary(shade_node_clamp(), 2, 0.35, 0.75)
+        ShadeNode.unary(shade_node_power(), 0, 2.0, 1.0)
+        ShadeNode.ramp(4, mtest_vec(0.0, 0.0, 0.0), mtest_vec(1.0, 0.5, 0.0))
+    ]
+    graph.outputs = ShadeOutputs { base: .Some(3), roughness: .Some(4), metallic: .Some(4), emission: .Some(5), normal: .None }
+    assert graph.validate().valid
+    if graph.evaluate(mtest_ctx(0.0, 0.0)) is .Some(out) {
+        // (0.2+0.1, 0.4+0.2, 0.6+0.3) * (0.1, 0.2, 0.3)
+        assert mtest_close(out.material.base.x, 0.03)
+        assert mtest_close(out.material.base.y, 0.12)
+        assert mtest_close(out.material.base.z, 0.27)
+        assert mtest_close(out.material.roughness, 0.25)
+        // mix at 0.25: 0.75*a + 0.25*b
+        assert mtest_close(out.material.emission.x, 0.175)
+        assert mtest_close(out.material.emission.y, 0.35)
+        assert mtest_close(out.values[6].x, 0.8)
+        let lum = 0.2126 * 0.2 + 0.7152 * 0.4 + 0.0722 * 0.6
+        assert mtest_close(out.values[7].x, lum)
+        assert mtest_close(out.values[8].x, 0.35)
+        assert mtest_close(out.values[8].y, 0.6)
+        assert mtest_close(out.values[8].z, 0.75)
+        assert mtest_close(out.values[9].y, 0.16)
+        // ramp input luminance is 0.25 (scalar node replicated)
+        assert mtest_close(out.values[10].x, 0.25)
+        assert mtest_close(out.values[10].y, 0.125)
+        assert out.evaluated_nodes == 11
+    } else { assert false }
+}
+
+test "uv and uv_transform feed procedural checker exactly" {
+    let checker = ProceduralTexture.new(procedural_checker(), mtest_vec(1.0, 0.0, 0.0), mtest_vec(0.0, 0.0, 1.0), 2.0, 0)
+    let graph = ShadeGraph.new(mtest_fallback())
+    graph.nodes = [
+        ShadeNode.uv()
+        ShadeNode.uv_transform(.Some(0), Uv { u: 0.25, v: 0.0 }, Uv { u: 1.0, v: 1.0 }, 0.0)
+        ShadeNode.procedural(.Some(1), checker)
+    ]
+    graph.outputs.base = .Some(2)
+    // uv (0.1, 0.1) -> (0.35, 0.1): cells (0,0) even -> a (red)
+    if graph.evaluate(mtest_ctx(0.1, 0.1)) is .Some(out) {
+        assert out.material.base.x == 1.0 && out.material.base.z == 0.0
+    } else { assert false }
+    // uv (0.4, 0.1) -> (0.65, 0.1): cells (1,0) odd -> b (blue)
+    if graph.evaluate(mtest_ctx(0.4, 0.1)) is .Some(out) {
+        assert out.material.base.x == 0.0 && out.material.base.z == 1.0
+    } else { assert false }
+    // Negative UV cells alternate too.
+    if checker.sample(Uv { u: -0.1, v: 0.1 }) is .Some(c) {
+        assert c.z == 1.0
+    } else { assert false }
+}
+
+test "fresnel matches Schlick at normal and grazing incidence" {
+    let graph = ShadeGraph.new(mtest_fallback())
+    graph.nodes = [ShadeNode.fresnel(5.0, 0.04)]
+    graph.outputs.roughness = .Some(0)
+    if graph.evaluate(mtest_ctx(0.0, 0.0)) is .Some(out) {
+        assert mtest_close(out.material.roughness, 0.04)
+    } else { assert false }
+    let grazing = ShadeContext.new(Uv { u: 0.0, v: 0.0 }, mtest_vec(0.0, 0.0, 1.0), mtest_vec(1.0, 0.0, 0.0))
+    if graph.evaluate(grazing) is .Some(out) {
+        assert mtest_close(out.material.roughness, 1.0)
+    } else { assert false }
+    let half = ShadeContext.new(Uv { u: 0.0, v: 0.0 }, mtest_vec(0.0, 0.0, 1.0), mtest_vec(0.6, 0.0, 0.8))
+    if graph.evaluate(half) is .Some(out) {
+        // cos = 0.8, (1-cos)^5 = 0.00032
+        assert mtest_close(out.material.roughness, 0.04 + 0.96 * 0.00032)
+    } else { assert false }
+}
+
+test "normal perturb tilts and zero strength is identity" {
+    let graph = ShadeGraph.new(mtest_fallback())
+    graph.nodes = [
+        ShadeNode.constant(mtest_vec(1.0, 0.5, 1.0))
+        ShadeNode.unary(shade_node_normal_perturb(), 0, 1.0, 1.0)
+        ShadeNode.unary(shade_node_normal_perturb(), 0, 0.0, 1.0)
+    ]
+    graph.outputs.normal = .Some(1)
+    if graph.evaluate(mtest_ctx(0.0, 0.0)) is .Some(out) {
+        if out.normal is .Some(n) {
+            // tangent-space (1, 0, 1) normalized
+            assert mtest_close(n.x, 0.7071067811865476)
+            assert mtest_close(n.y, 0.0)
+            assert mtest_close(n.z, 0.7071067811865476)
+        } else { assert false }
+        assert mtest_close(out.values[2].z, 1.0)
+    } else { assert false }
+}
+
+test "graph validation rejects cycles and structural errors" {
+    let cyclic = ShadeGraph.new(mtest_fallback())
+    cyclic.nodes = [
+        ShadeNode.binary(shade_node_add(), 1, 1)
+        ShadeNode.binary(shade_node_add(), 0, 0)
+    ]
+    let report = cyclic.validate()
+    assert !report.valid && report.error == shade_error_cycle()
+    assert cyclic.evaluate(mtest_ctx(0.0, 0.0)).is_none()
+    assert cyclic.compile().is_none()
+
+    let self_loop = ShadeGraph.new(mtest_fallback())
+    self_loop.nodes = [ShadeNode.unary(shade_node_invert(), 0, 0.0, 1.0)]
+    assert self_loop.validate().error == shade_error_cycle()
+
+    let empty = ShadeGraph.new(mtest_fallback())
+    assert empty.validate().error == shade_error_empty()
+
+    let dangling = ShadeGraph.new(mtest_fallback())
+    dangling.nodes = [ShadeNode.binary(shade_node_add(), 0, 7)]
+    assert dangling.validate().error == shade_error_bad_input()
+
+    let missing = ShadeGraph.new(mtest_fallback())
+    let node = ShadeNode.binary(shade_node_add(), 0, 0)
+    node.b = .None
+    missing.nodes = [ShadeNode.scalar(1.0), node]
+    assert missing.validate().error == shade_error_missing_input()
+
+    let unknown = ShadeGraph.new(mtest_fallback())
+    unknown.nodes = [ShadeNode.unary(99, 0, 0.0, 1.0)]
+    assert unknown.validate().error == shade_error_unknown_kind()
+
+    let bad_param = ShadeGraph.new(mtest_fallback())
+    bad_param.nodes = [ShadeNode.fresnel(5.0, 2.0)]
+    assert bad_param.validate().error == shade_error_bad_parameter()
+
+    let bad_output = ShadeGraph.new(mtest_fallback())
+    bad_output.nodes = [ShadeNode.scalar(0.5)]
+    bad_output.outputs.base = .Some(4)
+    assert bad_output.validate().error == shade_error_bad_output()
+
+    let bad_image = ShadeGraph.new(mtest_fallback())
+    bad_image.nodes = [ShadeNode.image(.None, 0, 1, 1, true)]
+    assert bad_image.validate().error == shade_error_bad_image()
+}
+
+test "procedural noise is deterministic seeded and bounded" {
+    let noise = ProceduralTexture.new(procedural_noise(), mtest_vec(0.0, 0.0, 0.0), mtest_vec(1.0, 1.0, 1.0), 4.0, 42)
+    let first = noise.sample(Uv { u: 0.37, v: 0.73 })
+    let second = noise.sample(Uv { u: 0.37, v: 0.73 })
+    assert first.is_some() && second.is_some()
+    if first is .Some(a) {
+        if second is .Some(b) {
+            assert a.x == b.x && a.y == b.y && a.z == b.z
+            assert a.x >= 0.0 && a.x <= 1.0
+        }
+    }
+    // Different seed, different field (over a sweep, not one point).
+    let other = ProceduralTexture.new(procedural_noise(), mtest_vec(0.0, 0.0, 0.0), mtest_vec(1.0, 1.0, 1.0), 4.0, 43)
+    let differ = false
+    for i in 0..16 {
+        let u = i.to_f64() / 16.0
+        if noise.sample(Uv { u: u, v: 0.31 }) is .Some(a) {
+            if other.sample(Uv { u: u, v: 0.31 }) is .Some(b) {
+                if a.x != b.x { differ = true }
+            }
+        }
+    }
+    assert differ
+    // Continuity: nearby samples are close (smooth interpolation).
+    if noise.sample(Uv { u: 0.5, v: 0.5 }) is .Some(a) {
+        if noise.sample(Uv { u: 0.501, v: 0.5 }) is .Some(b) {
+            assert (a.x - b.x).abs() < 0.05
+        } else { assert false }
+    } else { assert false }
+    // Out-of-range UV rejects instead of wrapping the hash.
+    assert noise.sample(Uv { u: 1000000.0, v: 0.0 }).is_none()
+}
+
+test "gradient and brick samples match their definitions" {
+    let gradient = ProceduralTexture.new(procedural_gradient(), mtest_vec(0.0, 0.0, 0.0), mtest_vec(1.0, 1.0, 1.0), 1.0, 0)
+    gradient.extra = 0.0
+    if gradient.sample(Uv { u: 0.25, v: 0.9 }) is .Some(c) {
+        assert mtest_close(c.x, 0.25)
+    } else { assert false }
+    if gradient.sample(Uv { u: 1.25, v: 0.0 }) is .Some(c) {
+        assert mtest_close(c.x, 0.25)
+    } else { assert false }
+
+    let brick = ProceduralTexture.new(procedural_brick(), mtest_vec(0.6, 0.2, 0.1), mtest_vec(0.8, 0.8, 0.8), 4.0, 9)
+    brick.extra = 0.1
+    // Row 0 centre of a brick: tinted a, red channel within +-15%.
+    if brick.sample(Uv { u: 0.25, v: 0.125 }) is .Some(c) {
+        assert c.x >= 0.51 && c.x <= 0.69
+        assert mtest_close(c.y / c.x, 0.2 / 0.6)
+    } else { assert false }
+    // Mortar line between rows.
+    if brick.sample(Uv { u: 0.25, v: 0.001 }) is .Some(c) {
+        assert c.x == 0.8 && c.y == 0.8
+    } else { assert false }
+    // Deterministic per-brick tint.
+    if brick.sample(Uv { u: 0.25, v: 0.125 }) is .Some(c) {
+        if brick.sample(Uv { u: 0.3, v: 0.15 }) is .Some(d) {
+            assert c.x == d.x
+        } else { assert false }
+    } else { assert false }
+    let bad = ProceduralTexture.new(procedural_checker(), mtest_vec(0.0, 0.0, 0.0), mtest_vec(1.0, 1.0, 1.0), 0.0, 0)
+    assert !bad.valid()
+    assert bad.sample(Uv { u: 0.0, v: 0.0 }).is_none()
+}
+
+test "PPM P3 import decodes sRGB and rejects malformed data" {
+    let ppm = "P3\n# comment\n2 1\n255\n255 0 0  0 128 255\n"
+    if parse_ppm(std.bytes.of_str(ppm), true) is .Some(image) {
+        assert image.width == 2 && image.height == 1
+        if image.sample(Uv { u: 0.25, v: 0.5 }, 0, 0, false) is .Some(c) {
+            assert mtest_close(c.x, 1.0) && c.y == 0.0 && c.z == 0.0
+        } else { assert false }
+        if image.sample(Uv { u: 0.75, v: 0.5 }, 0, 0, false) is .Some(c) {
+            // 128/255 sRGB -> linear ~0.2158
+            assert (c.y - 0.2158).abs() < 0.001
+            assert mtest_close(c.z, 1.0)
+        } else { assert false }
+    } else { assert false }
+    // Linear tag: no decode.
+    if parse_ppm(std.bytes.of_str(ppm), false) is .Some(image) {
+        if image.sample(Uv { u: 0.75, v: 0.5 }, 0, 0, false) is .Some(c) {
+            assert mtest_close(c.y, 128.0 / 255.0)
+        } else { assert false }
+    } else { assert false }
+    assert parse_ppm(std.bytes.of_str("P3\n2 1\n255\n255 0 0\n"), true).is_none()
+    assert parse_ppm(std.bytes.of_str("P3\n1 1\n255\n0 0 999\n"), true).is_none()
+    assert parse_ppm(std.bytes.of_str("P9\n1 1\n255\n0 0 0\n"), true).is_none()
+    assert parse_ppm(std.bytes.of_str("P3\n1 1\n255\n0 0 0 7\n"), true).is_none()
+    assert parse_ppm(std.bytes.of_str(""), true).is_none()
+}
+
+test "PPM P6 binary import with wrap and filter sampling" {
+    let bytes: Vec<u8> = []
+    let header = "P6\n2 1\n255\n"
+    for i in 0..header.len() { bytes.push(header.byte(i)) }
+    bytes.push(255)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push(255)
+    if parse_ppm(bytes.clone(), false) is .Some(image) {
+        // Nearest at texel centres.
+        if image.sample(Uv { u: 0.25, v: 0.5 }, 0, 0, false) is .Some(c) {
+            assert c.x == 1.0 && c.z == 0.0
+        } else { assert false }
+        // Repeat wrap: u=1.25 lands on first texel again.
+        if image.sample(Uv { u: 1.25, v: 0.5 }, 1, 0, false) is .Some(c) {
+            assert c.x == 1.0
+        } else { assert false }
+        // Mirror wrap: u=1.25 mirrors to 0.75 (second texel).
+        if image.sample(Uv { u: 1.25, v: 0.5 }, 2, 0, false) is .Some(c) {
+            assert c.z == 1.0
+        } else { assert false }
+        // Clamp wrap: u=2.0 sticks to the edge texel.
+        if image.sample(Uv { u: 2.0, v: 0.5 }, 0, 0, false) is .Some(c) {
+            assert c.z == 1.0
+        } else { assert false }
+        // Linear midpoint blends red and blue equally.
+        if image.sample(Uv { u: 0.5, v: 0.5 }, 0, 0, true) is .Some(c) {
+            assert mtest_close(c.x, 0.5) && mtest_close(c.z, 0.5)
+        } else { assert false }
+    } else { assert false }
+    // Truncated raster rejects.
+    let short = bytes.clone()
+    let _ = try { short.pop()? } catch { std.NotFound { .. } => 0 }
+    assert parse_ppm(short, false).is_none()
+}
+
+test "image node samples graph images through uv transform" {
+    let graph = ShadeGraph.new(mtest_fallback())
+    if parse_ppm(std.bytes.of_str("P3\n2 1\n255\n255 0 0 0 0 255\n"), false) is .Some(image) {
+        graph.images.push(image.clone())
+    } else { assert false }
+    graph.nodes = [
+        ShadeNode.uv_transform(.None, Uv { u: 0.5, v: 0.0 }, Uv { u: 1.0, v: 1.0 }, 0.0)
+        ShadeNode.image(.Some(0), 0, 1, 0, false)
+    ]
+    graph.outputs.base = .Some(1)
+    // uv 0.75 + 0.5 = 1.25, repeat wrap -> first texel (red)
+    if graph.evaluate(mtest_ctx(0.75, 0.5)) is .Some(out) {
+        assert out.material.base.x == 1.0 && out.material.base.z == 0.0
+    } else { assert false }
+}
+
+test "compiled evaluation equals direct evaluation" {
+    let graph = material_preset(1) ?? ShadeGraph.new(mtest_fallback())
+    let ctx = mtest_ctx(0.31, 0.77)
+    if graph.evaluate(ctx) is .Some(direct) {
+        if graph.compile() is .Some(compiled) {
+            assert compiled.node_count() == graph.nodes.len()
+            assert compiled.order().len() == graph.nodes.len()
+            if compiled.evaluate(ctx) is .Some(fast) {
+                assert direct.material.base.x == fast.material.base.x
+                assert direct.material.roughness == fast.material.roughness
+                assert direct.material.metallic == fast.material.metallic
+                assert direct.values.len() == fast.values.len()
+            } else { assert false }
+            if compiled.graph().validate().valid {
+                assert true
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+}
+
+test "incremental cache recomputes only dirty dependents" {
+    let graph = ShadeGraph.new(mtest_fallback())
+    graph.nodes = [
+        ShadeNode.constant(mtest_vec(0.2, 0.2, 0.2))
+        ShadeNode.constant(mtest_vec(0.3, 0.3, 0.3))
+        ShadeNode.binary(shade_node_add(), 0, 1)
+        ShadeNode.scalar(0.4)
+        ShadeNode.binary(shade_node_multiply(), 2, 3)
+    ]
+    graph.outputs.base = .Some(4)
+    if graph.compile() is .Some(compiled) {
+        let cache = ShadeCache.new()
+        if compiled.evaluate_cached(mut cache, mtest_ctx(0.0, 0.0), []) is .Some(first) {
+            assert first.evaluated_nodes == 5
+            assert mtest_close(first.material.base.x, 0.2)
+        } else { assert false }
+        // Dirty leaf 3: only nodes 3 and 4 recompute.
+        if compiled.evaluate_cached(mut cache, mtest_ctx(0.0, 0.0), [3]) is .Some(second) {
+            assert second.evaluated_nodes == 2
+            assert mtest_close(second.material.base.x, 0.2)
+        } else { assert false }
+        // Dirty root 0: nodes 0, 2, 4 recompute.
+        if compiled.evaluate_cached(mut cache, mtest_ctx(0.0, 0.0), [0]) is .Some(third) {
+            assert third.evaluated_nodes == 3
+        } else { assert false }
+        // No dirty nodes: nothing recomputes, result identical.
+        if compiled.evaluate_cached(mut cache, mtest_ctx(0.0, 0.0), []) is .Some(fourth) {
+            assert fourth.evaluated_nodes == 0
+            assert mtest_close(fourth.material.base.x, 0.2)
+        } else { assert false }
+        assert compiled.evaluate_cached(mut cache, mtest_ctx(0.0, 0.0), [99]).is_none()
+    } else { assert false }
+}
+
+test "presets are valid data graphs with expected character" {
+    assert material_preset_count() == 8
+    for i in 0..material_preset_count() {
+        if material_preset_name(i) is .Some(name) {
+            if material_preset_index(name) is .Some(back) {
+                assert back == i
+            } else { assert false }
+        } else { assert false }
+        if material_preset(i) is .Some(graph) {
+            assert graph.validate().valid
+            if graph.evaluate(mtest_ctx(0.3, 0.6)) is .Some(out) {
+                assert out.material.valid()
+            } else { assert false }
+        } else { assert false }
+    }
+    assert material_preset(99).is_none()
+    assert material_preset_name(99).is_none()
+    assert material_preset_index("unobtainium").is_none()
+    // Brushed metal is fully metallic; emissive panel emits.
+    if material_preset_evaluate(1, mtest_ctx(0.3, 0.6)) is .Some(out) {
+        assert out.material.metallic == 1.0
+        assert out.material.roughness >= 0.22 && out.material.roughness <= 0.48
+    } else { assert false }
+    if material_preset_evaluate(4, mtest_ctx(0.9, 0.5)) is .Some(out) {
+        assert out.material.emission.x > 1.0
+    } else { assert false }
+    // Fabric preset produces a perturbed normal.
+    if material_preset_evaluate(3, mtest_ctx(0.3, 0.6)) is .Some(out) {
+        assert out.normal.is_some()
+    } else { assert false }
+    // Multi-material product fixture character: metal/glass/fabric/emissive differ.
+    if material_preset_evaluate(2, mtest_ctx(0.3, 0.6)) is .Some(glass) {
+        assert glass.material.roughness <= 0.05
+    } else { assert false }
+}
+
+test "scene graph assignment is atomic and shades faces" {
+    let s = Scene.new()
+    if Mesh.box(2.0, 2.0, 2.0) is .Some(m) {
+        if s.add(move m, Transform.translation(mtest_vec(0.0, 0.0, 0.0)), .None).is_none() { assert false }
+    } else { assert false }
+    let material = s.add_material(mtest_fallback()) ?? 999999
+    assert s.assign_material(0, material)
+    assert !s.has_material_graph(material)
+    // Invalid graph rejects with revision unchanged.
+    let cyclic = ShadeGraph.new(mtest_fallback())
+    cyclic.nodes = [ShadeNode.unary(shade_node_invert(), 0, 0.0, 1.0)]
+    let before = s.revision()
+    assert !s.set_material_graph(before, material, .Some(cyclic.clone()))
+    assert s.revision() == before
+    assert !s.has_material_graph(material)
+    // Stale revision rejects too.
+    if material_preset(0) is .Some(preset) {
+        assert !s.set_material_graph(before + 1, material, .Some(preset.clone()))
+        assert s.set_material_graph(before, material, .Some(preset.clone()))
+    } else { assert false }
+    assert s.has_material_graph(material)
+    if s.material_graph(material) is .Some(graph) {
+        assert graph.nodes.len() == 3
+    } else { assert false }
+    if s.shaded_material(material, mtest_ctx(0.2, 0.2)) is .Some(out) {
+        assert mtest_close(out.material.base.x, 0.55)
+        assert mtest_close(out.material.roughness, 0.85)
+    } else { assert false }
+    if s.surface_shaded_material(0, 0, 0.25, 0.25, mtest_vec(0.0, 0.0, 1.0), mtest_vec(0.0, 0.0, 1.0), mtest_fallback()) is .Some(out) {
+        assert mtest_close(out.material.base.x, 0.55)
+    } else { assert false }
+    // Clearing restores stored-parameter shading.
+    assert s.set_material_graph(s.revision(), material, .None)
+    assert !s.has_material_graph(material)
+    if s.shaded_material(material, mtest_ctx(0.2, 0.2)) is .Some(out) {
+        assert mtest_close(out.material.base.x, 0.5)
+        assert out.evaluated_nodes == 0
+    } else { assert false }
+    assert s.shaded_material(99, mtest_ctx(0.0, 0.0)).is_none()
+}
+
+test "scene preset material and texture import lifecycle" {
+    let s = Scene.new()
+    let material = s.add_preset_material(s.revision(), 1) ?? 999999
+    assert s.has_material_graph(material)
+    if s.shaded_material(material, mtest_ctx(0.4, 0.4)) is .Some(out) {
+        assert out.material.metallic == 1.0
+    } else { assert false }
+    assert s.add_preset_material(s.revision(), 99).is_none()
+    // Texture import appends to the existing graph.
+    let ppm = "P3\n1 1\n255\n10 20 30\n"
+    if s.import_material_texture(s.revision(), material, std.bytes.of_str(ppm), true) is .Some(index) {
+        assert index == 0
+    } else { assert false }
+    if s.material_graph(material) is .Some(graph) {
+        assert graph.images.len() == 1
+        assert graph.validate().valid
+    } else { assert false }
+    // Malformed import changes nothing.
+    let before = s.revision()
+    assert s.import_material_texture(before, material, std.bytes.of_str("nope"), true).is_none()
+    assert s.revision() == before
+    // Texture-first on a graphless material creates an image-only graph.
+    let plain = s.add_material(mtest_fallback()) ?? 999999
+    if s.import_material_texture(s.revision(), plain, std.bytes.of_str(ppm), false) is .Some(index) {
+        assert index == 0
+    } else { assert false }
+    if s.shaded_material(plain, mtest_ctx(0.0, 0.0)) is .Some(out) {
+        assert mtest_close(out.material.base.x, 0.5)
+    } else { assert false }
+}
+
+test "protocol material lifecycle end to end" {
+    let s = Scene.new()
+    let created = mtest_result(mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"object.create_box\",\"params\":{\"expected_revision\":0,\"size\":[2,2,2]}}"))
+    assert created.field("object").is_some()
+    let rev = s.revision()
+    let preset = mtest_result(mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"material.preset\",\"params\":{\"expected_revision\":${rev},\"preset\":\"brushed_metal\"}}"))
+    assert preset.field("material").is_some()
+    let assigned = mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"material.assign\",\"params\":{\"expected_revision\":${s.revision()},\"object\":0,\"material\":0}}")
+    assert mtest_error(assigned) == 0
+    let evaluated = mtest_result(mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"material.evaluate\",\"params\":{\"material\":0,\"uv\":[0.3,0.6]}}"))
+    if evaluated.field("metallic") is .Some(v) {
+        if v.as_f64() is .Some(metallic) { assert metallic == 1.0 } else { assert false }
+    } else { assert false }
+    let inspected = mtest_result(mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"material.inspect\",\"params\":{\"material\":0}}"))
+    if inspected.field("has_graph") is .Some(v) {
+        if v.as_bool() is .Some(flag) { assert flag } else { assert false }
+    } else { assert false }
+    let presets = mtest_result(mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"material.presets\",\"params\":{}}"))
+    if presets.field("presets") is .Some(v) {
+        if v.as_array() is .Some(items) { assert items.len() == 8 } else { assert false }
+    } else { assert false }
+    // Unknown preset and stale revision reject.
+    assert mtest_error(mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"material.preset\",\"params\":{\"expected_revision\":${s.revision()},\"preset\":\"unobtainium\"}}")) == rpc_invalid_params()
+    assert mtest_error(mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"material.create\",\"params\":{\"expected_revision\":0}}")) == rpc_stale_revision()
+}
+
+test "protocol set_graph validates atomically and evaluates" {
+    let s = Scene.new()
+    let created = mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"material.create\",\"params\":{\"expected_revision\":0,\"base\":[0.5,0.5,0.5],\"roughness\":0.5}}")
+    assert mtest_error(created) == 0
+    // Cyclic graph rejects; material stays graphless, revision intact.
+    let before = s.revision()
+    let cyclic = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"material.set_graph\",\"params\":{\"expected_revision\":${before},\"material\":0,\"nodes\":[{\"kind\":\"invert\",\"a\":0}],\"outputs\":{\"base\":0}}}"
+    assert mtest_error(mtest_call(mut s, cyclic)) == rpc_rejected()
+    assert s.revision() == before
+    assert !s.has_material_graph(0)
+    // Checker graph evaluates red/blue by UV.
+    let graph = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"material.set_graph\",\"params\":{\"expected_revision\":${s.revision()},\"material\":0,\"nodes\":[{\"kind\":\"procedural\",\"procedural\":{\"kind\":\"checker\",\"a\":[1,0,0],\"b\":[0,0,1],\"scale\":2}},{\"kind\":\"scalar\",\"scalar\":0.3}],\"outputs\":{\"base\":0,\"roughness\":1}}}"
+    assert mtest_error(mtest_call(mut s, graph)) == 0
+    let evaluated = mtest_result(mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"material.evaluate\",\"params\":{\"material\":0,\"uv\":[0.1,0.1]}}"))
+    if evaluated.clone().field("base") is .Some(v) {
+        if decode_vec3(v) is .Some(base) {
+            assert base.x == 1.0 && base.z == 0.0
+        } else { assert false }
+    } else { assert false }
+    if evaluated.field("roughness") is .Some(v) {
+        if v.as_f64() is .Some(roughness) { assert mtest_close(roughness, 0.3) } else { assert false }
+    } else { assert false }
+    // PPM import through protocol, then sample procedural directly.
+    let imported = mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"material.import_texture\",\"params\":{\"expected_revision\":${s.revision()},\"material\":0,\"data\":\"P3\\n1 1\\n255\\n255 0 0\\n\"}}")
+    assert mtest_error(imported) == 0
+    let sampled = mtest_result(mtest_call(mut s, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"material.sample_procedural\",\"params\":{\"kind\":\"checker\",\"uv\":[0.1,0.1],\"a\":[1,0,0],\"b\":[0,0,1],\"scale\":2}}"))
+    if sampled.field("color") is .Some(v) {
+        if decode_vec3(v) is .Some(color) {
+            assert color.x == 1.0
+        } else { assert false }
+    } else { assert false }
+    // Discovery lists the material operations.
+    if operation_lookup("material.set_graph") is .Some(spec) {
+        assert spec.mutates
+    } else { assert false }
+    if operation_lookup("material.evaluate") is .Some(spec) {
+        assert !spec.mutates
+    } else { assert false }
+}
+
+test "graph evaluation is deterministic across repeated runs" {
+    if material_preset(7) is .Some(graph) {
+        let ctx = mtest_ctx(0.123, 0.456)
+        if graph.evaluate(ctx) is .Some(a) {
+            if graph.evaluate(ctx) is .Some(b) {
+                assert a.material.base.x == b.material.base.x
+                assert a.material.base.y == b.material.base.y
+                assert a.values.len() == b.values.len()
+                for i in 0..a.values.len() {
+                    assert a.values[i].x == b.values[i].x
+                }
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    // Non-finite context rejects.
+    let graph = ShadeGraph.new(mtest_fallback())
+    graph.nodes = [ShadeNode.scalar(0.5)]
+    graph.outputs.roughness = .Some(0)
+    let bad = ShadeContext.new(Uv { u: 0.0 / 0.0, v: 0.0 }, mtest_vec(0.0, 0.0, 1.0), mtest_vec(0.0, 0.0, 1.0))
+    assert graph.evaluate(bad).is_none()
+}
