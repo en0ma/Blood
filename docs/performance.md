@@ -283,3 +283,90 @@ parse/decode/evaluate proper), checkpoint clone cost/RSS at 100k
 (shared immutable payloads), dedicated-hardware p95 trials,
 LOD/proxy streaming, parallel evaluation/render tasks, C4D
 comparison. No acceptance checkbox closes on this slice.
+
+## Slice 3 measurements (26 Dec 2026, main a28fc15 base)
+
+Shared VM, Blood v0.0.22 `-O3`, `--samples 3`, medians. Other
+work was running; treat as order-of-magnitude, not
+dedicated-hardware p95.
+
+### Staged open at 100k: root cause and fix
+
+Baseline this session: 100k-instance staged open ~7.2 s median
+(peak RSS ~537 MiB), consistent with the slice-2 range. Profiling
+by isolation found three compounding costs, none of them JSON
+parsing proper:
+
+1. **Whole-tree clones per field lookup.** `pget` cloned its entire
+   input tree before searching one field, and decode looked up
+   ~24 sections on the scene tree plus manifest/payload fields on
+   the document tree: dozens of deep clones of a 100k-object JSON
+   tree per open. `Json.field_clone` now borrows and clones only
+   the matched subtree; decode/parse/counts call sites no longer
+   clone `scene_json`/`payload`/`document` either.
+2. **Quadratic evaluation graph.** The Kahn ready set selected the
+   lowest-index ready node by linear scan: 100k instances sharing
+   one source become ready together, ~5e9 comparisons. A min-heap
+   ready set preserves the exact deterministic order in
+   O(log n) per node. Per-object generator/composition/cloner
+   dependency scans (quadratic on cloner-heavy scenes) became
+   reverse maps built once. Graph construction at 100k instances:
+   ~21.8 ms median.
+3. **Redundant transactional clone.** Staged open evaluated via
+   `evaluate_scene`, cloning the private staged scene it would
+   discard on failure anyway. `evaluate_scene_in_place` skips that
+   copy for staged callers; `evaluate_scene` keeps exact atomicity.
+
+After: **100k staged open ~0.93 s median** (bench p95 ~1.37 s,
+peak RSS ~395 MiB), roughly 8-10x faster than the same-session
+baseline. Isolation: parse + digest + counts alone
+(`bench_scale_project_inspect_100000`) ~492 ms, so about half the
+remaining open cost is the front half (JSON parse of the ~8 MiB
+document, canonical re-encode for digest verification); decode +
+evaluate is the rest. No acceptance checkbox closes on this.
+
+### Checkpoint: derived caches no longer duplicated
+
+`Scene.checkpoint_snapshot` omits derived caches (evaluated-face
+BVH, render TLAS/BLAS, query index, per-object
+acceleration/displacement caches) instead of cloning them and
+dropping only the query index afterwards; rollback already
+discarded them and they rebuild lazily. With no caches warm it
+takes the bulk-clone fast path. Cold checkpoint at 100k instances:
+~98 ms median, peak RSS ~316 MiB (unchanged class; authored
+payloads are still deep-cloned, see gaps). Warm-cache checkpoint
+at 10k instances (query index + TLAS built): ~1.9 ms median,
+peak RSS ~86 MiB. The live scene keeps its caches across a
+checkpoint; only the snapshot omits them.
+
+### LOD/proxy planning basics
+
+`scale3.blood`: deterministic planning pass, no authored mutation.
+`LodPolicy` thresholds on projected bounding-sphere diameter
+(default full >= 128 px, reduced >= 32 px, proxy >= 8 px, else
+culled from preview), face budgets per level (full / quarter /
+12-face bounding-box proxy / 0), `Scene.lod_report` with owner
+bounds computed once per geometry owner and reused by linked
+instances, and `Scene.proxy_mesh` (world bounding-box mesh).
+Hidden/deleted/bounds-less objects count as skipped, never
+silently culled. LOD report at 100k instances: ~6.5 ms median,
+one owner scanned. Renderer/streaming integration is not in this
+slice; the report is the planning contract agents consume.
+
+### Updated budgets vs targets
+
+| Gate C target | Measured | Status |
+| --- | --- | --- |
+| Warm transform + evaluation p95 < 100 ms @ 10k | Edit + refit median ~10 ms (slice 1) | Plausible, unverified p95 |
+| First useful 512px preview < 1 s @ 10k | ~0.89 s median incl. build (slice 1) | Plausible, unverified p95 |
+| 10k instances / 10M evaluated triangles | 10M-tri 64px preview ~320 ms; 100k instances fixtured | Measured shared-VM, unverified p95 |
+| Project save/open at gate scale | 100k save ~232 ms (slice 2); 100k open ~0.93 s median (slice 3) | Measured shared-VM, unverified p95 |
+| 2x faster median accepted revision vs C4D | No matched comparison run | Unverified |
+
+Remaining gaps: checkpoint authored-payload clone is still linear
+deep copy (~98 ms / ~316 MiB RSS at 100k; shared immutable
+authored payloads or a touched-record journal remain the design
+step, derived caches are now excluded), parse+digest front half
+of open (~492 ms at 100k), dedicated-hardware p95 trials, LOD
+renderer/streaming integration, parallel evaluation/render tasks,
+C4D comparison. No acceptance checkbox closes on this slice.
