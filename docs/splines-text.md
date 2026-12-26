@@ -34,12 +34,57 @@ filled-outline fonts (`font.blood`, M18 #161). No font is bundled.
 ### Outline fonts (user-supplied)
 
 `font.import` (base64, max 4 MiB decoded) or `Scene.add_font` parses
-a TrueType/OpenType **glyf** font into an authored asset with a
-content digest; invalid bytes reject atomically. Supported: sfnt
-1.0/`true`, cmap format 4 and 12, `hmtx` advances, `kern` format 0
-pairs, simple and composite glyphs (xy offsets, uniform/xy/2x2
+a TrueType/OpenType font into an authored asset with a content
+digest; invalid bytes reject atomically. Supported: sfnt 1.0/`true`
+and `OTTO`, cmap format 4 and 12, `hmtx` advances, `kern` format 0
+pairs, simple and composite glyf glyphs (xy offsets, uniform/xy/2x2
 scales, bounded recursion, cycle rejection). Every directory entry,
 table, offset and count is bounds-checked.
+
+Slice 2 (`font2.blood`) adds:
+
+- **CFF and CFF2 outlines**: INDEX/DICT parsing (including real-number
+  operands), local/global subroutines with bias, FDArray/FDSelect,
+  and a bounded Type2 charstring interpreter (moveto/lineto/curveto
+  families, flex, stems, hintmask/cntrmask skipping, arithmetic and
+  transient-array ops, `vsindex`/`blend` evaluated at the face's
+  variation coordinates through the CFF2 VarStore). Cubic contours
+  flatten adaptively and feed the same nesting/triangulation path as
+  glyf, so filled area, watertight meshes and defect checks behave
+  identically.
+- **Collections**: TTC/OTC face selection (`face_index` on
+  `font.import`, `Scene.add_font_face`); the whole file stays the
+  authored asset and the selected face persists in `blood-project/1`.
+- **GPOS kerning**: `kern` feature PairPos format 1 and class-based
+  format 2 (expanded to pairs, capped) plus SinglePos advance
+  adjustments. GPOS supersedes the legacy `kern` table when present.
+- **Ligatures/shaping basics**: GSUB `liga` LigatureSubst
+  longest-match shaping in layout, measure and `font.shape`;
+  ZWJ/ZWNJ are consumed. This is not complex shaping: no mark
+  positioning, reordering, bidi or script itemisation.
+- **Variable fonts**: `fvar` axes/instances, `avar` segment maps,
+  normalized coordinates, `gvar` tuple variations with packed point
+  numbers/deltas and IUP interpolation for untouched points, `HVAR`
+  advance deltas (with DeltaSetIndexMap), CFF2 `blend`. Coordinates
+  set via `font.set_variation` / `Scene.set_font_variation` with
+  arity and range validation; non-default coordinates persist in
+  `blood-project/1` (default documents stay byte-identical).
+- **Colour fonts**: COLR v0 base/layer records with CPAL palette
+  colours; `color_layers` / `color_glyph_meshes` build one mesh per
+  layer with its RGBA colour. COLR v1 paint graphs and CBDT/CBLC
+  bitmap strikes are reported by presence/version only, not rendered
+  as geometry.
+- **Identity and hinting**: `name` table family/full/PostScript
+  names; hinting bytecode (`fpgm`/`prep`/`cvt`/`gasp`) is measured
+  and reported via `hinting()` / `font.inspect`, never executed —
+  ppem raster fitting would distort the exact geometry this engine
+  guarantees.
+
+`tools/production_typeface.py` is the production-typeface fixture
+path: point it at a user-supplied typeface file (never bundled) and
+it imports, shapes, measures, builds a per-glyph title, renders and
+observes it, saves/reopens in a fresh process with stable IDs, and
+proves hidden-glyph defect detection plus branch repair.
 
 Geometry: quadratic contours flatten within a chord tolerance of
 0.05% of em size, rings classify by nesting depth (exterior vs
@@ -61,10 +106,11 @@ reference persist in `blood-project/1` (digest verified on open;
 font-free documents stay byte-identical), and wording edits after
 reopen rebuild from the stored font/style/spline placement.
 
-Not supported: CFF/CFF2 (`OTTO`), TrueType Collections, GPOS
-kerning, ligatures/complex shaping, hinting (ignored),
-colour/variable fonts, point-matching composites. Missing glyphs
-reject the whole operation; nothing is substituted.
+Not supported: complex shaping beyond ligatures (mark positioning,
+reordering, bidi), COLR v1 paint graphs and bitmap colour strikes
+as geometry, hinting execution, point-matching composites, `gvar`
+composite-component deltas and phantom-point advance variation.
+Missing glyphs reject the whole operation; nothing is substituted.
 
 ### Built-in stroke font
 
@@ -92,8 +138,12 @@ punctuation, space). Missing glyphs reject.
 
 ## Limitations
 
-- Outline fonts: glyf only (no CFF/collections/GPOS/shaping);
-  stroke font remains ASCII-only with a small kerning table.
+- Outline fonts: glyf/CFF/CFF2 with collections, GPOS kerning,
+  ligature shaping and variable axes; complex shaping, COLR v1
+  paint and bitmap strikes remain open. Stroke font remains
+  ASCII-only with a small kerning table. Independent/human visual
+  review of a production typeface title remains open for #161
+  acceptance.
 - Text volume double-counts stroke-joint overlaps (no Boolean union).
 - Sweep profile is a single closed polygon; no profile holes, no
   rail curves, scale is linear between the two end scales.
