@@ -112,3 +112,49 @@ orthogonalizes against the vertex normal.
 - `Scene.unwrap_uv` requires an unsubdivided object whose evaluated
   faces are its mesh faces, so island topology is the authored
   topology; generated/subdivided geometry must be baked first.
+
+## Conformal unwrap, seam cutting, scene attributes (foundation depth)
+
+`Mesh.unwrap_uv_conformal(seams)` is a least-squares conformal
+(LSCM) flattening: islands are face components across non-seam
+edges, each island is solved with barycentric-gradient conformal
+residuals weighted by sqrt(area), two farthest chart vertices pinned,
+Jacobi-preconditioned conjugate gradients on the normal equations
+(matrix-free), reporting islands, seams used, flipped faces, worst
+residual and iterations. Closed islands (no boundary edge) get
+automatic seam cuts from a dual spanning tree: tree adjacencies stay
+glued, every other shared edge becomes a seam, so the chart unfolds
+like a net with bounded anisotropy. Seam cutting is explicit:
+`Mesh.seam_edges_by_angle(threshold)` returns feature edges whose
+dihedral angle exceeds the threshold, `Mesh.seam_path(a, b)` returns
+a deterministic shortest edge path, and marked seams are validated
+against the mesh edge set. Scene/protocol surface:
+`Scene.unwrap_uv_conformal` and `uv.unwrap_conformal` (marked seams
+and/or `angle_threshold`, optional island packing, revision-guarded
+atomic).
+
+Named attributes now live on scene objects. `attribute.set_scalar` /
+`attribute.set_color` / `attribute.remove` / `attribute.inspect`
+manage scalar/color sets over vertex/corner/face domains with
+authored-vs-not-authored (null) values preserved. Attributes persist
+in `blood-project/1` authored documents (record omitted when empty,
+so attribute-free documents stay byte-identical; staged open
+validates names, domains, counts, masks and finiteness), propagate
+through modeling edits and Boolean results (merged from both
+operands through face origins), and copy on object duplicate.
+Subdivided/generated geometry rejects attribute authoring until
+baked. Interchange export of named attributes remains open.
+
+Large-mesh hot paths are near-linear: seam edges via one sorted
+edge-face record pass, distortion overlap via a UV-space uniform
+grid with exact triangle-area decisions (identical results to the
+former pairwise scan), duplicate-face detection via sorted vertex
+triples, island/shell ordering via merge sort, and no per-edge mesh
+clones in seam/island loops. Fixtures at 32,768 faces run inside the
+per-test timeout; benchmarks are in `foundation_benchmarks.blood`
+(shared-VM numbers, not dedicated-hardware p95).
+
+Measured on the shared VM (Blood v0.0.22, `-O3`, bench medians, not
+dedicated-hardware p95): 32,768-face grid seam edges ~6.9 ms,
+distortion overlap ~77.9 ms, duplicate faces ~1.4 ms, shell census
+~8.4 ms; 2,048-face conformal unwrap ~73.6 ms.
