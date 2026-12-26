@@ -282,6 +282,36 @@ class CliModes(unittest.TestCase):
                           "contact_and_ik_proofs"):
                 self.assertIn(phase, data["phases"])
                 self.assertGreater(data["phases"][phase]["ops"], 0)
+    def test_motion_graphics_fixture(self):
+        # M29 (#172): motion-graphics spot, spline hero + deformer
+        # stack, field cloners, temporal sequence, defect/repair.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = os.path.join(tmp, "report.json")
+            render = os.path.join(tmp, "hero.png")
+            proc = subprocess.run(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", "motion_graphics.py"),
+                 "--engine", ENGINE, "--report", report,
+                 "--render", render],
+                capture_output=True, text=True, timeout=180)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(report) as fh:
+                data = json.load(fh)
+            self.assertEqual(data["schema"], "motion-graphics/1")
+            self.assertEqual(data["status"], "pass")
+            self.assertGreater(data["assertions"], 70)
+            self.assertEqual(data["evidence"]["object_count"], 36)
+            self.assertEqual(data["evidence"]["hero"]["stack"],
+                             ["bend", "twist"])
+            self.assertEqual(
+                len(set(data["evidence"]["baseline"]
+                        ["sequence_digests"])), 25)
+            self.assertEqual(data["evidence"]["defect"]["object"], 2)
+            self.assertEqual(
+                data["evidence"]["defect"]["hero_pixels_after"], 0)
+            self.assertEqual(
+                data["evidence"]["baseline"]["png_sha256"],
+                data["evidence"]["final"]["png_sha256"])
             with open(render, "rb") as fh:
                 self.assertEqual(fh.read(8), b"\x89PNG\r\n\x1a\n")
 
