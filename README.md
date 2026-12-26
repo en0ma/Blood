@@ -85,6 +85,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/simulation.md` — XPBD cloth, soft bodies and particle emission (M09)
 - `docs/agent-alpha.md` — install/connect on-ramp
 - `docs/agent-authoring.md`, `docs/agent-protocol.md` — agent interface design and implemented protocol
+- `docs/animation.md` — curves, tangents, layers, clips and parameter bindings (M06)
 - `docs/primitives.md`, `docs/semantic-world.md`, `docs/core-boundary.md`
 
 ## License
