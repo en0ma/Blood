@@ -1,0 +1,1145 @@
+namespace spatial
+
+// M08 rigid-body dynamics: deterministic fixed-timestep world with
+// sphere/box/capsule/plane colliders, sequential-impulse contact solving
+// (normal + Coulomb friction, restitution, angular response), sleeping,
+// CCD substep boosting, snapshot/restore and scene binding. The older
+// Simulation type in simulation.blood remains as the axis-aligned
+// prototype; PhysicsWorld is the production path. See docs/dynamics.md.
+
+pub fn collider_sphere() -> u64 { 0 }
+pub fn collider_box() -> u64 { 1 }
+pub fn collider_capsule() -> u64 { 2 }
+pub fn collider_plane() -> u64 { 3 }
+
+fn dyn_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn dyn_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn dyn_one() -> Vec3 { Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+fn dyn_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn dyn_clamp(x: f64, lo: f64, hi: f64) -> f64 { x.max(lo).min(hi) }
+
+/// Rotate a vector by a unit quaternion (world = q * local).
+fn dyn_rotate(q: Quaternion, v: Vec3) -> Vec3 {
+    let u = Vec3 { x: q.x, y: q.y, z: q.z }
+    v.add(u.cross(u.cross(v).add(v.scale(q.w))).scale(2.0))
+}
+
+fn dyn_rotate_inv(q: Quaternion, v: Vec3) -> Vec3 {
+    dyn_rotate(Quaternion { x: -q.x, y: -q.y, z: -q.z, w: q.w }, v)
+}
+
+@derive(Copy)
+pub struct Collider {
+    pub kind: u64
+    pub radius: f64
+    pub half: Vec3
+    pub half_height: f64
+    pub normal: Vec3
+    pub offset: f64
+}
+
+pub fn Collider.sphere(radius: f64) -> Collider {
+    Collider { kind: 0, radius: radius, half: dyn_zero(), half_height: 0.0, normal: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, offset: 0.0 }
+}
+
+pub fn Collider.box(half: Vec3) -> Collider {
+    Collider { kind: 1, radius: 0.0, half: half, half_height: 0.0, normal: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, offset: 0.0 }
+}
+
+/// Capsule axis is local +Y; half_height is half the cylindrical segment.
+pub fn Collider.capsule(radius: f64, half_height: f64) -> Collider {
+    Collider { kind: 2, radius: radius, half: dyn_zero(), half_height: half_height, normal: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, offset: 0.0 }
+}
+
+/// Infinite half-space: points with normal.p < offset are inside.
+pub fn Collider.plane(normal: Vec3, offset: f64) -> Collider {
+    Collider { kind: 3, radius: 0.0, half: dyn_zero(), half_height: 0.0, normal: normal, offset: offset }
+}
+
+pub fn Collider.valid(c: Collider) -> bool {
+    if c.kind == 0 {
+        return c.radius > 0.0 && c.radius.is_finite()
+    }
+    if c.kind == 1 {
+        return c.half.x > 0.0 && c.half.y > 0.0 && c.half.z > 0.0 && dyn_finite(c.half)
+    }
+    if c.kind == 2 {
+        return c.radius > 0.0 && c.radius.is_finite() && c.half_height >= 0.0 && c.half_height.is_finite()
+    }
+    if c.kind == 3 {
+        return dyn_finite(c.normal) && dyn_len(c.normal) > 0.0 && c.offset.is_finite()
+    }
+    false
+}
+
+pub fn Collider.volume(c: Collider) -> f64 {
+    if c.kind == 0 {
+        return 4.0 / 3.0 * std.f64.PI * c.radius * c.radius * c.radius
+    }
+    if c.kind == 1 {
+        return 8.0 * c.half.x * c.half.y * c.half.z
+    }
+    if c.kind == 2 {
+        let cyl = std.f64.PI * c.radius * c.radius * 2.0 * c.half_height
+        return cyl + 4.0 / 3.0 * std.f64.PI * c.radius * c.radius * c.radius
+    }
+    0.0
+}
+
+/// Diagonal inertia tensor in the collider local frame for a solid of
+/// uniform density with the given mass. Capsule uses the solid-cylinder
+/// plus sphere approximation documented in docs/dynamics.md.
+pub fn Collider.inertia(c: Collider, mass: f64) -> Vec3 {
+    if c.kind == 0 {
+        let i = 0.4 * mass * c.radius * c.radius
+        return Vec3 { x: i, y: i, z: i }
+    }
+    if c.kind == 1 {
+        let x = mass / 3.0 * (c.half.y * c.half.y + c.half.z * c.half.z)
+        let y = mass / 3.0 * (c.half.x * c.half.x + c.half.z * c.half.z)
+        let z = mass / 3.0 * (c.half.x * c.half.x + c.half.y * c.half.y)
+        return Vec3 { x: x, y: y, z: z }
+    }
+    if c.kind == 2 {
+        let h = 2.0 * c.half_height
+        let axial = 0.5 * mass * c.radius * c.radius
+        let side = mass * (3.0 * c.radius * c.radius + h * h) / 12.0
+        return Vec3 { x: side, y: axial, z: side }
+    }
+    dyn_one()
+}
+
+pub fn Collider.bounding_radius(c: Collider) -> f64 {
+    if c.kind == 0 { return c.radius }
+    if c.kind == 1 { return dyn_len(c.half) }
+    if c.kind == 2 { return c.half_height + c.radius }
+    1000000000.0
+}
+
+/// Smallest feature size, used to size CCD substeps.
+pub fn Collider.min_radius(c: Collider) -> f64 {
+    if c.kind == 0 || c.kind == 2 { return c.radius }
+    if c.kind == 1 { return c.half.x.min(c.half.y).min(c.half.z) }
+    1.0
+}
+
+@derive(Copy)
+pub struct DynBody {
+    pub object: Option<u64>
+    pub collider: Collider
+    pub position: Vec3
+    pub orientation: Quaternion
+    pub velocity: Vec3
+    pub angular_velocity: Vec3
+    pub mass: f64
+    pub inertia: Vec3
+    pub dynamic: bool
+    pub restitution: f64
+    pub friction: f64
+    pub linear_damping: f64
+    pub angular_damping: f64
+    pub gravity_scale: f64
+    pub ccd: bool
+    pub sleeping: bool
+    pub sleep_timer: f64
+    pub force: Vec3
+    pub torque: Vec3
+    pub scale: Vec3
+}
+
+fn dyn_body_base(collider: Collider, position: Vec3, mass: f64, dynamic: bool) -> DynBody {
+    DynBody {
+        object: .None
+        collider: collider
+        position: position
+        orientation: Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+        velocity: dyn_zero()
+        angular_velocity: dyn_zero()
+        mass: mass
+        inertia: collider.inertia(mass.max(0.000001))
+        dynamic: dynamic
+        restitution: 0.0
+        friction: 0.5
+        linear_damping: 0.0
+        angular_damping: 0.0
+        gravity_scale: 1.0
+        ccd: false
+        sleeping: false
+        sleep_timer: 0.0
+        force: dyn_zero()
+        torque: dyn_zero()
+        scale: dyn_one()
+    }
+}
+
+pub fn DynBody.dynamic(collider: Collider, position: Vec3, mass: f64) -> DynBody {
+    dyn_body_base(collider, position, mass, true)
+}
+
+pub fn DynBody.static_body(collider: Collider, position: Vec3) -> DynBody {
+    dyn_body_base(collider, position, 0.0, false)
+}
+
+/// Body whose mass comes from collider volume times density (kg/m^3).
+pub fn DynBody.from_density(collider: Collider, position: Vec3, density: f64) -> DynBody {
+    dyn_body_base(collider, position, collider.volume() * density, true)
+}
+
+pub fn DynBody.valid(b: DynBody) -> bool {
+    if !b.collider.valid() { return false }
+    if !dyn_finite(b.position) || !dyn_finite(b.velocity) || !dyn_finite(b.angular_velocity) { return false }
+    if !dyn_finite(b.force) || !dyn_finite(b.torque) || !dyn_finite(b.scale) { return false }
+    if !(b.restitution >= 0.0 && b.restitution <= 1.0) { return false }
+    if !(b.friction >= 0.0 && b.friction.is_finite()) { return false }
+    if !(b.linear_damping >= 0.0 && b.linear_damping.is_finite()) { return false }
+    if !(b.angular_damping >= 0.0 && b.angular_damping.is_finite()) { return false }
+    if !b.gravity_scale.is_finite() { return false }
+    if b.orientation.unit().is_none() { return false }
+    if b.dynamic {
+        if !(b.mass > 0.0 && b.mass.is_finite()) { return false }
+        if !(b.inertia.x > 0.0 && b.inertia.y > 0.0 && b.inertia.z > 0.0 && dyn_finite(b.inertia)) { return false }
+        if b.collider.kind == 3 { return false }
+    }
+    true
+}
+
+pub fn DynBody.inverse_mass(b: DynBody) -> f64 {
+    if b.dynamic && !b.sleeping { 1.0 / b.mass } else { 0.0 }
+}
+
+/// World-space inverse inertia applied to a torque/impulse direction.
+fn dyn_inv_inertia_apply(b: DynBody, world: Vec3) -> Vec3 {
+    if !b.dynamic || b.sleeping { return dyn_zero() }
+    let local = dyn_rotate_inv(b.orientation, world)
+    let scaled = Vec3 { x: local.x / b.inertia.x, y: local.y / b.inertia.y, z: local.z / b.inertia.z }
+    dyn_rotate(b.orientation, scaled)
+}
+
+fn dyn_point_velocity(b: DynBody, point: Vec3) -> Vec3 {
+    b.velocity.add(b.angular_velocity.cross(point.sub(b.position)))
+}
+
+fn dyn_apply_impulse(mut b: DynBody, impulse: Vec3, point: Vec3) {
+    if !b.dynamic || b.sleeping { return }
+    b.velocity = b.velocity.add(impulse.scale(1.0 / b.mass))
+    let r = point.sub(b.position)
+    b.angular_velocity = b.angular_velocity.add(dyn_inv_inertia_apply(b, r.cross(impulse)))
+}
+
+@derive(Copy)
+pub struct DynContact {
+    pub a: u64
+    pub b: u64
+    pub normal: Vec3
+    pub point: Vec3
+    pub penetration: f64
+}
+
+fn dyn_segment_closest(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let s = 0.0
+    let t = 0.0
+    if a <= 0.000000000001 && e <= 0.000000000001 {
+        return (p1, p2)
+    }
+    if a <= 0.000000000001 {
+        t = dyn_clamp(f / e, 0.0, 1.0)
+    } else {
+        let c = d1.dot(r)
+        if e <= 0.000000000001 {
+            s = dyn_clamp(-c / a, 0.0, 1.0)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom > 0.000000000001 {
+                s = dyn_clamp((b * f - c * e) / denom, 0.0, 1.0)
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = dyn_clamp(-c / a, 0.0, 1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = dyn_clamp((b - c) / a, 0.0, 1.0)
+            }
+        }
+    }
+    (p1.add(d1.scale(s)), p2.add(d2.scale(t)))
+}
+
+fn dyn_capsule_segment(b: DynBody) -> (Vec3, Vec3) {
+    let axis = dyn_rotate(b.orientation, Vec3 { x: 0.0, y: 1.0, z: 0.0 }).scale(b.collider.half_height)
+    (b.position.sub(axis), b.position.add(axis))
+}
+
+fn dyn_box_axes(b: DynBody) -> (Vec3, Vec3, Vec3) {
+    (
+        dyn_rotate(b.orientation, Vec3 { x: 1.0, y: 0.0, z: 0.0 }),
+        dyn_rotate(b.orientation, Vec3 { x: 0.0, y: 1.0, z: 0.0 }),
+        dyn_rotate(b.orientation, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    )
+}
+
+fn dyn_support(b: DynBody, dir: Vec3) -> Vec3 {
+    if b.collider.kind == 0 {
+        if dir.unit() is .Some(n) { return b.position.add(n.scale(b.collider.radius)) }
+        return b.position
+    }
+    if b.collider.kind == 2 {
+        let seg = dyn_capsule_segment(b)
+        let end = if dir.dot(seg.1) > dir.dot(seg.0) { seg.1 } else { seg.0 }
+        if dir.unit() is .Some(n) { return end.add(n.scale(b.collider.radius)) }
+        return end
+    }
+    let axes = dyn_box_axes(b)
+    let local = Vec3 {
+        x: if dir.dot(axes.0) >= 0.0 { b.collider.half.x } else { -b.collider.half.x }
+        y: if dir.dot(axes.1) >= 0.0 { b.collider.half.y } else { -b.collider.half.y }
+        z: if dir.dot(axes.2) >= 0.0 { b.collider.half.z } else { -b.collider.half.z }
+    }
+    b.position.add(dyn_rotate(b.orientation, local))
+}
+
+// Narrowphase. Normal points from A toward B; penetration > 0 is overlap.
+fn dyn_collide(a: DynBody, b: DynBody, ai: u64, bi: u64) -> Option<DynContact> {
+    if a.collider.kind == 3 && b.collider.kind == 3 { return .None }
+    if a.collider.kind == 3 {
+        if dyn_collide_plane(b, a) is .Some(c) {
+            return .Some(DynContact { a: ai, b: bi, normal: c.normal.scale(-1.0), point: c.point, penetration: c.penetration })
+        }
+        return .None
+    }
+    if b.collider.kind == 3 {
+        if dyn_collide_plane(a, b) is .Some(c) {
+            return .Some(DynContact { a: ai, b: bi, normal: c.normal, point: c.point, penetration: c.penetration })
+        }
+        return .None
+    }
+    let ka = a.collider.kind
+    let kb = b.collider.kind
+    if ka == 0 && kb == 0 {
+        return dyn_contact_spheres(a.position, a.collider.radius, b.position, b.collider.radius, ai, bi)
+    }
+    if ka == 0 && kb == 1 {
+        if dyn_sphere_box(a.position, a.collider.radius, b) is .Some(c) {
+            return .Some(DynContact { a: ai, b: bi, normal: c.normal.scale(-1.0), point: c.point, penetration: c.penetration })
+        }
+        return .None
+    }
+    if ka == 1 && kb == 0 {
+        if dyn_sphere_box(b.position, b.collider.radius, a) is .Some(c) {
+            return .Some(DynContact { a: ai, b: bi, normal: c.normal, point: c.point, penetration: c.penetration })
+        }
+        return .None
+    }
+    if ka == 0 && kb == 2 {
+        let seg = dyn_capsule_segment(b)
+        let pair = dyn_segment_closest(a.position, a.position, seg.0, seg.1)
+        return dyn_contact_spheres(a.position, a.collider.radius, pair.1, b.collider.radius, ai, bi)
+    }
+    if ka == 2 && kb == 0 {
+        let seg = dyn_capsule_segment(a)
+        let pair = dyn_segment_closest(seg.0, seg.1, b.position, b.position)
+        return dyn_contact_spheres(pair.0, a.collider.radius, b.position, b.collider.radius, ai, bi)
+    }
+    if ka == 2 && kb == 2 {
+        let sa = dyn_capsule_segment(a)
+        let sb = dyn_capsule_segment(b)
+        let pair = dyn_segment_closest(sa.0, sa.1, sb.0, sb.1)
+        return dyn_contact_spheres(pair.0, a.collider.radius, pair.1, b.collider.radius, ai, bi)
+    }
+    if ka == 2 && kb == 1 {
+        if dyn_capsule_box(a, b) is .Some(c) {
+            return .Some(DynContact { a: ai, b: bi, normal: c.normal.scale(-1.0), point: c.point, penetration: c.penetration })
+        }
+        return .None
+    }
+    if ka == 1 && kb == 2 {
+        if dyn_capsule_box(b, a) is .Some(c) {
+            return .Some(DynContact { a: ai, b: bi, normal: c.normal, point: c.point, penetration: c.penetration })
+        }
+        return .None
+    }
+    dyn_box_box(a, b, ai, bi)
+}
+
+fn dyn_contact_spheres(pa: Vec3, ra: f64, pb: Vec3, rb: f64, ai: u64, bi: u64) -> Option<DynContact> {
+    let delta = pb.sub(pa)
+    let dist = dyn_len(delta)
+    let pen = ra + rb - dist
+    if pen <= 0.0 { return .None }
+    let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    if dist > 0.000000000001 { normal = delta.scale(1.0 / dist) }
+    let point = pa.add(normal.scale(ra - pen * 0.5))
+    .Some(DynContact { a: ai, b: bi, normal: normal, point: point, penetration: pen })
+}
+
+// Contact normal points from the box toward the sphere.
+fn dyn_sphere_box(center: Vec3, radius: f64, box_body: DynBody) -> Option<DynContact> {
+    let local = dyn_rotate_inv(box_body.orientation, center.sub(box_body.position))
+    let half = box_body.collider.half
+    let clamped = Vec3 {
+        x: dyn_clamp(local.x, -half.x, half.x)
+        y: dyn_clamp(local.y, -half.y, half.y)
+        z: dyn_clamp(local.z, -half.z, half.z)
+    }
+    if clamped.x == local.x && clamped.y == local.y && clamped.z == local.z {
+        // Center inside the box: exit along the shallowest face.
+        let dx = half.x - local.x.abs()
+        let dy = half.y - local.y.abs()
+        let dz = half.z - local.z.abs()
+        let n_local = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        let depth = dx
+        if dy < depth { depth = dy; n_local = Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+        if dz < depth { depth = dz; n_local = Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+        if n_local.x != 0.0 && local.x < 0.0 { n_local.x = -1.0 }
+        if n_local.y != 0.0 && local.y < 0.0 { n_local.y = -1.0 }
+        if n_local.z != 0.0 && local.z < 0.0 { n_local.z = -1.0 }
+        let face = Vec3 { x: local.x, y: local.y, z: local.z }
+        if n_local.x != 0.0 { face.x = n_local.x * half.x }
+        if n_local.y != 0.0 { face.y = n_local.y * half.y }
+        if n_local.z != 0.0 { face.z = n_local.z * half.z }
+        return .Some(DynContact {
+            a: 0, b: 0
+            normal: dyn_rotate(box_body.orientation, n_local)
+            point: box_body.position.add(dyn_rotate(box_body.orientation, face))
+            penetration: depth + radius
+        })
+    }
+    let closest = box_body.position.add(dyn_rotate(box_body.orientation, clamped))
+    let delta = center.sub(closest)
+    let dist = dyn_len(delta)
+    if dist >= radius { return .None }
+    let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    if dist > 0.000000000001 { normal = delta.scale(1.0 / dist) }
+    .Some(DynContact { a: 0, b: 0, normal: normal, point: closest, penetration: radius - dist })
+}
+
+// Normal points from the box toward the capsule. Alternating projection
+// between the capsule segment and the box converges for convex shapes.
+fn dyn_capsule_box(capsule: DynBody, box_body: DynBody) -> Option<DynContact> {
+    let seg = dyn_capsule_segment(capsule)
+    let on_segment = capsule.position
+    let on_box = box_body.position
+    for i in 0..16 {
+        if dyn_sphere_box(on_segment, 0.0, box_body) is .Some(c) {
+            on_box = c.point
+        } else {
+            let local = dyn_rotate_inv(box_body.orientation, on_segment.sub(box_body.position))
+            let half = box_body.collider.half
+            let clamped = Vec3 {
+                x: dyn_clamp(local.x, -half.x, half.x)
+                y: dyn_clamp(local.y, -half.y, half.y)
+                z: dyn_clamp(local.z, -half.z, half.z)
+            }
+            on_box = box_body.position.add(dyn_rotate(box_body.orientation, clamped))
+        }
+        let pair = dyn_segment_closest(seg.0, seg.1, on_box, on_box)
+        on_segment = pair.0
+    }
+    let delta = on_segment.sub(on_box)
+    let dist = dyn_len(delta)
+    if dist >= capsule.collider.radius {
+        // Segment may still cross the box with both projections inside.
+        if dyn_sphere_box(on_segment, capsule.collider.radius, box_body) is .Some(c) {
+            return .Some(c)
+        }
+        return .None
+    }
+    if dist <= 0.000000000001 {
+        if dyn_sphere_box(on_segment, capsule.collider.radius, box_body) is .Some(c) {
+            return .Some(c)
+        }
+        return .None
+    }
+    .Some(DynContact {
+        a: 0, b: 0
+        normal: delta.scale(1.0 / dist)
+        point: on_box
+        penetration: capsule.collider.radius - dist
+    })
+}
+
+fn dyn_box_box(a: DynBody, b: DynBody, ai: u64, bi: u64) -> Option<DynContact> {
+    let axes_a = dyn_box_axes(a)
+    let axes_b = dyn_box_axes(b)
+    let candidates: Vec<Vec3> = [
+        axes_a.0, axes_a.1, axes_a.2, axes_b.0, axes_b.1, axes_b.2
+        axes_a.0.cross(axes_b.0), axes_a.0.cross(axes_b.1), axes_a.0.cross(axes_b.2)
+        axes_a.1.cross(axes_b.0), axes_a.1.cross(axes_b.1), axes_a.1.cross(axes_b.2)
+        axes_a.2.cross(axes_b.0), axes_a.2.cross(axes_b.1), axes_a.2.cross(axes_b.2)
+    ]
+    let delta = b.position.sub(a.position)
+    let best_pen = 1000000000.0
+    let best_axis = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    for i in 0..candidates.len() {
+        let axis = candidates[i]
+        if dyn_len(axis) < 0.0001 { continue }
+        if axis.unit() is .Some(n) {
+            let ra = a.collider.half.x * n.dot(axes_a.0).abs()
+                + a.collider.half.y * n.dot(axes_a.1).abs()
+                + a.collider.half.z * n.dot(axes_a.2).abs()
+            let rb = b.collider.half.x * n.dot(axes_b.0).abs()
+                + b.collider.half.y * n.dot(axes_b.1).abs()
+                + b.collider.half.z * n.dot(axes_b.2).abs()
+            let dist = delta.dot(n).abs()
+            let pen = ra + rb - dist
+            if pen <= 0.0 { return .None }
+            if pen < best_pen {
+                best_pen = pen
+                best_axis = if delta.dot(n) >= 0.0 { n } else { n.scale(-1.0) }
+            }
+        }
+    }
+    let pa = dyn_support(a, best_axis)
+    let pb = dyn_support(b, best_axis.scale(-1.0))
+    .Some(DynContact {
+        a: ai, b: bi
+        normal: best_axis
+        point: pa.add(pb).scale(0.5)
+        penetration: best_pen
+    })
+}
+
+// Normal points from the body toward the plane's solid side, i.e. the
+// direction that resolves penetration is -normal... see dyn_collide:
+// returned normal is the plane normal flipped so it points from the
+// body into the plane; callers orient it.
+fn dyn_collide_plane(body: DynBody, plane: DynBody) -> Option<DynContact> {
+    if plane.collider.normal.unit() is .Some(n) {
+        let support = dyn_support(body, n.scale(-1.0))
+        let dist = n.dot(support) - plane.collider.offset
+        if dist >= 0.0 { return .None }
+        return .Some(DynContact {
+            a: 0, b: 0
+            normal: n.scale(-1.0)
+            point: support
+            penetration: -dist
+        })
+    }
+    .None
+}
+
+
+fn dyn_box_corners(b: DynBody) -> Vec<Vec3> {
+    let corners: Vec<Vec3> = []
+    for i in 0..8 {
+        let sx = if i % 2 == 0 { -1.0 } else { 1.0 }
+        let sy = if (i / 2) % 2 == 0 { -1.0 } else { 1.0 }
+        let sz = if i / 4 == 0 { -1.0 } else { 1.0 }
+        let local = Vec3 { x: sx * b.collider.half.x, y: sy * b.collider.half.y, z: sz * b.collider.half.z }
+        corners.push(b.position.add(dyn_rotate(b.orientation, local)))
+    }
+    corners
+}
+
+fn dyn_point_in_box(p: Vec3, b: DynBody, margin: f64) -> bool {
+    let local = dyn_rotate_inv(b.orientation, p.sub(b.position))
+    local.x.abs() <= b.collider.half.x + margin
+        && local.y.abs() <= b.collider.half.y + margin
+        && local.z.abs() <= b.collider.half.z + margin
+}
+
+// Contact manifold: face contacts get one point per participating
+// corner so stacks do not rock on a single central point.
+fn dyn_manifold(a: DynBody, b: DynBody, ai: u64, bi: u64) -> Vec<DynContact> {
+    let contacts: Vec<DynContact> = []
+    if a.collider.kind == 3 && b.collider.kind == 1 {
+        if a.collider.normal.unit() is .Some(n) {
+            let corners = dyn_box_corners(b)
+            for i in 0..corners.len() {
+                let dist = n.dot(corners[i]) - a.collider.offset
+                if dist < 0.002 {
+                    contacts.push(DynContact { a: ai, b: bi, normal: n, point: corners[i], penetration: (0.0 - dist).max(0.0) })
+                }
+            }
+        }
+        return contacts
+    }
+    if b.collider.kind == 3 && a.collider.kind == 1 {
+        if b.collider.normal.unit() is .Some(n) {
+            let corners = dyn_box_corners(a)
+            for i in 0..corners.len() {
+                let dist = n.dot(corners[i]) - b.collider.offset
+                if dist < 0.002 {
+                    contacts.push(DynContact { a: ai, b: bi, normal: n.scale(-1.0), point: corners[i], penetration: (0.0 - dist).max(0.0) })
+                }
+            }
+        }
+        return contacts
+    }
+    if a.collider.kind == 1 && b.collider.kind == 1 {
+        if dyn_box_box(a, b, ai, bi) is .Some(base) {
+            let corners_a = dyn_box_corners(a)
+            for i in 0..corners_a.len() {
+                if dyn_point_in_box(corners_a[i], b, 0.002) {
+                    contacts.push(DynContact { a: ai, b: bi, normal: base.normal, point: corners_a[i], penetration: base.penetration })
+                }
+            }
+            let corners_b = dyn_box_corners(b)
+            for i in 0..corners_b.len() {
+                if dyn_point_in_box(corners_b[i], a, 0.002) {
+                    contacts.push(DynContact { a: ai, b: bi, normal: base.normal, point: corners_b[i], penetration: base.penetration })
+                }
+            }
+            if contacts.len() == 0 { contacts.push(base) }
+        }
+        return contacts
+    }
+    if dyn_collide(a, b, ai, bi) is .Some(c) {
+        contacts.push(c)
+    }
+    contacts
+}
+
+pub struct PhysicsSnapshot {
+    priv bodies: Vec<DynBody>
+    priv ticks: u64
+}
+
+pub struct PhysicsWorld {
+    priv bodies: Vec<DynBody>
+    priv gravity: Vec3
+    priv dt: f64
+    priv substeps: u64
+    priv iterations: u64
+    priv ticks: u64
+    priv last_contacts: u64
+    priv last_max_penetration: f64
+}
+
+pub fn PhysicsWorld.new(dt: f64, gravity: Vec3, substeps: u64) -> Option<PhysicsWorld> {
+    if !(dt > 0.0 && dt.is_finite() && dyn_finite(gravity)) { return .None }
+    if substeps == 0 || substeps > 256 { return .None }
+    .Some(PhysicsWorld {
+        bodies: []
+        gravity: gravity
+        dt: dt
+        substeps: substeps
+        iterations: 10
+        ticks: 0
+        last_contacts: 0
+        last_max_penetration: 0.0
+    })
+}
+
+pub fn PhysicsWorld.set_iterations(mut w: PhysicsWorld, iterations: u64) -> bool {
+    if iterations == 0 || iterations > 100 { return false }
+    w.iterations = iterations
+    true
+}
+
+pub fn PhysicsWorld.add_body(mut w: PhysicsWorld, body: DynBody) -> Option<u64> {
+    if !body.valid() { return .None }
+    if w.bodies.len() >= 4096 { return .None }
+    let stored = body
+    if stored.orientation.unit() is .Some(q) { stored.orientation = q }
+    if stored.collider.kind == 3 {
+        if stored.collider.normal.unit() is .Some(n) { stored.collider.normal = n }
+    }
+    let id = w.bodies.len()
+    w.bodies.push(stored)
+    .Some(id)
+}
+
+pub fn PhysicsWorld.body(w: PhysicsWorld, id: u64) -> Option<DynBody> {
+    w.bodies.get_cloned(id)
+}
+
+pub fn PhysicsWorld.body_count(w: PhysicsWorld) -> u64 { w.bodies.len() }
+pub fn PhysicsWorld.time(w: PhysicsWorld) -> f64 { w.ticks.to_f64() * w.dt }
+pub fn PhysicsWorld.ticks(w: PhysicsWorld) -> u64 { w.ticks }
+pub fn PhysicsWorld.contact_count(w: PhysicsWorld) -> u64 { w.last_contacts }
+pub fn PhysicsWorld.max_penetration(w: PhysicsWorld) -> f64 { w.last_max_penetration }
+
+pub fn PhysicsWorld.awake_count(w: PhysicsWorld) -> u64 {
+    let count: u64 = 0
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].dynamic && !w.bodies[i].sleeping { count += 1 }
+    }
+    count
+}
+
+pub fn PhysicsWorld.total_momentum(w: PhysicsWorld) -> Vec3 {
+    let total = dyn_zero()
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.dynamic { total = total.add(b.velocity.scale(b.mass)) }
+    }
+    total
+}
+
+pub fn PhysicsWorld.kinetic_energy(w: PhysicsWorld) -> f64 {
+    let total = 0.0
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.dynamic {
+            total += 0.5 * b.mass * b.velocity.dot(b.velocity)
+            let local_w = dyn_rotate_inv(b.orientation, b.angular_velocity)
+            total += 0.5 * (b.inertia.x * local_w.x * local_w.x
+                + b.inertia.y * local_w.y * local_w.y
+                + b.inertia.z * local_w.z * local_w.z)
+        }
+    }
+    total
+}
+
+pub fn PhysicsWorld.snapshot(w: PhysicsWorld) -> PhysicsSnapshot {
+    PhysicsSnapshot { bodies: w.bodies.clone(), ticks: w.ticks }
+}
+
+pub fn PhysicsWorld.restore(mut w: PhysicsWorld, snapshot: PhysicsSnapshot) -> bool {
+    if snapshot.bodies.len() != w.bodies.len() { return false }
+    w.bodies = snapshot.bodies.clone()
+    w.ticks = snapshot.ticks
+    true
+}
+
+pub fn PhysicsWorld.wake(mut w: PhysicsWorld, id: u64) -> bool {
+    if id >= w.bodies.len() { return false }
+    w.bodies[id].sleeping = false
+    w.bodies[id].sleep_timer = 0.0
+    true
+}
+
+pub fn PhysicsWorld.set_velocity(mut w: PhysicsWorld, id: u64, velocity: Vec3, angular: Vec3) -> bool {
+    if id >= w.bodies.len() || !dyn_finite(velocity) || !dyn_finite(angular) { return false }
+    w.bodies[id].velocity = velocity
+    w.bodies[id].angular_velocity = angular
+    w.bodies[id].sleeping = false
+    w.bodies[id].sleep_timer = 0.0
+    true
+}
+
+pub fn PhysicsWorld.set_force(mut w: PhysicsWorld, id: u64, force: Vec3, torque: Vec3) -> bool {
+    if id >= w.bodies.len() || !dyn_finite(force) || !dyn_finite(torque) { return false }
+    w.bodies[id].force = force
+    w.bodies[id].torque = torque
+    if dyn_len(force) > 0.0 || dyn_len(torque) > 0.0 {
+        w.bodies[id].sleeping = false
+        w.bodies[id].sleep_timer = 0.0
+    }
+    true
+}
+
+pub fn PhysicsWorld.apply_impulse(mut w: PhysicsWorld, id: u64, impulse: Vec3, point: Vec3) -> bool {
+    if id >= w.bodies.len() || !dyn_finite(impulse) || !dyn_finite(point) { return false }
+    if !w.bodies[id].dynamic { return false }
+    w.bodies[id].sleeping = false
+    w.bodies[id].sleep_timer = 0.0
+    let body = w.bodies[id]
+    dyn_apply_impulse(mut body, impulse, point)
+    w.bodies[id] = body
+    true
+}
+
+fn dyn_effective_substeps(w: PhysicsWorld) -> u64 {
+    let steps = w.substeps
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.dynamic && b.ccd && !b.sleeping {
+            let travel = dyn_len(b.velocity) * w.dt
+            let allowed = 0.5 * b.collider.min_radius()
+            if allowed > 0.0 && travel > allowed {
+                let needed = (travel / allowed).ceil()
+                if needed > steps.to_f64() {
+                    steps = needed.min(256.0).to_u64()
+                }
+            }
+        }
+    }
+    steps
+}
+
+fn dyn_integrate(mut w: PhysicsWorld, h: f64) {
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if !b.dynamic || b.sleeping { continue }
+        let accel = w.gravity.scale(b.gravity_scale).add(b.force.scale(1.0 / b.mass))
+        b.velocity = b.velocity.add(accel.scale(h))
+        let lin = (1.0 - b.linear_damping * h).max(0.0)
+        let ang = (1.0 - b.angular_damping * h).max(0.0)
+        b.velocity = b.velocity.scale(lin)
+        let local_torque = dyn_rotate_inv(b.orientation, b.torque)
+        let local_w = dyn_rotate_inv(b.orientation, b.angular_velocity)
+        // Euler equations in the local frame (gyroscopic term included).
+        let gyro = Vec3 {
+            x: (b.inertia.z - b.inertia.y) * local_w.y * local_w.z
+            y: (b.inertia.x - b.inertia.z) * local_w.z * local_w.x
+            z: (b.inertia.y - b.inertia.x) * local_w.x * local_w.y
+        }
+        let local_alpha = Vec3 {
+            x: (local_torque.x - gyro.x) / b.inertia.x
+            y: (local_torque.y - gyro.y) / b.inertia.y
+            z: (local_torque.z - gyro.z) / b.inertia.z
+        }
+        let next_local_w = local_w.add(local_alpha.scale(h)).scale(ang)
+        b.angular_velocity = dyn_rotate(b.orientation, next_local_w)
+        b.position = b.position.add(b.velocity.scale(h))
+        let speed = dyn_len(b.angular_velocity)
+        if speed > 0.0 {
+            if Quaternion.axis_angle(b.angular_velocity, speed * h) is .Some(delta) {
+                if delta.compose(b.orientation).unit() is .Some(q) {
+                    b.orientation = q
+                }
+            }
+        }
+        w.bodies[i] = b
+    }
+}
+
+fn dyn_collect_contacts(w: PhysicsWorld) -> Vec<DynContact> {
+    let contacts: Vec<DynContact> = []
+    for i in 0..w.bodies.len() {
+        for j in (i + 1)..w.bodies.len() {
+            let a = w.bodies[i]
+            let b = w.bodies[j]
+            if !a.dynamic && !b.dynamic { continue }
+            if a.sleeping && b.sleeping { continue }
+            if a.collider.kind != 3 && b.collider.kind != 3 {
+                let reach = a.collider.bounding_radius() + b.collider.bounding_radius()
+                if dyn_len(b.position.sub(a.position)) > reach { continue }
+            }
+            let manifold = dyn_manifold(a, b, i, j)
+            for k in 0..manifold.len() {
+                contacts.push(manifold[k])
+            }
+        }
+    }
+    contacts
+}
+
+fn dyn_solve_contact(mut w: PhysicsWorld, c: DynContact, h: f64, apply_friction: bool, normal_total: f64, share: f64) -> f64 {
+    let a = w.bodies[c.a]
+    let b = w.bodies[c.b]
+    // Wake sleeping bodies struck by a moving awake body.
+    if a.sleeping && b.dynamic && !b.sleeping && dyn_len(b.velocity) > 0.1 {
+        a.sleeping = false
+        a.sleep_timer = 0.0
+    }
+    if b.sleeping && a.dynamic && !a.sleeping && dyn_len(a.velocity) > 0.1 {
+        b.sleeping = false
+        b.sleep_timer = 0.0
+    }
+    let ima = a.inverse_mass()
+    let imb = b.inverse_mass()
+    if ima + imb <= 0.0 {
+        w.bodies[c.a] = a
+        w.bodies[c.b] = b
+        return 0.0
+    }
+    let n = c.normal
+    let ra = c.point.sub(a.position)
+    let rb = c.point.sub(b.position)
+    let rv = dyn_point_velocity(b, c.point).sub(dyn_point_velocity(a, c.point))
+    let vn = rv.dot(n)
+    let restitution = a.restitution.max(b.restitution)
+    // Restitution only for impacts fast enough to avoid jitter at rest.
+    let target = if vn < -1.0 { -restitution * vn } else { 0.0 }
+    let kn = ima + imb
+        + n.dot(dyn_inv_inertia_apply(a, ra.cross(n)).cross(ra))
+        + n.dot(dyn_inv_inertia_apply(b, rb.cross(n)).cross(rb))
+    let jn = 0.0
+    if kn > 0.0 {
+        jn = (target - vn) / kn
+        if jn < 0.0 { jn = 0.0 }
+    }
+    if jn > 0.0 {
+        dyn_apply_impulse(mut a, n.scale(-jn), c.point)
+        dyn_apply_impulse(mut b, n.scale(jn), c.point)
+    }
+    // Coulomb friction along the tangent, clamped by mu * normal impulse
+    // plus a gravity-fed static term so resting bodies can hold on slopes.
+    let mu = (a.friction * b.friction).sqrt()
+    if apply_friction && mu > 0.0 {
+        let rv2 = dyn_point_velocity(b, c.point).sub(dyn_point_velocity(a, c.point))
+        let tangent = rv2.sub(n.scale(rv2.dot(n)))
+        let t_len = dyn_len(tangent)
+        if t_len > 0.000000000001 {
+            let t = tangent.scale(1.0 / t_len)
+            let kt = ima + imb
+                + t.dot(dyn_inv_inertia_apply(a, ra.cross(t)).cross(ra))
+                + t.dot(dyn_inv_inertia_apply(b, rb.cross(t)).cross(rb))
+            if kt > 0.0 {
+                let jt = -t_len / kt
+                let gravity_feed = dyn_len(w.gravity) * h * (a.mass + b.mass) * 0.5
+                let max_friction = mu * (normal_total + jn + gravity_feed) / share
+                let clamped = dyn_clamp(jt, -max_friction, max_friction)
+                dyn_apply_impulse(mut a, t.scale(-clamped), c.point)
+                dyn_apply_impulse(mut b, t.scale(clamped), c.point)
+            }
+        }
+    }
+    w.bodies[c.a] = a
+    w.bodies[c.b] = b
+    jn
+}
+
+fn dyn_correct_positions(mut w: PhysicsWorld, contacts: Vec<DynContact>) {
+    for k in 0..contacts.len() {
+        let c = contacts[k]
+        let a = w.bodies[c.a]
+        let b = w.bodies[c.b]
+        let ima = a.inverse_mass()
+        let imb = b.inverse_mass()
+        let sum = ima + imb
+        if sum <= 0.0 { continue }
+        let slop = 0.001
+        let depth = (c.penetration - slop).max(0.0)
+        if depth <= 0.0 { continue }
+        let share: f64 = 1.0
+        for m in 0..contacts.len() {
+            if m != k && contacts[m].a == c.a && contacts[m].b == c.b { share += 1.0 }
+        }
+        let correction = c.normal.scale(0.8 * depth / (sum * share))
+        a.position = a.position.sub(correction.scale(ima))
+        b.position = b.position.add(correction.scale(imb))
+        w.bodies[c.a] = a
+        w.bodies[c.b] = b
+    }
+}
+
+fn dyn_update_sleep(mut w: PhysicsWorld, h: f64) {
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if !b.dynamic || b.sleeping { continue }
+        if dyn_len(b.velocity) < 0.12 && dyn_len(b.angular_velocity) < 0.12 {
+            b.sleep_timer += h
+            if b.sleep_timer >= 0.5 {
+                b.sleeping = true
+                b.velocity = dyn_zero()
+                b.angular_velocity = dyn_zero()
+            }
+        } else {
+            b.sleep_timer = 0.0
+        }
+        w.bodies[i] = b
+    }
+}
+
+/// One fixed step of dt seconds, split into substeps (boosted further for
+/// CCD bodies). Deterministic: same inputs produce identical state.
+pub fn PhysicsWorld.step(mut w: PhysicsWorld) -> bool {
+    let steps = dyn_effective_substeps(w)
+    let h = w.dt / steps.to_f64()
+    let total_contacts: u64 = 0
+    let max_pen = 0.0
+    for s in 0..steps {
+        dyn_integrate(mut w, h)
+        let contacts = dyn_collect_contacts(w)
+        total_contacts += contacts.len()
+        for k in 0..contacts.len() {
+            if contacts[k].penetration > max_pen { max_pen = contacts[k].penetration }
+        }
+        let normal_totals: Vec<f64> = []
+        let shares: Vec<f64> = []
+        for k in 0..contacts.len() {
+            normal_totals.push(0.0)
+            let share: f64 = 1.0
+            for m in 0..contacts.len() {
+                if m != k && contacts[m].a == contacts[k].a && contacts[m].b == contacts[k].b { share += 1.0 }
+            }
+            shares.push(share)
+        }
+        for iter in 0..w.iterations {
+            for k in 0..contacts.len() {
+                normal_totals[k] += dyn_solve_contact(mut w, contacts[k], h, false, 0.0, shares[k])
+            }
+        }
+        for k in 0..contacts.len() {
+            dyn_solve_contact(mut w, contacts[k], h, true, normal_totals[k], shares[k])
+        }
+        dyn_correct_positions(mut w, contacts)
+        dyn_update_sleep(mut w, h)
+    }
+    w.last_contacts = total_contacts
+    w.last_max_penetration = max_pen
+    w.ticks += 1
+    true
+}
+
+pub fn PhysicsWorld.step_n(mut w: PhysicsWorld, steps: u64) -> bool {
+    if steps > 100000 { return false }
+    for i in 0..steps {
+        if !w.step() { return false }
+    }
+    true
+}
+
+// --- Scene integration -------------------------------------------------
+// Physics worlds are scene assets like cloners: checkpoint/rollback and
+// protocol atomicity cover them because Scene.clone carries the field.
+
+fn dyn_quaternion_from_basis(t: Transform) -> Option<(Quaternion, Vec3)> {
+    let sx = dyn_len(t.x)
+    let sy = dyn_len(t.y)
+    let sz = dyn_len(t.z)
+    if !(sx > 0.0 && sy > 0.0 && sz > 0.0) { return .None }
+    let x = t.x.scale(1.0 / sx)
+    let y = t.y.scale(1.0 / sy)
+    let z = t.z.scale(1.0 / sz)
+    let trace = x.x + y.y + z.z
+    let q = Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0
+        q = Quaternion { x: (y.z - z.y) / s, y: (z.x - x.z) / s, z: (x.y - y.x) / s, w: 0.25 * s }
+    } else if x.x > y.y && x.x > z.z {
+        let s = (1.0 + x.x - y.y - z.z).sqrt() * 2.0
+        q = Quaternion { x: 0.25 * s, y: (x.y + y.x) / s, z: (x.z + z.x) / s, w: (y.z - z.y) / s }
+    } else if y.y > z.z {
+        let s = (1.0 + y.y - x.x - z.z).sqrt() * 2.0
+        q = Quaternion { x: (x.y + y.x) / s, y: 0.25 * s, z: (y.z + z.y) / s, w: (z.x - x.z) / s }
+    } else {
+        let s = (1.0 + z.z - x.x - y.y).sqrt() * 2.0
+        q = Quaternion { x: (x.z + z.x) / s, y: (y.z + z.y) / s, z: 0.25 * s, w: (x.y - y.x) / s }
+    }
+    if q.unit() is .Some(unit) {
+        return .Some((unit, Vec3 { x: sx, y: sy, z: sz }))
+    }
+    .None
+}
+
+pub fn Scene.add_physics_world(mut s: Scene, expected: u64, dt: f64, gravity: Vec3, substeps: u64) -> Option<u64> {
+    if expected != s.revision { return .None }
+    if PhysicsWorld.new(dt, gravity, substeps) is .Some(world) {
+        let staged = s.clone()
+        let id = staged.physics_worlds.len()
+        staged.physics_worlds.push(move world)
+        staged.revision += 1
+        s = move staged
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn Scene.physics_world_count(s: Scene) -> u64 { s.physics_worlds.len() }
+
+pub fn Scene.physics_time(s: Scene, world: u64) -> Option<f64> {
+    if world >= s.physics_worlds.len() { return .None }
+    .Some(s.physics_worlds[world].time())
+}
+
+pub fn Scene.physics_body(s: Scene, world: u64, body: u64) -> Option<DynBody> {
+    if world >= s.physics_worlds.len() { return .None }
+    s.physics_worlds[world].body(body)
+}
+
+pub fn Scene.physics_body_count(s: Scene, world: u64) -> Option<u64> {
+    if world >= s.physics_worlds.len() { return .None }
+    .Some(s.physics_worlds[world].body_count())
+}
+
+/// Bind a rigid body to a scene object. The body's initial pose comes
+/// from the object's world transform; stepping writes poses back to the
+/// same object ID (scale preserved).
+pub fn Scene.physics_add_body(mut s: Scene, expected: u64, world: u64, object: u64, collider: Collider, mass: f64, dynamic: bool) -> Option<u64> {
+    if expected != s.revision || world >= s.physics_worlds.len() { return .None }
+    if s.world(object) is .Some(t) {
+        if dyn_quaternion_from_basis(t) is .Some(pose) {
+            let body = if dynamic {
+                DynBody.dynamic(collider, t.origin, mass)
+            } else {
+                DynBody.static_body(collider, t.origin)
+            }
+            body.orientation = pose.0
+            body.scale = pose.1
+            body.object = .Some(object)
+            let staged = s.clone()
+            if staged.physics_worlds[world].add_body(body) is .Some(id) {
+                staged.revision += 1
+                s = move staged
+                return .Some(id)
+            }
+        }
+    }
+    .None
+}
+
+/// Add an unbound body (no scene object) to a world.
+pub fn Scene.physics_add_free_body(mut s: Scene, expected: u64, world: u64, body: DynBody) -> Option<u64> {
+    if expected != s.revision || world >= s.physics_worlds.len() { return .None }
+    let staged = s.clone()
+    if staged.physics_worlds[world].add_body(body) is .Some(id) {
+        staged.revision += 1
+        s = move staged
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn Scene.physics_set_velocity(mut s: Scene, expected: u64, world: u64, body: u64, velocity: Vec3, angular: Vec3) -> bool {
+    if expected != s.revision || world >= s.physics_worlds.len() { return false }
+    let staged = s.clone()
+    if !staged.physics_worlds[world].set_velocity(body, velocity, angular) { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+/// Advance a world by `steps` fixed steps and write bound body poses
+/// back to their scene objects atomically.
+pub fn Scene.physics_step(mut s: Scene, expected: u64, world: u64, steps: u64) -> bool {
+    if expected != s.revision || world >= s.physics_worlds.len() { return false }
+    if steps == 0 || steps > 100000 { return false }
+    let staged = s.clone()
+    if !staged.physics_worlds[world].step_n(steps) { return false }
+    let count = staged.physics_worlds[world].body_count()
+    for i in 0..count {
+        if staged.physics_worlds[world].body(i) is .Some(body) {
+            if body.object is .Some(object) {
+                if Transform.trs(body.position, body.orientation, body.scale) is .Some(pose) {
+                    if !staged.set_world_checked(staged.revision, object, pose) { return false }
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+/// Configure material/velocity of an existing body. Negative
+/// restitution/friction means "leave unchanged".
+pub fn Scene.physics_configure_body(mut s: Scene, expected: u64, world: u64, body: u64, restitution: f64, friction: f64, velocity: Vec3, angular: Vec3, set_velocity: bool) -> bool {
+    if expected != s.revision || world >= s.physics_worlds.len() { return false }
+    if restitution > 1.0 || friction < -1.0 { return false }
+    if s.physics_worlds[world].body(body) is .Some(existing) {
+        let updated = existing
+        if restitution >= 0.0 { updated.restitution = restitution }
+        if friction >= 0.0 { updated.friction = friction }
+        if set_velocity {
+            if !dyn_finite(velocity) || !dyn_finite(angular) { return false }
+            updated.velocity = velocity
+            updated.angular_velocity = angular
+            updated.sleeping = false
+            updated.sleep_timer = 0.0
+        }
+        if !updated.valid() { return false }
+        let staged = s.clone()
+        staged.physics_worlds[world].bodies[body] = updated
+        staged.revision += 1
+        s = move staged
+        return true
+    }
+    false
+}
+
+pub fn Scene.physics_set_ccd(mut s: Scene, expected: u64, world: u64, body: u64, enabled: bool) -> bool {
+    if expected != s.revision || world >= s.physics_worlds.len() { return false }
+    if body >= s.physics_worlds[world].body_count() { return false }
+    let staged = s.clone()
+    staged.physics_worlds[world].bodies[body].ccd = enabled
+    staged.revision += 1
+    s = move staged
+    true
+}
