@@ -69,6 +69,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/uv-attributes.md` — UV unwrap/packing, attribute domains and propagation (M03)
 - `docs/modeling.md` — modeling operations and remaps (M02)
 - `docs/mograph.md` — cloners, distributions, effectors and fields (M04)
+- `docs/animation.md` — curves, tangents, layers, clips and parameter bindings (M06)
 - `docs/agent-authoring.md`, `docs/agent-protocol.md` — agent interface design
 - `docs/primitives.md`, `docs/semantic-world.md`, `docs/core-boundary.md`
 

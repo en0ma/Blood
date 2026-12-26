@@ -74,3 +74,671 @@ pub fn Scene.animate_translation(mut s: Scene, expected: u64, id: u64, time: f64
     }
     false
 }
+
+// --- M06 animation depth (issue #109) -----------------------------------
+//
+// Persistent scalar curves with tangent types, extrapolation modes,
+// layers, clips with time remapping, parameter bindings onto scene
+// objects/materials/lights, deterministic random-access sampling and
+// baked caches. Evaluation is a pure function of (authored data, time):
+// sampling never depends on previous samples, so agents can evaluate any
+// frame in any order and get identical results.
+//
+// Interpolation kinds (per key, governing the segment to the next key):
+//   0 linear, 1 step, 2 cubic Hermite (explicit in/out tangent slopes),
+//   3 auto (Catmull-Rom slopes from neighbouring keys).
+// Extrapolation kinds (before first / after last key, independently):
+//   0 clamp, 1 linear (end slope), 2 loop, 3 ping-pong,
+//   4 cycle-offset (loop plus per-cycle value delta).
+// Binding channels: 0..2 object origin x/y/z, 3..5 object basis column
+// length x/y/z (scale), 6 material roughness, 7 material metallic,
+// 8..10 material base color r/g/b, 11..13 material emission r/g/b,
+// 14 light intensity. Binding blend modes: 0 override, 1 additive
+// (sampled value added to the captured base value).
+// Layer blend modes: 0 override (weighted), 1 additive, 2 multiply.
+
+pub fn animation_max_keys() -> u64 { 100000 }
+pub fn animation_max_layers() -> u64 { 64 }
+pub fn animation_max_bindings() -> u64 { 4096 }
+pub fn animation_max_bake_samples() -> u64 { 1000000 }
+
+@derive(Copy)
+pub struct CurveKey {
+    pub time: f64
+    pub value: f64
+    pub in_tangent: f64
+    pub out_tangent: f64
+    pub interp: u64
+}
+
+pub fn CurveKey.linear(time: f64, value: f64) -> CurveKey {
+    CurveKey { time: time, value: value, in_tangent: 0.0, out_tangent: 0.0, interp: 0 }
+}
+
+pub fn CurveKey.step(time: f64, value: f64) -> CurveKey {
+    CurveKey { time: time, value: value, in_tangent: 0.0, out_tangent: 0.0, interp: 1 }
+}
+
+pub fn CurveKey.bezier(time: f64, value: f64, in_tangent: f64, out_tangent: f64) -> CurveKey {
+    CurveKey { time: time, value: value, in_tangent: in_tangent, out_tangent: out_tangent, interp: 2 }
+}
+
+pub fn CurveKey.auto(time: f64, value: f64) -> CurveKey {
+    CurveKey { time: time, value: value, in_tangent: 0.0, out_tangent: 0.0, interp: 3 }
+}
+
+fn anim_key_valid(key: CurveKey) -> bool {
+    key.time.is_finite() && key.value.is_finite() && key.in_tangent.is_finite() && key.out_tangent.is_finite() && key.interp <= 3
+}
+
+pub struct Curve {
+    priv keys: Vec<CurveKey>
+    priv pre: u64
+    priv post: u64
+}
+
+pub fn Curve.new() -> Curve {
+    Curve { keys: [], pre: 0, post: 0 }
+}
+
+pub fn Curve.with_extrapolation(pre: u64, post: u64) -> Option<Curve> {
+    if pre > 4 || post > 4 { return .None }
+    .Some(Curve { keys: [], pre: pre, post: post })
+}
+
+pub fn Curve.set_extrapolation(mut c: Curve, pre: u64, post: u64) -> bool {
+    if pre > 4 || post > 4 { return false }
+    c.pre = pre
+    c.post = post
+    true
+}
+
+pub fn Curve.extrapolation(c: Curve) -> (u64, u64) { (c.pre, c.post) }
+
+/// Insert a key at any time (kept sorted); an existing time is replaced.
+pub fn Curve.set_key(mut c: Curve, key: CurveKey) -> bool {
+    if !anim_key_valid(key) { return false }
+    for i in 0..c.keys.len() {
+        if c.keys[i].time == key.time {
+            c.keys[i] = key
+            return true
+        }
+        if c.keys[i].time > key.time {
+            if c.keys.len() >= animation_max_keys() { return false }
+            c.keys.push(key)
+            let j = c.keys.len() - 1
+            for k in 0..c.keys.len() {
+                let at = j - k
+                if at == i { break }
+                c.keys[at] = c.keys[at - 1]
+            }
+            c.keys[i] = key
+            return true
+        }
+    }
+    if c.keys.len() >= animation_max_keys() { return false }
+    c.keys.push(key)
+    true
+}
+
+pub fn Curve.remove_key(mut c: Curve, time: f64) -> bool {
+    if !time.is_finite() { return false }
+    for i in 0..c.keys.len() {
+        if c.keys[i].time == time {
+            let kept: Vec<CurveKey> = []
+            for j in 0..c.keys.len() {
+                if j != i { kept.push(c.keys[j]) }
+            }
+            c.keys = move kept
+            return true
+        }
+    }
+    false
+}
+
+pub fn Curve.key_count(c: Curve) -> u64 { c.keys.len() }
+
+pub fn Curve.key(c: Curve, index: u64) -> Option<CurveKey> {
+    if index >= c.keys.len() { return .None }
+    .Some(c.keys[index])
+}
+
+/// (first key time, last key time); .None for an empty curve.
+pub fn Curve.range(c: Curve) -> Option<(f64, f64)> {
+    if c.keys.len() == 0 { return .None }
+    .Some((c.keys[0].time, c.keys[c.keys.len() - 1].time))
+}
+
+pub fn Curve.valid(c: Curve) -> bool {
+    if c.pre > 4 || c.post > 4 || c.keys.len() > animation_max_keys() { return false }
+    for i in 0..c.keys.len() {
+        if !anim_key_valid(c.keys[i]) { return false }
+        if i > 0 && c.keys[i].time <= c.keys[i - 1].time { return false }
+    }
+    true
+}
+
+// Catmull-Rom slope at key i from its neighbours (one-sided at the ends).
+fn anim_auto_slope(c: Curve, i: u64) -> f64 {
+    let n = c.keys.len()
+    if n < 2 { return 0.0 }
+    if i == 0 {
+        return (c.keys[1].value - c.keys[0].value) / (c.keys[1].time - c.keys[0].time)
+    }
+    if i == n - 1 {
+        return (c.keys[n - 1].value - c.keys[n - 2].value) / (c.keys[n - 1].time - c.keys[n - 2].time)
+    }
+    (c.keys[i + 1].value - c.keys[i - 1].value) / (c.keys[i + 1].time - c.keys[i - 1].time)
+}
+
+// Outgoing slope of key i / incoming slope of key i under its interp kind.
+fn anim_out_slope(c: Curve, i: u64) -> f64 {
+    let key = c.keys[i]
+    if key.interp == 2 { return key.out_tangent }
+    if key.interp == 3 { return anim_auto_slope(c, i) }
+    if i + 1 < c.keys.len() {
+        let next = c.keys[i + 1]
+        return (next.value - key.value) / (next.time - key.time)
+    }
+    0.0
+}
+
+fn anim_in_slope(c: Curve, i: u64) -> f64 {
+    let key = c.keys[i]
+    if key.interp == 2 { return key.in_tangent }
+    if key.interp == 3 { return anim_auto_slope(c, i) }
+    if i > 0 {
+        let prev = c.keys[i - 1]
+        return (key.value - prev.value) / (key.time - prev.time)
+    }
+    0.0
+}
+
+// Sample inside [first, last] only. Caller handles extrapolation.
+fn anim_sample_inside(c: Curve, time: f64) -> f64 {
+    let n = c.keys.len()
+    if n == 1 || time <= c.keys[0].time { return c.keys[0].value }
+    if time >= c.keys[n - 1].time { return c.keys[n - 1].value }
+    // Binary search for the segment [lo, lo+1] containing time.
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    for step in 0..64 {
+        if hi - lo <= 1 { break }
+        let mid = lo + (hi - lo) / 2
+        if c.keys[mid].time <= time { lo = mid } else { hi = mid }
+    }
+    let a = c.keys[lo]
+    let b = c.keys[lo + 1]
+    if time == a.time { return a.value }
+    let dt = b.time - a.time
+    let u = (time - a.time) / dt
+    if a.interp == 1 { return a.value }
+    if a.interp == 0 { return a.value * (1.0 - u) + b.value * u }
+    // Cubic Hermite with slopes m0 (out of a) and m1 (into b).
+    let m0 = anim_out_slope(c, lo) * dt
+    let m1 = anim_in_slope(c, lo + 1) * dt
+    let u2 = u * u
+    let u3 = u2 * u
+    (2.0 * u3 - 3.0 * u2 + 1.0) * a.value + (u3 - 2.0 * u2 + u) * m0 + (-2.0 * u3 + 3.0 * u2) * b.value + (u3 - u2) * m1
+}
+
+fn anim_derivative_inside(c: Curve, time: f64) -> f64 {
+    let n = c.keys.len()
+    if n < 2 { return 0.0 }
+    if time < c.keys[0].time || time > c.keys[n - 1].time { return 0.0 }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    for step in 0..64 {
+        if hi - lo <= 1 { break }
+        let mid = lo + (hi - lo) / 2
+        if c.keys[mid].time <= time { lo = mid } else { hi = mid }
+    }
+    if lo + 1 >= n { lo = n - 2 }
+    let a = c.keys[lo]
+    let b = c.keys[lo + 1]
+    let dt = b.time - a.time
+    let u = (time - a.time) / dt
+    if a.interp == 1 { return 0.0 }
+    if a.interp == 0 { return (b.value - a.value) / dt }
+    let m0 = anim_out_slope(c, lo) * dt
+    let m1 = anim_in_slope(c, lo + 1) * dt
+    let u2 = u * u
+    ((6.0 * u2 - 6.0 * u) * a.value + (3.0 * u2 - 4.0 * u + 1.0) * m0 + (-6.0 * u2 + 6.0 * u) * b.value + (3.0 * u2 - 2.0 * u) * m1) / dt
+}
+
+// Map an out-of-range time through an extrapolation mode. Returns
+// (mapped time inside range, value offset, derivative sign), or .None
+// when the mode is clamp/linear (handled by the caller).
+fn anim_extrapolate(c: Curve, time: f64, mode: u64) -> Option<(f64, f64, f64)> {
+    let first = c.keys[0]
+    let last = c.keys[c.keys.len() - 1]
+    let span = last.time - first.time
+    if span <= 0.0 || mode < 2 { return .None }
+    let cycles = ((time - first.time) / span).floor()
+    let phase = (time - first.time) - cycles * span
+    if mode == 2 {
+        return .Some((first.time + phase, 0.0, 1.0))
+    }
+    if mode == 4 {
+        return .Some((first.time + phase, cycles * (last.value - first.value), 1.0))
+    }
+    // Ping-pong: even cycles run forward, odd cycles run mirrored.
+    let parity = (cycles / 2.0).floor()
+    if cycles - parity * 2.0 == 0.0 {
+        return .Some((first.time + phase, 0.0, 1.0))
+    }
+    .Some((last.time - phase, 0.0, -1.0))
+}
+
+pub fn Curve.sample(c: Curve, time: f64) -> Option<f64> {
+    if !time.is_finite() || c.keys.len() == 0 || !c.valid() { return .None }
+    if c.keys.len() == 1 { return .Some(c.keys[0].value) }
+    let first = c.keys[0]
+    let last = c.keys[c.keys.len() - 1]
+    if time < first.time {
+        if c.pre == 0 { return .Some(first.value) }
+        if c.pre == 1 {
+            if c.keys.len() < 2 { return .Some(first.value) }
+            return .Some(first.value + anim_out_slope(c, 0) * (time - first.time))
+        }
+        if anim_extrapolate(c, time, c.pre) is .Some(mapped) {
+            return .Some(anim_sample_inside(c, mapped.0) + mapped.1)
+        }
+        return .None
+    }
+    if time > last.time {
+        if c.post == 0 { return .Some(last.value) }
+        if c.post == 1 {
+            if c.keys.len() < 2 { return .Some(last.value) }
+            return .Some(last.value + anim_in_slope(c, c.keys.len() - 1) * (time - last.time))
+        }
+        if anim_extrapolate(c, time, c.post) is .Some(mapped) {
+            return .Some(anim_sample_inside(c, mapped.0) + mapped.1)
+        }
+        return .None
+    }
+    .Some(anim_sample_inside(c, time))
+}
+
+/// Analytic derivative (value per second). Step segments and clamped
+/// regions derivative to 0; ping-pong mirrors negate it.
+pub fn Curve.derivative(c: Curve, time: f64) -> Option<f64> {
+    if !time.is_finite() || c.keys.len() == 0 || !c.valid() { return .None }
+    if c.keys.len() == 1 { return .Some(0.0) }
+    let first = c.keys[0]
+    let last = c.keys[c.keys.len() - 1]
+    if time < first.time {
+        if c.pre == 0 { return .Some(0.0) }
+        if c.pre == 1 {
+            if c.keys.len() < 2 { return .Some(0.0) }
+            return .Some(anim_out_slope(c, 0))
+        }
+        if anim_extrapolate(c, time, c.pre) is .Some(mapped) {
+            return .Some(anim_derivative_inside(c, mapped.0) * mapped.2)
+        }
+        return .None
+    }
+    if time > last.time {
+        if c.post == 0 { return .Some(0.0) }
+        if c.post == 1 {
+            if c.keys.len() < 2 { return .Some(0.0) }
+            return .Some(anim_in_slope(c, c.keys.len() - 1))
+        }
+        if anim_extrapolate(c, time, c.post) is .Some(mapped) {
+            return .Some(anim_derivative_inside(c, mapped.0) * mapped.2)
+        }
+        return .None
+    }
+    .Some(anim_derivative_inside(c, time))
+}
+
+/// Sample through a time-remap curve: value = c.sample(remap.sample(t)).
+pub fn Curve.sample_remapped(c: Curve, remap: Curve, time: f64) -> Option<f64> {
+    if remap.sample(time) is .Some(mapped) {
+        return c.sample(mapped)
+    }
+    .None
+}
+
+// --- Layers --------------------------------------------------------------
+
+pub struct AnimLayer {
+    pub curve: Curve
+    pub weight: f64
+    pub mode: u64
+}
+
+pub fn AnimLayer.new(curve: Curve, weight: f64, mode: u64) -> Option<AnimLayer> {
+    if !weight.is_finite() || weight < 0.0 || weight > 1.0 || mode > 2 || !curve.valid() { return .None }
+    .Some(AnimLayer { curve: curve.clone(), weight: weight, mode: mode })
+}
+
+pub struct LayerStack {
+    priv base: f64
+    priv layers: Vec<AnimLayer>
+}
+
+/// A non-finite base is stored but sampling rejects it; set_base
+/// validates, so authored stacks should prefer finite bases.
+pub fn LayerStack.new(base: f64) -> LayerStack {
+    LayerStack { base: base, layers: [] }
+}
+
+pub fn LayerStack.add_layer(mut s: LayerStack, layer: AnimLayer) -> bool {
+    if s.layers.len() >= animation_max_layers() { return false }
+    if !layer.weight.is_finite() || layer.weight < 0.0 || layer.weight > 1.0 || layer.mode > 2 || !layer.curve.valid() { return false }
+    s.layers.push(layer.clone())
+    true
+}
+
+pub fn LayerStack.layer_count(s: LayerStack) -> u64 { s.layers.len() }
+pub fn LayerStack.base_value(s: LayerStack) -> f64 { s.base }
+
+pub fn LayerStack.set_base(mut s: LayerStack, base: f64) -> bool {
+    if !base.is_finite() { return false }
+    s.base = base
+    true
+}
+
+/// Blend layers in order over the base value. An empty layer curve
+/// contributes nothing; weights are used as authored in [0, 1].
+pub fn LayerStack.sample(s: LayerStack, time: f64) -> Option<f64> {
+    if !time.is_finite() { return .None }
+    let value = s.base
+    for i in 0..s.layers.len() {
+        let layer = s.layers[i].clone()
+        if layer.curve.sample(time) is .Some(sampled) {
+            if layer.mode == 0 {
+                value = value * (1.0 - layer.weight) + sampled * layer.weight
+            } else if layer.mode == 1 {
+                value = value + sampled * layer.weight
+            } else {
+                value = value * (1.0 - layer.weight + layer.weight * sampled)
+            }
+        }
+    }
+    if !value.is_finite() { return .None }
+    .Some(value)
+}
+
+// --- Clips ---------------------------------------------------------------
+
+/// A curve placed on a timeline: local time = (t - start) * speed +
+/// offset, optionally through a remap curve over local time.
+pub struct AnimClip {
+    pub curve: Curve
+    pub start: f64
+    pub speed: f64
+    pub offset: f64
+    pub remap: Option<Curve>
+}
+
+pub fn AnimClip.new(curve: Curve, start: f64, speed: f64, offset: f64) -> Option<AnimClip> {
+    if !start.is_finite() || !speed.is_finite() || speed == 0.0 || !offset.is_finite() || !curve.valid() { return .None }
+    .Some(AnimClip { curve: curve.clone(), start: start, speed: speed, offset: offset, remap: .None })
+}
+
+pub fn AnimClip.with_remap(mut clip: AnimClip, remap: Curve) -> bool {
+    if !remap.valid() { return false }
+    clip.remap = .Some(remap.clone())
+    true
+}
+
+pub fn AnimClip.local_time(clip: AnimClip, time: f64) -> Option<f64> {
+    if !time.is_finite() { return .None }
+    let local = (time - clip.start) * clip.speed + clip.offset
+    if clip.remap is .Some(remap) {
+        return remap.sample(local)
+    }
+    .Some(local)
+}
+
+pub fn AnimClip.sample(clip: AnimClip, time: f64) -> Option<f64> {
+    if clip.local_time(time) is .Some(local) {
+        return clip.curve.sample(local)
+    }
+    .None
+}
+
+// --- Baked cache ---------------------------------------------------------
+
+/// Uniform samples of a layer stack over [start, end]; sampling the
+/// cache linearly interpolates between baked points, so it is an
+/// approximation whose error shrinks with the sample rate.
+pub struct BakedCurve {
+    priv start: f64
+    priv step: f64
+    priv values: Vec<f64>
+}
+
+pub fn bake_stack(stack: LayerStack, start: f64, end: f64, samples: u64) -> Option<BakedCurve> {
+    if !start.is_finite() || !end.is_finite() || end <= start { return .None }
+    if samples < 2 || samples > animation_max_bake_samples() { return .None }
+    let step = (end - start) / (samples - 1).to_f64()
+    let values: Vec<f64> = []
+    for i in 0..samples {
+        if stack.sample(start + step * i.to_f64()) is .Some(value) {
+            values.push(value)
+        } else {
+            return .None
+        }
+    }
+    .Some(BakedCurve { start: start, step: step, values: move values })
+}
+
+pub fn BakedCurve.sample(baked: BakedCurve, time: f64) -> Option<f64> {
+    if !time.is_finite() || baked.values.len() < 2 { return .None }
+    let end = baked.start + baked.step * (baked.values.len() - 1).to_f64()
+    if time <= baked.start { return .Some(baked.values[0]) }
+    if time >= end { return .Some(baked.values[baked.values.len() - 1]) }
+    let position = (time - baked.start) / baked.step
+    let index = position.floor().to_u64()
+    let u = position - index.to_f64()
+    .Some(baked.values[index] * (1.0 - u) + baked.values[index + 1] * u)
+}
+
+pub fn BakedCurve.sample_count(baked: BakedCurve) -> u64 { baked.values.len() }
+pub fn BakedCurve.start_time(baked: BakedCurve) -> f64 { baked.start }
+pub fn BakedCurve.step_time(baked: BakedCurve) -> f64 { baked.step }
+
+// --- Scene bindings ------------------------------------------------------
+
+pub struct AnimBinding {
+    pub channel: u64
+    pub target: u64
+    pub mode: u64
+    priv base: f64
+    pub stack: LayerStack
+}
+
+pub fn AnimBinding.base_value(binding: AnimBinding) -> f64 { binding.base }
+
+fn anim_channel_valid(channel: u64) -> bool { channel <= 14 }
+
+fn anim_read_slot(s: Scene, channel: u64, target: u64) -> Option<f64> {
+    if channel <= 5 {
+        if target >= s.objects.len() { return .None }
+        let local = s.objects[target].local
+        if channel == 0 { return .Some(local.origin.x) }
+        if channel == 1 { return .Some(local.origin.y) }
+        if channel == 2 { return .Some(local.origin.z) }
+        if channel == 3 { return .Some(local.x.dot(local.x).sqrt()) }
+        if channel == 4 { return .Some(local.y.dot(local.y).sqrt()) }
+        return .Some(local.z.dot(local.z).sqrt())
+    }
+    if channel <= 13 {
+        if target >= s.materials.len() { return .None }
+        let material = s.materials[target]
+        if channel == 6 { return .Some(material.roughness) }
+        if channel == 7 { return .Some(material.metallic) }
+        if channel == 8 { return .Some(material.base.x) }
+        if channel == 9 { return .Some(material.base.y) }
+        if channel == 10 { return .Some(material.base.z) }
+        if channel == 11 { return .Some(material.emission.x) }
+        if channel == 12 { return .Some(material.emission.y) }
+        return .Some(material.emission.z)
+    }
+    if target >= s.lights.len() { return .None }
+    .Some(s.lights[target].intensity)
+}
+
+fn anim_write_slot(mut s: Scene, channel: u64, target: u64, value: f64) -> bool {
+    if !value.is_finite() { return false }
+    if channel <= 5 {
+        if target >= s.objects.len() { return false }
+        let local = s.objects[target].local
+        if channel <= 2 {
+            let origin = local.origin
+            if channel == 0 { origin.x = value }
+            if channel == 1 { origin.y = value }
+            if channel == 2 { origin.z = value }
+            local.origin = origin
+        } else {
+            if value <= 0.0 { return false }
+            let column = local.x
+            if channel == 4 { column = local.y }
+            if channel == 5 { column = local.z }
+            let length = column.dot(column).sqrt()
+            if length <= 0.0 { return false }
+            let scaled = column.scale(value / length)
+            if channel == 3 { local.x = scaled }
+            if channel == 4 { local.y = scaled }
+            if channel == 5 { local.z = scaled }
+        }
+        if local.inverse().is_none() { return false }
+        s.objects[target].local = local
+        return true
+    }
+    if channel <= 13 {
+        if target >= s.materials.len() { return false }
+        let material = s.materials[target]
+        if channel == 6 {
+            if value < 0.0 || value > 1.0 { return false }
+            material.roughness = value
+        } else if channel == 7 {
+            if value < 0.0 || value > 1.0 { return false }
+            material.metallic = value
+        } else if channel <= 10 {
+            if value < 0.0 || value > 1.0 { return false }
+            let base = material.base
+            if channel == 8 { base.x = value }
+            if channel == 9 { base.y = value }
+            if channel == 10 { base.z = value }
+            material.base = base
+        } else {
+            if value < 0.0 { return false }
+            let emission = material.emission
+            if channel == 11 { emission.x = value }
+            if channel == 12 { emission.y = value }
+            if channel == 13 { emission.z = value }
+            material.emission = emission
+        }
+        if !material.valid() { return false }
+        s.materials[target] = material
+        return true
+    }
+    if target >= s.lights.len() || value < 0.0 { return false }
+    let light = s.lights[target]
+    light.intensity = value
+    s.lights[target] = light
+    true
+}
+
+/// One authored animation: parameter bindings evaluated together at a
+/// time. Stored on the scene; participates in checkpoint/rollback.
+pub struct AnimationAsset {
+    priv bindings: Vec<AnimBinding>
+    priv time: f64
+    priv evaluations: u64
+}
+
+pub fn Scene.add_animation(mut s: Scene, expected: u64) -> Option<u64> {
+    if expected != s.revision { return .None }
+    let id = s.animations.len()
+    s.animations.push(AnimationAsset { bindings: [], time: 0.0, evaluations: 0 })
+    s.revision += 1
+    .Some(id)
+}
+
+pub fn Scene.animation_count(s: Scene) -> u64 { s.animations.len() }
+
+pub fn Scene.animation_binding_count(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.animations.len() { return .None }
+    .Some(s.animations[id].bindings.len())
+}
+
+pub fn Scene.animation_time(s: Scene, id: u64) -> Option<f64> {
+    if id >= s.animations.len() { return .None }
+    .Some(s.animations[id].time)
+}
+
+pub fn Scene.animation_evaluations(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.animations.len() { return .None }
+    .Some(s.animations[id].evaluations)
+}
+
+/// Bind a layer stack to a scene parameter slot. The slot's current
+/// value is captured as the binding base (additive mode adds the
+/// sampled stack value to it; override replaces it). One binding per
+/// (channel, target) per animation; duplicates reject.
+pub fn Scene.bind_animation(mut s: Scene, expected: u64, id: u64, channel: u64, target: u64, mode: u64, stack: LayerStack) -> bool {
+    if expected != s.revision || id >= s.animations.len() { return false }
+    if !anim_channel_valid(channel) || mode > 1 { return false }
+    if s.animations[id].bindings.len() >= animation_max_bindings() { return false }
+    for i in 0..s.animations[id].bindings.len() {
+        let existing = s.animations[id].bindings[i].clone()
+        if existing.channel == channel && existing.target == target { return false }
+    }
+    if anim_read_slot(s, channel, target) is .Some(base) {
+        s.animations[id].bindings.push(AnimBinding { channel: channel, target: target, mode: mode, base: base, stack: stack.clone() })
+        s.revision += 1
+        return true
+    }
+    false
+}
+
+pub fn Scene.animation_binding(s: Scene, id: u64, index: u64) -> Option<AnimBinding> {
+    if id >= s.animations.len() || index >= s.animations[id].bindings.len() { return .None }
+    .Some(s.animations[id].bindings[index].clone())
+}
+
+/// Pure sampled value of one binding at `time` (base applied), without
+/// mutating the scene.
+pub fn Scene.animation_binding_value(s: Scene, id: u64, index: u64, time: f64) -> Option<f64> {
+    if s.animation_binding(id, index) is .Some(binding) {
+        if binding.stack.sample(time) is .Some(sampled) {
+            if binding.mode == 1 { return .Some(binding.base + sampled) }
+            return .Some(sampled)
+        }
+    }
+    .None
+}
+
+/// Evaluate every binding at `time` atomically: all sampled values are
+/// computed and validated on a staged scene first, so an out-of-range
+/// value (e.g. roughness > 1, non-positive scale) rejects the whole
+/// evaluation with the scene unchanged. One revision bump per call.
+pub fn Scene.evaluate_animation(mut s: Scene, expected: u64, id: u64, time: f64) -> bool {
+    if expected != s.revision || id >= s.animations.len() || !time.is_finite() { return false }
+    let staged = s.clone()
+    for i in 0..staged.animations[id].bindings.len() {
+        let binding = staged.animations[id].bindings[i].clone()
+        let value = 0.0
+        if binding.stack.sample(time) is .Some(sampled) {
+            value = sampled
+            if binding.mode == 1 { value = binding.base + sampled }
+        } else {
+            return false
+        }
+        if !anim_write_slot(mut staged, binding.channel, binding.target, value) { return false }
+        if binding.channel <= 5 { staged.mark_dirty(binding.target) }
+    }
+    staged.animations[id].time = time
+    staged.animations[id].evaluations += 1
+    staged.revision += 1
+    staged.geometry_revision += 1
+    staged.placement_revision += 1
+    staged.cached_bvh = .None
+    s = move staged
+    true
+}
