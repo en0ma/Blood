@@ -557,6 +557,12 @@ fn param(name: str, kind: str, required: bool, summary: str) -> OperationParam {
 }
 
 fn spec(name: str, mutates: bool, summary: str, move params: Vec<OperationParam>) -> OperationSpec {
+    // Perception identity (#114): every scene mutation accepts an
+    // optional observation guard, validated centrally in dispatch.
+    if mutates && !is_session_op(name) && name != "transaction.batch"
+        && name != "scene.undo" && name != "scene.redo" {
+        params.push(param("observation", "object", false, "Observation identity from observe.buffers/inspect.defects; rejected as stale when its revision no longer matches the scene, so a repair never applies to IDs from an old observation"))
+    }
     OperationSpec { name: name.clone(), mutates: mutates, summary: summary.clone(), params: move params }
 }
 
@@ -989,7 +995,7 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("reflections", "boolean", false, "One-bounce mirror reflection (default true)")
             param("format", "string", false, "png|ppm (default png)")
         ])
-        spec("observe.buffers", false, "Synchronized observation buffers from one render: object/material IDs, depth, normals, coverage and linear RGB arrays in row-major pixel order", [
+        spec("observe.buffers", false, "Synchronized observation buffers from one render with a bound observation identity (revision/frame/camera/resolution/seed): object/material/face IDs, depth, normals, coverage, visibility states and linear RGB arrays in row-major pixel order", [
             revision_param(false)
             param("width", "integer", false, "Image width 1..256 (default 64)")
             param("height", "integer", false, "Image height 1..256 (default 64)")
@@ -999,7 +1005,10 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("physical_camera", "object", false, "Physical camera object (see camera.describe); overrides camera and renders with distortion, depth of field, vignette and exposure")
             param("camera_id", "integer", false, "Stored camera asset ID from camera.add/camera.list; renders through that physical camera (mutually exclusive with physical_camera)")
             param("lights", "array", false, "Same lights array as render.image")
-            param("buffers", "array", false, "Subset of object_ids|material_ids|depths|axial_depths|normals|coverage|rgb (depths = ray meters, axial_depths = camera-axis meters, opt in)")
+            param("buffers", "array", false, "Subset of object_ids|material_ids|face_ids|depths|axial_depths|normals|coverage|visibility|rgb (depths = ray meters, axial_depths = camera-axis meters, opt in; visibility = 0 background, 1 center hit, 2 center miss with positive coverage)")
+            param("frame", "integer", false, "Frame index bound into the observation identity")
+            param("time_num", "integer", false, "Rational evaluation time numerator bound into the observation identity (default 0)")
+            param("time_den", "integer", false, "Rational evaluation time denominator bound into the observation identity (default 1, must be > 0)")
         ])
         spec("render.sequence", false, "Render a deterministic frame sequence (Gate B): rational fps timebase, animation/cloners evaluated per frame on a pinned clone (live scene untouched), cached TLAS refit across frames, per-frame AOV manifest with digests; protocol bounds 240 frames and 4194304 frame-pixels-samples. Also a cooperative job method (unit: frames)", [
             revision_param(false)
@@ -3249,7 +3258,7 @@ fn execute_inspect_sim(s: Scene, params: Json) -> (Option<Json>, Option<Protocol
 // at most 256x256 pixels, 16 samples, 32 lights.
 
 fn render_param_names() -> Vec<str> {
-    ["expected_revision", "width", "height", "samples", "seed", "camera", "physical_camera", "camera_id", "lights", "exposure", "curve", "srgb", "background", "environment", "reflections", "format", "buffers"]
+    ["expected_revision", "width", "height", "samples", "seed", "camera", "physical_camera", "camera_id", "lights", "exposure", "curve", "srgb", "background", "environment", "reflections", "format", "buffers", "frame", "time_num", "time_den"]
 }
 
 fn decode_render_camera(params: Json) -> Option<RenderCamera> {
@@ -3449,6 +3458,109 @@ fn decode_render_request(s: Scene, params: Json) -> (Option<RenderRequest>, Opti
     (.Some(RenderRequest { camera: camera, physical: physical, lights: lights, settings: settings }), .None)
 }
 
+// Observation identity (#114): binds observe.buffers output to the
+// revision, frame/time, camera asset, pose/intrinsics, resolution,
+// samples and seed that produced it. A later repair carrying this
+// object is rejected once the scene revision moves (dispatch guard).
+fn observation_identity_json(s: Scene, image: RenderImage, camera: RenderCamera, params: Json) -> Option<Json> {
+    let frame: Option<u64> = .None
+    if params.clone().field("frame") is .Some(v) {
+        if v.as_u64() is .Some(n) { frame = .Some(n) } else { return .None }
+    }
+    let time_num: u64 = 0
+    if params.clone().field("time_num") is .Some(v) {
+        if v.as_u64() is .Some(n) { time_num = n } else { return .None }
+    }
+    let time_den: u64 = 1
+    if params.clone().field("time_den") is .Some(v) {
+        if v.as_u64() is .Some(n) { time_den = n } else { return .None }
+    }
+    if time_den == 0 { return .None }
+    let camera_id: Option<u64> = .None
+    if params.clone().field("camera_id") is .Some(v) {
+        if v.as_u64() is .Some(n) { camera_id = .Some(n) }
+    }
+    let identity = ObservationIdentity.new(image, camera, camera_id, frame, time_num, time_den)
+    if !identity.valid() || !identity.current(s) { return .None }
+    let frame_json = Json.Null
+    if identity.frame is .Some(n) { frame_json = json_number(n) }
+    let camera_json = Json.Null
+    if identity.camera_id is .Some(n) { camera_json = json_number(n) }
+    .Some(Json.Object([
+        JsonField { key: "revision", value: json_number(identity.revision) }
+        JsonField { key: "frame", value: frame_json }
+        JsonField { key: "time_num", value: json_number(identity.time_num) }
+        JsonField { key: "time_den", value: json_number(identity.time_den) }
+        JsonField { key: "camera_id", value: camera_json }
+        JsonField { key: "camera", value: Json.Object([
+            JsonField { key: "projection", value: Json.Text(if camera.projection == 1 { "orthographic" } else { "perspective" }) }
+            JsonField { key: "eye", value: json_vec3(camera.eye) }
+            JsonField { key: "target", value: json_vec3(camera.target) }
+            JsonField { key: "up", value: json_vec3(camera.up) }
+            JsonField { key: "focal_mm", value: Json.Number(camera.focal_mm) }
+            JsonField { key: "sensor_width_mm", value: Json.Number(camera.sensor_width_mm) }
+            JsonField { key: "ortho_width", value: Json.Number(camera.ortho_width) }
+            JsonField { key: "near", value: Json.Number(camera.near) }
+            JsonField { key: "far", value: Json.Number(camera.far) }
+        ]) }
+        JsonField { key: "width", value: json_number(identity.width) }
+        JsonField { key: "height", value: json_number(identity.height) }
+        JsonField { key: "samples", value: json_number(identity.samples) }
+        JsonField { key: "seed", value: json_number(identity.seed) }
+        JsonField { key: "units", value: Json.Text("meters") }
+        JsonField { key: "pixel_convention", value: Json.Text("row_major_top_left_pixel_centers") }
+        JsonField { key: "passes", value: Json.Object([
+            JsonField { key: "object_ids", value: Json.Text("center-ray authored object ID, -1 background") }
+            JsonField { key: "material_ids", value: Json.Text("center-ray resolved material ID, -1 none/background") }
+            JsonField { key: "face_ids", value: Json.Text("center-ray evaluated face index of the object, -1 background") }
+            JsonField { key: "depths", value: Json.Text("center-ray distance in ray meters, 0 background") }
+            JsonField { key: "axial_depths", value: Json.Text("center-ray camera-axis meters, 0 background") }
+            JsonField { key: "normals", value: Json.Text("center-ray world shading normal") }
+            JsonField { key: "coverage_buffer", value: Json.Text("fraction of samples hitting geometry") }
+            JsonField { key: "visibility", value: Json.Text("0 background, 1 center hit, 2 center miss with positive coverage") }
+            JsonField { key: "rgb", value: Json.Text("sample-averaged linear RGB") }
+        ]) }
+    ]))
+}
+
+// Stale-repair guard (#114): a mutation may carry the observation
+// identity its repair was planned from. When present it must name
+// the current scene revision; the field is stripped before the
+// operation's own strict parameter validation. Returns the params to
+// dispatch, or the error to report.
+fn observation_guard(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if params.clone().field("observation") is .Some(value) {
+        match value.clone() {
+            .Object(_) => {}
+            _ => { return (.None, .Some(invalid_params("observation must be an observation identity object"))) }
+        }
+        if value.clone().field("revision") is .Some(field) {
+            if field.as_u64() is .Some(observed) {
+                if observed != s.revision() {
+                    return (.None, .Some(protocol_error(rpc_stale_revision(), "Stale observation", "observation revision ${observed}, current ${s.revision()}; re-observe before repairing")))
+                }
+            } else {
+                return (.None, .Some(invalid_params("observation.revision must be a non-negative integer")))
+            }
+        } else {
+            return (.None, .Some(invalid_params("observation.revision is required")))
+        }
+        match params.clone() {
+            .Object(fields) => {
+                let kept: Vec<JsonField> = []
+                for i in 0..fields.len() {
+                    if fields[i].key != "observation" {
+                        kept.push(JsonField { key: fields[i].key.clone(), value: fields[i].value.clone() })
+                    }
+                }
+                return (.Some(Json.Object(kept)), .None)
+            }
+            _ => { return (.None, .Some(invalid_params("params must be an object"))) }
+        }
+    }
+    (.Some(params.clone()), .None)
+}
+
 // Encode a completed render (one-shot or assembled from job row
 // chunks) as the render.image / observe.buffers result.
 fn render_result_json(s: Scene, image: RenderImage, camera: RenderCamera, params: Json, observe: bool) -> (Option<Json>, Option<ProtocolError>) {
@@ -3466,14 +3578,19 @@ fn render_result_json(s: Scene, image: RenderImage, camera: RenderCamera, params
             JsonField { key: "max_depth", value: Json.Number(stats.max_depth) }
         ]
         if observe {
-            let wanted: Vec<str> = ["object_ids", "material_ids", "depths", "normals", "coverage", "rgb"]
+            if observation_identity_json(s, image, camera, params.clone()) is .Some(identity) {
+                fields.push(JsonField { key: "observation", value: identity })
+            } else {
+                return (.None, .Some(invalid_params("frame/time_num/time_den must be non-negative integers with time_den > 0")))
+            }
+            let wanted: Vec<str> = ["object_ids", "material_ids", "face_ids", "depths", "normals", "coverage", "visibility", "rgb"]
             if params.clone().field("buffers") is .Some(v) {
                 if v.as_array() is .Some(items) {
                     wanted = []
                     for i in 0..items.len() {
                         if items[i].clone().as_text() is .Some(name) {
-                            if name != "object_ids" && name != "material_ids" && name != "depths" && name != "axial_depths" && name != "normals" && name != "coverage" && name != "rgb" {
-                                return (.None, .Some(invalid_params("buffers entries must be object_ids|material_ids|depths|axial_depths|normals|coverage|rgb")))
+                            if name != "object_ids" && name != "material_ids" && name != "face_ids" && name != "depths" && name != "axial_depths" && name != "normals" && name != "coverage" && name != "visibility" && name != "rgb" {
+                                return (.None, .Some(invalid_params("buffers entries must be object_ids|material_ids|face_ids|depths|axial_depths|normals|coverage|visibility|rgb")))
                             }
                             wanted.push(name)
                         } else { return (.None, .Some(invalid_params("buffers must be an array of strings"))) }
@@ -3489,6 +3606,14 @@ fn render_result_json(s: Scene, image: RenderImage, camera: RenderCamera, params
                     let values: Vec<Json> = []
                     for id in move image.material_ids() { values.push(Json.Number(id.to_f64())) }
                     fields.push(JsonField { key: "material_ids", value: Json.Array(values) })
+                } else if name == "face_ids" {
+                    let values: Vec<Json> = []
+                    for id in move image.face_ids() { values.push(Json.Number(id.to_f64())) }
+                    fields.push(JsonField { key: "face_ids", value: Json.Array(values) })
+                } else if name == "visibility" {
+                    let values: Vec<Json> = []
+                    for state in move image.visibility_states() { values.push(json_number(state)) }
+                    fields.push(JsonField { key: "visibility", value: Json.Array(values) })
                 } else if name == "axial_depths" {
                     let values: Vec<Json> = []
                     let axial = image.axial_depths(camera) ?? return (.None, .Some(rejected("cannot project axial depths")))
@@ -3997,11 +4122,14 @@ fn query_limit(params: Json, fallback: u64, maximum: u64) -> Option<u64> {
 fn query_hit_json(hit: QueryHit) -> Json {
     let material = Json.Null
     if hit.material is .Some(id) { material = json_number(id) }
+    let source = Json.Null
+    if hit.source is .Some(id) { source = json_number(id) }
     let uv = Json.Null
     if hit.uv is .Some(value) { uv = Json.Array([Json.Number(value.u), Json.Number(value.v)]) }
     Json.Object([
         JsonField { key: "object", value: json_number(hit.object) }
         JsonField { key: "face", value: json_number(hit.face) }
+        JsonField { key: "source", value: source }
         JsonField { key: "material", value: material }
         JsonField { key: "distance", value: Json.Number(hit.distance) }
         JsonField { key: "point", value: json_vec3(hit.point) }
@@ -4100,9 +4228,12 @@ fn execute_overlap(s: Scene, params: Json, sphere: bool) -> (Option<Json>, Optio
                 if i >= limit { break }
                 let material = Json.Null
                 if found[i].material is .Some(id) { material = json_number(id) }
+                let source = Json.Null
+                if found[i].source is .Some(id) { source = json_number(id) }
                 items.push(Json.Object([
                     JsonField { key: "object", value: json_number(found[i].object) }
                     JsonField { key: "face", value: json_number(found[i].face) }
+                    JsonField { key: "source", value: source }
                     JsonField { key: "material", value: material }
                 ]))
             }
@@ -4133,11 +4264,14 @@ fn execute_closest_point(s: Scene, params: Json) -> (Option<Json>, Option<Protoc
             if report.closest is .Some(c) {
                 let material = Json.Null
                 if c.material is .Some(id) { material = json_number(id) }
+                let source = Json.Null
+                if c.source is .Some(id) { source = json_number(id) }
                 let uv = Json.Null
                 if c.uv is .Some(value) { uv = Json.Array([Json.Number(value.u), Json.Number(value.v)]) }
                 closest = Json.Object([
                     JsonField { key: "object", value: json_number(c.object) }
                     JsonField { key: "face", value: json_number(c.face) }
+                    JsonField { key: "source", value: source }
                     JsonField { key: "material", value: material }
                     JsonField { key: "distance", value: Json.Number(c.distance) }
                     JsonField { key: "point", value: json_vec3(c.point) }
@@ -4244,6 +4378,11 @@ fn execute_inspect_defects(s: Scene, params: Json) -> (Option<Json>, Option<Prot
             ]))
         }
         return (.Some(result_with_revision(s, [
+            JsonField { key: "epsilon", value: Json.Number(report.epsilon) }
+            JsonField { key: "observation", value: Json.Object([
+                JsonField { key: "revision", value: json_number(report.revision) }
+                JsonField { key: "epsilon", value: Json.Number(report.epsilon) }
+            ]) }
             JsonField { key: "clean", value: Json.Bool(report.clean) }
             JsonField { key: "defects", value: Json.Array(items) }
             JsonField { key: "truncated", value: Json.Bool(report.truncated || report.defects.len() > limit) }
@@ -5392,14 +5531,18 @@ pub fn operation_execute(mut s: Scene, method: str, params: Json) -> (Option<Jso
 
 // Only execute_batch can supply an existing rollback boundary. Keep
 // method lookup, shape checks, read dispatch and revision guards shared.
-fn dispatch_operation(mut s: Scene, method: str, params: Json, in_batch: bool) -> (Option<Json>, Option<ProtocolError>) {
+fn dispatch_operation(mut s: Scene, method: str, raw_params: Json, in_batch: bool) -> (Option<Json>, Option<ProtocolError>) {
     if operation_lookup(method) is .None {
         return (.None, .Some(protocol_error(rpc_method_not_found(), "Method not found", "unknown operation: ${method}")))
     }
-    match params.clone() {
+    match raw_params.clone() {
         .Object(_) => {}
         _ => { return (.None, .Some(invalid_params("params must be an object"))) }
     }
+    let params = raw_params.clone()
+    let guarded = observation_guard(s, params.clone())
+    if guarded.clone().1 is .Some(e) { return (.None, .Some(e)) }
+    if guarded.0 is .Some(stripped) { params = stripped }
     if method == "protocol.discover" { return execute_discover(params) }
     if method == "scene.describe" { return execute_describe(s, params) }
     if method == "object.inspect" { return execute_inspect(s, params) }

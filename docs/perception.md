@@ -82,10 +82,57 @@ Read-only, revision-guarded, bounded `limit` parameters:
 `query.distance`, `inspect.defects` (kind names as above). The existing
 `query.raycast` nearest-hit operation is unchanged.
 
+## Observation identity (M11 P0)
+
+`perception_identity.blood` binds every observation to the state that
+produced it. `observe.buffers` returns an `observation` identity:
+scene revision, optional frame and rational time, camera asset ID,
+full camera pose/intrinsics, resolution, samples, seed, units
+(meters), pixel convention (row-major, top-left, pixel centers) and
+per-pass descriptions. Buffers now include `face_ids` (evaluated face
+index synchronized with `object_ids`/`material_ids` from the center
+ray) and `visibility` (0 background, 1 center hit, 2 center miss with
+positive sample coverage — a silhouette pixel that must not be read
+as empty). `inspect.defects` returns the same-shaped identity
+(revision + epsilon) alongside measured defect values.
+
+Object/material IDs are authored IDs: they survive transform,
+material and visibility edits, authored project save/open and branch
+repair of unrelated objects (asserted in
+`perception_identity_tests.blood`). Face IDs are evaluated-face
+indices at the observed revision; topology edits may renumber the
+edited object's faces, which is exactly what the revision binding
+detects. Any scene mutation accepts an optional `observation` guard:
+when its revision no longer matches the scene the repair is rejected
+as stale (`-32001`, retryable) without mutation, so an agent never
+repairs IDs from an old observation. Query hits, overlaps and closest
+points also carry `source` provenance (linked-instance source object,
+null for authored geometry).
+
+Visibility is explicit, never inferred: `Scene.object_visibility`
+classifies an object as visible, hidden, deleted, or not-observed
+(occluded / out of frame / sub-pixel — unknown, not absent).
+`RenderCamera.project_point`/`unproject_pixel` round-trip off-axis
+landmarks through axial depth for perspective and orthographic
+cameras. Motion correspondence comes in two forms:
+`motion_between` for camera motion over a static scene and
+`motion_between_scenes` when objects moved (surface points carried by
+each object's world-transform delta); both invalidate vectors whose
+landing pixel no longer shows the same object+face, so disocclusion
+and topology change are marked, not guessed.
+
+The query index supports incremental refit: `index.refit(scene)`
+updates triangles/materials/UVs in place and refits BVH bounds
+bottom-up when the visible (object, face) identity set is unchanged
+(placement/material edits), returning updated-face/node counts. When
+topology or visibility changed the identity set it returns `.None`
+and leaves the index untouched at its old revision; rebuild with
+`query_index()`.
+
 ## Limitations
 
-- The index is rebuilt per call (protocol) or per `query_index()`; there is
-  no incremental refit for query indexes yet (the render BVH has one).
+- The protocol rebuilds the query index per call; `refit` is an
+  engine-level API for session-held indexes.
 - Self-intersection is checked within each object only, not across
   objects; use `query.distance`/`overlap_*` for cross-object contact.
 - Defect edge/component analysis is O(faces²) per object in the worst
@@ -94,5 +141,7 @@ Read-only, revision-guarded, bounded `limit` parameters:
 - Point-in-solid requires a closed, consistently wound surface; flipped
   or non-manifold objects may return parity results that reflect the
   authored winding — run `inspect.defects` first.
-- Motion/visibility observation buffers (RGB/depth/normal/ID) belong to
-  the rendering path (M10/M16), not this module.
+- Motion vectors are rigid-delta correspondence; deforming surfaces
+  invalidate where the landing face differs rather than tracking
+  material points through deformation. Per-object coverage fractions
+  are center-ray based (sample coverage is not attributed per object).
