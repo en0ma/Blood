@@ -59,10 +59,12 @@ below.
   rejects explicitly; nothing is guessed.
 - **Migration** — version 0 bare-payload documents (no manifest,
   digest, timebase or camera) migrate on open with defaults filled.
-- **Unsupported authored records** — rigs, physics worlds,
-  cloth/soft-body/particle assets, transmission/pattern/map/binding
-  records and displacement are not yet persisted; save fails naming
-  the record instead of silently dropping it.
+- **Unsupported authored records** — cloth/soft-body assets, scene
+  image records, transmission/pattern/map/binding records and
+  displacement are not yet persisted; save fails naming the record
+  instead of silently dropping it. Rigs, physics worlds, garments,
+  hair grooms, particle systems and fluids persist with full live
+  state and continue bit-identically after reopen.
 
 ## Staged open and undo
 
