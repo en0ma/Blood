@@ -1,0 +1,302 @@
+namespace spatial
+
+// Gate B frame-sequence rendering (issues #161/#168/#172): a
+// deterministic frame range over a rational timebase, evaluated and
+// rendered frame by frame with a per-frame AOV manifest.
+//
+// - Frame times are exact rationals: frame f at fps_num/fps_den
+//   frames per second sits at f * fps_den / fps_num seconds. The
+//   manifest carries the unreduced numerator/denominator beside the
+//   f64 time (one rounding, from the exact rational), so sequential
+//   playback and random-access scrubbing evaluate the identical
+//   time value for a frame.
+// - Evaluation is absolute, not integrative: animation bindings
+//   write captured-base slots and cloner effectors are pure
+//   functions of time, so rendering frames in order, in chunks
+//   (cooperative jobs), or one frame scrubbed alone produces the
+//   identical manifest entry for that frame. sequence_tests.blood
+//   pins chunk/scrub/sequential equivalence by digest.
+// - The scene TLAS is prepared once and refit across frames
+//   (Scene.prepare_object_hierarchy): animation/cloner evaluation
+//   bumps geometry_revision, so a stale hierarchy can never shade a
+//   frame — prepare either refits placements, rebuilds when the
+//   refit quality bound is exceeded, or the render falls back to
+//   the brute-force reference trace. Builds/refits are counted in
+//   the manifest, never guessed.
+// - Each frame digest is FNV-1a 64 over canonical quantized AOVs
+//   (valid/object/face/material, depth/normal/RGB at 1e-6, lit/
+//   shadowed, coverage) plus frame identity and render settings,
+//   so a defect or repair changes exactly the affected frames.
+// - render_sequence works on the caller's scene value; protocol and
+//   job callers pass a pinned clone, so the live scene, its
+//   revision and its authored state are never touched by rendering
+//   a sequence. Frame images are not retained: the manifest is the
+//   evidence, frames re-render deterministically on demand.
+
+pub fn sequence_max_frames() -> u64 { 1920 }
+pub fn sequence_max_frame() -> u64 { 1000000 }
+/// Total sample budget for one sequence call (frames x pixels x
+/// samples), so a single request stays bounded for agents. The
+/// Gate B fixture (120 frames, 96x54, 1 sample) uses ~0.62M.
+pub fn sequence_max_samples() -> u64 { 33554432 }
+
+@derive(Copy)
+pub struct SequenceSpec {
+    pub start_frame: u64
+    pub frame_count: u64
+    /// Frames per second as an exact rational fps_num / fps_den
+    /// (24/1 for the Gate B title, 24000/1001 for 23.976).
+    pub fps_num: u64
+    pub fps_den: u64
+}
+
+pub fn SequenceSpec.new(start_frame: u64, frame_count: u64, fps_num: u64, fps_den: u64) -> SequenceSpec {
+    SequenceSpec { start_frame: start_frame, frame_count: frame_count, fps_num: fps_num, fps_den: fps_den }
+}
+
+pub fn SequenceSpec.valid(spec: SequenceSpec) -> bool {
+    if spec.frame_count == 0 || spec.frame_count > sequence_max_frames() { return false }
+    if spec.start_frame > sequence_max_frame() { return false }
+    if spec.fps_num == 0 || spec.fps_num > 100000 || spec.fps_den == 0 || spec.fps_den > 100000 { return false }
+    // Duration bound: at most one hour of timeline per sequence.
+    spec.frame_count * spec.fps_den <= 3600 * spec.fps_num
+}
+
+/// Exact frame time as (numerator, denominator) seconds for the
+/// frame at `index` in the sequence; .None outside the range.
+pub fn SequenceSpec.frame_time_rational(spec: SequenceSpec, index: u64) -> Option<(u64, u64)> {
+    if !spec.valid() || index >= spec.frame_count { return .None }
+    .Some(((spec.start_frame + index) * spec.fps_den, spec.fps_num))
+}
+
+/// Frame time in seconds: one f64 rounding of the exact rational,
+/// identical for sequential, chunked and scrubbed evaluation.
+pub fn SequenceSpec.frame_time(spec: SequenceSpec, index: u64) -> Option<f64> {
+    if spec.frame_time_rational(index) is .Some(rational) {
+        return .Some(rational.0.to_f64() / rational.1.to_f64())
+    }
+    .None
+}
+
+pub struct FrameManifest {
+    pub index: u64
+    pub frame: u64
+    pub time_num: u64
+    pub time_den: u64
+    pub time: f64
+    pub digest: u64
+    pub valid_pixels: u64
+    pub coverage: f64
+    pub mean_rgb: Vec3
+    pub min_depth: f64
+    pub max_depth: f64
+    pub objects_present: u64
+    pub materials_present: u64
+    pub lit: u64
+    pub shadowed: u64
+    /// Cumulative hierarchy counters on the rendering scene after
+    /// this frame: 1 build then refits is the expected Gate B shape.
+    pub hierarchy_builds: u64
+    pub hierarchy_refits: u64
+}
+
+pub struct SequenceResult {
+    pub start_frame: u64
+    pub frame_count: u64
+    pub fps_num: u64
+    pub fps_den: u64
+    pub width: u64
+    pub height: u64
+    pub samples: u64
+    pub seed: u64
+    pub frames: Vec<FrameManifest>
+    pub manifest_digest: u64
+    pub total_valid_pixels: u64
+    pub hierarchy_builds: u64
+    pub hierarchy_refits: u64
+}
+
+fn seq_mix(acc: u64, value: u64) -> u64 {
+    (acc ^ value).wrapping_mul(1099511628211u64)
+}
+
+fn seq_quantize(v: f64) -> u64 {
+    if !v.is_finite() { return 18446744073709551615u64 }
+    let scaled = (v + 10000.0) * 1000000.0
+    if scaled <= 0.0 { return 0 }
+    if scaled >= 18000000000000000000.0 { return 18000000000000000000u64 }
+    scaled.to_u64()
+}
+
+fn seq_vec(acc: u64, v: Vec3) -> u64 {
+    seq_mix(seq_mix(seq_mix(acc, seq_quantize(v.x)), seq_quantize(v.y)), seq_quantize(v.z))
+}
+
+/// Canonical per-frame digest over synchronized AOVs. Two renders
+/// of the same frame from the same authored state digest equally
+/// regardless of how evaluation reached the frame; any visible
+/// defect changes the digest.
+pub fn frame_digest(image: RenderImage, frame: u64, time_num: u64, time_den: u64) -> u64 {
+    let acc: u64 = 14695981039346656037u64
+    acc = seq_mix(acc, frame)
+    acc = seq_mix(acc, time_num)
+    acc = seq_mix(acc, time_den)
+    acc = seq_mix(acc, image.width)
+    acc = seq_mix(acc, image.height)
+    acc = seq_mix(acc, image.samples)
+    acc = seq_mix(acc, image.seed)
+    for i in 0..image.pixels.len() {
+        let p = image.pixels[i]
+        acc = seq_mix(acc, if p.valid { 1 } else { 0 })
+        if p.valid {
+            acc = seq_mix(acc, p.object + 1)
+            acc = seq_mix(acc, p.face + 1)
+            if p.material is .Some(material) { acc = seq_mix(acc, material + 1) } else { acc = seq_mix(acc, 0) }
+            acc = seq_mix(acc, seq_quantize(p.depth))
+            acc = seq_vec(acc, p.normal)
+        }
+        acc = seq_vec(acc, p.rgb)
+        acc = seq_mix(acc, p.lit)
+        acc = seq_mix(acc, p.shadowed)
+        if i < image.coverage.len() {
+            acc = seq_mix(acc, seq_quantize(image.coverage[i]))
+        }
+    }
+    acc
+}
+
+/// Manifest digest over the ordered frame entries: one value that
+/// changes iff any frame, time or AOV in the sequence changes.
+pub fn sequence_manifest_digest(frames: Vec<FrameManifest>) -> u64 {
+    let acc: u64 = 14695981039346656037u64
+    acc = seq_mix(acc, frames.len())
+    for i in 0..frames.len() {
+        acc = seq_mix(acc, frames[i].frame)
+        acc = seq_mix(acc, frames[i].time_num)
+        acc = seq_mix(acc, frames[i].time_den)
+        acc = seq_mix(acc, frames[i].digest)
+    }
+    acc
+}
+
+pub fn sequence_digest_text(digest: u64) -> str {
+    let out = "fnv1a64:"
+    let hex = "0123456789abcdef"
+    let shift: u64 = 60
+    loop {
+        let digit = (digest >> shift) % 16
+        out.push(hex[digit..digit + 1])
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}
+
+fn seq_distinct(values: Vec<i64>) -> u64 {
+    let seen: Vec<i64> = []
+    for i in 0..values.len() {
+        if values[i] >= 0 {
+            let found = false
+            for j in 0..seen.len() {
+                if seen[j] == values[i] { found = true }
+            }
+            if !found { seen.push(values[i]) }
+        }
+    }
+    seen.len()
+}
+
+fn seq_frame_entry(image: RenderImage, spec: SequenceSpec, index: u64, builds: u64, refits: u64) -> Option<FrameManifest> {
+    if spec.frame_time_rational(index) is .Some(rational) {
+        if spec.frame_time(index) is .Some(time) {
+            let stats = image.stats()
+            return .Some(FrameManifest {
+                index: index
+                frame: spec.start_frame + index
+                time_num: rational.0
+                time_den: rational.1
+                time: time
+                digest: frame_digest(image, spec.start_frame + index, rational.0, rational.1)
+                valid_pixels: stats.valid_pixels
+                coverage: stats.coverage
+                mean_rgb: stats.mean_rgb
+                min_depth: stats.min_depth
+                max_depth: stats.max_depth
+                objects_present: seq_distinct(image.object_ids())
+                materials_present: seq_distinct(image.material_ids())
+                lit: stats.lit
+                shadowed: stats.shadowed
+                hierarchy_builds: builds
+                hierarchy_refits: refits
+            })
+        }
+    }
+    .None
+}
+
+/// Render frames [first_index, first_index + count) of the sequence
+/// on `s`, evaluating the animation (when given) and each cloner at
+/// each frame time in order. The scene value is advanced frame by
+/// frame (absolute evaluation, so chunk boundaries are invisible);
+/// callers that must preserve the authored scene pass a clone.
+/// Returns manifest entries only — frame images are reproducible
+/// from the same inputs and are not retained.
+pub fn Scene.render_sequence_range(mut s: Scene, spec: SequenceSpec, first_index: u64, count: u64, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, animation: Option<u64>, cloners: Vec<u64>) -> Option<Vec<FrameManifest>> {
+    if !spec.valid() || !camera.valid() || !settings.valid() { return .None }
+    if count == 0 || first_index >= spec.frame_count || count > spec.frame_count - first_index { return .None }
+    if count * settings.width * settings.height * settings.samples > sequence_max_samples() { return .None }
+    if animation is .Some(id) {
+        if id >= s.animation_count() { return .None }
+    }
+    for i in 0..cloners.len() {
+        if cloners[i] >= s.cloner_count() { return .None }
+        for j in 0..i {
+            if cloners[j] == cloners[i] { return .None }
+        }
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    let entries: Vec<FrameManifest> = []
+    for offset in 0..count {
+        let index = first_index + offset
+        let time = spec.frame_time(index) ?? return .None
+        if animation is .Some(id) {
+            if !s.evaluate_animation(s.revision(), id, time) { return .None }
+        }
+        for i in 0..cloners.len() {
+            if !s.evaluate_cloner(s.revision(), cloners[i], time) { return .None }
+        }
+        let image = s.render_image_prepared(camera, lights, settings) ?? return .None
+        let entry = seq_frame_entry(image, spec, index, s.object_hierarchy_builds(), s.object_hierarchy_refits()) ?? return .None
+        entries.push(entry)
+    }
+    .Some(move entries)
+}
+
+/// Render the whole sequence and fold the frame manifest. See
+/// render_sequence_range for evaluation semantics.
+pub fn Scene.render_sequence(mut s: Scene, spec: SequenceSpec, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, animation: Option<u64>, cloners: Vec<u64>) -> Option<SequenceResult> {
+    if s.render_sequence_range(spec, 0, spec.frame_count, camera, lights, settings, animation, cloners) is .Some(frames) {
+        let total_valid: u64 = 0
+        for i in 0..frames.len() {
+            total_valid += frames[i].valid_pixels
+        }
+        return .Some(SequenceResult {
+            start_frame: spec.start_frame
+            frame_count: spec.frame_count
+            fps_num: spec.fps_num
+            fps_den: spec.fps_den
+            width: settings.width
+            height: settings.height
+            samples: settings.samples
+            seed: settings.seed
+            manifest_digest: sequence_manifest_digest(frames.clone())
+            frames: frames
+            total_valid_pixels: total_valid
+            hierarchy_builds: s.object_hierarchy_builds()
+            hierarchy_refits: s.object_hierarchy_refits()
+        })
+    }
+    .None
+}
