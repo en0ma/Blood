@@ -101,3 +101,12 @@ every other operation.
   evaluation graph does not yet track graph-node dirtiness.
 - Node inputs are untyped Vec3 channels; there is no per-socket type
   checking beyond required-input presence.
+
+## Execution boundaries
+
+Sampled primary shading and center normals in render_image evaluate the
+assigned graph. The separate TLAS and secondary hit paths still use legacy
+materials. A failed graph sample retains the stored material and mapped
+normal. Reuse a ShadeCache only for the same compiled graph and shading
+context. Start a new cache when either changes. Dirty indices refer to
+nodes in that graph. The cache does not detect a changed UV or view.
