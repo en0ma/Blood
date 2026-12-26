@@ -1,0 +1,1045 @@
+namespace spatial
+
+// M28 agent workflow slice 2 (#171, with #196/#197 candidate support):
+//
+// - protocol.conformance: a machine-readable self-check of the typed
+//   registry that discovery serializes and dispatch validates against
+//   (unique namespaced operations, parameter schemas, fast-dispatch
+//   parity, discovery pagination, error-code allocation, required
+//   workflow surface, and transport/session limits). Adapters and
+//   external agents can pin the registry digest in evidence instead
+//   of trusting a version string.
+// - camera.candidate_compare / camera.candidate_select: isolated
+//   preview branches are compared on matched frame evidence (same
+//   project generation, base revision, resolution, subjects and
+//   seed). Per subject the report carries visible/isolated pixels,
+//   visible fraction, centroid, bounding box, margins, edge contact,
+//   occlusion and silhouette overlap, plus residuals against
+//   agent-supplied targets/weights. This is measurement, not a
+//   beauty score: the agent chooses. Select commits exactly one
+//   candidate branch and discards the others atomically at the
+//   session layer, reporting which pre-existing object transforms
+//   changed so unrelated-asset drift is visible, never hidden.
+// - HTTP hardening primitives: a deterministic token-bucket rate
+//   limiter (caller-supplied clock, so it is testable without IO)
+//   and security-header responses. The socket adapter mirrors the
+//   same limits; native decisions stay authoritative.
+//
+// Stream/undo journaling lives in agent_workflow.blood beside the
+// blood-session/1 snapshot/restore it extends.
+
+pub fn agent_workflow2_version() -> str { "m28-slice2/1" }
+pub fn camera_candidate_max() -> u64 { 16 }
+pub fn camera_candidate_max_subjects() -> u64 { 32 }
+pub fn camera_candidate_max_pixels() -> u64 { 4194304 }
+pub fn http_rate_limit_default_capacity() -> f64 { 120.0 }
+pub fn http_rate_limit_default_refill_per_second() -> f64 { 60.0 }
+
+// --- Protocol conformance --------------------------------------------------
+
+fn conformance_check(name: str, passed: bool, detail: str) -> Json {
+    Json.Object([
+        JsonField { key: "name", value: Json.Text(name.clone()) }
+        JsonField { key: "passed", value: Json.Bool(passed) }
+        JsonField { key: "detail", value: Json.Text(detail.clone()) }
+    ])
+}
+
+fn conformance_param_kind_known(kind: str) -> bool {
+    kind == "any" || kind == "array" || kind == "array|string" ||
+    kind == "boolean" || kind == "integer" || kind == "integer|null" ||
+    kind == "number" || kind == "object" || kind == "object|null" ||
+    kind == "string" || kind == "string|null" || kind == "transform" ||
+    kind == "vec2" || kind == "vec3"
+}
+
+fn conformance_operation_name_valid(name: str) -> bool {
+    if name.len() < 3 || name.len() > 96 { return false }
+    let dots: u64 = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 46 { dots += 1 }
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+            b == 95 || b == 46
+        if !ok { return false }
+    }
+    dots >= 1 && name.byte(0) != 46 && name.byte(name.len() - 1) != 46
+}
+
+fn conformance_registry_json(registry: Vec<OperationSpec>) -> Json {
+    let operations: Vec<Json> = []
+    for entry in registry { operations.push(spec_json(entry)) }
+    Json.Array(operations)
+}
+
+pub fn protocol_conformance_report() -> Json {
+    let registry = operation_registry()
+    let checks: Vec<Json> = []
+
+    let names_ok = registry.len() > 0
+    let names_detail = "${registry.len()} operations"
+    for i in 0..registry.len() {
+        if !conformance_operation_name_valid(registry[i].name.clone()) {
+            names_ok = false
+            names_detail = "invalid operation name: ${registry[i].name}"
+        }
+        for j in i + 1..registry.len() {
+            if registry[i].name == registry[j].name {
+                names_ok = false
+                names_detail = "duplicate operation: ${registry[i].name}"
+            }
+        }
+    }
+    checks.push(conformance_check("registry_unique_namespaced_names",
+        names_ok, names_detail))
+
+    let schemas_ok = true
+    let schemas_detail = "parameter names unique, kinds known, summaries present"
+    let mutating: u64 = 0
+    for entry in registry {
+        if entry.mutates { mutating += 1 }
+        if entry.summary.len() < 12 || entry.summary.len() > 4096 {
+            schemas_ok = false
+            schemas_detail = "summary missing/oversized: ${entry.name}"
+        }
+        for i in 0..entry.params.len() {
+            let param = entry.params[i].clone()
+            if param.name.len() == 0 || param.summary.len() == 0 ||
+                !conformance_param_kind_known(param.kind.clone()) {
+                schemas_ok = false
+                schemas_detail = "bad parameter schema: ${entry.name}.${param.name}"
+            }
+            if param.name == "expected_revision" && param.kind != "integer" {
+                schemas_ok = false
+                schemas_detail = "expected_revision must be integer: ${entry.name}"
+            }
+            for j in i + 1..entry.params.len() {
+                if param.name == entry.params[j].name {
+                    schemas_ok = false
+                    schemas_detail = "duplicate parameter: ${entry.name}.${param.name}"
+                }
+            }
+        }
+        // Scene mutations (not session ops / batch / undo) must carry
+        // the observation guard so stale-ID repairs fail closed.
+        if entry.mutates && !is_session_op(entry.name.clone()) &&
+            entry.name != "transaction.batch" &&
+            entry.name != "scene.undo" && entry.name != "scene.redo" {
+            let guarded = false
+            for param in entry.params {
+                if param.name == "observation" && param.kind == "object" &&
+                    !param.required { guarded = true }
+            }
+            if !guarded {
+                schemas_ok = false
+                schemas_detail = "mutation lacks observation guard: ${entry.name}"
+            }
+        }
+    }
+    checks.push(conformance_check("parameter_schemas", schemas_ok, schemas_detail))
+
+    let dispatch_ok = true
+    let dispatch_detail = "fast dispatch table matches registry existence + mutates"
+    for entry in registry {
+        if operation_mutates(entry.name.clone()) is .Some(found) {
+            if found != entry.mutates {
+                dispatch_ok = false
+                dispatch_detail = "mutates mismatch: ${entry.name}"
+            }
+        } else {
+            dispatch_ok = false
+            dispatch_detail = "missing dispatch entry: ${entry.name}"
+        }
+    }
+    if operation_mutates("protocol.no_such_operation").is_some() {
+        dispatch_ok = false
+        dispatch_detail = "unknown operation resolves in dispatch table"
+    }
+    checks.push(conformance_check("dispatch_parity", dispatch_ok, dispatch_detail))
+
+    let paging_ok = true
+    let paging_detail = "discovery pages tile the registry exactly"
+    let page_size: u64 = 37
+    let seen: u64 = 0
+    let offset: u64 = 0
+    while offset < registry.len() {
+        let outcome = execute_discover(Json.Object([
+            JsonField { key: "offset", value: json_number(offset) }
+            JsonField { key: "limit", value: json_number(page_size) }
+        ]))
+        if outcome.1.is_some() || outcome.0.is_none() {
+            paging_ok = false
+            paging_detail = "discovery page failed at offset ${offset}"
+            break
+        }
+        let page = outcome.0 ?? Json.Null
+        if journal_u64(page.clone(), "total") is .Some(total) {
+            if total != registry.len() {
+                paging_ok = false
+                paging_detail = "discovery total ${total} != registry ${registry.len()}"
+            }
+        } else {
+            paging_ok = false
+            paging_detail = "discovery page missing total"
+        }
+        if page.clone().field("operations") is .Some(operations) {
+            if operations.as_array() is .Some(items) {
+                seen += items.len()
+                if items.len() == 0 { break }
+                offset += items.len()
+                continue
+            }
+        }
+        paging_ok = false
+        paging_detail = "discovery page missing operations"
+        break
+    }
+    if seen != registry.len() {
+        paging_ok = false
+        paging_detail = "discovery pages saw ${seen} of ${registry.len()} operations"
+    }
+    checks.push(conformance_check("discovery_pagination", paging_ok, paging_detail))
+
+    let codes: Vec<i64> = [
+        rpc_parse_error(), rpc_invalid_request(), rpc_method_not_found(),
+        rpc_invalid_params(), rpc_internal_error(), rpc_stale_revision(),
+        rpc_rejected(), rpc_idempotency_conflict(), rpc_scene_not_found(),
+        rpc_branch_conflict(), rpc_branch_not_found(), rpc_job_not_found(),
+        rpc_job_conflict(), rpc_stream_not_found(), rpc_stream_conflict(),
+        rpc_session_conflict()
+    ]
+    let codes_ok = true
+    let codes_detail = "${codes.len()} allocated JSON-RPC/engine error codes"
+    for i in 0..codes.len() {
+        if codes[i] > -32000 || codes[i] < -32768 {
+            codes_ok = false
+            codes_detail = "error code outside reserved/server range: ${codes[i]}"
+        }
+        for j in i + 1..codes.len() {
+            if codes[i] == codes[j] {
+                codes_ok = false
+                codes_detail = "duplicate error code: ${codes[i]}"
+            }
+        }
+    }
+    checks.push(conformance_check("error_code_allocation", codes_ok, codes_detail))
+
+    let required: Vec<str> = [
+        "protocol.discover", "protocol.conformance", "transaction.batch",
+        "branch.create", "branch.commit", "branch.discard",
+        "job.submit", "job.poll", "job.cancel", "job.resume",
+        "session.snapshot", "session.restore", "session.cost",
+        "stream.open", "stream.next", "stream.ack", "stream.cancel",
+        "camera.candidate_compare", "camera.candidate_select",
+        "observe.buffers", "render.image", "project.save", "project.open"
+    ]
+    let required_ok = true
+    let required_detail = "branch/job/journal/stream/candidate workflow surface present"
+    for name in required {
+        if operation_lookup(name.clone()).is_none() {
+            required_ok = false
+            required_detail = "required operation missing: ${name}"
+        }
+    }
+    checks.push(conformance_check("workflow_surface", required_ok, required_detail))
+
+    let limits_ok = json_max_input_bytes() == 1048576 &&
+        session_journal_max_bytes() == 67108864 &&
+        stream_max_streams() > 0 && stream_max_window() > 0 &&
+        http_max_body_bytes() == json_max_input_bytes() &&
+        http_max_header_bytes() > 0 &&
+        camera_candidate_max() > 0 && camera_candidate_max_pixels() > 0
+    checks.push(conformance_check("transport_and_session_limits", limits_ok,
+        "1 MiB request line, 64 MiB journal, bounded streams/candidates"))
+
+    let passed: u64 = 0
+    for check in checks {
+        if check.clone().field("passed") is .Some(value) {
+            if value.as_bool() is .Some(flag) {
+                if flag { passed += 1 }
+            }
+        }
+    }
+    let digest = project_digest(
+        json_canonical(conformance_registry_json(registry.clone())).encode())
+    Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-protocol-conformance/1") }
+        JsonField { key: "protocol", value: Json.Text("blood-agent") }
+        JsonField { key: "version", value: Json.Text("0.2") }
+        JsonField { key: "slice", value: Json.Text(agent_workflow2_version()) }
+        JsonField { key: "operation_count", value: json_number(registry.len()) }
+        JsonField { key: "mutating_count", value: json_number(mutating) }
+        JsonField { key: "registry_digest", value: Json.Text(digest) }
+        JsonField { key: "checks_passed", value: json_number(passed) }
+        JsonField { key: "checks_total", value: json_number(checks.len()) }
+        JsonField { key: "conforming", value: Json.Bool(passed == checks.len()) }
+        JsonField { key: "checks", value: Json.Array(checks) }
+    ])
+}
+
+fn execute_protocol_conformance(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    (.Some(protocol_conformance_report()), .None)
+}
+
+// --- Camera candidates (#196/#197 support) ---------------------------------
+
+fn candidate_geometry_digest(scene: Scene) -> str {
+    let objects: Vec<Json> = []
+    for id in 0..scene.object_count() {
+        let parent = Json.Null
+        if scene.parent(id) is .Some(value) { parent = json_number(value) }
+        let material = Json.Null
+        if scene.objects[id].material is .Some(value) {
+            material = json_number(value)
+        }
+        let local = Json.Null
+        if scene.local(id) is .Some(transform) {
+            local = json_transform(transform)
+        }
+        objects.push(Json.Object([
+            JsonField { key: "object", value: json_number(id) }
+            JsonField { key: "parent", value: parent }
+            JsonField { key: "visible", value: Json.Bool(scene.visible(id)) }
+            JsonField { key: "deleted", value: Json.Bool(scene.object_deleted(id)) }
+            JsonField { key: "material", value: material }
+            JsonField { key: "local", value: local }
+            JsonField { key: "faces", value: json_number(scene.evaluated_face_count(id)) }
+            JsonField { key: "vertices", value: json_number(scene.evaluated_vertex_count(id)) }
+        ]))
+    }
+    project_digest(Json.Array(objects).encode())
+}
+
+fn candidate_changed_objects(before: Scene, after: Scene) -> Vec<Json> {
+    let changed: Vec<Json> = []
+    let shared = before.object_count()
+    if after.object_count() < shared { shared = after.object_count() }
+    for id in 0..shared {
+        let same = before.parent(id) == after.parent(id) &&
+            before.visible(id) == after.visible(id) &&
+            before.object_deleted(id) == after.object_deleted(id) &&
+            before.objects[id].material == after.objects[id].material &&
+            before.evaluated_face_count(id) == after.evaluated_face_count(id) &&
+            before.evaluated_vertex_count(id) == after.evaluated_vertex_count(id)
+        if same {
+            if before.local(id) is .Some(a) {
+                if after.local(id) is .Some(b) {
+                    same = json_transform(a).encode() == json_transform(b).encode()
+                } else { same = false }
+            } else if after.local(id).is_some() { same = false }
+        }
+        if !same { changed.push(json_number(id)) }
+    }
+    changed
+}
+
+fn candidate_names(params: Json, key: str) -> (Vec<str>, Option<ProtocolError>) {
+    let names: Vec<str> = []
+    if params.clone().field(key) is .Some(value) {
+        if value.as_array() is .Some(items) {
+            if items.len() < 2 || items.len() > camera_candidate_max() {
+                return (names, .Some(invalid_params(
+                    "${key} must name 2..16 candidate branches")))
+            }
+            for item in move items {
+                if item.as_text() is .Some(name) {
+                    if !valid_session_name(name.clone()) {
+                        return (names, .Some(invalid_params(
+                            "candidate branch names must be 1-64 chars of [A-Za-z0-9_.-]")))
+                    }
+                    for existing in names {
+                        if existing == name {
+                            return (names, .Some(invalid_params(
+                                "duplicate candidate branch: ${name}")))
+                        }
+                    }
+                    names.push(name)
+                } else {
+                    return (names, .Some(invalid_params(
+                        "${key} must be an array of branch name strings")))
+                }
+            }
+            return (names, .None)
+        }
+    }
+    (names, .Some(invalid_params("${key} must be an array of branch name strings")))
+}
+
+fn candidate_subjects(params: Json) -> (Vec<u64>, Option<ProtocolError>) {
+    let subjects: Vec<u64> = []
+    if params.clone().field("subjects") is .Some(value) {
+        if value.as_array() is .Some(items) {
+            if items.len() == 0 || items.len() > camera_candidate_max_subjects() {
+                return (subjects, .Some(invalid_params(
+                    "subjects must name 1..32 object IDs")))
+            }
+            for item in move items {
+                if item.as_u64() is .Some(id) {
+                    for existing in subjects {
+                        if existing == id {
+                            return (subjects, .Some(invalid_params(
+                                "duplicate subject object: ${id}")))
+                        }
+                    }
+                    subjects.push(id)
+                } else {
+                    return (subjects, .Some(invalid_params(
+                        "subjects must be an array of object ID integers")))
+                }
+            }
+            return (subjects, .None)
+        }
+    }
+    (subjects, .Some(invalid_params("subjects must be an array of object ID integers")))
+}
+
+fn candidate_number(params: Json, key: str, fallback: f64,
+                    low: f64, high: f64) -> (f64, Option<ProtocolError>) {
+    if params.clone().field(key) is .Some(value) {
+        if finite_number(value) is .Some(number) {
+            if number < low || number > high {
+                return (fallback, .Some(invalid_params(
+                    "${key} must be ${low}..${high}")))
+            }
+            return (number, .None)
+        }
+        return (fallback, .Some(invalid_params("${key} must be a finite number")))
+    }
+    (fallback, .None)
+}
+
+fn candidate_observe(scene: Scene, width: u64, height: u64, seed: u64,
+                     camera_fields: Vec<JsonField>) -> (Option<Json>, Option<ProtocolError>) {
+    let fields: Vec<JsonField> = [
+        JsonField { key: "width", value: json_number(width) }
+        JsonField { key: "height", value: json_number(height) }
+        JsonField { key: "samples", value: json_number(1) }
+        JsonField { key: "seed", value: json_number(seed) }
+        JsonField { key: "buffers", value: Json.Array([
+            Json.Text("object_ids"), Json.Text("coverage")
+        ]) }
+    ]
+    for field in camera_fields { fields.push(field.clone()) }
+    let staged = scene.clone()
+    operation_execute(mut staged, "observe.buffers", Json.Object(fields))
+}
+
+fn candidate_id_array(result: Json) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    if result.clone().field("object_ids") is .Some(value) {
+        if value.as_array() is .Some(items) {
+            for item in move items {
+                if item.as_f64() is .Some(number) {
+                    ids.push(number.to_i64())
+                } else { ids.push(-1) }
+            }
+        }
+    }
+    ids
+}
+
+fn candidate_subject_metrics(ids: Vec<i64>, isolated: Vec<i64>,
+                             subject: u64, width: u64, height: u64) -> Json {
+    let visible_pixels: u64 = 0
+    let isolated_pixels: u64 = 0
+    let sum_x: f64 = 0.0
+    let sum_y: f64 = 0.0
+    let min_x: u64 = width
+    let min_y: u64 = height
+    let max_x: i64 = -1
+    let max_y: i64 = -1
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * width + x
+            if at < ids.len() && ids[at] == subject.to_f64().to_i64() {
+                visible_pixels += 1
+                sum_x += x.to_f64() + 0.5
+                sum_y += y.to_f64() + 0.5
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x.to_f64().to_i64() > max_x { max_x = x.to_f64().to_i64() }
+                if y.to_f64().to_i64() > max_y { max_y = y.to_f64().to_i64() }
+            }
+            if at < isolated.len() &&
+                isolated[at] == subject.to_f64().to_i64() {
+                isolated_pixels += 1
+            }
+        }
+    }
+    let total = (width * height).to_f64()
+    let centroid = Json.Null
+    let bbox = Json.Null
+    let margins = Json.Null
+    let edge_contacts: u64 = 0
+    if visible_pixels > 0 {
+        centroid = Json.Array([
+            Json.Number(sum_x / visible_pixels.to_f64() / width.to_f64())
+            Json.Number(sum_y / visible_pixels.to_f64() / height.to_f64())
+        ])
+        bbox = Json.Array([
+            Json.Number(min_x.to_f64() / width.to_f64())
+            Json.Number(min_y.to_f64() / height.to_f64())
+            Json.Number((max_x.to_f64() + 1.0) / width.to_f64())
+            Json.Number((max_y.to_f64() + 1.0) / height.to_f64())
+        ])
+        margins = Json.Object([
+            JsonField { key: "left", value: Json.Number(min_x.to_f64() / width.to_f64()) }
+            JsonField { key: "top", value: Json.Number(min_y.to_f64() / height.to_f64()) }
+            JsonField { key: "right", value: Json.Number(
+                (width.to_f64() - max_x.to_f64() - 1.0) / width.to_f64()) }
+            JsonField { key: "bottom", value: Json.Number(
+                (height.to_f64() - max_y.to_f64() - 1.0) / height.to_f64()) }
+        ])
+        if min_x == 0 { edge_contacts += 1 }
+        if min_y == 0 { edge_contacts += 1 }
+        if max_x == width.to_f64().to_i64() - 1 { edge_contacts += 1 }
+        if max_y == height.to_f64().to_i64() - 1 { edge_contacts += 1 }
+    }
+    let visible_fraction = Json.Null
+    if isolated_pixels > 0 {
+        visible_fraction = Json.Number(
+            visible_pixels.to_f64() / isolated_pixels.to_f64())
+    }
+    Json.Object([
+        JsonField { key: "object", value: json_number(subject) }
+        JsonField { key: "visible_pixels", value: json_number(visible_pixels) }
+        JsonField { key: "isolated_pixels", value: json_number(isolated_pixels) }
+        JsonField { key: "coverage", value: Json.Number(visible_pixels.to_f64() / total) }
+        JsonField { key: "isolated_coverage", value: Json.Number(isolated_pixels.to_f64() / total) }
+        JsonField { key: "visible_fraction", value: visible_fraction }
+        JsonField { key: "centroid", value: centroid }
+        JsonField { key: "bbox", value: bbox }
+        JsonField { key: "margins", value: margins }
+        JsonField { key: "edge_contacts", value: json_number(edge_contacts) }
+        JsonField { key: "hidden", value: Json.Bool(visible_pixels == 0) }
+        JsonField { key: "uncertain", value: Json.Bool(isolated_pixels == 0) }
+    ])
+}
+
+fn candidate_overlap(isolated: Vec<Vec<i64>>, subjects: Vec<u64>) -> f64 {
+    let worst: f64 = 0.0
+    for i in 0..subjects.len() {
+        for j in i + 1..subjects.len() {
+            let both: u64 = 0
+            let count_i: u64 = 0
+            let count_j: u64 = 0
+            let limit = isolated[i].len()
+            if isolated[j].len() < limit { limit = isolated[j].len() }
+            for at in 0..limit {
+                let is_i = isolated[i][at] == subjects[i].to_f64().to_i64()
+                let is_j = isolated[j][at] == subjects[j].to_f64().to_i64()
+                if is_i { count_i += 1 }
+                if is_j { count_j += 1 }
+                if is_i && is_j { both += 1 }
+            }
+            let smaller = count_i
+            if count_j < smaller { smaller = count_j }
+            if smaller > 0 {
+                let ratio = both.to_f64() / smaller.to_f64()
+                if ratio > worst { worst = ratio }
+            }
+        }
+    }
+    worst
+}
+
+fn execute_camera_candidate_compare(session: ProtocolSession, slot_at: u64,
+                                    params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "candidates", "subjects", "width", "height", "seed",
+        "target_centroid", "target_coverage", "weights"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    let slot = session.slots[slot_at].clone()
+    let raw_candidates = params.clone().field("candidates") ?? return (.None, .Some(invalid_params("candidates is required")))
+    let candidate_items = raw_candidates.as_array() ?? return (.None, .Some(invalid_params("candidates must be an array")))
+    if candidate_items.len() < 2 || candidate_items.len() > camera_candidate_max() {
+        return (.None, .Some(invalid_params("candidates must name 2..16 branches")))
+    }
+    let decoded_subjects = candidate_subjects(params.clone())
+    if decoded_subjects.1 is .Some(e) { return (.None, .Some(e)) }
+    let subjects = decoded_subjects.0
+    let width: u64 = 64
+    let height: u64 = 48
+    let seed: u64 = 0
+    if params.clone().field("width") is .Some(value) {
+        if value.as_u64() is .Some(n) { width = n } else {
+            return (.None, .Some(invalid_params("width must be an integer 8..256")))
+        }
+    }
+    if params.clone().field("height") is .Some(value) {
+        if value.as_u64() is .Some(n) { height = n } else {
+            return (.None, .Some(invalid_params("height must be an integer 8..256")))
+        }
+    }
+    if params.clone().field("seed") is .Some(value) {
+        if value.as_u64() is .Some(n) { seed = n } else {
+            return (.None, .Some(invalid_params("seed must be a non-negative integer")))
+        }
+    }
+    if width < 8 || width > 256 || height < 8 || height > 256 {
+        return (.None, .Some(invalid_params("width/height must be 8..256")))
+    }
+    let work = width * height * candidate_items.len() * (subjects.len() + 1)
+    if work > camera_candidate_max_pixels() {
+        return (.None, .Some(invalid_params(
+            "candidate comparison exceeds the ${camera_candidate_max_pixels()} pixel budget; shrink the frame, subjects or candidate set")))
+    }
+    let target_x: f64 = 0.5
+    let target_y: f64 = 0.5
+    if params.clone().field("target_centroid") is .Some(value) {
+        if decode_vec2(value) is .Some(pair) {
+            if pair.0 < 0.0 || pair.0 > 1.0 || pair.1 < 0.0 || pair.1 > 1.0 {
+                return (.None, .Some(invalid_params(
+                    "target_centroid components must be 0..1")))
+            }
+            target_x = pair.0
+            target_y = pair.1
+        } else {
+            return (.None, .Some(invalid_params(
+                "target_centroid must be [x,y] in normalized frame coordinates")))
+        }
+    }
+    let target_coverage: Option<f64> = .None
+    if params.has_field("target_coverage") {
+        let decoded = candidate_number(params.clone(), "target_coverage", 0.0, 0.0, 1.0)
+        if decoded.1 is .Some(e) { return (.None, .Some(e)) }
+        target_coverage = .Some(decoded.0)
+    }
+    let weight_centroid: f64 = 1.0
+    let weight_coverage: f64 = 1.0
+    let weight_clipping: f64 = 1.0
+    let weight_occlusion: f64 = 1.0
+    let weight_overlap: f64 = 1.0
+    if params.clone().field("weights") is .Some(weights) {
+        match weights.clone() {
+            .Object(_) => {}
+            _ => { return (.None, .Some(invalid_params("weights must be an object"))) }
+        }
+        if check_known_fields(weights.clone(), [
+            "centroid", "coverage", "clipping", "occlusion", "overlap"
+        ]) is .Some(e) { return (.None, .Some(e)) }
+        let decoded = candidate_number(weights.clone(), "centroid", 1.0, 0.0, 1000.0)
+        if decoded.1 is .Some(e) { return (.None, .Some(e)) }
+        weight_centroid = decoded.0
+        decoded = candidate_number(weights.clone(), "coverage", 1.0, 0.0, 1000.0)
+        if decoded.1 is .Some(e) { return (.None, .Some(e)) }
+        weight_coverage = decoded.0
+        decoded = candidate_number(weights.clone(), "clipping", 1.0, 0.0, 1000.0)
+        if decoded.1 is .Some(e) { return (.None, .Some(e)) }
+        weight_clipping = decoded.0
+        decoded = candidate_number(weights.clone(), "occlusion", 1.0, 0.0, 1000.0)
+        if decoded.1 is .Some(e) { return (.None, .Some(e)) }
+        weight_occlusion = decoded.0
+        decoded = candidate_number(weights.clone(), "overlap", 1.0, 0.0, 1000.0)
+        if decoded.1 is .Some(e) { return (.None, .Some(e)) }
+        weight_overlap = decoded.0
+    }
+
+    let reports: Vec<Json> = []
+    let scores: Vec<f64> = []
+    let labels: Vec<str> = []
+    let matched_base: Option<u64> = .None
+    let main_geometry = candidate_geometry_digest(slot.main.scene)
+    for raw in move candidate_items {
+        match raw.clone() {
+            .Object(_) => {}
+            _ => { return (.None, .Some(invalid_params(
+                "each candidate must be an object {branch, camera_id?|physical_camera?}"))) }
+        }
+        if check_known_fields(raw.clone(), [
+            "branch", "camera_id", "physical_camera"
+        ]) is .Some(e) { return (.None, .Some(e)) }
+        let label = ""
+        let scene = slot.main.scene.clone()
+        let base_revision = slot.main.scene.revision()
+        let branch_handle: u64 = 0
+        if raw.clone().field("branch") is .Some(value) {
+            if value.clone().is_null() {
+                label = "mainline"
+            } else if value.as_text() is .Some(name) {
+                if !valid_session_name(name.clone()) {
+                    return (.None, .Some(invalid_params(
+                        "candidate branch must be a branch name or null")))
+                }
+                label = name.clone()
+                if branch_index(slot, name.clone()) is .Some(index) {
+                    let branch = slot.branches[index].clone()
+                    if branch.generation != slot.generation {
+                        return (.None, .Some(stale_branch_error(slot.clone(), branch)))
+                    }
+                    scene = branch.state.scene.clone()
+                    base_revision = branch.base_revision
+                    branch_handle = branch.handle
+                } else {
+                    return (.None, .Some(protocol_error(rpc_branch_not_found(),
+                        "Branch not found", "no branch named ${name}")))
+                }
+            } else {
+                return (.None, .Some(invalid_params(
+                    "candidate branch must be a branch name or null")))
+            }
+        } else {
+            return (.None, .Some(invalid_params("each candidate requires branch")))
+        }
+        for existing in labels {
+            if existing == label {
+                return (.None, .Some(invalid_params(
+                    "duplicate candidate branch: ${label}")))
+            }
+        }
+        labels.push(label.clone())
+        if matched_base is .Some(base) {
+            if base != base_revision {
+                return (.None, .Some(protocol_error(rpc_branch_conflict(),
+                    "Branch conflict",
+                    "camera candidates must share one base revision for matched frame evidence (${base} vs ${base_revision} for ${label})")))
+            }
+        } else { matched_base = .Some(base_revision) }
+        for subject in subjects {
+            if !scene.object_exists(subject) {
+                return (.None, .Some(invalid_params(
+                    "subject ${subject} does not exist in candidate ${label}")))
+            }
+        }
+        let camera_fields: Vec<JsonField> = []
+        if raw.has_field("camera_id") && raw.has_field("physical_camera") {
+            return (.None, .Some(invalid_params(
+                "camera_id and physical_camera are mutually exclusive per candidate")))
+        }
+        if raw.clone().field("camera_id") is .Some(value) {
+            if value.clone().as_u64().is_none() {
+                return (.None, .Some(invalid_params(
+                    "candidate camera_id must be a stored camera ID integer")))
+            }
+            camera_fields.push(JsonField { key: "camera_id", value: value })
+        }
+        if raw.clone().field("physical_camera") is .Some(value) {
+            match value.clone() {
+                .Object(_) => {}
+                _ => { return (.None, .Some(invalid_params(
+                    "candidate physical_camera must be an object"))) }
+            }
+            camera_fields.push(JsonField { key: "physical_camera", value: value })
+        }
+        let observed = candidate_observe(scene, width, height, seed, camera_fields)
+        if observed.1 is .Some(e) { return (.None, .Some(e)) }
+        let result = observed.0 ?? return (.None, .Some(rejected(
+            "candidate ${label} observation produced no result")))
+        let ids = candidate_id_array(result.clone())
+        if ids.len() != width * height {
+            return (.None, .Some(rejected(
+                "candidate ${label} observation size mismatch")))
+        }
+        let isolated_masks: Vec<Vec<i64>> = []
+        let subject_reports: Vec<Json> = []
+        let centroid_residual: f64 = 0.0
+        let coverage_residual: f64 = 0.0
+        let clipping_residual: f64 = 0.0
+        let occlusion_residual: f64 = 0.0
+        for subject in subjects {
+            let isolated_scene = scene.clone()
+            // Keep the subject and its ancestors; hide everything else
+            // for the isolated silhouette pass at the same camera.
+            let keep: Vec<u64> = [subject]
+            let cursor = scene.parent(subject)
+            while cursor is .Some(parent) {
+                keep.push(parent)
+                cursor = scene.parent(parent)
+            }
+            for id in 0..isolated_scene.object_count() {
+                let kept = false
+                for wanted in keep {
+                    if wanted == id { kept = true }
+                }
+                if !kept { isolated_scene.objects[id].visible = false }
+            }
+            let isolated_observed = candidate_observe(
+                isolated_scene, width, height, seed, camera_fields)
+            if isolated_observed.1 is .Some(e) { return (.None, .Some(e)) }
+            let isolated_result = isolated_observed.0 ?? return (.None, .Some(rejected(
+                    "candidate ${label} isolated observation produced no result")))
+            let isolated_ids = candidate_id_array(isolated_result)
+            isolated_masks.push(isolated_ids.clone())
+            let metrics = candidate_subject_metrics(
+                ids, isolated_ids, subject, width, height)
+            subject_reports.push(metrics.clone())
+            if metrics.clone().field("centroid") is .Some(centroid) {
+                if centroid.as_array() is .Some(pair) {
+                    if pair.len() == 2 {
+                        if pair[0].clone().as_f64() is .Some(cx) {
+                            if pair[1].clone().as_f64() is .Some(cy) {
+                                let dx = cx - target_x
+                                let dy = cy - target_y
+                                centroid_residual += (dx * dx + dy * dy).sqrt()
+                            }
+                        }
+                    }
+                }
+            } else { centroid_residual += 1.0 }
+            if target_coverage is .Some(wanted) {
+                if metrics.clone().field("coverage") is .Some(value) {
+                    if value.as_f64() is .Some(actual) {
+                        coverage_residual += (actual - wanted).abs()
+                    }
+                }
+            }
+            if metrics.clone().field("edge_contacts") is .Some(value) {
+                if value.as_u64() is .Some(contacts) {
+                    clipping_residual += contacts.to_f64() / 4.0
+                }
+            }
+            if metrics.clone().field("visible_fraction") is .Some(value) {
+                if value.as_f64() is .Some(fraction) {
+                    occlusion_residual += 1.0 - fraction
+                } else { occlusion_residual += 1.0 }
+            }
+        }
+        let overlap = candidate_overlap(isolated_masks, subjects)
+        let divisor = subjects.len().to_f64()
+        centroid_residual /= divisor
+        coverage_residual /= divisor
+        clipping_residual /= divisor
+        occlusion_residual /= divisor
+        let score = weight_centroid * centroid_residual +
+            weight_coverage * coverage_residual +
+            weight_clipping * clipping_residual +
+            weight_occlusion * occlusion_residual +
+            weight_overlap * overlap
+        scores.push(score)
+        let geometry = candidate_geometry_digest(scene)
+        reports.push(Json.Object([
+            JsonField { key: "branch", value: Json.Text(label.clone()) }
+            JsonField { key: "handle", value: json_number(branch_handle) }
+            JsonField { key: "generation", value: json_number(slot.generation) }
+            JsonField { key: "base_revision", value: json_number(base_revision) }
+            JsonField { key: "revision", value: json_number(scene.revision()) }
+            JsonField { key: "geometry_digest", value: Json.Text(geometry.clone()) }
+            JsonField { key: "geometry_matches_mainline", value: Json.Bool(geometry == main_geometry) }
+            JsonField { key: "changed_object_ids", value: Json.Array(
+                candidate_changed_objects(slot.main.scene, scene)) }
+            JsonField { key: "observation_digest", value: Json.Text(
+                project_digest((result.clone().field("object_ids") ?? Json.Null).encode())) }
+            JsonField { key: "subjects", value: Json.Array(subject_reports) }
+            JsonField { key: "residuals", value: Json.Object([
+                JsonField { key: "centroid", value: Json.Number(centroid_residual) }
+                JsonField { key: "coverage", value: Json.Number(coverage_residual) }
+                JsonField { key: "clipping", value: Json.Number(clipping_residual) }
+                JsonField { key: "occlusion", value: Json.Number(occlusion_residual) }
+                JsonField { key: "overlap", value: Json.Number(overlap) }
+            ]) }
+            JsonField { key: "score", value: Json.Number(score) }
+        ]))
+    }
+    // Deterministic ranking by score, then candidate order. Lower is
+    // closer to the agent-supplied targets; it is not a beauty score.
+    let ranking: Vec<Json> = []
+    let order: Vec<u64> = []
+    for i in 0..labels.len() { order.push(i) }
+    for i in 0..order.len() {
+        for j in i + 1..order.len() {
+            if scores[order[j]] < scores[order[i]] {
+                let held = order[i]
+                order[i] = order[j]
+                order[j] = held
+            }
+        }
+    }
+    for index in order { ranking.push(Json.Text(labels[index].clone())) }
+    let subject_json: Vec<Json> = []
+    for subject in subjects { subject_json.push(json_number(subject)) }
+    (.Some(Json.Object([
+        JsonField { key: "scene", value: Json.Text(slot.name.clone()) }
+        JsonField { key: "project_id", value: Json.Text(slot.project_id.clone()) }
+        JsonField { key: "generation", value: json_number(slot.generation) }
+        JsonField { key: "base_revision", value: json_number(matched_base ?? 0) }
+        JsonField { key: "width", value: json_number(width) }
+        JsonField { key: "height", value: json_number(height) }
+        JsonField { key: "seed", value: json_number(seed) }
+        JsonField { key: "subjects", value: Json.Array(subject_json) }
+        JsonField { key: "candidates", value: Json.Array(reports) }
+        JsonField { key: "ranking", value: Json.Array(ranking) }
+        JsonField { key: "score_meaning", value: Json.Text(
+            "weighted residuals against agent-supplied targets; lower is closer, not a universal beauty score") }
+    ])), .None)
+}
+
+fn execute_camera_candidate_select(mut session: ProtocolSession, slot_at: u64,
+                                   params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "candidates", "select", "force", "expected_revision"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    let decoded = candidate_names(params.clone(), "candidates")
+    if decoded.1 is .Some(e) { return (.None, .Some(e)) }
+    let candidates = decoded.0
+    let selected = ""
+    if params.clone().field("select") is .Some(value) {
+        if value.as_text() is .Some(name) { selected = name }
+    }
+    if !valid_session_name(selected.clone()) {
+        return (.None, .Some(invalid_params("select must name one candidate branch")))
+    }
+    let member = false
+    for name in candidates {
+        if name == selected { member = true }
+    }
+    if !member {
+        return (.None, .Some(invalid_params(
+            "select ${selected} is not in candidates")))
+    }
+    let force = bool_param(params.clone(), "force", false)
+    if force.1 is .Some(e) { return (.None, .Some(e)) }
+    let slot = session.slots[slot_at].clone()
+    if revision_guard(slot.main.scene, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let base_revision: Option<u64> = .None
+    let selected_scene = slot.main.scene.clone()
+    for name in candidates {
+        if branch_index(slot, name.clone()) is .Some(index) {
+            let branch = slot.branches[index].clone()
+            if branch.generation != slot.generation {
+                return (.None, .Some(stale_branch_error(slot.clone(), branch)))
+            }
+            if base_revision is .Some(base) {
+                if base != branch.base_revision {
+                    return (.None, .Some(protocol_error(rpc_branch_conflict(),
+                        "Branch conflict",
+                        "camera candidates must share one base revision (${base} vs ${branch.base_revision} for ${name})")))
+                }
+            } else { base_revision = .Some(branch.base_revision) }
+            if name == selected { selected_scene = branch.state.scene.clone() }
+        } else {
+            return (.None, .Some(protocol_error(rpc_branch_not_found(),
+                "Branch not found", "no branch named ${name}")))
+        }
+    }
+    if slot.main.scene.revision() != (base_revision ?? 0) && !force.0 {
+        return (.None, .Some(protocol_error(rpc_branch_conflict(),
+            "Branch conflict",
+            "mainline moved since the candidate base revision; re-branch or select with force")))
+    }
+    let changed = candidate_changed_objects(slot.main.scene, selected_scene.clone())
+    let geometry_before = candidate_geometry_digest(slot.main.scene)
+    let geometry_selected = candidate_geometry_digest(selected_scene)
+    // Validation is complete; commit + discards below cannot fail on
+    // candidate-set grounds, so the session transition is atomic in
+    // effect (one undoable mainline step, losers discarded).
+    let commit = execute_session_op(mut session, slot_at, .None,
+        "branch.commit", Json.Object([
+            JsonField { key: "name", value: Json.Text(selected.clone()) }
+            JsonField { key: "force", value: Json.Bool(force.0) }
+        ]))
+    if commit.1 is .Some(e) { return (.None, .Some(e)) }
+    let discarded: Vec<Json> = []
+    for name in candidates {
+        if name != selected {
+            let outcome = execute_session_op(mut session, slot_at, .None,
+                "branch.discard", Json.Object([
+                    JsonField { key: "name", value: Json.Text(name.clone()) }
+                ]))
+            if outcome.1 is .Some(e) { return (.None, .Some(e)) }
+            discarded.push(Json.Text(name.clone()))
+        }
+    }
+    let after = session.slots[slot_at].clone()
+    (.Some(Json.Object([
+        JsonField { key: "selected", value: Json.Text(selected) }
+        JsonField { key: "discarded", value: Json.Array(discarded) }
+        JsonField { key: "generation", value: json_number(after.generation) }
+        JsonField { key: "base_revision", value: json_number(base_revision ?? 0) }
+        JsonField { key: "revision", value: json_number(after.main.scene.revision()) }
+        JsonField { key: "object_count", value: json_number(after.main.scene.object_count()) }
+        JsonField { key: "live_object_count", value: json_number(after.main.scene.live_object_count()) }
+        JsonField { key: "geometry_digest_before", value: Json.Text(geometry_before) }
+        JsonField { key: "geometry_digest_selected", value: Json.Text(geometry_selected) }
+        JsonField { key: "changed_object_ids", value: Json.Array(changed) }
+        JsonField { key: "undoable", value: Json.Bool(true) }
+    ])), .None)
+}
+
+fn is_candidate_op(method: str) -> bool {
+    method == "camera.candidate_compare" ||
+    method == "camera.candidate_select"
+}
+
+fn execute_candidate_op(mut session: ProtocolSession, slot_at: u64,
+                        method: str, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if method == "camera.candidate_compare" {
+        return execute_camera_candidate_compare(session, slot_at, params)
+    }
+    execute_camera_candidate_select(mut session, slot_at, params)
+}
+
+// --- HTTP hardening primitives ---------------------------------------------
+
+pub struct HttpRateLimiter {
+    priv capacity: f64
+    priv refill_per_second: f64
+    priv tokens: f64
+    priv last_ms: u64
+    priv allowed: u64
+    priv denied: u64
+}
+
+pub fn http_rate_limiter_new(capacity: f64,
+                             refill_per_second: f64) -> Option<HttpRateLimiter> {
+    if !capacity.is_finite() || !refill_per_second.is_finite() ||
+        capacity < 1.0 || capacity > 1000000.0 ||
+        refill_per_second <= 0.0 || refill_per_second > 1000000.0 {
+        return .None
+    }
+    .Some(HttpRateLimiter {
+        capacity: capacity, refill_per_second: refill_per_second,
+        tokens: capacity, last_ms: 0, allowed: 0, denied: 0
+    })
+}
+
+// Deterministic token bucket. `now_ms` is caller-supplied monotonic
+// time; a backwards clock never refills or rewinds the bucket.
+// Returns (allowed, retry_after_ms, tokens_remaining).
+pub fn http_rate_limit_allow(mut limiter: HttpRateLimiter, now_ms: u64,
+                             cost: f64) -> (bool, u64, f64) {
+    if !cost.is_finite() || cost <= 0.0 || cost > limiter.capacity {
+        limiter.denied += 1
+        return (false, 0, limiter.tokens)
+    }
+    if now_ms > limiter.last_ms {
+        let elapsed = (now_ms - limiter.last_ms).to_f64() / 1000.0
+        limiter.tokens += elapsed * limiter.refill_per_second
+        if limiter.tokens > limiter.capacity {
+            limiter.tokens = limiter.capacity
+        }
+        limiter.last_ms = now_ms
+    }
+    if limiter.tokens >= cost {
+        limiter.tokens -= cost
+        limiter.allowed += 1
+        return (true, 0, limiter.tokens)
+    }
+    limiter.denied += 1
+    let missing = cost - limiter.tokens
+    let retry = missing / limiter.refill_per_second * 1000.0
+    let retry_ms = retry.to_u64()
+    if retry_ms.to_f64() < retry { retry_ms += 1 }
+    if retry_ms == 0 { retry_ms = 1 }
+    (false, retry_ms, limiter.tokens)
+}
+
+pub fn http_rate_limiter_counts(limiter: HttpRateLimiter) -> (u64, u64) {
+    (limiter.allowed, limiter.denied)
+}
+
+pub fn http_security_response(status: u64, body: str,
+                              retry_after_seconds: u64) -> str {
+    let retry = ""
+    if retry_after_seconds > 0 {
+        retry = "retry-after: ${retry_after_seconds}\r\n"
+    }
+    "HTTP/1.1 ${status} ${http_status_text(status)}\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\ncache-control: no-store\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\nreferrer-policy: no-referrer\r\n${retry}\r\n${body}"
+}
