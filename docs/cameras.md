@@ -2,10 +2,16 @@
 
 Status: physical camera model, lens distortion, depth of field,
 exposure, rigs, multi-camera takes and a physical render path.
-Issue #160 stays open; this slice does not close any acceptance
-checkbox on its own (stereo/360 are ray/project models, not yet
-render outputs; camera animation curves are a follow-up). Camera
-assets persist in authored `blood-project/1` documents (below).
+Slice 2 adds aperture-blade bokeh with cat-eye clipping, lateral
+and axial chromatic aberration, focus breathing, image-space lens
+flare, rational distortion terms plus least-squares calibration
+from correspondences, rolling-shutter row timing/rendering, and
+dedicated stereo / equirect-360 render outputs. Issue #160 stays
+open; no acceptance checkbox closes on this slice alone
+(independent visual review and dedicated-hardware budgets remain).
+Camera assets persist in authored `blood-project/1` documents
+(below); every slice-2 field defaults to identity, so slice-1
+cameras and documents render and serialize byte-identically.
 
 ## Physical camera (`camera.blood`)
 
@@ -40,6 +46,23 @@ assets persist in authored `blood-project/1` documents (below).
   aspect crop rectangles (letterbox/pillarbox), rule-of-thirds lines.
 - Stereo toe-in pairs with baseline/convergence and disparity in
   pixels; equirectangular (360) ray/project round-trip.
+- Slice-2 optics (all identity by default): `aperture_blades`
+  (0 circular, 3..16 polygon) + `aperture_rotation_deg` shape the
+  aperture sample, so out-of-focus discs take the blade polygon;
+  `bokeh_cat_eye` squeezes the aperture radially toward the
+  corners (mechanical vignetting). `lateral_ca` scales the
+  red/blue sample radius about the principal point and `axial_ca`
+  shifts red/blue focus distance; the physical render traces each
+  channel at its own pixel/focus (green is the reference and
+  carries AOV accounting). `focus_breathing` scales the effective
+  focal length by `1 + breathing * ln(reference / focus)` in
+  projection, rays, FOV and matrices. `flare_strength` /
+  `flare_ghosts` / `flare_threshold` drive a deterministic
+  image-space flare (ghost discs mirrored through the principal
+  point, halo ring, horizontal streak) over full frames.
+  `rolling_readout_s` gives per-row capture times
+  (`row_time_s`). Rational distortion denominator terms
+  `k4/k5/k6` extend Brown-Conrady.
 
 ## Rigs and takes
 
@@ -76,8 +99,11 @@ written before camera assets omit the records and reopen with no
 cameras.
 
 Protocol operations: `camera.describe` (FOV, crop, hyperfocal, DoF,
-EV, gain), `camera.project`, `camera.ray`, `camera.guides`,
-`camera.add`, `camera.set_active`, `camera.list`. `render.image` and
+EV, gain, effective focal and slice-2 optics), `camera.project`,
+`camera.ray`, `camera.guides`, `camera.add`, `camera.set_active`,
+`camera.list`, and `camera.calibrate` (least-squares k1/k2/k3/p1/p2
+fit from normalized ideal->observed correspondences with RMS/max
+reprojection error; degenerate sets reject). `render.image` and
 `observe.buffers` accept a `physical_camera` object that overrides
 the simple camera, or a `camera_id` naming a stored camera asset;
 both render through the physical path (including as cooperative
@@ -86,17 +112,36 @@ objects default to full-frame 35mm, f/2.8, focus 5m, 180-degree
 shutter at 24fps, ISO 100; unknown fields and out-of-range optics
 reject.
 
+Dedicated outputs (`camera2.blood`): `Scene.render_stereo`
+(side-by-side / top-bottom / red-cyan anaglyph),
+`Scene.render_equirect` and `render_equirect_stereo` (top-bottom
+VR pair), and `Scene.render_rolling_shutter` (pose/optics
+interpolated top-to-bottom row over the readout; start == end
+equals the global-shutter render). Protocol: `camera_output`
+(`stereo_sbs|stereo_tb|anaglyph|equirect|equirect_stereo|
+rolling_shutter`) plus `stereo_baseline_m`,
+`stereo_convergence_m` and `rolling_camera_end` on
+`render.image`/`observe.buffers`, still path only — combinations
+with GI/temporal/volumes/particles and row-chunked jobs/streams
+reject explicitly rather than silently dropping the output.
+
 ## Limitations
 
-- Thin-lens model only: no bokeh shape/blades, chromatic aberration,
-  focus breathing, or lens flare.
-- Distortion coefficients are authored, not calibrated from images.
+- Thin-lens model: bokeh shape is the aperture polygon with cat-eye
+  clipping (no apodization/soap-bubble rim weighting); axial CA is
+  a per-channel focus shift, lateral CA a radial channel scale.
+- Flare is an image-space model over full frames; row-chunked
+  job/stream renders omit it. No spectral ghost tracing.
+- Calibration fits distortion coefficients from correspondences
+  with authored pose/gate; it does not solve pose, focal length or
+  principal point from images, and rational k4/k5/k6 are authored
+  only (the linear fit covers k1/k2/k3/p1/p2).
 - Shutter angle/fps drive M16 temporal sampling
   (`render_depth.blood`): motion blur over the shutter interval and
   aperture depth of field on sequence frames, with a motion-vector
-  AOV. No rolling shutter.
-- Stereo and 360 are ray/project models; dedicated stereo/360 render
-  outputs are not wired yet.
+  AOV. Rolling shutter interpolates camera pose/optics per row;
+  scene animation during readout is the temporal path's job.
+- Stereo/360 outputs are still-path renders (no GI/temporal
+  combination yet); equirect ignores vignette/distortion by design.
 - Camera takes are not serialized by interchange formats yet (M27;
-  authored project documents do carry them), and camera parameters
-  are not animation-binding channels yet (M25).
+  authored project documents do carry them).

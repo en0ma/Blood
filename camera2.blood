@@ -1,0 +1,495 @@
+namespace spatial
+
+// M17 cameras slice 2 (issue #160): lens flare, distortion
+// calibration from correspondences, dedicated stereo and
+// equirectangular-360 render outputs, and rolling-shutter rendering.
+// Bokeh shape / chromatic aberration / focus breathing live on
+// PhysicalCamera in camera.blood; every slice-2 field defaults to
+// identity so slice-1 renders are byte-identical.
+
+pub fn camera2_slice() -> u64 { 2 }
+
+// --- Lens flare -------------------------------------------------------------
+//
+// Deterministic image-space flare: pixels brighter than
+// flare_threshold seed (a) ghost discs mirrored through the principal
+// point along the source-to-center axis, scaled and tinted per ghost,
+// (b) a halo ring around the principal point, and (c) a horizontal
+// anamorphic streak. Energy is additive in linear RGB; AOVs and
+// coverage are untouched. Strength 0 is the identity.
+
+fn flare_luminance(rgb: Vec3) -> f64 {
+    0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
+}
+
+/// Ghost centre for a bright source at (u, v): ghost `index` of
+/// `count` sits along the axis through the principal point, from the
+/// mirrored position (index 0) toward the source.
+pub fn PhysicalCamera.flare_ghost_center(c: PhysicalCamera, width: u64, height: u64, u: f64, v: f64, index: u64, count: u64) -> (f64, f64) {
+    let principal = cam_principal(c, width, height)
+    let t = if count <= 1 { 0.0 } else { index.to_f64() / (count - 1).to_f64() }
+    let scale = -1.0 + 1.6 * t
+    (principal.0 + (u - principal.0) * scale, principal.1 + (v - principal.1) * scale)
+}
+
+pub fn apply_lens_flare(move image: RenderImage, camera: PhysicalCamera) -> Option<RenderImage> {
+    if camera.flare_strength <= 0.0 {
+        return .Some(image)
+    }
+    if !camera.valid() || image.width == 0 || image.height == 0 {
+        return .None
+    }
+    if image.pixels.len() != image.width * image.height {
+        return .None
+    }
+    let width = image.width
+    let height = image.height
+    // Collect bright sources, capped and strided so a blown-out frame
+    // stays bounded work.
+    let sources: Vec<(u64, u64, Vec3)> = []
+    let total = width * height
+    let stride = if total > 65536 { total / 65536 + 1 } else { 1 }
+    let index: u64 = 0
+    while index < total {
+        let rgb = image.pixels[index].rgb
+        if flare_luminance(rgb) > camera.flare_threshold {
+            sources.push((index % width, index / width, rgb))
+            if sources.len() >= 4096 { break }
+        }
+        index += stride
+    }
+    if sources.len() == 0 {
+        return .Some(image)
+    }
+    let ghosts = if camera.flare_ghosts == 0 { 4 } else { camera.flare_ghosts }
+    let principal = cam_principal(camera, width, height)
+    let diag = (width.to_f64() * width.to_f64() + height.to_f64() * height.to_f64()).sqrt()
+    let additions: Vec<Vec3> = []
+    for i in 0..total {
+        additions.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+    for s in 0..sources.len() {
+        let source = sources[s]
+        let su = source.0.to_f64() + 0.5
+        let sv = source.1.to_f64() + 0.5
+        let excess = source.2.scale(1.0 / sources.len().to_f64())
+        for ghost in 0..ghosts {
+            let center = camera.flare_ghost_center(width, height, su, sv, ghost, ghosts)
+            let radius = diag * (0.03 + 0.02 * ghost.to_f64())
+            let falloff = camera.flare_strength * 0.08 / (1.0 + ghost.to_f64())
+            // Per-ghost tint cycles warm/cool like coated elements.
+            let tint = if ghost % 3 == 0 {
+                Vec3 { x: 1.0, y: 0.75, z: 0.55 }
+            } else if ghost % 3 == 1 {
+                Vec3 { x: 0.55, y: 0.8, z: 1.0 }
+            } else {
+                Vec3 { x: 0.7, y: 1.0, z: 0.75 }
+            }
+            let x0 = (center.0 - radius).floor().max(0.0).to_u64()
+            let x1 = (center.0 + radius).ceil().min(width.to_f64()).to_u64()
+            let y0 = (center.1 - radius).floor().max(0.0).to_u64()
+            let y1 = (center.1 + radius).ceil().min(height.to_f64()).to_u64()
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let dx = x.to_f64() + 0.5 - center.0
+                    let dy = y.to_f64() + 0.5 - center.1
+                    let d2 = (dx * dx + dy * dy) / (radius * radius)
+                    if d2 < 1.0 {
+                        let weight = falloff * (1.0 - d2) * (1.0 - d2)
+                        let at = y * width + x
+                        additions[at] = additions[at].add(Vec3 {
+                            x: excess.x * tint.x * weight
+                            y: excess.y * tint.y * weight
+                            z: excess.z * tint.z * weight
+                        })
+                    }
+                }
+            }
+        }
+        // Halo ring centred on the principal point at the source's
+        // mirrored radius, plus a horizontal streak through the source.
+        let halo_radius = ((su - principal.0) * (su - principal.0) + (sv - principal.1) * (sv - principal.1)).sqrt()
+        if halo_radius > 2.0 {
+            for y in 0..height {
+                for x in 0..width {
+                    let dx = x.to_f64() + 0.5 - principal.0
+                    let dy = y.to_f64() + 0.5 - principal.1
+                    let ring = ((dx * dx + dy * dy).sqrt() - halo_radius).abs()
+                    if ring < 2.0 {
+                        let weight = camera.flare_strength * 0.02 * (1.0 - ring / 2.0)
+                        let at = y * width + x
+                        additions[at] = additions[at].add(excess.scale(weight))
+                    }
+                }
+            }
+        }
+        let streak_y = source.1
+        for x in 0..width {
+            let dx = (x.to_f64() + 0.5 - su).abs()
+            let weight = camera.flare_strength * 0.05 / (1.0 + dx * 0.15)
+            let at = streak_y * width + x
+            additions[at] = additions[at].add(Vec3 {
+                x: excess.x * 0.4 * weight
+                y: excess.y * 0.7 * weight
+                z: excess.z * 1.0 * weight
+            })
+        }
+    }
+    for i in 0..total {
+        image.pixels[i].rgb = image.pixels[i].rgb.add(additions[i])
+    }
+    .Some(image)
+}
+
+// --- Distortion calibration ---------------------------------------------------
+//
+// Least-squares fit of Brown-Conrady k1/k2/k3/p1/p2 from normalized
+// correspondences (ideal undistorted -> observed distorted), the
+// standard checkerboard-calibration inner step once pose/gate are
+// known. The model is linear in the coefficients:
+//   xd - x = x*(k1 r2 + k2 r4 + k3 r6) + 2 p1 x y + p2 (r2 + 2x^2)
+//   yd - y = y*(k1 r2 + k2 r4 + k3 r6) + p1 (r2 + 2y^2) + 2 p2 x y
+// Solved via normal equations with partial-pivot Gaussian
+// elimination; degenerate point sets (too few, collinear, singular)
+// reject instead of returning garbage coefficients.
+
+@derive(Copy)
+pub struct CalibrationReport {
+    pub camera: PhysicalCamera
+    /// RMS reprojection error in normalized sensor units.
+    pub rms: f64
+    pub max_error: f64
+    pub points: u64
+}
+
+fn solve_linear_5(matrix: Vec<Vec<f64>>, rhs: Vec<f64>) -> Option<Vec<f64>> {
+    let a: Vec<Vec<f64>> = []
+    for i in 0..5 {
+        let row: Vec<f64> = []
+        for j in 0..5 { row.push(matrix[i][j]) }
+        row.push(rhs[i])
+        a.push(row)
+    }
+    for col in 0..5 {
+        let pivot = col
+        let best = a[col][col].abs()
+        for row in col + 1..5 {
+            if a[row][col].abs() > best {
+                best = a[row][col].abs()
+                pivot = row
+            }
+        }
+        if best < 0.000000000001 { return .None }
+        if pivot != col {
+            let swap = a[col].clone()
+            a[col] = a[pivot].clone()
+            a[pivot] = swap
+        }
+        for row in col + 1..5 {
+            let factor = a[row][col] / a[col][col]
+            for j in col..6 {
+                a[row][j] = a[row][j] - factor * a[col][j]
+            }
+        }
+    }
+    let x: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let row: i64 = 4
+    while row >= 0 {
+        let i = row.to_u64()
+        let sum = a[i][5]
+        for j in i + 1..5 {
+            sum = sum - a[i][j] * x[j]
+        }
+        x[i] = sum / a[i][i]
+        row -= 1
+    }
+    .Some(x)
+}
+
+/// Fit distortion coefficients onto `camera` from correspondences.
+/// Needs at least 8 points spread over the sensor; the returned
+/// camera keeps every other authored field.
+pub fn calibrate_distortion(camera: PhysicalCamera, ideal: Vec<(f64, f64)>, observed: Vec<(f64, f64)>) -> Option<CalibrationReport> {
+    if ideal.len() != observed.len() || ideal.len() < 8 || ideal.len() > 100000 {
+        return .None
+    }
+    if !camera.valid() { return .None }
+    let normal: Vec<Vec<f64>> = []
+    for i in 0..5 {
+        normal.push([0.0, 0.0, 0.0, 0.0, 0.0])
+    }
+    let rhs: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0]
+    for n in 0..ideal.len() {
+        let x = ideal[n].0
+        let y = ideal[n].1
+        let xd = observed[n].0
+        let yd = observed[n].1
+        if !x.is_finite() || !y.is_finite() || !xd.is_finite() || !yd.is_finite() {
+            return .None
+        }
+        if x.abs() > 4.0 || y.abs() > 4.0 || xd.abs() > 4.0 || yd.abs() > 4.0 {
+            return .None
+        }
+        let r2 = x * x + y * y
+        let r4 = r2 * r2
+        let r6 = r4 * r2
+        let rows: Vec<(Vec<f64>, f64)> = [
+            ([x * r2, x * r4, x * r6, 2.0 * x * y, r2 + 2.0 * x * x], xd - x)
+            ([y * r2, y * r4, y * r6, r2 + 2.0 * y * y, 2.0 * x * y], yd - y)
+        ]
+        for r in 0..2 {
+            let coeffs = rows[r].0
+            let target = rows[r].1
+            for i in 0..5 {
+                rhs[i] = rhs[i] + coeffs[i] * target
+                for j in 0..5 {
+                    normal[i][j] = normal[i][j] + coeffs[i] * coeffs[j]
+                }
+            }
+        }
+    }
+    if solve_linear_5(normal, rhs) is .Some(solution) {
+        let fitted = camera
+        fitted.k1 = solution[0]
+        fitted.k2 = solution[1]
+        fitted.k3 = solution[2]
+        fitted.p1 = solution[3]
+        fitted.p2 = solution[4]
+        fitted.k4 = 0.0
+        fitted.k5 = 0.0
+        fitted.k6 = 0.0
+        if !fitted.valid() { return .None }
+        let sum_sq = 0.0
+        let max_error = 0.0
+        for n in 0..ideal.len() {
+            let projected = fitted.distort_normalized(ideal[n].0, ideal[n].1)
+            let ex = projected.0 - observed[n].0
+            let ey = projected.1 - observed[n].1
+            let error = (ex * ex + ey * ey).sqrt()
+            sum_sq += error * error
+            if error > max_error { max_error = error }
+        }
+        return .Some(CalibrationReport {
+            camera: fitted
+            rms: (sum_sq / ideal.len().to_f64()).sqrt()
+            max_error: max_error
+            points: ideal.len()
+        })
+    }
+    .None
+}
+
+/// Reprojection error of a camera against world-point / pixel
+/// correspondences (the checkerboard acceptance metric), in pixels.
+pub fn calibration_reprojection_px(camera: PhysicalCamera, world: Vec<Vec3>, pixels: Vec<(f64, f64)>, width: u64, height: u64) -> Option<(f64, f64)> {
+    if world.len() != pixels.len() || world.len() == 0 || world.len() > 100000 {
+        return .None
+    }
+    let sum_sq = 0.0
+    let max_error = 0.0
+    for n in 0..world.len() {
+        if camera.project(world[n], width, height) is .Some(p) {
+            let ex = p.u - pixels[n].0
+            let ey = p.v - pixels[n].1
+            let error = (ex * ex + ey * ey).sqrt()
+            sum_sq += error * error
+            if error > max_error { max_error = error }
+        } else {
+            return .None
+        }
+    }
+    .Some(((sum_sq / world.len().to_f64()).sqrt(), max_error))
+}
+
+// --- Stereo / 360 / rolling-shutter render outputs ----------------------------
+
+fn compose_side_by_side(left: RenderImage, right: RenderImage) -> Option<RenderImage> {
+    if left.width != right.width || left.height != right.height { return .None }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    for y in 0..left.height {
+        for x in 0..left.width {
+            pixels.push(left.pixels[y * left.width + x])
+            coverage.push(left.coverage[y * left.width + x])
+        }
+        for x in 0..right.width {
+            pixels.push(right.pixels[y * right.width + x])
+            coverage.push(right.coverage[y * right.width + x])
+        }
+    }
+    .Some(RenderImage {
+        revision: left.revision, width: left.width * 2, height: left.height
+        samples: left.samples, seed: left.seed, pixels: pixels
+        coverage: coverage, display: left.display
+    })
+}
+
+fn compose_top_bottom(top: RenderImage, bottom: RenderImage) -> Option<RenderImage> {
+    if top.width != bottom.width || top.height != bottom.height { return .None }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    for i in 0..top.pixels.len() {
+        pixels.push(top.pixels[i])
+        coverage.push(top.coverage[i])
+    }
+    for i in 0..bottom.pixels.len() {
+        pixels.push(bottom.pixels[i])
+        coverage.push(bottom.coverage[i])
+    }
+    .Some(RenderImage {
+        revision: top.revision, width: top.width, height: top.height * 2
+        samples: top.samples, seed: top.seed, pixels: pixels
+        coverage: coverage, display: top.display
+    })
+}
+
+/// Dedicated stereo output. layout: 0 side-by-side, 1 top-bottom,
+/// 2 red/cyan anaglyph (left red, right green+blue; AOVs from left).
+pub fn Scene.render_stereo(s: Scene, camera: PhysicalCamera, baseline_m: f64, convergence_m: f64, layout: u64, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
+    if layout > 2 { return .None }
+    if camera.stereo_pair(baseline_m, convergence_m) is .Some(pair) {
+        if s.render_physical_camera(pair.0, lights.clone(), settings) is .Some(left) {
+            if s.render_physical_camera(pair.1, lights, settings) is .Some(right) {
+                if layout == 0 { return compose_side_by_side(left, right) }
+                if layout == 1 { return compose_top_bottom(left, right) }
+                let pixels: Vec<Pixel> = []
+                for i in 0..left.pixels.len() {
+                    let pixel = left.pixels[i]
+                    pixel.rgb = Vec3 { x: left.pixels[i].rgb.x, y: right.pixels[i].rgb.y, z: right.pixels[i].rgb.z }
+                    pixels.push(pixel)
+                }
+                return .Some(RenderImage {
+                    revision: left.revision, width: left.width, height: left.height
+                    samples: left.samples, seed: left.seed, pixels: pixels
+                    coverage: left.coverage, display: left.display
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Equirectangular 360 output: longitude spans the width, latitude
+/// the height; samples jitter within the pixel, AOVs from the centre
+/// ray, exposure gain applied. Vignette/distortion do not apply to a
+/// spherical capture; flare applies to the finished frame.
+pub fn Scene.render_equirect(s: Scene, camera: PhysicalCamera, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
+    if !camera.valid() || !settings.valid() || !s.visible_evaluation_valid() {
+        return .None
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    if camera.to_render_camera() is .Some(render_camera) {
+        let active = render_active_lights(s, lights)
+        let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let pixels: Vec<Pixel> = []
+        let coverage: Vec<f64> = []
+        let strata = if settings.samples >= 16 { 4 } else if settings.samples >= 4 { 2 } else { 1 }
+        let gain = camera.exposure_gain()
+        let tree = s.object_hierarchy()
+        for y in 0..settings.height {
+            for x in 0..settings.width {
+                let sum = zero
+                let hits: u64 = 0
+                let lit_total: u64 = 0
+                let shadowed_total: u64 = 0
+                for sample in 0..settings.samples {
+                    let offset = cam_sample_offset(settings.seed, sample, settings.samples)
+                    if camera.equirect_ray(settings.width, settings.height, x.to_f64() + offset.0, y.to_f64() + offset.1) is .Some(ray) {
+                        let shade = s.render_shade_ray_tree(tree, ray, render_camera, active, settings, strata)
+                        sum = sum.add(shade.0)
+                        if shade.1 { hits += 1 }
+                        lit_total += shade.2
+                        shadowed_total += shade.3
+                    }
+                }
+                let center = Pixel { valid: false, object: 0, face: 0, depth: 0.0, normal: zero, geometric_normal: zero, rgb: zero, material: .None, direct: zero, shadowed: 0, lit: 0 }
+                if camera.equirect_ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                    if s.trace_ray_tree(tree, ray, camera.near, camera.far) is .Some(hit) {
+                        if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(unit) {
+                            if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
+                                let normal = unit
+                                if s.mapped_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(mapped) {
+                                    normal = mapped
+                                }
+                                center = Pixel { valid: true, object: hit.object, face: hit.face, depth: hit.hit.t, normal: normal, geometric_normal: geometric, rgb: zero, material: s.face_material_id(hit.object, hit.face), direct: zero, shadowed: 0, lit: 0 }
+                            }
+                        }
+                    }
+                }
+                center.rgb = sum.scale(gain / settings.samples.to_f64())
+                center.lit = lit_total
+                center.shadowed = shadowed_total
+                pixels.push(center)
+                coverage.push(hits.to_f64() / settings.samples.to_f64())
+            }
+        }
+        let image = RenderImage {
+            revision: s.revision(), width: settings.width, height: settings.height
+            samples: settings.samples, seed: settings.seed, pixels: pixels
+            coverage: coverage
+            display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+        }
+        if camera.flare_strength > 0.0 {
+            return apply_lens_flare(move image, camera)
+        }
+        return .Some(image)
+    }
+    .None
+}
+
+/// Stereo 360: top-bottom equirect pair (left over right), the
+/// standard VR180/360 delivery layout.
+pub fn Scene.render_equirect_stereo(s: Scene, camera: PhysicalCamera, baseline_m: f64, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
+    if camera.stereo_pair(baseline_m, camera.focus_distance_m) is .Some(pair) {
+        if s.render_equirect(pair.0, lights.clone(), settings) is .Some(left) {
+            if s.render_equirect(pair.1, lights, settings) is .Some(right) {
+                return compose_top_bottom(left, right)
+            }
+        }
+    }
+    .None
+}
+
+fn lerp_camera(a: PhysicalCamera, b: PhysicalCamera, t: f64) -> PhysicalCamera {
+    let camera = a
+    camera.eye = a.eye.add(b.eye.sub(a.eye).scale(t))
+    camera.target = a.target.add(b.target.sub(a.target).scale(t))
+    camera.up = a.up.add(b.up.sub(a.up).scale(t))
+    camera.focal_mm = a.focal_mm + (b.focal_mm - a.focal_mm) * t
+    camera.focus_distance_m = a.focus_distance_m + (b.focus_distance_m - a.focus_distance_m) * t
+    camera
+}
+
+/// Rolling-shutter render: the camera pose/optics interpolate from
+/// `start` (top row) to `end` (bottom row) over the readout, so fast
+/// pans skew verticals exactly as a CMOS sensor captures them. With
+/// start == end this equals the global-shutter physical render
+/// (flare excluded; apply_lens_flare composes on top).
+pub fn Scene.render_rolling_shutter(s: Scene, start: PhysicalCamera, end: PhysicalCamera, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
+    if !start.valid() || !end.valid() || !settings.valid() {
+        return .None
+    }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    for y in 0..settings.height {
+        let t = if settings.height <= 1 { 0.0 } else { y.to_f64() / (settings.height - 1).to_f64() }
+        let row_camera = lerp_camera(start, end, t)
+        if !row_camera.valid() { return .None }
+        if s.render_physical_camera_rows(row_camera, lights, settings, y, y + 1) is .Some(row) {
+            for i in 0..row.pixels.len() {
+                pixels.push(row.pixels[i])
+                coverage.push(row.coverage[i])
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(RenderImage {
+        revision: s.revision(), width: settings.width, height: settings.height
+        samples: settings.samples, seed: settings.seed, pixels: pixels
+        coverage: coverage
+        display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+    })
+}

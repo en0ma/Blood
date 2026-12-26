@@ -21,12 +21,17 @@ namespace spatial
 // distortion, thin-lens aperture sampling (depth of field), vignetting
 // and relative exposure applied.
 //
-// Limitations (docs/cameras.md): thin-lens model only (no bokeh shape,
-// chromatic aberration or focus breathing), distortion coefficients are
-// authored not calibrated from images, motion blur is exposure metadata
-// plus shutter fraction (temporal sampling is M16), no rolling shutter,
-// camera assets serialize in authored blood-project/1 documents
-// (project.blood); interchange formats (M27) do not carry them yet.
+// Slice 2 (camera2.blood): aperture-blade bokeh with cat-eye clipping,
+// lateral/axial chromatic aberration, focus breathing, image-space
+// lens flare (ghosts/halo/streak), rational distortion terms plus
+// least-squares calibration from correspondences, rolling-shutter row
+// timing/rendering, and dedicated stereo / equirect-360 render outputs.
+// All slice-2 fields default to identity, so slice-1 cameras render
+// byte-identically. Limitations (docs/cameras.md): flare is an
+// image-space model applied to full frames (not row chunks), axial CA
+// is a per-channel focus shift, calibration fits distortion (pose and
+// gate are authored), camera assets serialize in authored
+// blood-project/1 documents (project.blood).
 
 pub fn camera_max_cameras() -> u64 { 256 }
 
@@ -76,6 +81,33 @@ pub struct PhysicalCamera {
     pub tilt_y_deg: f64
     pub near: f64
     pub far: f64
+    // --- Slice 2 optics (all identity by default) ---
+    /// Aperture blades shaping bokeh: 0 = circular, 3..16 = polygon.
+    pub aperture_blades: u64
+    pub aperture_rotation_deg: f64
+    /// Cat-eye (mechanical vignetting) bokeh clipping off-axis, 0..1.
+    pub bokeh_cat_eye: f64
+    /// Lateral chromatic aberration: red/blue radial scale offset
+    /// fraction about the principal point (-0.05..0.05).
+    pub lateral_ca: f64
+    /// Axial chromatic aberration: red/blue focus-distance shift
+    /// fraction (-0.1..0.1).
+    pub axial_ca: f64
+    /// Focus breathing coefficient: effective focal scales by
+    /// 1 + breathing * ln(reference / focus). 0 = no breathing.
+    pub focus_breathing: f64
+    pub breathing_reference_m: f64
+    /// Image-space lens flare: strength, ghost count, brightness
+    /// threshold (linear radiance) that seeds ghosts.
+    pub flare_strength: f64
+    pub flare_ghosts: u64
+    pub flare_threshold: f64
+    /// Rolling-shutter sensor readout time, seconds (0 = global).
+    pub rolling_readout_s: f64
+    /// Rational distortion denominator terms (OpenCV k4/k5/k6).
+    pub k4: f64
+    pub k5: f64
+    pub k6: f64
 }
 
 /// Full-frame 35mm stills/cine default: 35mm lens, f/2.8, focus 5m,
@@ -91,6 +123,11 @@ pub fn PhysicalCamera.default(eye: Vec3, target: Vec3, up: Vec3) -> PhysicalCame
         vignette_strength: 0.0, vignette_falloff: 2.0
         anamorphic_squeeze: 1.0, tilt_x_deg: 0.0, tilt_y_deg: 0.0
         near: 0.1, far: 1000.0
+        aperture_blades: 0, aperture_rotation_deg: 0.0, bokeh_cat_eye: 0.0
+        lateral_ca: 0.0, axial_ca: 0.0
+        focus_breathing: 0.0, breathing_reference_m: 5.0
+        flare_strength: 0.0, flare_ghosts: 0, flare_threshold: 1.0
+        rolling_readout_s: 0.0, k4: 0.0, k5: 0.0, k6: 0.0
     }
 }
 
@@ -120,6 +157,18 @@ pub fn PhysicalCamera.valid(c: PhysicalCamera) -> bool {
     if !cam_range(c.vignette_falloff, 0.1, 8.0) { return false }
     if !cam_range(c.anamorphic_squeeze, 0.5, 4.0) { return false }
     if !cam_range(c.tilt_x_deg, -45.0, 45.0) || !cam_range(c.tilt_y_deg, -45.0, 45.0) { return false }
+    if c.aperture_blades != 0 && (c.aperture_blades < 3 || c.aperture_blades > 16) { return false }
+    if !cam_range(c.aperture_rotation_deg, -360.0, 360.0) { return false }
+    if !cam_range(c.bokeh_cat_eye, 0.0, 1.0) { return false }
+    if !cam_range(c.lateral_ca, -0.05, 0.05) { return false }
+    if !cam_range(c.axial_ca, -0.1, 0.1) { return false }
+    if !cam_range(c.focus_breathing, -1.0, 1.0) { return false }
+    if !cam_range(c.breathing_reference_m, 0.05, 10000.0) { return false }
+    if !cam_range(c.flare_strength, 0.0, 4.0) { return false }
+    if c.flare_ghosts > 12 { return false }
+    if !cam_range(c.flare_threshold, 0.0, 1000000.0) { return false }
+    if !cam_range(c.rolling_readout_s, 0.0, 1.0) { return false }
+    if !cam_range(c.k4, -2.0, 2.0) || !cam_range(c.k5, -2.0, 2.0) || !cam_range(c.k6, -2.0, 2.0) { return false }
     c.near.is_finite() && c.far.is_finite() && c.near > 0.0 && c.far > c.near
 }
 
@@ -140,32 +189,45 @@ pub fn PhysicalCamera.crop_factor(c: PhysicalCamera) -> f64 {
     full_frame.sqrt() / diagonal
 }
 
+/// Effective focal length after focus breathing. At the reference
+/// focus distance (or with breathing 0) this is the authored focal;
+/// focusing closer than the reference with positive breathing
+/// lengthens the effective focal and narrows the field (the classic
+/// stills-lens behaviour), focusing farther widens it.
+pub fn PhysicalCamera.effective_focal_mm(c: PhysicalCamera) -> f64 {
+    if c.focus_breathing == 0.0 || !(c.focus_distance_m > 0.0) || !(c.breathing_reference_m > 0.0) {
+        return c.focal_mm
+    }
+    let factor = 1.0 + c.focus_breathing * (c.breathing_reference_m / c.focus_distance_m).ln()
+    c.focal_mm * factor.max(0.5).min(2.0)
+}
+
 pub fn PhysicalCamera.equivalent_focal_mm(c: PhysicalCamera) -> f64 {
-    c.focal_mm * c.crop_factor()
+    c.effective_focal_mm() * c.crop_factor()
 }
 
 /// Horizontal field of view in radians. Anamorphic squeeze widens the
 /// horizontal field captured on the same gate.
 pub fn PhysicalCamera.fov_horizontal(c: PhysicalCamera) -> f64 {
     if !c.valid() { return 0.0 }
-    2.0 * (c.anamorphic_squeeze * c.sensor_width_mm / (2.0 * c.focal_mm)).atan()
+    2.0 * (c.anamorphic_squeeze * c.sensor_width_mm / (2.0 * c.effective_focal_mm())).atan()
 }
 
 pub fn PhysicalCamera.fov_vertical(c: PhysicalCamera) -> f64 {
     if !c.valid() { return 0.0 }
-    2.0 * (c.sensor_height_mm / (2.0 * c.focal_mm)).atan()
+    2.0 * (c.sensor_height_mm / (2.0 * c.effective_focal_mm())).atan()
 }
 
 pub fn PhysicalCamera.fov_diagonal(c: PhysicalCamera) -> f64 {
     if !c.valid() { return 0.0 }
     let w = c.anamorphic_squeeze * c.sensor_width_mm
-    2.0 * ((w * w + c.sensor_height_mm * c.sensor_height_mm).sqrt() / (2.0 * c.focal_mm)).atan()
+    2.0 * ((w * w + c.sensor_height_mm * c.sensor_height_mm).sqrt() / (2.0 * c.effective_focal_mm())).atan()
 }
 
 /// Entrance-pupil diameter in millimeters (focal length / f-number).
 pub fn PhysicalCamera.aperture_diameter_mm(c: PhysicalCamera) -> f64 {
     if !(c.aperture_fstop > 0.0) { return 0.0 }
-    c.focal_mm / c.aperture_fstop
+    c.effective_focal_mm() / c.aperture_fstop
 }
 
 /// Hyperfocal distance in meters: focus here and everything from half
@@ -244,7 +306,9 @@ pub fn PhysicalCamera.stops_from(c: PhysicalCamera, other: PhysicalCamera) -> Op
 /// Brown-Conrady distortion of normalized sensor coordinates.
 pub fn PhysicalCamera.distort_normalized(c: PhysicalCamera, x: f64, y: f64) -> (f64, f64) {
     let r2 = x * x + y * y
-    let radial = 1.0 + c.k1 * r2 + c.k2 * r2 * r2 + c.k3 * r2 * r2 * r2
+    let numerator = 1.0 + c.k1 * r2 + c.k2 * r2 * r2 + c.k3 * r2 * r2 * r2
+    let denominator = 1.0 + c.k4 * r2 + c.k5 * r2 * r2 + c.k6 * r2 * r2 * r2
+    let radial = if denominator.abs() > 0.000001 { numerator / denominator } else { numerator / 0.000001 }
     let dx = 2.0 * c.p1 * x * y + c.p2 * (r2 + 2.0 * x * x)
     let dy = c.p1 * (r2 + 2.0 * y * y) + 2.0 * c.p2 * x * y
     (x * radial + dx, y * radial + dy)
@@ -254,7 +318,7 @@ pub fn PhysicalCamera.distort_normalized(c: PhysicalCamera, x: f64, y: f64) -> (
 /// does not converge (extreme coefficients fold the image).
 pub fn PhysicalCamera.undistort_normalized(c: PhysicalCamera, x: f64, y: f64) -> Option<(f64, f64)> {
     if !x.is_finite() || !y.is_finite() { return .None }
-    if c.k1 == 0.0 && c.k2 == 0.0 && c.k3 == 0.0 && c.p1 == 0.0 && c.p2 == 0.0 {
+    if c.k1 == 0.0 && c.k2 == 0.0 && c.k3 == 0.0 && c.p1 == 0.0 && c.p2 == 0.0 && c.k4 == 0.0 && c.k5 == 0.0 && c.k6 == 0.0 {
         return .Some((x, y))
     }
     let guess_x = x
@@ -280,11 +344,11 @@ pub fn PhysicalCamera.undistort_normalized(c: PhysicalCamera, x: f64, y: f64) ->
 }
 
 fn cam_fx_px(c: PhysicalCamera, width: u64) -> f64 {
-    c.focal_mm / c.sensor_width_mm * width.to_f64()
+    c.effective_focal_mm() / c.sensor_width_mm * width.to_f64()
 }
 
 fn cam_fy_px(c: PhysicalCamera, height: u64) -> f64 {
-    c.focal_mm / c.sensor_height_mm * height.to_f64()
+    c.effective_focal_mm() / c.sensor_height_mm * height.to_f64()
 }
 
 fn cam_principal(c: PhysicalCamera, width: u64, height: u64) -> (f64, f64) {
@@ -353,22 +417,97 @@ pub fn PhysicalCamera.ray(c: PhysicalCamera, width: u64, height: u64, u: f64, v:
 /// the chief ray's point on the focus plane, so in-focus subjects stay
 /// sharp and out-of-focus subjects blur with the f-stop.
 pub fn PhysicalCamera.lens_ray(c: PhysicalCamera, width: u64, height: u64, u: f64, v: f64, aperture_u: f64, aperture_v: f64) -> Option<Ray> {
-    if !aperture_u.is_finite() || !aperture_v.is_finite() { return .None }
+    c.lens_ray_focus(width, height, u, v, aperture_u, aperture_v, c.focus_distance_m)
+}
+
+/// Thin-lens ray with an explicit focus distance (axial chromatic
+/// aberration renders each channel at its own focus). The aperture
+/// sample is shaped by the blade polygon and clipped cat-eye style
+/// toward the frame edges before the origin is placed.
+pub fn PhysicalCamera.lens_ray_focus(c: PhysicalCamera, width: u64, height: u64, u: f64, v: f64, aperture_u: f64, aperture_v: f64, focus_m: f64) -> Option<Ray> {
+    if !aperture_u.is_finite() || !aperture_v.is_finite() || !focus_m.is_finite() || focus_m <= 0.0 { return .None }
     if aperture_u * aperture_u + aperture_v * aperture_v > 1.0 { return .None }
+    let shaped = c.shape_aperture_sample(aperture_u, aperture_v, width, height, u, v)
     if c.ray(width, height, u, v) is .Some(chief) {
         if c.pose() is .Some(pose) {
             let forward = pose.z.scale(-1.0)
             let axial = chief.direction.dot(forward)
             if !(axial > 0.0) { return .None }
-            let focus_point = chief.origin.add(chief.direction.scale(c.focus_distance_m / axial))
+            let focus_point = chief.origin.add(chief.direction.scale(focus_m / axial))
             let radius_m = c.aperture_diameter_mm() / 2000.0
-            let origin = c.eye.add(pose.x.scale(aperture_u * radius_m)).add(pose.y.scale(aperture_v * radius_m))
+            let origin = c.eye.add(pose.x.scale(shaped.0 * radius_m)).add(pose.y.scale(shaped.1 * radius_m))
             if focus_point.sub(origin).unit() is .Some(direction) {
                 return .Some(Ray { origin: origin, direction: direction })
             }
         }
     }
     .None
+}
+
+/// Map a unit-disk aperture sample into the blade polygon (rotated by
+/// aperture_rotation_deg) and apply cat-eye clipping: off-axis, the
+/// aperture is squeezed along the radial direction, so bokeh discs
+/// become lens-shaped toward the corners. Identity for a circular
+/// aperture with no cat-eye.
+pub fn PhysicalCamera.shape_aperture_sample(c: PhysicalCamera, aperture_u: f64, aperture_v: f64, width: u64, height: u64, u: f64, v: f64) -> (f64, f64) {
+    let x = aperture_u
+    let y = aperture_v
+    if c.aperture_blades >= 3 {
+        let radius = (x * x + y * y).sqrt()
+        if radius > 0.0 {
+            let blades = c.aperture_blades.to_f64()
+            let sector = 2.0 * std.f64.PI / blades
+            let rotation = c.aperture_rotation_deg * std.f64.PI / 180.0
+            let angle = y.atan2(x) - rotation
+            let wrapped = angle - sector * (angle / sector).floor()
+            let polygon = (std.f64.PI / blades).cos() / (wrapped - sector / 2.0).cos()
+            x = x * polygon
+            y = y * polygon
+        }
+    }
+    if c.bokeh_cat_eye > 0.0 && width > 0 && height > 0 {
+        let principal = cam_principal(c, width, height)
+        let dx = (u - principal.0) / (width.to_f64() / 2.0)
+        let dy = (principal.1 - v) / (height.to_f64() / 2.0)
+        let r2 = (dx * dx + dy * dy) / 2.0
+        let squeeze = 1.0 - c.bokeh_cat_eye * r2.min(1.0)
+        let radial_len = (dx * dx + dy * dy).sqrt()
+        if radial_len > 0.000001 && squeeze < 1.0 {
+            let rx = dx / radial_len
+            let ry = dy / radial_len
+            let along = x * rx + y * ry
+            let across_x = x - along * rx
+            let across_y = y - along * ry
+            x = across_x + along * squeeze * rx
+            y = across_y + along * squeeze * ry
+        }
+    }
+    (x, y)
+}
+
+/// Focus distance for a colour channel (0 red, 1 green, 2 blue)
+/// under axial chromatic aberration.
+pub fn PhysicalCamera.channel_focus_m(c: PhysicalCamera, channel: u64) -> f64 {
+    if channel == 0 { return c.focus_distance_m * (1.0 + c.axial_ca) }
+    if channel == 2 { return c.focus_distance_m * (1.0 - c.axial_ca) }
+    c.focus_distance_m
+}
+
+/// Pixel coordinates for a colour channel under lateral chromatic
+/// aberration: red/blue sample radially scaled about the principal
+/// point, green is the reference.
+pub fn PhysicalCamera.channel_pixel(c: PhysicalCamera, width: u64, height: u64, u: f64, v: f64, channel: u64) -> (f64, f64) {
+    if c.lateral_ca == 0.0 || channel == 1 { return (u, v) }
+    let principal = cam_principal(c, width, height)
+    let scale = if channel == 0 { 1.0 + c.lateral_ca } else { 1.0 - c.lateral_ca }
+    (principal.0 + (u - principal.0) * scale, principal.1 + (v - principal.1) * scale)
+}
+
+/// Rolling-shutter capture time of a row: frame_start plus the
+/// row's fraction of the readout time (top row first).
+pub fn PhysicalCamera.row_time_s(c: PhysicalCamera, row: u64, height: u64, frame_start_s: f64) -> f64 {
+    if height <= 1 { return frame_start_s }
+    frame_start_s + c.rolling_readout_s * row.to_f64() / (height - 1).to_f64()
 }
 
 /// Deterministic golden-angle spiral sample in the unit aperture disk.
@@ -553,7 +692,7 @@ pub fn PhysicalCamera.coc_mm_at_point(c: PhysicalCamera, world: Vec3) -> Option<
 /// physical render path below keeps distortion/DoF/vignette/exposure.
 pub fn PhysicalCamera.to_render_camera(c: PhysicalCamera) -> Option<RenderCamera> {
     if !c.valid() { return .None }
-    let camera = RenderCamera.perspective(c.eye, c.target, c.up, c.focal_mm / c.anamorphic_squeeze, c.sensor_width_mm, c.near, c.far)
+    let camera = RenderCamera.perspective(c.eye, c.target, c.up, c.effective_focal_mm() / c.anamorphic_squeeze, c.sensor_width_mm, c.near, c.far)
     if camera.valid() { .Some(camera) } else { .None }
 }
 
@@ -887,7 +1026,15 @@ fn cam_sample_offset(seed: u64, sample: u64, samples: u64) -> (f64, f64) {
 /// vignetting and relative exposure applied to linear RGB. AOVs come
 /// from the pixel-center chief ray, as in Scene.render_image.
 pub fn Scene.render_physical_camera(s: Scene, camera: PhysicalCamera, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
-    s.render_physical_camera_rows(camera, lights, settings, 0, settings.height)
+    if s.render_physical_camera_rows(camera, lights, settings, 0, settings.height) is .Some(image) {
+        // Lens flare is an image-space effect over the full frame;
+        // row-chunked job/stream renders omit it (documented).
+        if camera.flare_strength > 0.0 {
+            return apply_lens_flare(move image, camera)
+        }
+        return .Some(image)
+    }
+    .None
 }
 
 /// Row-chunked physical render for cooperative jobs: rows [y0, y1)
@@ -921,18 +1068,50 @@ pub fn Scene.render_physical_camera_rows(s: Scene, camera: PhysicalCamera, light
                 let shadowed_total: u64 = 0
                 for sample in 0..settings.samples {
                     let offset = cam_sample_offset(settings.seed, sample, settings.samples)
-                    let ray = camera.ray(settings.width, settings.height, x.to_f64() + offset.0, y.to_f64() + offset.1)
+                    let px = x.to_f64() + offset.0
+                    let py = y.to_f64() + offset.1
+                    let disk: (f64, f64) = (0.0, 0.0)
                     if settings.samples > 1 {
-                        if aperture_disk_sample(sample, settings.samples) is .Some(disk) {
-                            ray = camera.lens_ray(settings.width, settings.height, x.to_f64() + offset.0, y.to_f64() + offset.1, disk.0, disk.1)
+                        if aperture_disk_sample(sample, settings.samples) is .Some(found_disk) {
+                            disk = found_disk
                         }
                     }
-                    if ray is .Some(found) {
-                        let shade = s.render_shade_ray_tree(tree, found, render_camera, active, settings, strata)
-                        sum = sum.add(shade.0)
-                        if shade.1 { hits += 1 }
-                        lit_total += shade.2
-                        shadowed_total += shade.3
+                    if camera.lateral_ca == 0.0 && camera.axial_ca == 0.0 {
+                        let ray = camera.ray(settings.width, settings.height, px, py)
+                        if settings.samples > 1 {
+                            ray = camera.lens_ray(settings.width, settings.height, px, py, disk.0, disk.1)
+                        }
+                        if ray is .Some(found) {
+                            let shade = s.render_shade_ray_tree(tree, found, render_camera, active, settings, strata)
+                            sum = sum.add(shade.0)
+                            if shade.1 { hits += 1 }
+                            lit_total += shade.2
+                            shadowed_total += shade.3
+                        }
+                    } else {
+                        // Chromatic aberration: trace each channel at
+                        // its own radial pixel (lateral) and focus
+                        // distance (axial); green is the reference
+                        // and carries hit/lit/shadow accounting.
+                        let channels = zero
+                        for channel in 0..3 {
+                            let at = camera.channel_pixel(settings.width, settings.height, px, py, channel)
+                            let ray = camera.ray(settings.width, settings.height, at.0, at.1)
+                            if settings.samples > 1 {
+                                ray = camera.lens_ray_focus(settings.width, settings.height, at.0, at.1, disk.0, disk.1, camera.channel_focus_m(channel))
+                            }
+                            if ray is .Some(found) {
+                                let shade = s.render_shade_ray_tree(tree, found, render_camera, active, settings, strata)
+                                if channel == 0 { channels.x = shade.0.x }
+                                else if channel == 1 {
+                                    channels.y = shade.0.y
+                                    if shade.1 { hits += 1 }
+                                    lit_total += shade.2
+                                    shadowed_total += shade.3
+                                } else { channels.z = shade.0.z }
+                            }
+                        }
+                        sum = sum.add(channels)
                     }
                 }
                 let center = Pixel { valid: false, object: 0, face: 0, depth: 0.0, normal: zero, geometric_normal: zero, rgb: zero, material: .None, direct: zero, shadowed: 0, lit: 0 }
