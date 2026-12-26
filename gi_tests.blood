@@ -1,0 +1,439 @@
+namespace spatial
+
+// M16 slice 2 matrix (issue #159): seeded path-traced GI
+// (diffuse/specular/transmission lobes, next-event direct light,
+// Russian roulette), component AOV reconstruction, analytical
+// enclosure energy + furnace conservation, convergence versus
+// path samples with variance/standard-error reporting, ACES
+// color management, Radiance RGBE + OpenEXR HDR round-trips, and
+// the exact GI-off equivalence with the current renderer.
+
+fn gi_vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+
+fn gi_close(a: f64, b: f64, tolerance: f64) -> bool {
+    (a - b).abs() <= tolerance
+}
+
+fn gi_camera() -> RenderCamera {
+    RenderCamera.perspective(gi_vec(0.0, 0.6, 6.0), gi_vec(0.0, 0.4, 0.0), gi_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 100.0)
+}
+
+fn gi_settings(width: u64, height: u64) -> RenderSettings {
+    let settings = RenderSettings.default(width, height)
+    settings.samples = 1
+    settings.seed = 11
+    settings
+}
+
+/// Ground + red box + metal sphere-ish box, directional light.
+fn gi_scene() -> Scene {
+    let s = Scene.new()
+    if Mesh.box(10.0, 0.2, 10.0) is .Some(m) {
+        assert s.add(move m, Transform.translation(gi_vec(0.0, -0.1, 0.0)), .None).is_some()
+    } else { assert false }
+    if Mesh.box(1.4, 1.2, 1.0) is .Some(m) {
+        assert s.add(move m, Transform.translation(gi_vec(-0.8, 0.6, 0.0)), .None).is_some()
+    } else { assert false }
+    if Mesh.sphere(0.6, 24, 16) is .Some(m) {
+        assert s.add(move m, Transform.translation(gi_vec(1.1, 0.6, 0.3)), .None).is_some()
+    } else { assert false }
+    assert s.add_material(Material { base: gi_vec(0.85, 0.85, 0.85), roughness: 0.9, metallic: 0.0, emission: gi_vec(0.0, 0.0, 0.0) }).is_some()
+    assert s.add_material(Material { base: gi_vec(0.85, 0.15, 0.1), roughness: 0.7, metallic: 0.0, emission: gi_vec(0.0, 0.0, 0.0) }).is_some()
+    assert s.add_material(Material { base: gi_vec(0.9, 0.85, 0.8), roughness: 0.25, metallic: 1.0, emission: gi_vec(0.0, 0.0, 0.0) }).is_some()
+    assert s.assign_material(0, 0)
+    assert s.assign_material(1, 1)
+    assert s.assign_material(2, 2)
+    s
+}
+
+fn gi_lights() -> Vec<RenderLight> {
+    [RenderLight.directional(gi_vec(0.4, 1.0, 0.5), gi_vec(1.0, 1.0, 1.0), 3.0)]
+}
+
+fn gi_mean_luminance(image: RenderImage) -> f64 {
+    let sum = 0.0
+    for i in 0..image.pixels.len() {
+        let rgb = image.pixels[i].rgb
+        sum += 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
+    }
+    sum / image.pixels.len().to_f64()
+}
+
+test "gi settings validation and seeded random determinism" {
+    assert GiSettings.off().valid()
+    assert !GiSettings.off().enabled
+    assert GiSettings.new(4, 64).valid()
+    assert !GiSettings.new(9, 64).valid()
+    assert !GiSettings.new(4, 0).valid()
+    assert !GiSettings.new(4, 1025).valid()
+    let bad = GiSettings.new(4, 64)
+    bad.roulette_start = 9
+    assert !bad.valid()
+    assert gi_max_paths() == 16777216
+    // Same address, same number; different dimension decorrelates;
+    // range and rough uniformity over a sweep.
+    assert gi_random(7, 3, 5, 1, 2) == gi_random(7, 3, 5, 1, 2)
+    assert gi_random(7, 3, 5, 1, 2) != gi_random(7, 3, 5, 1, 3)
+    assert gi_random(7, 3, 5, 1, 2) != gi_random(8, 3, 5, 1, 2)
+    let sum = 0.0
+    for i in 0..4096 {
+        let value = gi_random(42, i, 0, 0, 0)
+        assert value >= 0.0 && value < 1.0
+        sum += value
+    }
+    assert gi_close(sum / 4096.0, 0.5, 0.03)
+}
+
+test "brdf components sum to brdf and lobe samplers stay in hemisphere" {
+    let materials = [
+        Material { base: gi_vec(0.8, 0.2, 0.1), roughness: 0.6, metallic: 0.0, emission: gi_vec(0.0, 0.0, 0.0) }
+        Material { base: gi_vec(0.9, 0.8, 0.7), roughness: 0.2, metallic: 1.0, emission: gi_vec(0.0, 0.0, 0.0) }
+        Material { base: gi_vec(0.5, 0.5, 0.5), roughness: 1.0, metallic: 0.5, emission: gi_vec(0.0, 0.0, 0.0) }
+    ]
+    let normal = gi_vec(0.0, 1.0, 0.0)
+    for mi in 0..materials.len() {
+        for ai in 0..8 {
+            let angle = ai.to_f64() * 0.35
+            let view = gi_vec(angle.sin() * 0.7, angle.cos(), 0.3)
+            let light = gi_vec(-angle.sin() * 0.5, (angle * 0.7).cos(), -0.4)
+            if materials[mi].brdf(normal, view, light) is .Some(total) {
+                if materials[mi].brdf_components(normal, view, light) is .Some(parts) {
+                    let sum = parts.0.add(parts.1)
+                    assert gi_close(sum.x, total.x, 0.000000000001)
+                    assert gi_close(sum.y, total.y, 0.000000000001)
+                    assert gi_close(sum.z, total.z, 0.000000000001)
+                    assert parts.0.x >= 0.0 && parts.1.x >= 0.0
+                } else { assert false }
+            } else { assert false }
+        }
+    }
+    // Cosine directions: unit, hemisphere, mean cos = 2/3.
+    let cos_sum = 0.0
+    for i in 0..1024 {
+        let u1 = gi_random(1, i, 0, 0, 0)
+        let u2 = gi_random(1, i, 0, 0, 1)
+        if gi_cosine_direction(normal, u1, u2) is .Some(dir) {
+            assert gi_close(dir.dot(dir), 1.0, 0.000001)
+            assert dir.y >= 0.0
+            cos_sum += dir.y
+        } else { assert false }
+    }
+    assert gi_close(cos_sum / 1024.0, 2.0 / 3.0, 0.03)
+    // GGX half vectors: hemisphere, tighter at low roughness.
+    let rough_sum = 0.0
+    let smooth_sum = 0.0
+    for i in 0..512 {
+        let u1 = gi_random(2, i, 0, 0, 0)
+        let u2 = gi_random(2, i, 0, 0, 1)
+        if gi_ggx_half(normal, 1.0, u1, u2) is .Some(h) { rough_sum += h.y } else { assert false }
+        if gi_ggx_half(normal, 0.05, u1, u2) is .Some(h) { smooth_sum += h.y } else { assert false }
+    }
+    assert smooth_sum > rough_sum
+    assert gi_ggx_half(normal, 1.5, 0.5, 0.5).is_none()
+}
+
+test "gi off is byte identical to current renderer" {
+    let s = gi_scene()
+    let settings = gi_settings(24, 18)
+    settings.samples = 4
+    let still = s.render_image(gi_camera(), gi_lights(), settings) ?? assert false
+    let off = s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.off()) ?? assert false
+    assert off.image.pixels.len() == still.pixels.len()
+    for i in 0..still.pixels.len() {
+        assert off.image.pixels[i].rgb.x == still.pixels[i].rgb.x
+        assert off.image.pixels[i].rgb.y == still.pixels[i].rgb.y
+        assert off.image.pixels[i].rgb.z == still.pixels[i].rgb.z
+        assert off.image.pixels[i].object == still.pixels[i].object
+        assert off.variance[i] == 0.0
+    }
+    if still.png_bytes() is .Some(a) {
+        if off.image.png_bytes() is .Some(b) {
+            assert a.len() == b.len()
+            for i in 0..a.len() { assert a[i] == b[i] }
+        } else { assert false }
+    } else { assert false }
+    assert off.stats().reconstruction_error == 0.0
+}
+
+test "gi bounces zero is direct plus emission only" {
+    let s = gi_scene()
+    let settings = gi_settings(24, 18)
+    settings.environment = false
+    settings.reflections = false
+    let still = s.render_image(gi_camera(), gi_lights(), settings) ?? assert false
+    let direct = s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(0, 8)) ?? assert false
+    // Same direct-light model term for term: means agree closely
+    // (area strata identical, no environment/mirror in either).
+    assert gi_close(gi_mean_luminance(direct.image), gi_mean_luminance(still), 0.000001)
+    assert direct.stats().mean_indirect.x == 0.0
+    assert direct.stats().reconstruction_error < 0.000000001
+}
+
+test "gi indirect adds color bleeding and components reconstruct" {
+    let s = gi_scene()
+    let settings = gi_settings(32, 24)
+    settings.environment = false
+    let direct = s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(0, 16)) ?? assert false
+    let gi = s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(4, 64)) ?? assert false
+    let stats = gi.stats()
+    assert stats.reconstruction_error < 0.000000001
+    // Indirect light exists and brightens the scene versus direct.
+    assert stats.mean_indirect.x > 0.001
+    assert gi_mean_luminance(gi.image) > gi_mean_luminance(direct.image)
+    // Red wall bleeds: indirect is redder than the direct mean.
+    let direct_stats = direct.stats()
+    assert stats.mean_indirect.x > stats.mean_indirect.z
+    assert direct_stats.mean_indirect.x == 0.0
+    // Specular component exists (metal sphere + GGX direct).
+    assert stats.mean_specular.x > 0.0
+    assert stats.mean_diffuse.x > stats.mean_specular.x
+    assert gi.rays_traced > 0
+    assert gi.paths_per_pixel == 64
+    // Determinism: same seed identical, other seed differs.
+    let again = s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(4, 64)) ?? assert false
+    for i in 0..gi.image.pixels.len() {
+        assert again.image.pixels[i].rgb.x == gi.image.pixels[i].rgb.x
+    }
+    let other_settings = settings
+    other_settings.seed = 12
+    let other = s.render_image_gi(gi_camera(), gi_lights(), other_settings, GiSettings.new(4, 64)) ?? assert false
+    let differs = false
+    for i in 0..gi.image.pixels.len() {
+        if other.image.pixels[i].rgb.x != gi.image.pixels[i].rgb.x { differs = true }
+    }
+    assert differs
+    // Row chunks assemble identically (job/resume safety).
+    let top = s.render_image_gi_rows(gi_camera(), gi_lights(), settings, GiSettings.new(4, 64), 0, 10) ?? assert false
+    let bottom = s.render_image_gi_rows(gi_camera(), gi_lights(), settings, GiSettings.new(4, 64), 10, 24) ?? assert false
+    for i in 0..top.image.pixels.len() {
+        assert top.image.pixels[i].rgb.x == gi.image.pixels[i].rgb.x
+    }
+    for i in 0..bottom.image.pixels.len() {
+        assert bottom.image.pixels[i].rgb.x == gi.image.pixels[top.image.pixels.len() + i].rgb.x
+    }
+}
+
+test "enclosure energy converges to analytical bound" {
+    // Closed emissive enclosure: walls emit E, albedo rho. Mean
+    // radiance rises with bounces toward E / (1 - rho_eff) and
+    // never exceeds the analytical bound E / (1 - rho).
+    let s = Scene.new()
+    if Mesh.box(4.0, 4.0, 4.0) is .Some(m) {
+        assert s.add(move m, Transform.translation(gi_vec(0.0, 0.0, 0.0)), .None).is_some()
+    } else { assert false }
+    let emission = 0.5
+    let rho = 0.6
+    assert s.add_material(Material { base: gi_vec(rho, rho, rho), roughness: 1.0, metallic: 0.0, emission: gi_vec(emission, emission, emission) }).is_some()
+    assert s.assign_material(0, 0)
+    let camera = RenderCamera.perspective(gi_vec(0.0, 0.0, 0.0), gi_vec(0.0, 0.0, -1.0), gi_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.05, 50.0)
+    let settings = gi_settings(16, 12)
+    settings.environment = false
+    settings.background = gi_vec(0.0, 0.0, 0.0)
+    let means: Vec<f64> = []
+    for bounces in [0u64, 1, 2, 4, 8] {
+        let gi = s.render_image_gi(camera, [], settings, GiSettings.new(bounces, 128)) ?? assert false
+        means.push(gi_mean_luminance(gi.image))
+    }
+    // Bounce 0 sees emission only.
+    assert gi_close(means[0], emission, 0.001)
+    // Monotone approach, bounded by E / (1 - rho) = 1.25.
+    for i in 1..means.len() {
+        assert means[i] > means[i - 1]
+        assert means[i] <= emission / (1.0 - rho) + 0.05
+    }
+    // Deep bounces get close to the equilibrium (rho_eff slightly
+    // below rho from the Fresnel split, so allow the gap).
+    assert means[4] > 1.0
+    assert means[4] < 1.3
+}
+
+test "furnace test conserves energy in uniform environment" {
+    // White diffuse sphere in a uniform environment of radiance
+    // 1: outgoing radiance is 1 everywhere (energy conservation),
+    // up to the small dielectric specular share.
+    let s = Scene.new()
+    if Mesh.sphere(1.0, 32, 24) is .Some(m) {
+        assert s.add(move m, Transform.translation(gi_vec(0.0, 0.0, 0.0)), .None).is_some()
+    } else { assert false }
+    assert s.add_material(Material { base: gi_vec(1.0, 1.0, 1.0), roughness: 1.0, metallic: 0.0, emission: gi_vec(0.0, 0.0, 0.0) }).is_some()
+    assert s.assign_material(0, 0)
+    assert s.set_environment(s.revision(), .Some(Environment { zenith: gi_vec(1.0, 1.0, 1.0), horizon: gi_vec(1.0, 1.0, 1.0), ground: gi_vec(1.0, 1.0, 1.0), intensity: 1.0 }))
+    let settings = gi_settings(24, 18)
+    let gi = s.render_image_gi(gi_camera(), [], settings, GiSettings.new(4, 128)) ?? assert false
+    let mean = gi_mean_luminance(gi.image)
+    assert mean > 0.92 && mean < 1.05
+    // Background pixels are exactly the environment.
+    assert gi_close(gi.image.pixels[0].rgb.x, 1.0, 0.000001)
+}
+
+test "convergence error falls with path samples" {
+    let s = gi_scene()
+    let settings = gi_settings(24, 18)
+    settings.environment = false
+    let reference = s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(4, 512)) ?? assert false
+    let reference_mean = gi_mean_luminance(reference.image)
+    let errors: Vec<f64> = []
+    for paths in [4u64, 16, 64, 256] {
+        let gi = s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(4, paths)) ?? assert false
+        errors.push((gi_mean_luminance(gi.image) - reference_mean).abs())
+        // Reported standard error shrinks with paths.
+        assert gi.stats().mean_standard_error > 0.0
+    }
+    // 64x the paths: error well below the 4-path error and small
+    // in absolute terms; variance estimate is finite everywhere.
+    assert errors[3] < 0.01
+    assert errors[3] <= errors[0] + 0.005
+    let coarse = s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(4, 4)) ?? assert false
+    let fine = s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(4, 256)) ?? assert false
+    assert fine.stats().mean_standard_error < coarse.stats().mean_standard_error
+    for i in 0..fine.variance.len() {
+        assert fine.variance[i] >= 0.0 && fine.variance[i].is_finite()
+    }
+}
+
+fn gi_glass_scene(amount: f64) -> Scene {
+    let s = Scene.new()
+    if Mesh.box(6.0, 4.0, 0.2) is .Some(m) {
+        assert s.add(move m, Transform.translation(gi_vec(0.0, 0.5, -2.0)), .None).is_some()
+    } else { assert false }
+    if Mesh.box(1.6, 1.6, 0.3) is .Some(m) {
+        assert s.add(move m, Transform.translation(gi_vec(0.0, 0.5, 0.0)), .None).is_some()
+    } else { assert false }
+    assert s.add_material(Material { base: gi_vec(0.1, 0.1, 0.1), roughness: 1.0, metallic: 0.0, emission: gi_vec(2.0, 0.5, 0.2) }).is_some()
+    assert s.add_material(Material { base: gi_vec(0.9, 0.9, 0.9), roughness: 0.1, metallic: 0.0, emission: gi_vec(0.0, 0.0, 0.0) }).is_some()
+    assert s.assign_material(0, 0)
+    assert s.assign_material(1, 1)
+    assert s.set_transmission(s.revision(), 1, .Some(Transmission { amount: amount, ior: 1.5, tint: gi_vec(0.9, 0.95, 1.0) }))
+    s
+}
+
+test "transmission renders through dielectric in gi path" {
+    // Emissive backdrop behind a transmissive slab: with
+    // transmission the camera sees backdrop energy through the
+    // slab; opaque control blocks it.
+    let settings = gi_settings(24, 18)
+    settings.environment = false
+    settings.background = gi_vec(0.0, 0.0, 0.0)
+    let glass = gi_glass_scene(1.0).render_image_gi(gi_camera(), [], settings, GiSettings.new(6, 128)) ?? assert false
+    let opaque = gi_glass_scene(0.0).render_image_gi(gi_camera(), [], settings, GiSettings.new(6, 128)) ?? assert false
+    // Center pixel looks through the slab at the backdrop.
+    let center = 9 * 24 + 12
+    assert glass.image.pixels[center].rgb.x > 0.5
+    assert glass.image.pixels[center].rgb.x > opaque.image.pixels[center].rgb.x + 0.3
+    // Still renderer has no transmission: center stays dark there.
+    let still = gi_glass_scene(1.0).render_image(gi_camera(), [], settings) ?? assert false
+    assert still.pixels[center].rgb.x < glass.image.pixels[center].rgb.x
+}
+
+test "aces tonemap and display curve three" {
+    // Black stays black, white maps below 1, monotone, hue roughly
+    // preserved for gray (r == g == b for gray input).
+    let black = aces_tonemap(gi_vec(0.0, 0.0, 0.0)) ?? assert false
+    assert black.x == 0.0 && black.y == 0.0 && black.z == 0.0
+    let previous = 0.0
+    for step in 0..10 {
+        let value = step.to_f64() * 0.5
+        let mapped = aces_tonemap(gi_vec(value, value, value)) ?? assert false
+        assert mapped.x >= previous && mapped.x <= 1.0
+        assert gi_close(mapped.x, mapped.y, 0.02)
+        assert gi_close(mapped.y, mapped.z, 0.02)
+        previous = mapped.x
+    }
+    let bright = aces_tonemap(gi_vec(16.0, 8.0, 4.0)) ?? assert false
+    assert bright.x >= bright.y && bright.y >= bright.z - 0.02
+    assert bright.x <= 1.0
+    let saturated = aces_tonemap(gi_vec(0.8, 0.4, 0.2)) ?? assert false
+    assert saturated.x > saturated.y && saturated.y > saturated.z
+    assert aces_tonemap(gi_vec(0.0 / 0.0, 0.0, 0.0)).is_none()
+    // DisplayTransform curve 3 with exposure + sRGB.
+    let transform = DisplayTransform { exposure: 1.0, curve: 3, srgb: true }
+    let display = transform.apply(gi_vec(0.18, 0.18, 0.18)) ?? assert false
+    assert display.x > 0.2 && display.x < 0.8
+    let no_srgb = DisplayTransform { exposure: 2.0, curve: 3, srgb: false }
+    let linear = no_srgb.apply(gi_vec(0.18, 0.18, 0.18)) ?? assert false
+    assert linear.x > 0.0 && linear.x < display.x
+    assert DisplayTransform { exposure: 1.0, curve: 4, srgb: true }.apply(gi_vec(0.5, 0.5, 0.5)).is_none()
+    // RenderSettings accepts curve 3, rejects 4.
+    let settings = gi_settings(8, 8)
+    settings.curve = 3
+    assert settings.valid()
+    settings.curve = 4
+    assert !settings.valid()
+}
+
+test "radiance hdr round trip preserves linear values" {
+    let s = gi_scene()
+    let settings = gi_settings(24, 18)
+    let gi = s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(3, 32)) ?? assert false
+    let bytes = gi.image.hdr_bytes() ?? assert false
+    assert bytes.len() > 100
+    let decoded = hdr_decode(bytes.clone()) ?? assert false
+    assert decoded.width == 24 && decoded.height == 18
+    // RGBE relative error is bounded by the 8-bit mantissa.
+    for i in 0..decoded.pixels.len() {
+        let source = gi.image.pixels[i].rgb
+        let round = decoded.pixels[i]
+        assert gi_close(round.x, source.x, 0.01 + source.x * 0.02)
+        assert gi_close(round.y, source.y, 0.01 + source.y * 0.02)
+        assert gi_close(round.z, source.z, 0.01 + source.z * 0.02)
+    }
+    // Flat path (width < 8) and HDR range beyond display white.
+    let small_settings = gi_settings(4, 3)
+    let small = s.render_image(gi_camera(), gi_lights(), small_settings) ?? assert false
+    small.pixels[0].rgb = gi_vec(40.0, 2.5, 0.001)
+    let small_bytes = small.hdr_bytes() ?? assert false
+    let small_decoded = hdr_decode(small_bytes) ?? assert false
+    assert gi_close(small_decoded.pixels[0].x, 40.0, 0.5)
+    assert gi_close(small_decoded.pixels[0].y, 2.5, 0.2)
+    // Malformed inputs reject.
+    assert hdr_decode([]).is_none()
+    assert hdr_decode([35, 63, 82, 10, 10, 45]).is_none()
+    assert hdr_decode(bytes.clone()).is_some()
+}
+
+test "openexr round trip preserves float values" {
+    let s = gi_scene()
+    let settings = gi_settings(20, 14)
+    let gi = s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(3, 32)) ?? assert false
+    gi.image.pixels[0].rgb = gi_vec(123.25, 0.0009765625, 2.5)
+    let bytes = gi.image.exr_bytes() ?? assert false
+    // Magic 20000630 little-endian.
+    assert bytes[0] == 118 && bytes[1] == 47 && bytes[2] == 49 && bytes[3] == 1
+    let decoded = exr_decode(bytes) ?? assert false
+    assert decoded.width == 20 && decoded.height == 14
+    assert gi_close(decoded.pixels[0].x, 123.25, 0.001)
+    assert gi_close(decoded.pixels[0].y, 0.0009765625, 0.0000001)
+    assert gi_close(decoded.pixels[0].z, 2.5, 0.000001)
+    for i in 1..decoded.pixels.len() {
+        let source = gi.image.pixels[i].rgb
+        let round = decoded.pixels[i]
+        assert gi_close(round.x, source.x, 0.000001 + source.x.abs() * 0.000001)
+        assert gi_close(round.y, source.y, 0.000001 + source.y.abs() * 0.000001)
+        assert gi_close(round.z, source.z, 0.000001 + source.z.abs() * 0.000001)
+    }
+    assert exr_decode([]).is_none()
+    assert exr_decode([1, 2, 3, 4, 5, 6, 7, 8]).is_none()
+}
+
+test "gi rejection matrix" {
+    let s = gi_scene()
+    let settings = gi_settings(16, 12)
+    // Invalid GI settings.
+    assert s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(9, 16)).is_none()
+    assert s.render_image_gi(gi_camera(), gi_lights(), settings, GiSettings.new(4, 0)).is_none()
+    // Path budget: 256x256 x 16 samples x 1024 paths exceeds cap.
+    let big = gi_settings(256, 256)
+    big.samples = 16
+    assert s.render_image_gi(gi_camera(), gi_lights(), big, GiSettings.new(4, 1024)).is_none()
+    // Row range validation.
+    assert s.render_image_gi_rows(gi_camera(), gi_lights(), settings, GiSettings.new(4, 16), 8, 4).is_none()
+    assert s.render_image_gi_rows(gi_camera(), gi_lights(), settings, GiSettings.new(4, 16), 0, 13).is_none()
+    // Invalid light rejects.
+    let bad_light = RenderLight.directional(gi_vec(0.0, 0.0, 0.0), gi_vec(1.0, 1.0, 1.0), 1.0)
+    assert s.render_image_gi(gi_camera(), [bad_light], settings, GiSettings.new(4, 16)).is_none()
+    // Empty scene renders background through GI.
+    let empty = Scene.new()
+    let background = empty.render_image_gi(gi_camera(), [], settings, GiSettings.new(4, 16)) ?? assert false
+    assert gi_close(background.image.pixels[0].rgb.x, settings.background.x, 0.000001)
+    assert background.stats().mean_indirect.x == 0.0
+}
