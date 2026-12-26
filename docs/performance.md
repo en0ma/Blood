@@ -1,0 +1,168 @@
+# Scale and performance budgets (M26, issue #169)
+
+Gate A/C continuous measurement: deterministic scale fixtures
+(`performance.blood`), reproducible benchmarks
+(`performance_benchmarks.blood`, `blood bench -k scale`), and
+counter-based regression tests (`performance_tests.blood`). This
+document publishes budgets, measured actuals and misses. Targets
+from the roadmap (Gate C) remain **unverified** until measured on
+dedicated hardware with the comparative protocol in
+`docs/production-review.md`; nothing here is a Cinema 4D comparison.
+
+## Measurement context
+
+- Commit base `7583beb` plus this slice; Blood v0.0.22, `-O3` bench.
+- Shared VM: AMD EPYC 9D25 (4 vCPUs visible), 8 GiB RAM, Linux
+  x86_64. Other work was running on the machine, so run-to-run
+  variance is large (project-open and checkpoint medians moved up
+  to ~2x between runs). Treat numbers as order-of-magnitude with
+  the stated ranges, not as regression thresholds.
+- Command: `blood bench -k scale --samples 3` (21 benchmarks).
+  Fixture construction is setup, outside the timed step loop.
+- CI does not run these benchmarks (the CI bench step is blocked on
+  the GitHub App `workflows` permission). Shared CI gates the
+  deterministic counters in `performance_tests.blood` instead:
+  object/instance/face counts, project bytes, cache build/refit
+  counts and revision deltas. A 10% wall-clock regression gate
+  waits for dedicated-hardware repeatability, per #169.
+
+## Fixtures
+
+- **Instances**: one unit-box source plus linked instances on a
+  100-column grid (`scale_instance_fixture`). 10k objects =
+  9,999 instances, 1 geometry owner, 120,000 evaluated faces.
+- **Unique**: every object owns a box mesh (`scale_unique_fixture`),
+  the checkpoint-clone contrast.
+- **Cloner**: grid cloner materializing linked instances
+  (`scale_cloner_fixture`); 10k clones = 10,001 objects.
+
+## Transaction cost (P0)
+
+A standalone protocol mutation pays one full scene checkpoint
+(clone) plus the edit; `transaction.batch` pays one checkpoint for
+all children (#193). Measured checkpoint clone cost:
+
+| Operation | Median | Peak RSS |
+| --- | ---: | ---: |
+| Checkpoint, 100 instances | ~10 µs | 2.5 MiB |
+| Checkpoint, 1k instances | ~0.12 ms | 5 MiB |
+| Checkpoint, 10k instances | ~1.3–1.9 ms | 29 MiB |
+| Checkpoint, 1k unique meshes | ~0.24 ms | 7 MiB |
+| Standalone mutation (checkpoint + edit), 1k | ~0.12 ms | 5 MiB |
+| Standalone mutation, 10k | ~1.4–2.0 ms | 29 MiB |
+| 100 edits standalone (100 checkpoints), 1k scene | ~11.5 ms | 6 MiB |
+| 100 edits under one checkpoint (batch model), 1k | ~0.12 ms | 6 MiB |
+
+Findings:
+
+- Checkpoint cost is linear in object count (~0.12 µs/object for
+  linked instances, ~2x that when every object owns geometry).
+  At 10k objects every standalone mutation clones ~29 MiB of scene
+  state. Batching is worth ~100x on edit-heavy agent turns; agents
+  should batch, and the engine still needs shared immutable
+  payloads / touched-record journals before 10k-object interactive
+  editing is cheap (production-review P0, still open).
+- **Optimization in this slice**: cloner materialization no longer
+  rewrites unchanged clones. Previously every re-evaluation wrote
+  visibility + transform per clone (two revision increments per
+  instance) and each visibility write invalidated the geometry
+  cache, forcing a full BVH rebuild (~1 s at 10k, below) after any
+  cloner re-evaluation, even when nothing moved. Now an unchanged
+  re-evaluation is exactly one revision and preserves the cache;
+  a seek that moves every clone refits instead of rebuilding.
+  Dirty marking also became append-only with a lookup set at cache
+  prepare: the previous deduplicating scan made bulk placement
+  edits quadratic (10k-clone seek measured 36 ms with skip-writes
+  alone, 1.9 ms after the lookup fix).
+
+| Cloner operation | Median |
+| --- | ---: |
+| Create 1k / 10k clones | ~0.11 ms / ~1.2 ms |
+| Re-evaluate unchanged 1k / 10k | ~0.17 ms / ~2.0 ms |
+| Seek (all clones move) 1k / 10k | ~0.18 ms / ~1.9 ms |
+
+Re-evaluation still clones the staged scene per call, which is
+most of its cost at 10k (~1.3 ms of the ~2 ms).
+
+## Project save/open (Gate A durability)
+
+| Operation | Size | Median |
+| --- | ---: | ---: |
+| Save, 100 instances | 32,665 B | ~0.51 ms |
+| Save, 1k instances | 322,201 B | ~5.2 ms |
+| Save, 1k unique meshes | 503,020 B | — |
+| Save, 1k cloner clones | 333,626 B | — |
+| Open, 1k instances (322 KB document) | — | ~80–160 ms |
+| Save, 10k instances or 10k clones | **rejects** | — |
+
+- Authored size is linear at ~322 B per linked instance (full
+  transform basis per record). The 1 MiB `blood-project/1` bound
+  therefore caps a project at roughly 3k instance records: **the
+  10k-instance Gate C fixture cannot be saved today**. This is
+  pinned by a test; raising the bound or packaging assets (M27)
+  must update it. Compact transform encoding (origin + quaternion
+  + scale) would cut per-instance bytes several-fold.
+- Open is ~15–30x slower than save at 1k objects and is the
+  cold-open bottleneck for Gate A. Profiling the staged-open
+  decode/validation path is the next measurement step; no
+  optimization is claimed here.
+
+## Geometry cache and warm edit
+
+| Operation | Median | Peak RSS |
+| --- | ---: | ---: |
+| BVH build, 10k instances (120k faces) | ~1.0–1.35 s | 81 MiB |
+| Warm placement edit + refit, 10k | ~9–12 ms | 117 MiB |
+
+- Warm edit + refit at 10k instances is ~10 ms, inside the Gate C
+  target of p95 < 100 ms for warm transform + evaluation — but
+  that target also includes evaluation and protocol overhead, and
+  this is a shared-VM median, not a dedicated-hardware p95.
+- A full BVH rebuild at 10k costs ~1 s, so anything that
+  invalidates the cache (visibility writes, topology edits) is a
+  frame-budget event. Refit quality degradation still falls back
+  to rebuild. BLAS sharing by geometry version and TLAS refit
+  (production-review P1) remain open; the current tree is one
+  evaluated-face BVH, rebuilt/refit as a unit.
+
+## Render/observe
+
+`render_image` traces brute force over evaluated faces; it does
+not use the geometry BVH. Cost is pixels x faces x rays
+(sample + center + shadow):
+
+| Operation | Median |
+| --- | ---: |
+| Render 128x128, 1 spp, 100 instances (1,200 faces) | ~2.2–2.5 s |
+| Render 64x64, 1 spp, 1k instances (12,000 faces) | ~5.2–5.9 s |
+
+Extrapolated, a 512px preview at 10k instances is hours, versus
+the Gate C target of < 1 s to first useful preview: **missed by
+orders of magnitude** until rendering consumes the BVH/TLAS.
+This is the single largest measured gap in this report. Observe
+buffers (IDs/depth/normals) ride the same rays, so they inherit
+the cost.
+
+## Budgets vs targets
+
+| Gate C target | Measured | Status |
+| --- | --- | --- |
+| Warm transform + evaluation p95 < 100 ms @ 10k instances | Edit + refit median ~10 ms (shared VM) | Plausible, unverified p95 |
+| First useful 512px preview < 1 s @ 10k | Brute-force render; 128px @ 100 objects already ~2.4 s | **Missed** |
+| 10k instances / 10M evaluated triangles | 10k instances = 120k faces measured; 10M triangles not yet fixtured | Open |
+| Project save/open at gate scale | Save rejects above ~3k instances (1 MiB bound) | **Missed** |
+| 2x faster median accepted revision vs C4D | No matched comparison run | Unverified |
+
+## Next measurement steps
+
+1. Profile staged project open at 1k–3k objects; publish the
+   decode/validation split.
+2. Render through the geometry BVH (or TLAS/BLAS) and re-measure
+   preview at 512px / 10k instances against the reference hits.
+3. Compact authored transform encoding and/or raise the document
+   bound with asset packaging; re-measure save/open at 10k.
+4. Registry/dispatch cost per protocol operation and 100-op batch
+   through `AgentSession` (kernel batch model measured here;
+   JSON/protocol overhead not yet isolated).
+5. Dedicated-hardware raw trials (30+ warm repetitions, median /
+   p95 / RSS) before any regression threshold is enforced.
