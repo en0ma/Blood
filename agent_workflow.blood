@@ -1,0 +1,1772 @@
+namespace spatial
+
+// M28 agent workflow depth (#171): the session-continuity layer above
+// Gate A branches/jobs/idempotency (session_depth.blood, jobs.blood).
+//
+// - Session journal (blood-session/1): session.snapshot serializes the
+//   whole ProtocolSession recovery state -- scene slots and preview
+//   branches as authored blood-project/1 documents with exact
+//   revision counters, idempotency records (fingerprint + committed
+//   result), job descriptors with their pinned/staged authored
+//   documents and resume hashes, handle counters and cost counters --
+//   under a payload digest. session.restore validates the digest,
+//   bounds, uniqueness and cross-project handle binding, decodes
+//   every document staged, replays render/sequence job checkpoints
+//   deterministically, verifies resume hashes, and only then swaps
+//   the session atomically. A retry after a lost response therefore
+//   replays its committed result after a process restart, branch and
+//   job handles keep their generation/base-revision meaning, and a
+//   tampered or cross-project journal rejects with the live session
+//   untouched. Undo/redo stacks and open streams are transient and
+//   are not journaled (documented, not hidden). A scene/job whose
+//   authored state blood-project/1 cannot persist yet (physics
+//   worlds, cloth, ...) makes snapshot fail explicitly naming it.
+// - Observation streaming: stream.open pins a snapshot like a job and
+//   stream.next produces numbered, checksummed chunks (observe rows
+//   or sequence frames) through a bounded unacked window, so a slow
+//   consumer applies backpressure instead of unbounded buffering.
+//   stream.ack frees the window; the final manifest chunk carries
+//   chunk count, overall digest and cost. Reassembled chunks equal
+//   the one-shot observation/manifest exactly.
+// - Cost reporting: session.cost aggregates deterministic counters
+//   (operations, mutations, idempotent replays, jobs, stream
+//   chunks/bytes, journal snapshots/restores) alongside the per-job
+//   and per-stream cost already on their handles. No wall-clock
+//   guessing.
+// - Auth/HTTP basics: a pure native HTTP/1.1 request parser, bearer
+//   token authorization with project scoping, and response writer
+//   (http_parse_request/http_authorize/http_response). The socket
+//   transport is tools/blood_http.py (Blood std has no net yet); it
+//   requires a token, binds loopback by default, and forwards to the
+//   same registry through blood-engine serve -- no divergent
+//   semantics. Stdio stays local and unauthenticated by design.
+// - Plugin records/sandboxing basics: data-only authored plugin
+//   records (name, version, schema, declared capability allowlist,
+//   bounded opaque JSON data) persisted in blood-project/1. Plugins
+//   cannot execute code in the engine; unknown capabilities reject
+//   at registration, so a record can never claim a capability the
+//   sandbox does not grant.
+// - Persistent project identity: project.set_identity adopts a
+//   stable project_id that survives edits and save/open; until then
+//   project.save derives the ID from content as before, and
+//   identity-free documents stay byte-identical. Changing an adopted
+//   identity is a fork and requires force.
+
+pub fn session_journal_format() -> str { "blood-session/1" }
+pub fn session_journal_max_bytes() -> u64 { 67108864 }
+pub fn stream_max_streams() -> u64 { 16 }
+pub fn stream_max_window() -> u64 { 16 }
+pub fn rpc_stream_not_found() -> i64 { -32010 }
+pub fn rpc_stream_conflict() -> i64 { -32011 }
+pub fn rpc_session_conflict() -> i64 { -32012 }
+
+// --- Plugin records (data-only, capability-allowlisted) ------------------
+
+pub struct PluginRecord {
+    pub name: str
+    pub version: str
+    pub schema: u64
+    pub capabilities: Vec<str>
+    pub data: Json
+}
+
+pub fn plugin_max_records() -> u64 { 64 }
+pub fn plugin_max_data_bytes() -> u64 { 65536 }
+
+pub fn plugin_known_capabilities() -> Vec<str> {
+    ["read_scene", "mutate_scene", "render", "observe", "io_export", "io_import", "jobs", "stream"]
+}
+
+fn plugin_capability_known(name: str) -> bool {
+    for known in plugin_known_capabilities() {
+        if known == name { return true }
+    }
+    false
+}
+
+fn valid_plugin_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn Scene.plugin_count(s: Scene) -> u64 { s.plugins.len() }
+
+pub fn Scene.plugin_find(s: Scene, name: str) -> Option<u64> {
+    for i in 0..s.plugins.len() {
+        if s.plugins[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn plugin_record_json(record: PluginRecord) -> Json {
+    let capabilities: Vec<Json> = []
+    for capability in record.capabilities { capabilities.push(Json.Text(capability.clone())) }
+    Json.Object([
+        JsonField { key: "name", value: Json.Text(record.name.clone()) }
+        JsonField { key: "version", value: Json.Text(record.version.clone()) }
+        JsonField { key: "schema", value: json_number(record.schema) }
+        JsonField { key: "capabilities", value: Json.Array(capabilities) }
+        JsonField { key: "data", value: record.data.clone() }
+        JsonField { key: "executes_code", value: Json.Bool(false) }
+    ])
+}
+
+fn execute_plugin_register(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "name", "version", "schema", "capabilities", "data", "replace"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let name = ""
+    if params.clone().field("name") is .Some(v) {
+        if v.as_text() is .Some(text) { name = text }
+    }
+    if !valid_plugin_name(name.clone()) {
+        return (.None, .Some(invalid_params("name must be 1-64 chars of [A-Za-z0-9_.-]")))
+    }
+    let version = "0.0.0"
+    if params.clone().field("version") is .Some(v) {
+        if v.as_text() is .Some(text) {
+            if text.len() == 0 || text.len() > 64 {
+                return (.None, .Some(invalid_params("version must be 1-64 chars")))
+            }
+            version = text
+        } else { return (.None, .Some(invalid_params("version must be a string"))) }
+    }
+    let schema: u64 = 1
+    if params.clone().field("schema") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n == 0 || n > 1000000 { return (.None, .Some(invalid_params("schema must be 1..1000000"))) }
+            schema = n
+        } else { return (.None, .Some(invalid_params("schema must be a non-negative integer"))) }
+    }
+    let capabilities: Vec<str> = []
+    if params.clone().field("capabilities") is .Some(v) {
+        if v.as_array() is .Some(items) {
+            if items.len() > 16 { return (.None, .Some(invalid_params("capabilities is capped at 16 entries"))) }
+            for item in move items {
+                if item.as_text() is .Some(capability) {
+                    if !plugin_capability_known(capability.clone()) {
+                        return (.None, .Some(invalid_params("unknown plugin capability: ${capability} (sandbox grants read_scene|mutate_scene|render|observe|io_export|io_import|jobs|stream)")))
+                    }
+                    for existing in capabilities {
+                        if existing == capability {
+                            return (.None, .Some(invalid_params("duplicate plugin capability: ${capability}")))
+                        }
+                    }
+                    capabilities.push(capability)
+                } else { return (.None, .Some(invalid_params("capabilities must be an array of strings"))) }
+            }
+        } else { return (.None, .Some(invalid_params("capabilities must be an array of strings"))) }
+    }
+    let data = Json.Object([])
+    if params.clone().field("data") is .Some(v) {
+        match v.clone() {
+            .Object(_) => { data = v }
+            _ => { return (.None, .Some(invalid_params("data must be an object"))) }
+        }
+        if data.clone().encode().len() > plugin_max_data_bytes() {
+            return (.None, .Some(invalid_params("plugin data exceeds the 64 KiB bound")))
+        }
+    }
+    let replace = false
+    if params.clone().field("replace") is .Some(v) {
+        if v.as_bool() is .Some(flag) { replace = flag } else {
+            return (.None, .Some(invalid_params("replace must be a boolean")))
+        }
+    }
+    let record = PluginRecord {
+        name: name.clone(), version: version, schema: schema,
+        capabilities: capabilities, data: data
+    }
+    if s.plugin_find(name.clone()) is .Some(index) {
+        if !replace {
+            return (.None, .Some(rejected("plugin ${name} is already registered; pass replace: true to update its record")))
+        }
+        s.plugins[index] = record.clone()
+    } else {
+        if s.plugins.len() >= plugin_max_records() {
+            return (.None, .Some(rejected("plugin record limit (64) reached")))
+        }
+        s.plugins.push(record.clone())
+    }
+    s.revision += 1
+    (.Some(result_with_revision(s, [
+        JsonField { key: "plugin", value: plugin_record_json(record) }
+        JsonField { key: "plugin_count", value: json_number(s.plugins.len()) }
+    ])), .None)
+}
+
+fn execute_plugin_list(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let plugins: Vec<Json> = []
+    for record in s.plugins { plugins.push(plugin_record_json(record)) }
+    (.Some(result_with_revision(s, [
+        JsonField { key: "plugins", value: Json.Array(plugins) }
+        JsonField { key: "plugin_count", value: json_number(s.plugins.len()) }
+    ])), .None)
+}
+
+fn plugin_name_param(params: Json) -> (Option<str>, Option<ProtocolError>) {
+    if params.clone().field("name") is .Some(v) {
+        if v.as_text() is .Some(name) {
+            if valid_plugin_name(name.clone()) { return (.Some(name), .None) }
+        }
+    }
+    (.None, .Some(invalid_params("name must be a plugin name string")))
+}
+
+fn execute_plugin_inspect(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "name"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let named = plugin_name_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let name = named.0 ?? return (.None, .Some(invalid_params("name is required")))
+    if s.plugin_find(name.clone()) is .Some(index) {
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "plugin", value: plugin_record_json(s.plugins[index].clone()) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("no plugin record named ${name}")))
+}
+
+fn execute_plugin_remove(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "name"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let named = plugin_name_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let name = named.0 ?? return (.None, .Some(invalid_params("name is required")))
+    if s.plugin_find(name.clone()) is .Some(index) {
+        let kept: Vec<PluginRecord> = []
+        for i in 0..s.plugins.len() {
+            if i != index { kept.push(s.plugins[i].clone()) }
+        }
+        s.plugins = move kept
+        s.revision += 1
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "removed", value: Json.Text(name.clone()) }
+            JsonField { key: "plugin_count", value: json_number(s.plugins.len()) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("no plugin record named ${name}")))
+}
+
+fn execute_plugin_data(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "name", "key", "value"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let named = plugin_name_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let name = named.0 ?? return (.None, .Some(invalid_params("name is required")))
+    let key = ""
+    if params.clone().field("key") is .Some(v) {
+        if v.as_text() is .Some(text) { key = text }
+    }
+    if !valid_plugin_name(key.clone()) {
+        return (.None, .Some(invalid_params("key must be 1-64 chars of [A-Za-z0-9_.-]")))
+    }
+    if !params.has_field("value") {
+        return (.None, .Some(invalid_params("value is required (null deletes the key)")))
+    }
+    let value = params.clone().field("value") ?? Json.Null
+    if s.plugin_find(name.clone()) is .Some(index) {
+        let fields: Vec<JsonField> = []
+        match s.plugins[index].data.clone() {
+            .Object(existing) => {
+                for field in move existing {
+                    if field.key != key { fields.push(field) }
+                }
+            }
+            _ => {}
+        }
+        if !value.clone().is_null() {
+            if fields.len() >= 64 {
+                return (.None, .Some(rejected("plugin data key limit (64) reached")))
+            }
+            fields.push(JsonField { key: key.clone(), value: value })
+        }
+        let data = Json.Object(fields)
+        if data.clone().encode().len() > plugin_max_data_bytes() {
+            return (.None, .Some(rejected("plugin data would exceed the 64 KiB bound; nothing stored")))
+        }
+        s.plugins[index].data = data
+        s.revision += 1
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "plugin", value: plugin_record_json(s.plugins[index].clone()) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("no plugin record named ${name}")))
+}
+
+// --- Persistent project identity ------------------------------------------
+
+pub fn valid_project_identity(identity: str) -> bool {
+    if identity.len() == 0 || identity.len() > 128 { return false }
+    for i in 0..identity.len() {
+        let b = identity.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 95 || b == 45 || b == 46 || b == 58
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn Scene.project_identity(s: Scene) -> str { s.project_identity.clone() }
+
+fn execute_project_identity(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let identity = Json.Null
+    if s.project_identity.len() > 0 { identity = Json.Text(s.project_identity.clone()) }
+    (.Some(result_with_revision(s, [
+        JsonField { key: "project_id", value: identity }
+        JsonField { key: "adopted", value: Json.Bool(s.project_identity.len() > 0) }
+    ])), .None)
+}
+
+fn execute_project_set_identity(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "project_id", "force"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let identity = ""
+    if params.clone().field("project_id") is .Some(v) {
+        if v.as_text() is .Some(text) { identity = text }
+    }
+    if !valid_project_identity(identity.clone()) {
+        return (.None, .Some(invalid_params("project_id must be 1-128 chars of [A-Za-z0-9_.:-]")))
+    }
+    let force = false
+    if params.clone().field("force") is .Some(v) {
+        if v.as_bool() is .Some(flag) { force = flag } else {
+            return (.None, .Some(invalid_params("force must be a boolean")))
+        }
+    }
+    if s.project_identity.len() > 0 && s.project_identity != identity && !force {
+        return (.None, .Some(rejected("project identity is already ${s.project_identity}; changing it forks the project and requires force: true")))
+    }
+    let previous = s.project_identity.clone()
+    s.project_identity = identity.clone()
+    s.revision += 1
+    (.Some(result_with_revision(s, [
+        JsonField { key: "project_id", value: Json.Text(identity) }
+        JsonField { key: "previous_project_id", value: Json.Text(previous) }
+        JsonField { key: "adopted", value: Json.Bool(true) }
+    ])), .None)
+}
+
+// --- HTTP basics: pure parser, bearer auth with project scope, writer ----
+// The socket lives in tools/blood_http.py; every authorization and
+// framing decision is made here so it is testable without IO and the
+// adapter cannot diverge.
+
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub headers: Vec<JsonField>
+    pub body: str
+}
+
+pub fn http_max_header_bytes() -> u64 { 16384 }
+pub fn http_max_body_bytes() -> u64 { 1048576 }
+
+fn lower_ascii(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push("abcdefghijklmnopqrstuvwxyz"[(b - 65).to_u64()..(b - 64).to_u64()])
+        } else {
+            out.push(text[i..i + 1])
+        }
+    }
+    out
+}
+
+pub fn http_header(request: HttpRequest, name: str) -> Option<str> {
+    let wanted = lower_ascii(name)
+    for header in request.headers {
+        if header.key == wanted {
+            if header.value.clone().as_text() is .Some(value) { return .Some(value) }
+        }
+    }
+    .None
+}
+
+// Parse one HTTP/1.1 request. Bounded and strict: GET/POST only,
+// header block <= 16 KiB, Content-Length required for a body and the
+// body must match it exactly, chunked transfer rejects explicitly.
+pub fn http_parse_request(text: str) -> Option<HttpRequest> {
+    let split_at: Option<u64> = .None
+    let i: u64 = 0
+    while i + 3 < text.len() && i < http_max_header_bytes() {
+        if text[i..i + 4] == "\r\n\r\n" { split_at = .Some(i); break }
+        i += 1
+    }
+    let head_end = split_at ?? return .None
+    let head = text[0..head_end]
+    let body = text[head_end + 4..text.len()]
+    let lines = head.clone().split("\r\n")
+    if lines.len() == 0 || lines.len() > 128 { return .None }
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 { return .None }
+    let method = parts[0].clone()
+    if method != "GET" && method != "POST" { return .None }
+    let path = parts[1].clone()
+    if path.len() == 0 || path.len() > 2048 || !path.starts_with("/") { return .None }
+    if parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0" { return .None }
+    let headers: Vec<JsonField> = []
+    for line_index in 1..lines.len() {
+        let line = lines[line_index].clone()
+        let colon: Option<u64> = .None
+        for j in 0..line.len() {
+            if line[j..j + 1] == ":" { colon = .Some(j); break }
+        }
+        let at = colon ?? return .None
+        if at == 0 { return .None }
+        let name = lower_ascii(line[0..at].trim())
+        let value = line[at + 1..line.len()].trim()
+        if name.len() == 0 || value.len() > 4096 { return .None }
+        for existing in headers {
+            if existing.key == name { return .None }
+        }
+        headers.push(JsonField { key: name, value: Json.Text(value) })
+    }
+    let request = HttpRequest { method: method.clone(), path: path, headers: headers, body: body.clone() }
+    if http_header(request.clone(), "transfer-encoding").is_some() { return .None }
+    let declared: u64 = 0
+    if http_header(request.clone(), "content-length") is .Some(text_value) {
+        let parsed: Option<u64> = .None
+        let acc: u64 = 0
+        if text_value.len() == 0 || text_value.len() > 10 { return .None }
+        for j in 0..text_value.len() {
+            let b = text_value.byte(j)
+            if b < 48 || b > 57 { return .None }
+            acc = acc * 10 + (b - 48).to_u64()
+        }
+        parsed = .Some(acc)
+        declared = parsed ?? return .None
+    }
+    if declared > http_max_body_bytes() { return .None }
+    if body.len() != declared { return .None }
+    if method == "GET" && declared > 0 { return .None }
+    .Some(request)
+}
+
+fn token_equal(presented: str, expected: str) -> bool {
+    // Length-independent loop shape: compare every position of the
+    // longer token so early mismatch does not short-circuit.
+    let longest = presented.len()
+    if expected.len() > longest { longest = expected.len() }
+    let diff: u64 = presented.len() ^ expected.len()
+    for i in 0..longest {
+        let a: u64 = 0
+        let b: u64 = 0
+        if i < presented.len() { a = presented.byte(i).to_u64() }
+        if i < expected.len() { b = expected.byte(i).to_u64() }
+        diff = diff | (a ^ b)
+    }
+    diff == 0 && expected.len() > 0
+}
+
+// 200 authorized, 401 missing/wrong bearer token, 403 token valid but
+// project scope mismatch. An empty configured token never authorizes:
+// HTTP without a token must refuse to serve, not serve openly. When
+// project_id is non-empty the request must carry a matching
+// x-blood-project header (project-scoped access, #171).
+pub fn http_authorize(request: HttpRequest, token: str, project_id: str) -> u64 {
+    if token.len() == 0 { return 401 }
+    let presented = ""
+    if http_header(request.clone(), "authorization") is .Some(value) {
+        if value.starts_with("Bearer ") {
+            presented = value[7..value.len()].trim()
+        }
+    }
+    if !token_equal(presented, token) { return 401 }
+    if project_id.len() > 0 {
+        if http_header(request.clone(), "x-blood-project") is .Some(scoped) {
+            if scoped != project_id { return 403 }
+        } else { return 403 }
+    }
+    200
+}
+
+pub fn http_status_text(status: u64) -> str {
+    if status == 200 { return "OK" }
+    if status == 400 { return "Bad Request" }
+    if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 413 { return "Payload Too Large" }
+    "Internal Server Error"
+}
+
+pub fn http_response(status: u64, body: str) -> str {
+    "HTTP/1.1 ${status} ${http_status_text(status)}\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n${body}"
+}
+
+// --- Cost counters ---------------------------------------------------------
+
+struct CostCounters {
+    priv operations: u64
+    priv mutations: u64
+    priv idempotent_replays: u64
+    priv jobs_submitted: u64
+    priv stream_chunks: u64
+    priv stream_bytes: u64
+    priv journal_snapshots: u64
+    priv journal_restores: u64
+}
+
+fn cost_counters_new() -> CostCounters {
+    CostCounters {
+        operations: 0, mutations: 0, idempotent_replays: 0, jobs_submitted: 0,
+        stream_chunks: 0, stream_bytes: 0, journal_snapshots: 0, journal_restores: 0
+    }
+}
+
+fn cost_counters_json(cost: CostCounters) -> Json {
+    Json.Object([
+        JsonField { key: "operations", value: json_number(cost.operations) }
+        JsonField { key: "mutations", value: json_number(cost.mutations) }
+        JsonField { key: "idempotent_replays", value: json_number(cost.idempotent_replays) }
+        JsonField { key: "jobs_submitted", value: json_number(cost.jobs_submitted) }
+        JsonField { key: "stream_chunks", value: json_number(cost.stream_chunks) }
+        JsonField { key: "stream_bytes", value: json_number(cost.stream_bytes) }
+        JsonField { key: "journal_snapshots", value: json_number(cost.journal_snapshots) }
+        JsonField { key: "journal_restores", value: json_number(cost.journal_restores) }
+    ])
+}
+
+fn execute_session_cost(session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), []) is .Some(e) { return (.None, .Some(e)) }
+    let active_jobs: u64 = 0
+    for job in session.jobs {
+        if job.state == "queued" || job.state == "running" || job.state == "cancelled" {
+            active_jobs += 1
+        }
+    }
+    let open_streams: u64 = 0
+    for stream in session.streams {
+        if stream.state == "open" { open_streams += 1 }
+    }
+    (.Some(Json.Object([
+        JsonField { key: "cost", value: cost_counters_json(session.cost) }
+        JsonField { key: "scenes", value: json_number(session.slots.len()) }
+        JsonField { key: "jobs", value: json_number(session.jobs.len()) }
+        JsonField { key: "active_jobs", value: json_number(active_jobs) }
+        JsonField { key: "streams", value: json_number(session.streams.len()) }
+        JsonField { key: "open_streams", value: json_number(open_streams) }
+        JsonField { key: "idempotency_records", value: json_number(session.records.len()) }
+        JsonField { key: "limits", value: Json.Object([
+            JsonField { key: "max_scenes", value: json_number(session_max_scenes()) }
+            JsonField { key: "max_branches_per_scene", value: json_number(session_max_branches()) }
+            JsonField { key: "max_active_jobs", value: json_number(job_max_jobs()) }
+            JsonField { key: "max_streams", value: json_number(stream_max_streams()) }
+            JsonField { key: "max_stream_window", value: json_number(stream_max_window()) }
+            JsonField { key: "max_idempotency_records", value: json_number(session_idempotency_limit()) }
+        ]) }
+    ])), .None)
+}
+
+// --- Observation streaming -------------------------------------------------
+// Numbered checksummed chunks through a bounded unacked window. The
+// producer never runs ahead of the consumer by more than `window`
+// chunks; stream.next on a full window returns blocked with no new
+// chunks (backpressure, not buffering). The manifest chunk is last
+// and carries the digest over every chunk checksum in order.
+
+struct StreamState {
+    priv handle: u64
+    priv kind: str
+    priv params: Json
+    priv state: str
+    priv slot_uid: u64
+    priv slot_name: str
+    priv project_id: str
+    priv generation: u64
+    priv branch_name: Option<str>
+    priv branch_handle: u64
+    priv base_revision: u64
+    priv pinned: Scene
+    priv units_total: u64
+    priv units_done: u64
+    priv chunk_units: u64
+    priv window: u64
+    priv seq_next: u64
+    priv acked_through: i64
+    priv buffered: Vec<Json>
+    priv checksums: Vec<str>
+    priv bytes_total: u64
+    priv manifest_produced: bool
+    priv error_reason: str
+}
+
+fn stream_conflict(reason: str) -> ProtocolError {
+    protocol_error(rpc_stream_conflict(), "Stream conflict", reason)
+}
+
+fn stream_not_found(handle: u64) -> ProtocolError {
+    protocol_error(rpc_stream_not_found(), "Stream not found", "no stream with handle ${handle} in this session")
+}
+
+fn stream_index(session: ProtocolSession, handle: u64) -> Option<u64> {
+    for i in 0..session.streams.len() {
+        if session.streams[i].handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+fn stream_stale(session: ProtocolSession, stream: StreamState) -> bool {
+    for i in 0..session.slots.len() {
+        if session.slots[i].uid == stream.slot_uid {
+            if session.slots[i].generation != stream.generation { return true }
+            if stream.branch_name is .Some(name) {
+                let slot = session.slots[i].clone()
+                if branch_index(slot.clone(), name.clone()) is .Some(index) {
+                    return slot.branches[index].handle != stream.branch_handle
+                }
+                return true
+            }
+            return false
+        }
+    }
+    true
+}
+
+fn stream_handle_json(session: ProtocolSession, stream: StreamState) -> Json {
+    let branch = Json.Null
+    if stream.branch_name is .Some(name) { branch = Json.Text(name.clone()) }
+    let progress = 1.0
+    if stream.units_total > 0 {
+        progress = stream.units_done.to_f64() / stream.units_total.to_f64()
+    }
+    let fields: Vec<JsonField> = [
+        JsonField { key: "stream", value: json_number(stream.handle) }
+        JsonField { key: "handle", value: json_number(stream.handle) }
+        JsonField { key: "kind", value: Json.Text(stream.kind.clone()) }
+        JsonField { key: "state", value: Json.Text(stream.state.clone()) }
+        JsonField { key: "scene", value: Json.Text(stream.slot_name.clone()) }
+        JsonField { key: "branch", value: branch }
+        JsonField { key: "project_id", value: Json.Text(stream.project_id.clone()) }
+        JsonField { key: "generation", value: json_number(stream.generation) }
+        JsonField { key: "base_revision", value: json_number(stream.base_revision) }
+        JsonField { key: "stale", value: Json.Bool(stream_stale(session, stream.clone())) }
+        JsonField { key: "progress", value: Json.Number(progress) }
+        JsonField { key: "cost", value: Json.Object([
+            JsonField { key: "unit", value: Json.Text(if stream.kind == "sequence" { "frames" } else { "rows" }) }
+            JsonField { key: "units_total", value: json_number(stream.units_total) }
+            JsonField { key: "units_done", value: json_number(stream.units_done) }
+            JsonField { key: "chunk_units", value: json_number(stream.chunk_units) }
+            JsonField { key: "window", value: json_number(stream.window) }
+            JsonField { key: "chunks_produced", value: json_number(stream.seq_next) }
+            JsonField { key: "chunks_buffered", value: json_number(stream.buffered.len()) }
+            JsonField { key: "bytes", value: json_number(stream.bytes_total) }
+        ]) }
+    ]
+    if stream.state == "failed" {
+        fields.push(JsonField { key: "error", value: Json.Object([
+            JsonField { key: "code", value: Json.Number(rpc_stream_conflict().to_f64()) }
+            JsonField { key: "kind", value: Json.Text("stream_conflict") }
+            JsonField { key: "reason", value: Json.Text(stream.error_reason.clone()) }
+            JsonField { key: "retryable", value: Json.Bool(false) }
+        ]) })
+    }
+    Json.Object(fields)
+}
+
+fn stream_handle_param(params: Json) -> (Option<u64>, Option<ProtocolError>) {
+    if params.clone().field("stream") is .Some(v) {
+        if v.as_u64() is .Some(handle) { return (.Some(handle), .None) }
+        return (.None, .Some(invalid_params("stream must be a stream handle integer")))
+    }
+    if params.clone().field("handle") is .Some(v) {
+        if v.as_u64() is .Some(handle) { return (.Some(handle), .None) }
+        return (.None, .Some(invalid_params("handle must be a stream handle integer")))
+    }
+    (.None, .Some(invalid_params("stream handle is required")))
+}
+
+fn stream_open(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64>, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["kind", "params", "chunk_units", "window", "max_units"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let kind = ""
+    if params.clone().field("kind") is .Some(v) {
+        if v.as_text() is .Some(name) { kind = name }
+    }
+    if kind != "observe" && kind != "sequence" {
+        return (.None, .Some(invalid_params("kind must be observe|sequence")))
+    }
+    let inner = Json.Object([])
+    if params.clone().field("params") is .Some(v) {
+        match v.clone() {
+            .Object(_) => { inner = v }
+            _ => { return (.None, .Some(invalid_params("params must be an object"))) }
+        }
+    }
+    for routing in ["scene", "branch", "idempotency_key"] {
+        if inner.has_field(routing) {
+            return (.None, .Some(invalid_params("stream params must not carry routing field ${routing}; route the stream.open itself")))
+        }
+    }
+    let open_count: u64 = 0
+    for stream in session.streams {
+        if stream.state == "open" { open_count += 1 }
+    }
+    if open_count >= stream_max_streams() {
+        return (.None, .Some(rejected("open stream limit (16) reached; ack, cancel or finish a stream first")))
+    }
+    let slot = session.slots[slot_at].clone()
+    let pinned = slot.main.scene.clone()
+    let branch_name: Option<str> = .None
+    let branch_handle: u64 = 0
+    if branch_at is .Some(index) {
+        pinned = slot.branches[index].state.scene.clone()
+        branch_name = .Some(slot.branches[index].name.clone())
+        branch_handle = slot.branches[index].handle
+    }
+    if revision_guard(pinned, inner.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let units_total: u64 = 0
+    if kind == "observe" {
+        let decoded = decode_render_request(pinned, inner.clone())
+        if decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
+        if decoded.0 is .Some(request) {
+            if render_request_temporal(request.clone()) || render_request_gi(request.clone()) || request.volumes {
+                return (.None, .Some(invalid_params("temporal/GI/volume observation streams are not chunked; run observe.buffers one-shot")))
+            }
+            if inner.clone().field("buffers") is .Some(v) {
+                if v.as_array() is .Some(items) {
+                    for item in move items {
+                        if item.as_text() is .Some(name) {
+                            if name != "object_ids" && name != "depths" && name != "rgb" && name != "coverage" {
+                                return (.None, .Some(invalid_params("stream buffers must be a subset of object_ids|depths|rgb|coverage")))
+                            }
+                        } else { return (.None, .Some(invalid_params("buffers must be an array of strings"))) }
+                    }
+                } else { return (.None, .Some(invalid_params("buffers must be an array"))) }
+            }
+            units_total = request.settings.height
+        } else { return (.None, .Some(rejected("observe request rejected"))) }
+    } else {
+        let decoded = decode_sequence_request(pinned, inner.clone())
+        if decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
+        if decoded.0 is .Some(request) {
+            if sequence_temporal(request.clone()).is_some() {
+                return (.None, .Some(invalid_params("temporal sequence streams are not chunked; use a render.sequence job")))
+            }
+            units_total = request.spec.frame_count
+        } else { return (.None, .Some(rejected("sequence request rejected"))) }
+    }
+    let chunk_units: u64 = if kind == "observe" { 8 } else { 4 }
+    if params.clone().field("chunk_units") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n == 0 || n > 100000 { return (.None, .Some(invalid_params("chunk_units must be 1..100000"))) }
+            chunk_units = n
+        } else { return (.None, .Some(invalid_params("chunk_units must be a non-negative integer"))) }
+    }
+    let window: u64 = 4
+    if params.clone().field("window") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n == 0 || n > stream_max_window() { return (.None, .Some(invalid_params("window must be 1..16"))) }
+            window = n
+        } else { return (.None, .Some(invalid_params("window must be a non-negative integer"))) }
+    }
+    if params.clone().field("max_units") is .Some(v) {
+        if v.as_u64() is .Some(budget) {
+            if units_total > budget {
+                return (.None, .Some(rejected("stream needs ${units_total} units but max_units budget is ${budget}; raise the budget or shrink the stream")))
+            }
+        } else { return (.None, .Some(invalid_params("max_units must be a non-negative integer"))) }
+    }
+    let stream = StreamState {
+        handle: session.next_stream_handle
+        kind: kind
+        params: inner
+        state: "open"
+        slot_uid: slot.uid
+        slot_name: slot.name.clone()
+        project_id: slot.project_id.clone()
+        generation: slot.generation
+        branch_name: branch_name
+        branch_handle: branch_handle
+        base_revision: pinned.revision()
+        pinned: pinned
+        units_total: units_total
+        units_done: 0
+        chunk_units: chunk_units
+        window: window
+        seq_next: 0
+        acked_through: -1
+        buffered: []
+        checksums: []
+        bytes_total: 0
+        manifest_produced: false
+        error_reason: ""
+    }
+    session.next_stream_handle += 1
+    session.streams.push(stream.clone())
+    (.Some(stream_handle_json(session, stream)), .None)
+}
+
+// Produce one chunk (data or manifest) and buffer it unacked.
+fn stream_produce_chunk(mut session: ProtocolSession, at: u64) -> Option<Json> {
+    let stream = session.streams[at].clone()
+    if stream.units_done >= stream.units_total {
+        if stream.manifest_produced { return .None }
+        let joined = ""
+        for checksum in stream.checksums {
+            joined.push(checksum.clone())
+            joined.push("\n")
+        }
+        let manifest = Json.Object([
+            JsonField { key: "seq", value: json_number(stream.seq_next) }
+            JsonField { key: "kind", value: Json.Text("manifest") }
+            JsonField { key: "stream", value: json_number(stream.handle) }
+            JsonField { key: "stream_kind", value: Json.Text(stream.kind.clone()) }
+            JsonField { key: "base_revision", value: json_number(stream.base_revision) }
+            JsonField { key: "generation", value: json_number(stream.generation) }
+            JsonField { key: "project_id", value: Json.Text(stream.project_id.clone()) }
+            JsonField { key: "units_total", value: json_number(stream.units_total) }
+            JsonField { key: "data_chunks", value: json_number(stream.checksums.len()) }
+            JsonField { key: "digest", value: Json.Text(project_digest(joined)) }
+            JsonField { key: "bytes", value: json_number(stream.bytes_total) }
+        ])
+        let checksum = project_digest(manifest.clone().encode())
+        let chunk = result_with_field(manifest, "checksum", Json.Text(checksum.clone()))
+        session.streams[at].checksums.push(checksum)
+        session.streams[at].buffered.push(chunk.clone())
+        session.streams[at].seq_next += 1
+        session.streams[at].manifest_produced = true
+        session.cost.stream_chunks += 1
+        session.cost.stream_bytes += chunk.clone().encode().len()
+        return .Some(chunk)
+    }
+    let take = stream.chunk_units
+    if take > stream.units_total - stream.units_done {
+        take = stream.units_total - stream.units_done
+    }
+    let payload: Option<Json> = .None
+    if stream.kind == "observe" {
+        let decoded = decode_render_request(stream.pinned, stream.params.clone())
+        if decoded.0 is .Some(request) {
+            let y0 = stream.units_done
+            let y1 = y0 + take
+            let rows: Option<RenderImage> = if request.physical is .Some(physical) {
+                stream.pinned.render_physical_camera_rows(physical, request.lights.clone(), request.settings, y0, y1)
+            } else {
+                stream.pinned.render_image_rows(request.camera, request.lights.clone(), request.settings, y0, y1)
+            }
+            if rows is .Some(image) {
+                let wanted: Vec<str> = ["object_ids", "depths", "rgb", "coverage"]
+                if stream.params.clone().field("buffers") is .Some(v) {
+                    if v.as_array() is .Some(items) {
+                        wanted = []
+                        for item in move items {
+                            if item.as_text() is .Some(name) { wanted.push(name) }
+                        }
+                    }
+                }
+                let buffers: Vec<JsonField> = []
+                for name in wanted {
+                    if name == "object_ids" {
+                        let values: Vec<Json> = []
+                        for i in 0..image.pixels.len() {
+                            let id: i64 = -1
+                            if image.pixels[i].valid { id = image.pixels[i].object.to_f64().to_i64() }
+                            values.push(Json.Number(id.to_f64()))
+                        }
+                        buffers.push(JsonField { key: "object_ids", value: Json.Array(values) })
+                    } else if name == "depths" {
+                        let values: Vec<Json> = []
+                        for i in 0..image.pixels.len() { values.push(Json.Number(image.pixels[i].depth)) }
+                        buffers.push(JsonField { key: "depths", value: Json.Array(values) })
+                    } else if name == "rgb" {
+                        let values: Vec<Json> = []
+                        for i in 0..image.pixels.len() { values.push(json_vec3(image.pixels[i].rgb)) }
+                        buffers.push(JsonField { key: "rgb", value: Json.Array(values) })
+                    } else if name == "coverage" {
+                        let values: Vec<Json> = []
+                        for i in 0..image.coverage.len() { values.push(Json.Number(image.coverage[i])) }
+                        buffers.push(JsonField { key: "coverage_buffer", value: Json.Array(values) })
+                    }
+                }
+                payload = .Some(Json.Object([
+                    JsonField { key: "seq", value: json_number(stream.seq_next) }
+                    JsonField { key: "kind", value: Json.Text("rows") }
+                    JsonField { key: "stream", value: json_number(stream.handle) }
+                    JsonField { key: "y0", value: json_number(y0) }
+                    JsonField { key: "y1", value: json_number(y1) }
+                    JsonField { key: "width", value: json_number(request.settings.width) }
+                    JsonField { key: "buffers", value: Json.Object(buffers) }
+                ]))
+            }
+        }
+    } else {
+        let decoded = decode_sequence_request(stream.pinned, stream.params.clone())
+        if decoded.0 is .Some(request) {
+            let pinned = session.streams[at].pinned.clone()
+            let render = request.render
+            if pinned.render_sequence_range_fluids(request.spec, stream.units_done, take, render.camera, render.lights.clone(), render.settings, request.animation, request.cloners.clone(), request.particles.clone(), request.smoke.clone(), request.liquid.clone(), render.volumes) is .Some(entries) {
+                session.streams[at].pinned = pinned
+                let frames: Vec<Json> = []
+                for i in 0..entries.len() { frames.push(sequence_entry_json(entries[i])) }
+                payload = .Some(Json.Object([
+                    JsonField { key: "seq", value: json_number(stream.seq_next) }
+                    JsonField { key: "kind", value: Json.Text("frames") }
+                    JsonField { key: "stream", value: json_number(stream.handle) }
+                    JsonField { key: "first_index", value: json_number(stream.units_done) }
+                    JsonField { key: "frames", value: Json.Array(frames) }
+                ]))
+            }
+        }
+    }
+    if payload is .Some(chunk_payload) {
+        let checksum = project_digest(chunk_payload.clone().encode())
+        let chunk = result_with_field(
+            result_with_field(chunk_payload, "checksum", Json.Text(checksum.clone())),
+            "bytes", json_number(0))
+        let bytes = chunk.clone().encode().len()
+        let chunk = result_with_field(chunk, "bytes", json_number(bytes))
+        session.streams[at].checksums.push(checksum)
+        session.streams[at].buffered.push(chunk.clone())
+        session.streams[at].seq_next += 1
+        session.streams[at].units_done += take
+        session.streams[at].bytes_total += bytes
+        session.cost.stream_chunks += 1
+        session.cost.stream_bytes += bytes
+        return .Some(chunk)
+    }
+    session.streams[at].state = "failed"
+    session.streams[at].error_reason = "stream chunk rejected (invalid evaluated scene or settings); live scene untouched"
+    .None
+}
+
+fn stream_next(mut session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["stream", "handle", "count"]) is .Some(e) { return (.None, .Some(e)) }
+    let named = stream_handle_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let handle = named.0 ?? return (.None, .Some(invalid_params("stream handle is required")))
+    let count: u64 = 1
+    if params.clone().field("count") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n == 0 || n > stream_max_window() { return (.None, .Some(invalid_params("count must be 1..16"))) }
+            count = n
+        } else { return (.None, .Some(invalid_params("count must be a non-negative integer"))) }
+    }
+    if stream_index(session, handle) is .Some(at) {
+        let stream = session.streams[at].clone()
+        if stream.state == "cancelled" {
+            return (.None, .Some(stream_conflict("stream ${handle} is cancelled")))
+        }
+        if stream.state == "failed" {
+            return (.None, .Some(stream_conflict(stream.error_reason.clone())))
+        }
+        if stream.state == "completed" {
+            return (.Some(Json.Object([
+                JsonField { key: "stream", value: json_number(handle) }
+                JsonField { key: "chunks", value: Json.Array([]) }
+                JsonField { key: "done", value: Json.Bool(true) }
+                JsonField { key: "blocked", value: Json.Bool(false) }
+            ])), .None)
+        }
+        if stream_stale(session, stream.clone()) {
+            session.streams[at].state = "failed"
+            session.streams[at].error_reason = "stream ${handle} was pinned at project generation ${stream.generation} and its target changed (reopen, slot replacement or branch discard); live scene untouched"
+            session.streams[at].buffered = []
+            return (.None, .Some(stream_conflict(session.streams[at].error_reason.clone())))
+        }
+        let chunks: Vec<Json> = []
+        while chunks.len() < count && session.streams[at].buffered.len() < session.streams[at].window {
+            if stream_produce_chunk(mut session, at) is .Some(chunk) {
+                chunks.push(chunk)
+            } else { break }
+        }
+        if session.streams[at].state == "failed" {
+            return (.None, .Some(stream_conflict(session.streams[at].error_reason.clone())))
+        }
+        let blocked = chunks.len() == 0 && session.streams[at].state == "open"
+        return (.Some(Json.Object([
+            JsonField { key: "stream", value: json_number(handle) }
+            JsonField { key: "chunks", value: Json.Array(chunks) }
+            JsonField { key: "done", value: Json.Bool(false) }
+            JsonField { key: "blocked", value: Json.Bool(blocked) }
+            JsonField { key: "buffered", value: json_number(session.streams[at].buffered.len()) }
+            JsonField { key: "window", value: json_number(session.streams[at].window) }
+            JsonField { key: "acked_through", value: Json.Number(session.streams[at].acked_through.to_f64()) }
+        ])), .None)
+    }
+    (.None, .Some(stream_not_found(handle)))
+}
+
+fn stream_ack(mut session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["stream", "handle", "seq"]) is .Some(e) { return (.None, .Some(e)) }
+    let named = stream_handle_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let handle = named.0 ?? return (.None, .Some(invalid_params("stream handle is required")))
+    let seq: Option<u64> = .None
+    if params.clone().field("seq") is .Some(v) { seq = v.as_u64() }
+    let ack_seq = seq ?? return (.None, .Some(invalid_params("seq must be a non-negative integer")))
+    if stream_index(session, handle) is .Some(at) {
+        let stream = session.streams[at].clone()
+        if stream.state == "cancelled" || stream.state == "failed" {
+            return (.None, .Some(stream_conflict("stream ${handle} is ${stream.state}; nothing to ack")))
+        }
+        if ack_seq >= stream.seq_next {
+            return (.None, .Some(invalid_params("seq ${ack_seq} was not produced yet (next seq is ${stream.seq_next})")))
+        }
+        if ack_seq.to_f64().to_i64() > stream.acked_through {
+            session.streams[at].acked_through = ack_seq.to_f64().to_i64()
+            let kept: Vec<Json> = []
+            for chunk_index in 0..session.streams[at].buffered.len() {
+                let chunk = session.streams[at].buffered[chunk_index].clone()
+                let chunk_seq: u64 = 0
+                if chunk.clone().field("seq") is .Some(v) {
+                    if v.as_u64() is .Some(n) { chunk_seq = n }
+                }
+                if chunk_seq > ack_seq { kept.push(chunk) }
+            }
+            session.streams[at].buffered = move kept
+            // Acking the manifest completes the stream.
+            if session.streams[at].manifest_produced && session.streams[at].buffered.len() == 0 {
+                session.streams[at].state = "completed"
+            }
+        }
+        return (.Some(stream_handle_json(session, session.streams[at].clone())), .None)
+    }
+    (.None, .Some(stream_not_found(handle)))
+}
+
+fn stream_cancel(mut session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["stream", "handle"]) is .Some(e) { return (.None, .Some(e)) }
+    let named = stream_handle_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let handle = named.0 ?? return (.None, .Some(invalid_params("stream handle is required")))
+    if stream_index(session, handle) is .Some(at) {
+        let state = session.streams[at].state.clone()
+        if state == "completed" || state == "failed" {
+            return (.None, .Some(stream_conflict("stream ${handle} is already ${state}; it cannot be cancelled")))
+        }
+        // Staging discarded; the live scene was never touched.
+        session.streams[at].state = "cancelled"
+        session.streams[at].buffered = []
+        return (.Some(stream_handle_json(session, session.streams[at].clone())), .None)
+    }
+    (.None, .Some(stream_not_found(handle)))
+}
+
+fn stream_list(session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), []) is .Some(e) { return (.None, .Some(e)) }
+    let streams: Vec<Json> = []
+    for stream in session.streams {
+        streams.push(stream_handle_json(session, stream))
+    }
+    (.Some(Json.Object([
+        JsonField { key: "streams", value: Json.Array(streams) }
+        JsonField { key: "count", value: json_number(session.streams.len()) }
+    ])), .None)
+}
+
+fn is_stream_op(method: str) -> bool {
+    method == "stream.open" || method == "stream.next" || method == "stream.ack" ||
+    method == "stream.cancel" || method == "stream.list"
+}
+
+fn execute_stream_op(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64>, method: str, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if method == "stream.open" { return stream_open(mut session, slot_at, branch_at, params) }
+    if method == "stream.next" { return stream_next(mut session, params) }
+    if method == "stream.ack" { return stream_ack(mut session, params) }
+    if method == "stream.cancel" { return stream_cancel(mut session, params) }
+    stream_list(session, params)
+}
+
+// --- Session journal: snapshot / restore (restart recovery) --------------
+// blood-session/1 = {manifest: {digest}, payload: {...}} mirroring the
+// project envelope. Scenes travel as authored blood-project/1
+// documents; exact revision counters travel beside them so branch
+// base revisions, job pins and idempotency fingerprints keep their
+// meaning after restore. Restore is staged and atomic.
+
+fn journal_scene_json(scene: Scene, label: str) -> (Option<Json>, Option<ProtocolError>) {
+    let saved = scene.project_save(.None, 1, 24)
+    if !saved.ok {
+        return (.None, .Some(rejected("session snapshot cannot journal ${label}: ${saved.error}")))
+    }
+    (.Some(Json.Object([
+        JsonField { key: "document", value: Json.Text(saved.text.clone()) }
+        JsonField { key: "project_id", value: Json.Text(saved.project_id.clone()) }
+        JsonField { key: "digest", value: Json.Text(saved.digest.clone()) }
+        JsonField { key: "revision", value: json_number(scene.revision) }
+        JsonField { key: "geometry_revision", value: json_number(scene.geometry_revision) }
+        JsonField { key: "placement_revision", value: json_number(scene.placement_revision) }
+        JsonField { key: "checkpoint_generation", value: json_number(scene.checkpoint_generation) }
+        JsonField { key: "history_generation", value: json_number(scene.history_generation) }
+    ])), .None)
+}
+
+fn job_resume_hash(job: JobState, staged_digest: str) -> str {
+    project_digest("${job.method}|${json_canonical(job.params.clone()).encode()}|${job.base_revision}|${job.units_done}|${staged_digest}")
+}
+
+fn execute_session_snapshot(mut session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), []) is .Some(e) { return (.None, .Some(e)) }
+    let slots: Vec<Json> = []
+    let branch_total: u64 = 0
+    for slot in session.slots {
+        let main_doc = journal_scene_json(slot.main.scene, "scene ${slot.name}")
+        if main_doc.clone().1 is .Some(e) { return (.None, .Some(e)) }
+        let branches: Vec<Json> = []
+        for branch in slot.branches {
+            let branch_doc = journal_scene_json(branch.state.scene, "branch ${branch.name} of scene ${slot.name}")
+            if branch_doc.clone().1 is .Some(e) { return (.None, .Some(e)) }
+            branches.push(Json.Object([
+                JsonField { key: "name", value: Json.Text(branch.name.clone()) }
+                JsonField { key: "handle", value: json_number(branch.handle) }
+                JsonField { key: "generation", value: json_number(branch.generation) }
+                JsonField { key: "base_revision", value: json_number(branch.base_revision) }
+                JsonField { key: "project_id", value: Json.Text(slot.project_id.clone()) }
+                JsonField { key: "state", value: branch_doc.0 ?? Json.Null }
+            ]))
+            branch_total += 1
+        }
+        let active_branch = Json.Null
+        if slot.active_branch is .Some(name) { active_branch = Json.Text(name.clone()) }
+        slots.push(Json.Object([
+            JsonField { key: "uid", value: json_number(slot.uid) }
+            JsonField { key: "name", value: Json.Text(slot.name.clone()) }
+            JsonField { key: "generation", value: json_number(slot.generation) }
+            JsonField { key: "project_id", value: Json.Text(slot.project_id.clone()) }
+            JsonField { key: "active_branch", value: active_branch }
+            JsonField { key: "next_branch_handle", value: json_number(slot.next_branch_handle) }
+            JsonField { key: "main", value: main_doc.0 ?? Json.Null }
+            JsonField { key: "branches", value: Json.Array(branches) }
+        ]))
+    }
+    let records: Vec<Json> = []
+    for record in session.records {
+        records.push(Json.Object([
+            JsonField { key: "key", value: Json.Text(record.key.clone()) }
+            JsonField { key: "fingerprint", value: Json.Text(record.fingerprint.clone()) }
+            JsonField { key: "result", value: record.result.clone() }
+        ]))
+    }
+    let jobs: Vec<Json> = []
+    for job in session.jobs {
+        let staged_doc = journal_scene_json(job.staged, "job ${job.handle} (${job.method})")
+        if staged_doc.clone().1 is .Some(e) { return (.None, .Some(e)) }
+        let staged_json = staged_doc.0 ?? Json.Null
+        let staged_digest = ""
+        if staged_json.clone().field("digest") is .Some(v) {
+            if v.as_text() is .Some(text) { staged_digest = text }
+        }
+        let branch_name = Json.Null
+        if job.branch_name is .Some(name) { branch_name = Json.Text(name.clone()) }
+        let result = Json.Null
+        if job.result is .Some(value) { result = value.clone() }
+        jobs.push(Json.Object([
+            JsonField { key: "handle", value: json_number(job.handle) }
+            JsonField { key: "method", value: Json.Text(job.method.clone()) }
+            JsonField { key: "params", value: job.params.clone() }
+            JsonField { key: "state", value: Json.Text(job.state.clone()) }
+            JsonField { key: "slot_uid", value: json_number(job.slot_uid) }
+            JsonField { key: "slot_name", value: Json.Text(job.slot_name.clone()) }
+            JsonField { key: "project_id", value: Json.Text(job.project_id.clone()) }
+            JsonField { key: "generation", value: json_number(job.generation) }
+            JsonField { key: "branch_name", value: branch_name }
+            JsonField { key: "branch_handle", value: json_number(job.branch_handle) }
+            JsonField { key: "base_revision", value: json_number(job.base_revision) }
+            JsonField { key: "units_total", value: json_number(job.units_total) }
+            JsonField { key: "units_done", value: json_number(job.units_done) }
+            JsonField { key: "chunk_size", value: json_number(job.chunk_size) }
+            JsonField { key: "chunks", value: json_number(job.chunks) }
+            JsonField { key: "work_per_unit", value: json_number(job.work_per_unit) }
+            JsonField { key: "pinned_objects", value: json_number(job.pinned_objects) }
+            JsonField { key: "pinned_faces", value: json_number(job.pinned_faces) }
+            JsonField { key: "result", value: result }
+            JsonField { key: "error_code", value: Json.Number(job.error_code.to_f64()) }
+            JsonField { key: "error_reason", value: Json.Text(job.error_reason.clone()) }
+            JsonField { key: "resume_hash", value: Json.Text(job_resume_hash(job.clone(), staged_digest)) }
+            JsonField { key: "staged", value: staged_json }
+        ]))
+    }
+    let payload = Json.Object([
+        JsonField { key: "format", value: Json.Text(session_journal_format()) }
+        JsonField { key: "version", value: json_number(1) }
+        JsonField { key: "active", value: Json.Text(session.slots[session.active].name.clone()) }
+        JsonField { key: "next_slot_uid", value: json_number(session.next_slot_uid) }
+        JsonField { key: "next_job_handle", value: json_number(session.next_job_handle) }
+        JsonField { key: "next_stream_handle", value: json_number(session.next_stream_handle) }
+        JsonField { key: "slots", value: Json.Array(slots) }
+        JsonField { key: "records", value: Json.Array(records) }
+        JsonField { key: "jobs", value: Json.Array(jobs) }
+        JsonField { key: "cost", value: cost_counters_json(session.cost) }
+    ])
+    let digest = project_digest(payload.clone().encode())
+    let journal = Json.Object([
+        JsonField { key: "manifest", value: Json.Object([
+            JsonField { key: "format", value: Json.Text(session_journal_format()) }
+            JsonField { key: "digest", value: Json.Text(digest.clone()) }
+        ]) }
+        JsonField { key: "payload", value: payload }
+    ])
+    let bytes = journal.clone().encode().len()
+    if bytes > session_journal_max_bytes() {
+        return (.None, .Some(rejected("session journal exceeds the 64 MiB bound; save projects to files and snapshot a smaller session")))
+    }
+    session.cost.journal_snapshots += 1
+    (.Some(Json.Object([
+        JsonField { key: "format", value: Json.Text(session_journal_format()) }
+        JsonField { key: "digest", value: Json.Text(digest) }
+        JsonField { key: "bytes", value: json_number(bytes) }
+        JsonField { key: "slots", value: json_number(session.slots.len()) }
+        JsonField { key: "branches", value: json_number(branch_total) }
+        JsonField { key: "jobs", value: json_number(session.jobs.len()) }
+        JsonField { key: "records", value: json_number(session.records.len()) }
+        JsonField { key: "journal", value: journal }
+    ])), .None)
+}
+
+fn journal_u64(value: Json, key: str) -> Option<u64> {
+    if value.clone().field(key) is .Some(v) { return v.as_u64() }
+    .None
+}
+
+fn journal_text(value: Json, key: str) -> Option<str> {
+    if value.clone().field(key) is .Some(v) { return v.as_text() }
+    .None
+}
+
+fn journal_array(value: Json, key: str) -> Option<Vec<Json>> {
+    if value.clone().field(key) is .Some(v) { return v.as_array() }
+    .None
+}
+
+// Decode one journaled scene document staged, with exact counters.
+fn journal_decode_scene(value: Json) -> Option<Scene> {
+    let document = journal_text(value.clone(), "document") ?? return .None
+    let expected_id = journal_text(value.clone(), "project_id") ?? return .None
+    let expected_digest = journal_text(value.clone(), "digest") ?? return .None
+    let parsed = project_parse(document)
+    if parsed.0 is .Some(payload) {
+        if parsed.1.project_id != expected_id || parsed.1.digest != expected_digest {
+            return .None
+        }
+        if project_decode_scene(payload) is .Some(staged) {
+            staged.revision = journal_u64(value.clone(), "revision") ?? return .None
+            staged.geometry_revision = journal_u64(value.clone(), "geometry_revision") ?? return .None
+            staged.placement_revision = journal_u64(value.clone(), "placement_revision") ?? return .None
+            staged.checkpoint_generation = journal_u64(value.clone(), "checkpoint_generation") ?? return .None
+            staged.history_generation = journal_u64(value.clone(), "history_generation") ?? return .None
+            staged.history = []
+            staged.history_cursor = 0
+            staged.cached_bvh = .None
+            staged.cached_tlas = .None
+            staged.dirty_objects = []
+            staged.project_identity = expected_id
+            return .Some(staged)
+        }
+    }
+    .None
+}
+
+fn journal_error(reason: str) -> ProtocolError {
+    protocol_error(rpc_session_conflict(), "Session conflict", reason)
+}
+
+// Replay a restored job checkpoint: render rows / sequence frames are
+// deterministic, so units_done work is recomputed exactly instead of
+// journaling pixel buffers. Returns false on any mismatch.
+fn journal_replay_job(mut job: JobState) -> bool {
+    if job.units_done == 0 { return true }
+    if job.state == "completed" || job.state == "failed" { return true }
+    if job.method == "render.image" || job.method == "observe.buffers" {
+        let decoded = decode_render_request(job.staged, job.params.clone())
+        if decoded.0 is .Some(request) {
+            let rows: Option<RenderImage> = if request.physical is .Some(physical) {
+                job.staged.render_physical_camera_rows(physical, request.lights.clone(), request.settings, 0, job.units_done)
+            } else {
+                job.staged.render_image_rows(request.camera, request.lights.clone(), request.settings, 0, job.units_done)
+            }
+            if rows is .Some(image) {
+                job.pixels = image.pixels.clone()
+                job.coverage = image.coverage.clone()
+                return true
+            }
+        }
+        return false
+    }
+    if job.method == "render.sequence" {
+        let decoded = decode_sequence_request(job.staged, job.params.clone())
+        if decoded.0 is .Some(request) {
+            let staged = job.staged.clone()
+            let render = request.render
+            if sequence_temporal(request.clone()) is .Some(temporal) {
+                if temporal_physical_camera(render.clone()) is .Some(physical) {
+                    if staged.render_sequence_temporal_range(request.spec, 0, job.units_done, physical, .None, render.lights.clone(), render.settings, temporal, request.animation, request.cloners.clone()) is .Some(entries) {
+                        job.staged = staged
+                        job.temporal_frame_manifests = entries
+                        return true
+                    }
+                }
+                return false
+            }
+            if staged.render_sequence_range_fluids(request.spec, 0, job.units_done, render.camera, render.lights.clone(), render.settings, request.animation, request.cloners.clone(), request.particles.clone(), request.smoke.clone(), request.liquid.clone(), render.volumes) is .Some(entries) {
+                job.staged = staged
+                job.frame_manifests = entries
+                return true
+            }
+        }
+        return false
+    }
+    // Stepped/single-unit jobs carry their progress in the staged
+    // authored document itself (sim state persists); nothing to replay.
+    true
+}
+
+fn execute_session_restore(mut session: ProtocolSession, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["journal", "expected_project_id", "force"]) is .Some(e) { return (.None, .Some(e)) }
+    let journal = params.clone().field("journal") ?? return (.None, .Some(invalid_params("journal is required")))
+    match journal.clone() {
+        .Object(_) => {}
+        _ => { return (.None, .Some(invalid_params("journal must be a blood-session/1 object"))) }
+    }
+    if journal.clone().encode().len() > session_journal_max_bytes() {
+        return (.None, .Some(invalid_params("journal exceeds the 64 MiB bound")))
+    }
+    let force = false
+    if params.clone().field("force") is .Some(v) {
+        if v.as_bool() is .Some(flag) { force = flag } else {
+            return (.None, .Some(invalid_params("force must be a boolean")))
+        }
+    }
+    // A dirty live session is never silently replaced: restart
+    // recovery restores into a fresh session, or force is explicit.
+    let dirty = session.jobs.len() > 0 || session.records.len() > 0 || session.slots.len() > 1
+    for slot in session.slots {
+        if slot.main.scene.revision() > 0 || slot.branches.len() > 0 || slot.project_id.len() > 0 {
+            dirty = true
+        }
+    }
+    if dirty && !force {
+        return (.None, .Some(journal_error("live session has state (scenes, branches, jobs or idempotency records); restore into a fresh session or pass force: true to replace it")))
+    }
+    let manifest = journal.clone().field("manifest") ?? return (.None, .Some(journal_error("journal is missing its manifest")))
+    let payload = journal.clone().field("payload") ?? return (.None, .Some(journal_error("journal is missing its payload")))
+    if journal_text(manifest.clone(), "format") is .Some(format) {
+        if format != session_journal_format() {
+            return (.None, .Some(journal_error("unsupported journal format: ${format}")))
+        }
+    } else { return (.None, .Some(journal_error("journal manifest is missing format"))) }
+    let digest = journal_text(manifest.clone(), "digest") ?? return (.None, .Some(journal_error("journal manifest is missing digest")))
+    if digest != project_digest(payload.clone().encode()) {
+        return (.None, .Some(journal_error("journal digest mismatch: document is corrupt or was modified; live session untouched")))
+    }
+    if journal_text(payload.clone(), "format") is .Some(format) {
+        if format != session_journal_format() {
+            return (.None, .Some(journal_error("unsupported journal payload format: ${format}")))
+        }
+    } else { return (.None, .Some(journal_error("journal payload is missing format"))) }
+    if journal_u64(payload.clone(), "version") is .Some(version) {
+        if version != 1 {
+            return (.None, .Some(journal_error("journal version ${version} is not supported by this reader (1)")))
+        }
+    } else { return (.None, .Some(journal_error("journal payload is missing version"))) }
+    let raw_slots = journal_array(payload.clone(), "slots") ?? return (.None, .Some(journal_error("journal payload is missing slots")))
+    if raw_slots.len() == 0 || raw_slots.len() > session_max_scenes() {
+        return (.None, .Some(journal_error("journal slot count ${raw_slots.len()} is outside 1..32")))
+    }
+    let restored = ProtocolSession.new()
+    restored.slots = []
+    let branch_total: u64 = 0
+    for raw_slot in raw_slots {
+        let uid = journal_u64(raw_slot.clone(), "uid") ?? return (.None, .Some(journal_error("journal slot is missing uid")))
+        let name = journal_text(raw_slot.clone(), "name") ?? return (.None, .Some(journal_error("journal slot is missing name")))
+        if !valid_session_name(name.clone()) {
+            return (.None, .Some(journal_error("journal slot name is invalid: ${name}")))
+        }
+        for existing in restored.slots {
+            if existing.name == name || existing.uid == uid {
+                return (.None, .Some(journal_error("journal has duplicate slot name/uid: ${name}/${uid}")))
+            }
+        }
+        let generation = journal_u64(raw_slot.clone(), "generation") ?? return (.None, .Some(journal_error("journal slot ${name} is missing generation")))
+        if generation == 0 {
+            return (.None, .Some(journal_error("journal slot ${name} generation must be >= 1")))
+        }
+        let project_id = journal_text(raw_slot.clone(), "project_id") ?? return (.None, .Some(journal_error("journal slot ${name} is missing project_id")))
+        let main_json = raw_slot.clone().field("main") ?? return (.None, .Some(journal_error("journal slot ${name} is missing its main document")))
+        let main_scene = journal_decode_scene(main_json) ?? return (.None, .Some(journal_error("journal slot ${name} main document failed staged validation; live session untouched")))
+        let raw_branches = journal_array(raw_slot.clone(), "branches") ?? return (.None, .Some(journal_error("journal slot ${name} is missing branches")))
+        if raw_branches.len() > session_max_branches() {
+            return (.None, .Some(journal_error("journal slot ${name} branch count exceeds 32")))
+        }
+        let branches: Vec<BranchState> = []
+        for raw_branch in raw_branches {
+            let branch_name = journal_text(raw_branch.clone(), "name") ?? return (.None, .Some(journal_error("journal branch is missing name")))
+            if !valid_session_name(branch_name.clone()) {
+                return (.None, .Some(journal_error("journal branch name is invalid: ${branch_name}")))
+            }
+            let handle = journal_u64(raw_branch.clone(), "handle") ?? return (.None, .Some(journal_error("journal branch ${branch_name} is missing handle")))
+            for existing in branches {
+                if existing.name == branch_name || existing.handle == handle {
+                    return (.None, .Some(journal_error("journal has duplicate branch name/handle: ${branch_name}/${handle}")))
+                }
+            }
+            let branch_project = journal_text(raw_branch.clone(), "project_id") ?? return (.None, .Some(journal_error("journal branch ${branch_name} is missing project_id")))
+            if branch_project != project_id {
+                return (.None, .Some(journal_error("journal branch ${branch_name} is bound to project ${branch_project}, not slot project ${project_id}; cross-project handles reject")))
+            }
+            let state_json = raw_branch.clone().field("state") ?? return (.None, .Some(journal_error("journal branch ${branch_name} is missing its document")))
+            let branch_scene = journal_decode_scene(state_json) ?? return (.None, .Some(journal_error("journal branch ${branch_name} document failed staged validation; live session untouched")))
+            branches.push(BranchState {
+                name: branch_name
+                handle: handle
+                generation: journal_u64(raw_branch.clone(), "generation") ?? return (.None, .Some(journal_error("journal branch is missing generation")))
+                base_revision: journal_u64(raw_branch.clone(), "base_revision") ?? return (.None, .Some(journal_error("journal branch is missing base_revision")))
+                state: WorkState { scene: branch_scene, undo: [], redo: [] }
+            })
+            branch_total += 1
+        }
+        let active_branch: Option<str> = .None
+        if raw_slot.clone().field("active_branch") is .Some(v) {
+            if !v.clone().is_null() {
+                if v.as_text() is .Some(branch_name) {
+                    let found = false
+                    for branch in branches {
+                        if branch.name == branch_name { found = true }
+                    }
+                    if !found {
+                        return (.None, .Some(journal_error("journal slot ${name} active_branch ${branch_name} does not exist")))
+                    }
+                    active_branch = .Some(branch_name)
+                } else { return (.None, .Some(journal_error("journal slot ${name} active_branch must be a string or null"))) }
+            }
+        }
+        restored.slots.push(SceneSlot {
+            uid: uid
+            name: name
+            generation: generation
+            project_id: project_id
+            main: WorkState { scene: main_scene, undo: [], redo: [] }
+            branches: branches
+            active_branch: active_branch
+            next_branch_handle: journal_u64(raw_slot.clone(), "next_branch_handle") ?? return (.None, .Some(journal_error("journal slot is missing next_branch_handle")))
+        })
+    }
+    let active_name = journal_text(payload.clone(), "active") ?? return (.None, .Some(journal_error("journal payload is missing active scene")))
+    let active_found = false
+    for i in 0..restored.slots.len() {
+        if restored.slots[i].name == active_name {
+            restored.active = i
+            active_found = true
+        }
+    }
+    if !active_found {
+        return (.None, .Some(journal_error("journal active scene ${active_name} does not exist")))
+    }
+    if params.clone().field("expected_project_id") is .Some(v) {
+        if v.as_text() is .Some(expected) {
+            if restored.slots[restored.active].project_id != expected {
+                return (.None, .Some(journal_error("journal active project is ${restored.slots[restored.active].project_id}, not expected ${expected}; cross-project restore rejects")))
+            }
+        } else { return (.None, .Some(invalid_params("expected_project_id must be a string"))) }
+    }
+    let raw_records = journal_array(payload.clone(), "records") ?? return (.None, .Some(journal_error("journal payload is missing records")))
+    if raw_records.len() > session_idempotency_limit() {
+        return (.None, .Some(journal_error("journal idempotency record count exceeds 1024")))
+    }
+    restored.records = []
+    for raw_record in raw_records {
+        let key = journal_text(raw_record.clone(), "key") ?? return (.None, .Some(journal_error("journal record is missing key")))
+        if key.len() == 0 || key.len() > 128 {
+            return (.None, .Some(journal_error("journal record key is invalid")))
+        }
+        for existing in restored.records {
+            if existing.key == key {
+                return (.None, .Some(journal_error("journal has duplicate idempotency key: ${key}")))
+            }
+        }
+        let fingerprint = journal_text(raw_record.clone(), "fingerprint") ?? return (.None, .Some(journal_error("journal record ${key} is missing fingerprint")))
+        let result = raw_record.clone().field("result") ?? return (.None, .Some(journal_error("journal record ${key} is missing result")))
+        restored.records.push(IdempotencyRecord { key: key, fingerprint: fingerprint, result: result })
+    }
+    let raw_jobs = journal_array(payload.clone(), "jobs") ?? return (.None, .Some(journal_error("journal payload is missing jobs")))
+    if raw_jobs.len() > 256 {
+        return (.None, .Some(journal_error("journal job count exceeds 256")))
+    }
+    restored.jobs = []
+    for raw_job in raw_jobs {
+        let handle = journal_u64(raw_job.clone(), "handle") ?? return (.None, .Some(journal_error("journal job is missing handle")))
+        for existing in restored.jobs {
+            if existing.handle == handle {
+                return (.None, .Some(journal_error("journal has duplicate job handle: ${handle}")))
+            }
+        }
+        let method = journal_text(raw_job.clone(), "method") ?? return (.None, .Some(journal_error("journal job ${handle} is missing method")))
+        if !job_supported(method.clone()) {
+            return (.None, .Some(journal_error("journal job ${handle} method is not a job method: ${method}")))
+        }
+        let state = journal_text(raw_job.clone(), "state") ?? return (.None, .Some(journal_error("journal job ${handle} is missing state")))
+        if state != "queued" && state != "running" && state != "cancelled" && state != "completed" && state != "failed" {
+            return (.None, .Some(journal_error("journal job ${handle} state is invalid: ${state}")))
+        }
+        let slot_uid = journal_u64(raw_job.clone(), "slot_uid") ?? return (.None, .Some(journal_error("journal job ${handle} is missing slot_uid")))
+        let slot_project: Option<str> = .None
+        let slot_generation: u64 = 0
+        for slot in restored.slots {
+            if slot.uid == slot_uid {
+                slot_project = .Some(slot.project_id.clone())
+                slot_generation = slot.generation
+            }
+        }
+        let bound_project = slot_project ?? return (.None, .Some(journal_error("journal job ${handle} targets missing slot uid ${slot_uid}")))
+        let job_project = journal_text(raw_job.clone(), "project_id") ?? return (.None, .Some(journal_error("journal job ${handle} is missing project_id")))
+        if job_project != bound_project {
+            return (.None, .Some(journal_error("journal job ${handle} is bound to project ${job_project}, not slot project ${bound_project}; cross-project handles reject")))
+        }
+        let generation = journal_u64(raw_job.clone(), "generation") ?? return (.None, .Some(journal_error("journal job ${handle} is missing generation")))
+        if generation > slot_generation {
+            return (.None, .Some(journal_error("journal job ${handle} generation ${generation} is ahead of slot generation ${slot_generation}")))
+        }
+        let branch_name: Option<str> = .None
+        if raw_job.clone().field("branch_name") is .Some(v) {
+            if !v.clone().is_null() {
+                if v.as_text() is .Some(name) { branch_name = .Some(name) } else {
+                    return (.None, .Some(journal_error("journal job ${handle} branch_name must be a string or null")))
+                }
+            }
+        }
+        let branch_handle = journal_u64(raw_job.clone(), "branch_handle") ?? return (.None, .Some(journal_error("journal job ${handle} is missing branch_handle")))
+        if branch_name is .Some(name) {
+            let found = false
+            for slot in restored.slots {
+                if slot.uid == slot_uid {
+                    for branch in slot.branches {
+                        if branch.name == name && branch.handle == branch_handle { found = true }
+                    }
+                }
+            }
+            if !found && state != "failed" && state != "completed" {
+                return (.None, .Some(journal_error("journal job ${handle} branch ${name}/${branch_handle} does not exist in its slot")))
+            }
+        }
+        let units_total = journal_u64(raw_job.clone(), "units_total") ?? return (.None, .Some(journal_error("journal job ${handle} is missing units_total")))
+        let units_done = journal_u64(raw_job.clone(), "units_done") ?? return (.None, .Some(journal_error("journal job ${handle} is missing units_done")))
+        if units_done > units_total {
+            return (.None, .Some(journal_error("journal job ${handle} units_done exceeds units_total")))
+        }
+        let job_params = raw_job.clone().field("params") ?? return (.None, .Some(journal_error("journal job ${handle} is missing params")))
+        match job_params.clone() {
+            .Object(_) => {}
+            _ => { return (.None, .Some(journal_error("journal job ${handle} params must be an object"))) }
+        }
+        let staged_json = raw_job.clone().field("staged") ?? return (.None, .Some(journal_error("journal job ${handle} is missing its staged document")))
+        let staged_scene = journal_decode_scene(staged_json.clone()) ?? return (.None, .Some(journal_error("journal job ${handle} staged document failed validation; live session untouched")))
+        let staged_digest = journal_text(staged_json.clone(), "digest") ?? ""
+        let result: Option<Json> = .None
+        if raw_job.clone().field("result") is .Some(v) {
+            if !v.clone().is_null() { result = .Some(v) }
+        }
+        let error_code: i64 = 0
+        if raw_job.clone().field("error_code") is .Some(v) {
+            if v.as_f64() is .Some(n) { error_code = n.to_i64() }
+        }
+        let job = JobState {
+            handle: handle
+            method: method
+            params: job_params
+            state: if state == "running" { "queued" } else { state }
+            slot_uid: slot_uid
+            slot_name: journal_text(raw_job.clone(), "slot_name") ?? ""
+            project_id: job_project
+            generation: generation
+            branch_name: branch_name
+            branch_handle: branch_handle
+            base_revision: journal_u64(raw_job.clone(), "base_revision") ?? return (.None, .Some(journal_error("journal job ${handle} is missing base_revision")))
+            staged: staged_scene
+            units_total: units_total
+            units_done: units_done
+            chunk_size: journal_u64(raw_job.clone(), "chunk_size") ?? 1
+            chunks: journal_u64(raw_job.clone(), "chunks") ?? 0
+            work_per_unit: journal_u64(raw_job.clone(), "work_per_unit") ?? 0
+            pinned_objects: journal_u64(raw_job.clone(), "pinned_objects") ?? 0
+            pinned_faces: journal_u64(raw_job.clone(), "pinned_faces") ?? 0
+            pixels: []
+            coverage: []
+            frame_manifests: []
+            temporal_frame_manifests: []
+            result: result
+            error_code: error_code
+            error_reason: journal_text(raw_job.clone(), "error_reason") ?? ""
+        }
+        let resume_hash = journal_text(raw_job.clone(), "resume_hash") ?? return (.None, .Some(journal_error("journal job ${handle} is missing resume_hash")))
+        if resume_hash != job_resume_hash(job.clone(), staged_digest) {
+            return (.None, .Some(journal_error("journal job ${handle} resume hash mismatch; checkpoint does not match its descriptor")))
+        }
+        if !journal_replay_job(mut job) {
+            return (.None, .Some(journal_error("journal job ${handle} checkpoint replay failed; live session untouched")))
+        }
+        restored.jobs.push(job)
+    }
+    restored.next_slot_uid = journal_u64(payload.clone(), "next_slot_uid") ?? return (.None, .Some(journal_error("journal payload is missing next_slot_uid")))
+    restored.next_job_handle = journal_u64(payload.clone(), "next_job_handle") ?? return (.None, .Some(journal_error("journal payload is missing next_job_handle")))
+    restored.next_stream_handle = journal_u64(payload.clone(), "next_stream_handle") ?? 1
+    for slot in restored.slots {
+        if restored.next_slot_uid <= slot.uid {
+            return (.None, .Some(journal_error("journal next_slot_uid would recycle a slot uid")))
+        }
+        for branch in slot.branches {
+            if slot.next_branch_handle <= branch.handle {
+                return (.None, .Some(journal_error("journal next_branch_handle would recycle a branch handle")))
+            }
+        }
+    }
+    for job in restored.jobs {
+        if restored.next_job_handle <= job.handle {
+            return (.None, .Some(journal_error("journal next_job_handle would recycle a job handle")))
+        }
+    }
+    if payload.clone().field("cost") is .Some(cost_json) {
+        restored.cost = CostCounters {
+            operations: journal_u64(cost_json.clone(), "operations") ?? 0
+            mutations: journal_u64(cost_json.clone(), "mutations") ?? 0
+            idempotent_replays: journal_u64(cost_json.clone(), "idempotent_replays") ?? 0
+            jobs_submitted: journal_u64(cost_json.clone(), "jobs_submitted") ?? 0
+            stream_chunks: journal_u64(cost_json.clone(), "stream_chunks") ?? 0
+            stream_bytes: journal_u64(cost_json.clone(), "stream_bytes") ?? 0
+            journal_snapshots: journal_u64(cost_json.clone(), "journal_snapshots") ?? 0
+            journal_restores: journal_u64(cost_json.clone(), "journal_restores") ?? 0
+        }
+    }
+    restored.cost.journal_restores += 1
+    restored.streams = []
+    let summary = Json.Object([
+        JsonField { key: "restored", value: Json.Bool(true) }
+        JsonField { key: "format", value: Json.Text(session_journal_format()) }
+        JsonField { key: "digest", value: Json.Text(digest) }
+        JsonField { key: "slots", value: json_number(restored.slots.len()) }
+        JsonField { key: "branches", value: json_number(branch_total) }
+        JsonField { key: "jobs", value: json_number(restored.jobs.len()) }
+        JsonField { key: "records", value: json_number(restored.records.len()) }
+        JsonField { key: "active", value: Json.Text(restored.slots[restored.active].name.clone()) }
+        JsonField { key: "project_id", value: Json.Text(restored.slots[restored.active].project_id.clone()) }
+        JsonField { key: "generation", value: json_number(restored.slots[restored.active].generation) }
+        JsonField { key: "revision", value: json_number(restored.slots[restored.active].main.scene.revision) }
+    ])
+    session = move restored
+    (.Some(summary), .None)
+}
+
+fn is_workflow_session_op(method: str) -> bool {
+    method == "session.snapshot" || method == "session.restore" || method == "session.cost" ||
+    is_stream_op(method)
+}
+
+// --- Journal file transport ------------------------------------------------
+// The journal travels as protocol text under the 1 MiB request line;
+// larger sessions use the filesystem with the same atomic
+// temp/verify/rename discipline as project files (#116). Effectful
+// by design: these entry points carry needs { std.sys.Fs } and the
+// pure protocol dispatch stays filesystem-free.
+
+pub struct JournalFileResult {
+    pub ok: bool
+    pub error: str
+    pub path: str
+    pub bytes: u64
+    pub digest: str
+    pub summary: Json
+}
+
+fn journal_file_fail(path: str, error: str) -> JournalFileResult {
+    JournalFileResult {
+        ok: false, error: error.clone(), path: path.clone(), bytes: 0,
+        digest: "", summary: Json.Object([])
+    }
+}
+
+pub fn ProtocolSession.journal_save_file(mut session: ProtocolSession, path: str) -> JournalFileResult needs { std.sys.Fs } {
+    if project_path_error(path.clone()) is .Some(reason) {
+        return journal_file_fail(path, reason)
+    }
+    let parent = project_parent_path(path.clone())
+    let parent_stat = try { std.sys.Fs.stat(parent.clone())? } catch {
+        std.sys.IoError { .. } => {
+            return journal_file_fail(path, "journal parent directory does not exist: ${parent}")
+        }
+    }
+    if parent_stat.kind != std.sys.FileKind.Dir {
+        return journal_file_fail(path, "journal parent is not a directory: ${parent}")
+    }
+    let snapshot = execute_session_snapshot(mut session, Json.Object([]))
+    if snapshot.clone().1 is .Some(e) {
+        return journal_file_fail(path, e.reason.clone())
+    }
+    let result = snapshot.0 ?? return journal_file_fail(path, "session snapshot produced no journal")
+    let journal = result.clone().field("journal") ?? return journal_file_fail(path, "session snapshot produced no journal")
+    let digest = journal_text(result.clone(), "digest") ?? ""
+    let text = journal.encode()
+    let temp = project_temp_path(path.clone(), digest.clone())
+    if !pf_write_sync(temp.clone(), text.clone()) {
+        pf_remove_quiet(temp)
+        return journal_file_fail(path, "failed writing temporary journal package; previous file intact: ${path}")
+    }
+    let verify = pf_read_bounded(temp.clone())
+    if verify.0 is .Some(read_back) {
+        if read_back != text {
+            pf_remove_quiet(temp)
+            return journal_file_fail(path, "temporary journal package failed verification; previous file intact: ${path}")
+        }
+    } else {
+        pf_remove_quiet(temp)
+        return journal_file_fail(path, "temporary journal package could not be reopened for verification; previous file intact: ${path}")
+    }
+    let renamed = try { std.sys.Fs.rename(temp.clone(), path.clone())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !renamed {
+        pf_remove_quiet(temp)
+        return journal_file_fail(path, "atomic replacement of journal file failed; previous file intact: ${path}")
+    }
+    let _ = pf_sync_dir(parent)
+    JournalFileResult {
+        ok: true, error: "", path: path.clone(), bytes: text.len(),
+        digest: digest, summary: result
+    }
+}
+
+pub fn ProtocolSession.journal_load_file(mut session: ProtocolSession, path: str, force: bool, expected_project_id: Option<str>) -> JournalFileResult needs { std.sys.Fs } {
+    let read = pf_read_bounded(path.clone())
+    if read.0 is .Some(text) {
+        let journal = json_parse_bounded(text.clone(), session_journal_max_bytes(), project_max_nodes()) ?? return journal_file_fail(path, "journal file is not valid bounded JSON: ${path}")
+        let fields: Vec<JsonField> = [
+            JsonField { key: "journal", value: journal }
+            JsonField { key: "force", value: Json.Bool(force) }
+        ]
+        if expected_project_id is .Some(expected) {
+            fields.push(JsonField { key: "expected_project_id", value: Json.Text(expected.clone()) })
+        }
+        let outcome = execute_session_restore(mut session, Json.Object(fields))
+        if outcome.clone().1 is .Some(e) {
+            return journal_file_fail(path, e.reason.clone())
+        }
+        let summary = outcome.0 ?? Json.Object([])
+        return JournalFileResult {
+            ok: true, error: "", path: path.clone(), bytes: text.len(),
+            digest: journal_text(summary.clone(), "digest") ?? "", summary: summary
+        }
+    }
+    journal_file_fail(path, read.1)
+}
+
+pub fn journal_file_result_json(result: JournalFileResult) -> Json {
+    Json.Object([
+        JsonField { key: "ok", value: Json.Bool(result.ok) }
+        JsonField { key: "error", value: Json.Text(result.error.clone()) }
+        JsonField { key: "path", value: Json.Text(result.path.clone()) }
+        JsonField { key: "bytes", value: json_number(result.bytes) }
+        JsonField { key: "digest", value: Json.Text(result.digest.clone()) }
+        JsonField { key: "summary", value: result.summary.clone() }
+    ])
+}

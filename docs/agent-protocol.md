@@ -86,9 +86,7 @@ protocol version 0.2:
 - **Idempotency keys**: mutating operations accept
   `idempotency_key`; identical retries replay the stored result with
   `idempotent_replay: true` without re-executing, key reuse with a
-  different request conflicts (-32003), failed mutations are not
-  recorded. Records are in-memory, capped at 1024 FIFO; restart
-  recovery is a later #171 step.
+- Idempotency keys are journaled (M28) and capped at 1024 FIFO.
 - **Multi-scene routing**: `scene.create/list/select/delete` (max 32
   slots), per-operation `scene` routing, per-scene/branch snapshot
   undo/redo (`scene.undo`/`scene.redo`).
@@ -129,11 +127,10 @@ protocol version 0.2:
 
 ### Limitations of this slice
 
-- No authentication, HTTP transport or observation streaming yet
-  (#171 remainder). Job, idempotency and branch state are
-  session-lifetime only; jobs do not survive process restart, and
-  single-unit kinds (evaluate/export/animate) cannot be interrupted
-  mid-operation, only cancelled before their chunk runs.
+- Single-unit job kinds (evaluate/export/animate) cannot be
+  interrupted mid-operation, only cancelled before their chunk runs.
+  (Authentication, HTTP, streaming and restart recovery landed in
+  M28 below.)
 - See [rendering](rendering.md) for the implemented render and
   observation operations.
 - IDs and revisions are JSON numbers, exact up to 2^53-1.
@@ -141,3 +138,90 @@ protocol version 0.2:
   A batch of N mutating children now takes one protocol snapshot
   instead of N + 1. This count excludes internal engine allocations.
   No wall-clock speedup has been measured.
+
+## Implemented: M28 agent workflow depth (agent_workflow.blood, #171)
+
+- **Session journal / restart recovery**: `session.snapshot`
+  serializes recovery state as `blood-session/1`
+  (`{manifest:{digest}, payload}`): scene slots and preview branches
+  as authored `blood-project/1` documents with exact revision
+  counters, idempotency records (fingerprint + committed result),
+  job descriptors with pinned/staged documents and resume hashes,
+  handle counters and cost counters. `session.restore` validates
+  digest, bounds, uniqueness, cross-project handle binding
+  (branch/job `project_id` must match its slot) and resume hashes,
+  decodes every document staged, replays render/sequence job
+  checkpoints deterministically (chunked == one-shot, so pixels are
+  recomputed, not journaled), then swaps the session atomically.
+  A dirty live session requires `force`; `expected_project_id`
+  guards cross-project restore. Retries after a lost response replay
+  committed results after restart; branch commit and job
+  cancel/resume keep their generation/base-revision meaning; handle
+  counters never recycle. Undo/redo stacks and open streams are
+  transient and not journaled. A scene/job whose authored state
+  `blood-project/1` cannot persist yet (physics, cloth, ...) makes
+  snapshot fail explicitly naming it. Journals travel as protocol
+  text under the 1 MiB line, or via `session.journal_save/load`
+  file transport (atomic temp/verify/rename) and the
+  `blood-engine journal save|load` CLI verbs.
+- **Observation streaming**: `stream.open` pins a snapshot like a
+  job (`kind: observe` render rows with `object_ids|depths|rgb|coverage`
+  buffers, or `kind: sequence` frame manifests).
+  `stream.next` produces numbered, checksummed chunks through a
+  bounded unacked `window` (default 4, max 16): a full window
+  returns `blocked` with no new chunks — slow-consumer backpressure
+  instead of unbounded buffering. `stream.ack` frees the window;
+  the final manifest chunk carries data-chunk count, digest over
+  chunk checksums, and cost; acking it completes the stream.
+  Reassembled chunks equal the one-shot observation/manifest
+  exactly. Temporal/GI/volume streams reject explicitly (use jobs /
+  one-shot). Generation change makes a stream stale: `next` fails
+  closed (-32011), cancel/list still work. Max 16 open streams.
+- **Cost reporting**: `session.cost` aggregates deterministic
+  counters (operations, mutations, idempotent replays, jobs
+  submitted, stream chunks/bytes, journal snapshots/restores) with
+  active counts and limits, alongside per-job/per-stream cost on
+  their handles and `max_units` budgets at submit/open.
+- **Auth/HTTP**: native pure HTTP/1.1 parser, bearer-token
+  authorization with project scoping (`x-blood-project` must match
+  the configured project), and response writer in
+  `agent_workflow.blood`; socket transport in `tools/blood_http.py`
+  (`blood-agent http`, installed as `blood-http`). The token
+  (`BLOOD_HTTP_TOKEN`) is mandatory — the server refuses to start
+  without one; binds loopback by default; plain HTTP, so non-loopback
+  exposure belongs behind TLS. Stdio stays local/unauthenticated.
+- **MCP file tools**: filesystem effects stay out of the pure
+  registry; the transport layer (`AgentSession.handle_line_fs`,
+  used by serve/script/request) intercepts `project.save_file`,
+  `project.open_file`, `project.inspect_file`,
+  `session.journal_save`, `session.journal_load`, and the MCP
+  adapter exposes them as explicit tools. MCP/CLI discovery now
+  pages through the whole registry (it outgrew one 100-op page).
+- **Plugin records/sandboxing basics**: data-only authored records
+  (`plugin.register/list/inspect/remove/data`) persisted in
+  `blood-project/1` (omitted when empty; plugin-free documents stay
+  byte-identical). Declared capabilities are allowlisted
+  (`read_scene|mutate_scene|render|observe|io_export|io_import|jobs|stream`);
+  unknown capabilities reject at registration and on project open.
+  Plugins cannot execute code in the engine; data is bounded opaque
+  JSON (64 records, 64 keys, 64 KiB per record).
+- **Persistent project identity**: `project.set_identity` adopts a
+  stable `project_id` surviving edits and save/open (digest stays
+  content-derived); changing it forks and requires `force`. Until
+  adopted, `project.save` derives the ID from content as before.
+  New error codes: -32010 stream not found, -32011 stream conflict,
+  -32012 session conflict.
+
+### M28 limitations
+
+- Journal restore replays render/sequence checkpoints by recomputing
+  `units_done` work; very large checkpoints cost that recompute.
+  Stepped-job progress rides in the staged authored document, so
+  jobs whose staged scene is unpersistable (physics/cloth) block
+  snapshot explicitly.
+- Streams are not journaled; temporal/GI/volume streaming and
+  per-vertex velocity remain later slices. HTTP is single-session,
+  plain-HTTP, token-only (no TLS, users, or rate limiting in-engine).
+- Plugin records are data-only: no plugin code execution, signing,
+  or marketplace. Cost is deterministic work counters, not
+  wall-clock or billing.

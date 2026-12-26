@@ -11,6 +11,13 @@
                                           run script, atomically save project
   blood_agent.py project-open <path> [script]
                                           open project file, then run script
+  blood_agent.py journal-save <script> <path>
+                                          run script, save session journal
+  blood_agent.py journal-load <path> [script]
+                                          restore journal, then run script
+  blood_agent.py http [--port N] [--project ID]
+                                          authenticated HTTP transport
+                                          (needs BLOOD_HTTP_TOKEN)
 
 Engine location: $BLOOD_ENGINE, else repo-root app/blood-engine, else
 blood-engine on PATH. Exit code 1 if any response is a JSON-RPC error.
@@ -37,6 +44,16 @@ def main(argv):
         print(__doc__)
         return 0
     mode = argv[0]
+    if mode == "http":
+        import blood_http
+        return blood_http.main(argv[1:])
+    if mode in ("journal-save", "journal-load"):
+        verb = mode.split("-", 1)[1]
+        proc = subprocess.run([find_engine(), "journal", verb] + argv[1:],
+                              text=True, capture_output=True)
+        sys.stdout.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        return proc.returncode
     if mode in ("project-inspect", "project-save", "project-open"):
         verb = mode.split("-", 1)[1]
         proc = subprocess.run([find_engine(), "project", verb] + argv[1:],
@@ -49,7 +66,21 @@ def main(argv):
     engine = Engine()
     try:
         if mode == "discover":
-            return emit(engine.call("protocol.discover", {"limit": 100}))
+            ops, offset, total = [], 0, None
+            while total is None or offset < total:
+                resp = engine.call("protocol.discover",
+                                   {"offset": offset, "limit": 100})
+                if "error" in resp:
+                    return emit(resp)
+                page = resp["result"]["operations"]
+                total = resp["result"]["total"]
+                ops.extend(page)
+                offset += len(page)
+                if not page:
+                    break
+            resp["result"]["operations"] = ops
+            resp["result"]["offset"] = 0
+            return emit(resp)
         if mode == "request":
             if len(argv) < 2:
                 print("request needs a JSON argument", file=sys.stderr)
