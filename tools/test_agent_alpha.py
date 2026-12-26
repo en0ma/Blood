@@ -1103,7 +1103,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 190)
+        self.assertEqual(data["evidence"]["operation_count"], 196)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
