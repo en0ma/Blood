@@ -89,3 +89,13 @@ vertex counts, and the new scene revision. They compose with
   protocol callers; remaps are available at the mesh API level only.
 - Performance evidence is functional only; no large-mesh modeling
   benchmarks yet.
+
+## Shell census (foundation depth)
+
+`Mesh.shells()` / `Mesh.pinched_vertices()` / protocol
+`modeling.shells` report the shell decomposition described in
+`docs/solid-booleans.md` (pinched multi-shell contract). Named
+attributes propagate through modeling edits (`fill_holes`,
+`collapse_edge`, `simplify_mesh`, `repair_mesh`) via the attribute
+remap; if propagation cannot align values with the new topology the
+attribute set is cleared rather than left misaligned.
