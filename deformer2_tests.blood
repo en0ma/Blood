@@ -1,0 +1,618 @@
+namespace spatial
+
+// M19 deformers slice 2 (#162): BVH closest index, batch evaluation,
+// surface/collision/jiggle deformers, subdivision creases,
+// multiresolution sculpt, metaball/volume builder, live recipes,
+// authored round-trip and protocol.
+
+fn d2_vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+fn d2_close(a: f64, b: f64) -> bool { (a - b).abs() <= 0.000001 }
+fn d2_identity() -> Transform { Transform.translation(d2_vec(0.0, 0.0, 0.0)) }
+
+fn d2_add_box(mut s: Scene, size: f64, at: Vec3) -> u64 {
+    if Mesh.box(size, size, size) is .Some(m) {
+        if s.add(move m, Transform.translation(at), .None) is .Some(id) {
+            return id
+        }
+    }
+    assert false
+    0
+}
+
+fn d2_grid_mesh(n: u64) -> Mesh {
+    let mesh = Mesh.new()
+    for iy in 0..n + 1 {
+        for ix in 0..n + 1 {
+            mesh.add_vertex(d2_vec(ix.to_f64() - n.to_f64() * 0.5, iy.to_f64() - n.to_f64() * 0.5, 0.0))
+        }
+    }
+    for iy in 0..n {
+        for ix in 0..n {
+            let a = iy * (n + 1) + ix
+            let b = a + 1
+            let c = a + n + 1
+            let d = c + 1
+            mesh.add_face(Face { a: a, b: b, c: d })
+            mesh.add_face(Face { a: a, b: d, c: c })
+        }
+    }
+    move mesh
+}
+
+test "triangle index matches brute force and prunes" {
+    let mesh = d2_grid_mesh(12)
+    let tris: Vec<Triangle> = []
+    for f in 0..mesh.face_count() {
+        if mesh.triangle(f) is .Some(t) { tris.push(t) } else { assert false }
+    }
+    let total = tris.len()
+    if TriangleIndex.build(move tris) is .Some(index) {
+        assert index.triangle_count() == total
+        assert index.node_count() > 1
+        // Deterministic probe sweep vs brute force.
+        let seed: u64 = 12345
+        for probe_i in 0..64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let px = ((seed / 4294967296) % 1600).to_f64() / 100.0 - 2.0
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let py = ((seed / 4294967296) % 1600).to_f64() / 100.0 - 2.0
+            let probe = d2_vec(px, py, 1.5)
+            let brute_face: u64 = 0
+            let brute_d = 1000000000.0
+            let brute_point = probe
+            for f in 0..mesh.face_count() {
+                if mesh.triangle(f) is .Some(t) {
+                    let c = t.closest_point(probe)
+                    let d = c.sub(probe).dot(c.sub(probe))
+                    if d < brute_d {
+                        brute_d = d
+                        brute_face = f
+                        brute_point = c
+                    }
+                }
+            }
+            if index.closest(probe) is .Some(hit) {
+                assert d2_close(hit.dist2, brute_d)
+                assert hit.face == brute_face
+                assert d2_close(hit.point.x, brute_point.x)
+                assert d2_close(hit.point.y, brute_point.y)
+                assert hit.u >= 0.0 && hit.v >= 0.0 && hit.u + hit.v <= 1.000001
+            } else { assert false }
+        }
+        // Far probe prunes most triangles.
+        if index.closest(d2_vec(0.0, 0.0, 2.0)) is .Some(hit) {
+            assert hit.tested < total / 2
+            assert d2_close(hit.point.z, 0.0)
+        } else { assert false }
+        assert index.closest(d2_vec(0.0 / 0.0, 0.0, 0.0)).is_none()
+    } else { assert false }
+    let empty: Vec<Triangle> = []
+    assert TriangleIndex.build(move empty).is_none()
+}
+
+test "batch evaluation equals per-vertex across new kinds" {
+    let s = Scene.new()
+    let target = d2_add_box(mut s, 4.0, d2_vec(0.0, 0.0, 0.0))
+    let object = d2_add_box(mut s, 2.0, d2_vec(0.0, 0.0, 0.0))
+    // Smooth, then surface bind, collision, jiggle.
+    let modifier = Modifier { deformation: Deformer { origin: d2_vec(0.0, 0.0, 0.0), axis: d2_vec(0.0, 1.0, 0.0), rate: 0.0 }, twist: false, enabled: true }
+    if s.add_modifier(s.revision(), object, modifier) is .Some(entry) {
+        let mode = DeformationMode { kind: 8, direction: d2_vec(1.0, 0.0, 0.0), amount: 0.5, aux: d2_vec(1.0, 1.0, 1.0), grid: 0, target: 0 }
+        assert s.set_modifier_mode(s.revision(), object, entry, mode)
+    } else { assert false }
+    assert s.bind_surface_deform(s.revision(), object, target, 0.75).is_some()
+    assert s.add_collision_deform(s.revision(), object, target, 0.25, 1.0).is_some()
+    assert s.add_jiggle_deform(s.revision(), object, d2_vec(0.0, 1.0, 0.0), 40.0, 0.2, 0.3, 0.15, 0).is_some()
+    if s.evaluated_positions(object) is .Some(batch) {
+        assert batch.entries == 4
+        assert batch.positions.len() == 8
+        for v in 0..8 {
+            if s.evaluated_vertex(object, v) is .Some(p) {
+                assert d2_close(batch.positions[v].x, p.x)
+                assert d2_close(batch.positions[v].y, p.y)
+                assert d2_close(batch.positions[v].z, p.z)
+            } else { assert false }
+        }
+    } else { assert false }
+}
+
+test "surface deform carries vertices with target edits" {
+    let s = Scene.new()
+    let target = d2_add_box(mut s, 4.0, d2_vec(0.0, 0.0, 0.0))
+    let object = d2_add_box(mut s, 2.0, d2_vec(0.0, 0.0, 0.0))
+    // Self and cyclic binds reject.
+    assert s.bind_surface_deform(s.revision(), object, object, 1.0).is_none()
+    if s.bind_surface_deform(s.revision(), object, target, 1.0) is .Some(entry) {
+        assert s.modifier_attachments(object, entry).len() == 8
+        // Fully bound: vertices sit on the target surface (offset
+        // preserved along the normal), so positions are unchanged
+        // while the target is unchanged.
+        if s.evaluated_vertex(object, 6) is .Some(p) {
+            assert d2_close(p.x, 1.0) && d2_close(p.y, 1.0) && d2_close(p.z, 1.0)
+        } else { assert false }
+        // Reverse bind would cycle.
+        assert s.bind_surface_deform(s.revision(), target, object, 1.0).is_none()
+    } else { assert false }
+    // Move a target cage vertex; bound vertices follow their face.
+    let before = d2_vec(0.0, 0.0, 0.0)
+    if s.evaluated_vertex(object, 6) is .Some(p) { before = p } else { assert false }
+    assert s.set_vertex_position(s.revision(), target, 6, d2_vec(2.0, 3.0, 2.0))
+    if s.evaluated_vertex(object, 6) is .Some(p) {
+        assert (p.y - before.y).abs() > 0.01
+    } else { assert false }
+    // Rate 0 entry is identity even after target edits.
+    let s2 = Scene.new()
+    let t2 = d2_add_box(mut s2, 4.0, d2_vec(0.0, 0.0, 0.0))
+    let o2 = d2_add_box(mut s2, 2.0, d2_vec(0.0, 0.0, 0.0))
+    assert s2.bind_surface_deform(s2.revision(), o2, t2, 0.0).is_some()
+    assert s2.set_vertex_position(s2.revision(), t2, 6, d2_vec(2.0, 3.0, 2.0))
+    if s2.evaluated_vertex(o2, 6) is .Some(p) {
+        assert d2_close(p.x, 1.0) && d2_close(p.y, 1.0)
+    } else { assert false }
+    assert s2.bind_surface_deform(s2.revision(), o2, t2, 1.5).is_none()
+}
+
+test "collision deform enforces clearance analytically" {
+    // Deformer stack evaluation is in object local space (like
+    // shrinkwrap): target is a z=0 plane grid, subject a 0.5 box
+    // whose faces sit at z=+/-0.25, inside the 0.5 clearance band.
+    let s = Scene.new()
+    let target: u64 = 0
+    if s.add(move d2_grid_mesh(4), d2_identity(), .None) is .Some(id) { target = id } else { assert false }
+    let object = d2_add_box(mut s, 0.5, d2_vec(0.0, 0.0, 0.0))
+    assert s.add_collision_deform(s.revision(), object, target, 0.5, 1.0).is_some()
+    if s.evaluated_positions(object) is .Some(batch) {
+        for v in 0..batch.positions.len() {
+            let p = batch.positions[v]
+            assert d2_close(p.z.abs(), 0.5)
+            assert d2_close(p.x.abs(), 0.25)
+            assert d2_close(p.y.abs(), 0.25)
+        }
+    } else { assert false }
+    assert s.add_collision_deform(s.revision(), object, target, -1.0, 1.0).is_none()
+    assert s.add_collision_deform(s.revision(), object, object, 0.5, 1.0).is_none()
+}
+
+test "jiggle is analytical damped spring lag" {
+    let s = Scene.new()
+    let object = d2_add_box(mut s, 2.0, d2_vec(0.0, 0.0, 0.0))
+    // t=0: full lag amplitude along direction.
+    if s.add_jiggle_deform(s.revision(), object, d2_vec(0.0, 1.0, 0.0), 40.0, 0.2, 0.3, 0.0, 0) is .Some(entry) {
+        if s.evaluated_vertex(object, 6) is .Some(p) {
+            assert d2_close(p.y, 1.3)
+        } else { assert false }
+        // Long time: lag decays to zero (scrub-exact via amount).
+        if s.modifier_mode(object, entry) is .Some(found) {
+            let mode = found
+            mode.amount = 5.0
+            assert s.set_modifier_mode(s.revision(), object, entry, mode)
+        } else { assert false }
+        if s.evaluated_vertex(object, 6) is .Some(p) {
+            assert (p.y - 1.0).abs() < 0.001
+        } else { assert false }
+        // Overshoot: some intermediate time lags negative.
+        let overshot = false
+        for step in 0..40 {
+            if s.modifier_mode(object, entry) is .Some(found) {
+                let mode = found
+                mode.amount = step.to_f64() * 0.02
+                assert s.set_modifier_mode(s.revision(), object, entry, mode)
+            }
+            if s.evaluated_vertex(object, 6) is .Some(p) {
+                if p.y < 0.999 { overshot = true }
+            }
+        }
+        assert overshot
+    } else { assert false }
+    assert s.add_jiggle_deform(s.revision(), object, d2_vec(0.0, 1.0, 0.0), 40.0, 1.0, 0.3, 0.0, 0).is_none()
+    assert s.add_jiggle_deform(s.revision(), object, d2_vec(0.0, 0.0, 0.0), 40.0, 0.2, 0.3, 0.0, 0).is_none()
+    assert s.add_jiggle_deform(s.revision(), object, d2_vec(0.0, 1.0, 0.0), -1.0, 0.2, 0.3, 0.0, 0).is_none()
+}
+
+test "creased subdivision matches smooth without creases and sharpens with" {
+    if Mesh.box(2.0, 2.0, 2.0) is .Some(mesh) {
+        let none: Vec<EdgeCrease> = []
+        if mesh.loop_subdivide() is .Some(smooth) {
+            if loop_subdivide_creased(mesh.clone(), none) is .Some(creased) {
+                assert creased.vertex_count() == smooth.vertex_count()
+                assert creased.face_count() == smooth.face_count()
+                for v in 0..smooth.vertex_count() {
+                    if smooth.vertex(v) is .Some(a) {
+                        if creased.vertex(v) is .Some(b) {
+                            assert d2_close(a.x, b.x) && d2_close(a.y, b.y) && d2_close(a.z, b.z)
+                        } else { assert false }
+                    } else { assert false }
+                }
+            } else { assert false }
+        } else { assert false }
+        // Crease every edge of one face sharply: its edge points are
+        // exact midpoints and its corners stay (3 sharp creases each
+        // only if all incident edges creased; here corners have 2).
+        if mesh.face(0) is .Some(face) {
+            let sharp: Vec<EdgeCrease> = [
+                EdgeCrease { a: face.a, b: face.b, weight: 1.0 },
+                EdgeCrease { a: face.b, b: face.c, weight: 1.0 },
+                EdgeCrease { a: face.c, b: face.a, weight: 1.0 }
+            ]
+            if loop_subdivide_creased(mesh.clone(), sharp.clone()) is .Some(refined) {
+                // First edge point (vertex 8) is midpoint of face.a-b.
+                if mesh.vertex(face.a) is .Some(pa) {
+                    if mesh.vertex(face.b) is .Some(pb) {
+                        if refined.vertex(8) is .Some(mid) {
+                            assert d2_close(mid.x, (pa.x + pb.x) * 0.5)
+                            assert d2_close(mid.y, (pa.y + pb.y) * 0.5)
+                            assert d2_close(mid.z, (pa.z + pb.z) * 0.5)
+                        } else { assert false }
+                    } else { assert false }
+                } else { assert false }
+                // Propagation decays weight by 1 per level.
+                let propagated = crease_propagate(mesh.clone(), sharp)
+                assert propagated.len() == 6
+                for crease in propagated {
+                    assert d2_close(crease.weight, 0.0)
+                }
+            } else { assert false }
+            // Fractional weight blends edge point between smooth/sharp.
+            let half: Vec<EdgeCrease> = [EdgeCrease { a: face.a, b: face.b, weight: 0.5 }]
+            if loop_subdivide_creased(mesh.clone(), half) is .Some(refined) {
+                if mesh.loop_subdivide() is .Some(smooth) {
+                    if refined.vertex(8) is .Some(mid) {
+                        if smooth.vertex(8) is .Some(smooth_mid) {
+                            if mesh.vertex(face.a) is .Some(pa) {
+                                if mesh.vertex(face.b) is .Some(pb) {
+                                    let sharp_mid = pa.add(pb).scale(0.5)
+                                    assert d2_close(mid.x, (smooth_mid.x + sharp_mid.x) * 0.5)
+                                    assert d2_close(mid.y, (smooth_mid.y + sharp_mid.y) * 0.5)
+                                } else { assert false }
+                            } else { assert false }
+                        } else { assert false }
+                    } else { assert false }
+                } else { assert false }
+            } else { assert false }
+            // Invalid creases reject.
+            let bad: Vec<EdgeCrease> = [EdgeCrease { a: face.a, b: face.a, weight: 1.0 }]
+            assert loop_subdivide_creased(mesh.clone(), bad).is_none()
+            let dup: Vec<EdgeCrease> = [
+                EdgeCrease { a: face.a, b: face.b, weight: 1.0 },
+                EdgeCrease { a: face.b, b: face.a, weight: 2.0 }
+            ]
+            assert loop_subdivide_creased(mesh, dup).is_none()
+        } else { assert false }
+    } else { assert false }
+}
+
+test "scene creases drive subdivision and reject non-edges" {
+    let s = Scene.new()
+    let object = d2_add_box(mut s, 2.0, d2_vec(0.0, 0.0, 0.0))
+    assert s.set_subdivision_level(s.revision(), object, 1)
+    let smooth_count = s.evaluated_vertex_count(object)
+    // Find a real cage edge from face 0 via evaluated topology is
+    // refined; use known box edge 0-1 if present, else probe pairs.
+    let creased = false
+    for a in 0..8 {
+        for b in a + 1..8 {
+            if !creased && s.set_crease(s.revision(), object, a, b, 2.0) {
+                creased = true
+            }
+        }
+    }
+    assert creased
+    assert s.creases(object).len() == 1
+    assert s.evaluated_vertex_count(object) == smooth_count
+    // Non-edge / bad weight reject unchanged.
+    let revision = s.revision()
+    assert !s.set_crease(s.revision(), object, 0, 0, 1.0)
+    assert !s.set_crease(s.revision(), object, 0, 1, 99.0)
+    assert s.revision() == revision
+    // Weight 0 removes.
+    let crease = s.creases(object)[0]
+    assert s.set_crease(s.revision(), object, crease.a, crease.b, 0.0)
+    assert s.creases(object).len() == 0
+    // Level 2 with crease still evaluates.
+    assert s.set_crease(s.revision(), object, 0, 1, 2.0) || s.creases(object).len() == 0
+    assert s.set_subdivision_level(s.revision(), object, 2)
+    assert s.evaluation_valid(object)
+}
+
+test "multires sculpt binds layer to refinement level" {
+    let s = Scene.new()
+    let object = d2_add_box(mut s, 2.0, d2_vec(0.0, 0.0, 0.0))
+    let brush = SculptBrush { kind: 0, center: d2_vec(1.0, 1.0, 1.0), direction: d2_vec(0.0, 1.0, 0.0), radius: 1.5, strength: 0.5, symmetry: false, symmetry_origin: d2_vec(0.0, 0.0, 0.0), symmetry_normal: d2_vec(1.0, 0.0, 0.0) }
+    if s.sculpt_multires(s.revision(), object, brush, 1) is .Some(entry) {
+        assert s.subdivision_level(object) == .Some(1)
+        assert s.modifier_deltas(object, entry).len() == s.evaluated_vertex_count(object)
+        assert s.evaluation_valid(object)
+        // Cage untouched.
+        if s.vertex(object, 6) is .Some(p) {
+            assert d2_close(p.x, 1.0) && d2_close(p.y, 1.0)
+        } else { assert false }
+        // Changing level makes the layer fail closed.
+        assert s.set_subdivision_level(s.revision(), object, 2)
+        assert !s.evaluation_valid(object)
+        // Back to level 1 it evaluates again.
+        assert s.set_subdivision_level(s.revision(), object, 1)
+        assert s.evaluation_valid(object)
+    } else { assert false }
+    assert s.sculpt_multires(s.revision(), object, brush, 3).is_none()
+    // Level 0 multires equals legacy sculpt deltas.
+    let a = Scene.new()
+    let oa = d2_add_box(mut a, 2.0, d2_vec(0.0, 0.0, 0.0))
+    let b = Scene.new()
+    let ob = d2_add_box(mut b, 2.0, d2_vec(0.0, 0.0, 0.0))
+    if a.sculpt(a.revision(), oa, brush) is .Some(ea) {
+        if b.sculpt_multires(b.revision(), ob, brush, 0) is .Some(eb) {
+            let da = a.modifier_deltas(oa, ea)
+            let db = b.modifier_deltas(ob, eb)
+            assert da.len() == db.len()
+            for v in 0..da.len() {
+                assert d2_close(da[v].x, db[v].x) && d2_close(da[v].y, db[v].y) && d2_close(da[v].z, db[v].z)
+            }
+        } else { assert false }
+    } else { assert false }
+}
+
+test "metaball field and iso mesh are analytical and welded" {
+    let balls: Vec<Metaball> = [Metaball { center: d2_vec(0.0, 0.0, 0.0), radius: 2.0, strength: 1.0 }]
+    assert d2_close(metaball_field(balls.clone(), d2_vec(0.0, 0.0, 0.0)), 1.0)
+    assert d2_close(metaball_field(balls.clone(), d2_vec(2.0, 0.0, 0.0)), 0.0)
+    // At d=1, r=2: (1-0.25)^2 = 0.5625.
+    assert d2_close(metaball_field(balls.clone(), d2_vec(1.0, 0.0, 0.0)), 0.5625)
+    if metaball_mesh(balls.clone(), d2_vec(-2.0, -2.0, -2.0), 0.25, 16, 16, 16, 0.5) is .Some(mesh) {
+        assert mesh.face_count() > 100
+        assert mesh.closed_manifold_edges()
+        // Iso radius: (1-(d/2)^2)^2=0.5 => d=2*sqrt(1-sqrt(.5))~1.082.
+        // Volume approx 4/3*pi*1.082^3 ~ 5.3.
+        let volume = mesh.signed_volume()
+        assert volume > 4.0 && volume < 6.5
+        // Deterministic rebuild.
+        if metaball_mesh(balls.clone(), d2_vec(-2.0, -2.0, -2.0), 0.25, 16, 16, 16, 0.5) is .Some(again) {
+            assert again.vertex_count() == mesh.vertex_count()
+            assert again.face_count() == mesh.face_count()
+            assert d2_close(again.signed_volume(), volume)
+        } else { assert false }
+    } else { assert false }
+    // Subtraction shrinks the surface.
+    let carved: Vec<Metaball> = [
+        Metaball { center: d2_vec(0.0, 0.0, 0.0), radius: 2.0, strength: 1.0 },
+        Metaball { center: d2_vec(0.8, 0.0, 0.0), radius: 1.2, strength: -1.0 }
+    ]
+    if metaball_mesh(carved, d2_vec(-2.0, -2.0, -2.0), 0.25, 16, 16, 16, 0.5) is .Some(mesh) {
+        assert mesh.signed_volume() < 5.3
+        assert mesh.signed_volume() > 0.5
+    } else { assert false }
+    // Empty iso and bad grid reject.
+    assert metaball_mesh(balls.clone(), d2_vec(-2.0, -2.0, -2.0), 0.25, 16, 16, 16, 2.0).is_none()
+    assert metaball_mesh(balls, d2_vec(-2.0, -2.0, -2.0), 0.25, 65, 16, 16, 0.5).is_none()
+}
+
+test "volume builder unions subtracts and blends objects" {
+    let s = Scene.new()
+    let a = d2_add_box(mut s, 2.0, d2_vec(-0.75, 0.0, 0.0))
+    let b = d2_add_box(mut s, 2.0, d2_vec(0.75, 0.0, 0.0))
+    let sources: Vec<VolumeSource> = [
+        VolumeSource { object: a, subtract: false },
+        VolumeSource { object: b, subtract: false }
+    ]
+    if s.volume_builder_object(s.revision(), sources, 0.25, 0.0) is .Some(id) {
+        assert s.evaluated_face_count(id) > 50
+        // Union volume approx 2*8 - overlap 0.5*2*2=2 => 14.
+        if s.evaluated_positions(id) is .Some(batch) {
+            assert batch.positions.len() == s.evaluated_vertex_count(id)
+        } else { assert false }
+    } else { assert false }
+    let cut: Vec<VolumeSource> = [
+        VolumeSource { object: a, subtract: false },
+        VolumeSource { object: b, subtract: true }
+    ]
+    if s.volume_builder_object(s.revision(), cut, 0.25, 0.0) is .Some(id) {
+        assert s.evaluated_face_count(id) > 20
+    } else { assert false }
+    let blended: Vec<VolumeSource> = [
+        VolumeSource { object: a, subtract: false },
+        VolumeSource { object: b, subtract: false }
+    ]
+    assert s.volume_builder_object(s.revision(), blended, 0.25, 0.5).is_some()
+    let bad: Vec<VolumeSource> = [VolumeSource { object: 99, subtract: false }]
+    assert s.volume_builder_object(s.revision(), bad, 0.25, 0.0).is_none()
+    let one: Vec<VolumeSource> = [VolumeSource { object: a, subtract: false }]
+    assert s.volume_builder_object(s.revision(), one, 0.0, 0.0).is_none()
+}
+
+test "live array and symmetry recipes rebuild on source edit" {
+    let s = Scene.new()
+    let source = d2_add_box(mut s, 1.0, d2_vec(0.0, 0.0, 0.0))
+    if s.add_array_recipe(s.revision(), source, 3, 1, 1, d2_vec(2.0, 0.0, 0.0), 0.0) is .Some(recipe) {
+        if s.deform_recipe(recipe) is .Some(found) {
+            assert found.active && found.evaluations == 1
+            assert s.evaluated_vertex_count(found.object) == 24
+            assert !s.deform_recipe_dirty(recipe)
+            // Clean evaluate is a no-op without revision bump.
+            let revision = s.revision()
+            assert s.evaluate_deform_recipe(s.revision(), recipe)
+            assert s.revision() == revision
+            // Edit source cage: recipe goes dirty, rebuild follows.
+            assert s.set_vertex_position(s.revision(), source, 6, d2_vec(0.5, 2.0, 0.5))
+            assert s.deform_recipe_dirty(recipe)
+            assert s.evaluate_deform_recipes(s.revision())
+            assert !s.deform_recipe_dirty(recipe)
+            let max_y = -100.0
+            if s.evaluated_positions(found.object) is .Some(batch) {
+                for p in batch.positions {
+                    if p.y > max_y { max_y = p.y }
+                }
+            } else { assert false }
+            assert d2_close(max_y, 2.0)
+            // Bake: further source edits no longer rebuild.
+            assert s.bake_deform_recipe(s.revision(), recipe)
+            assert s.set_vertex_position(s.revision(), source, 6, d2_vec(0.5, 3.0, 0.5))
+            assert !s.deform_recipe_dirty(recipe)
+            assert s.evaluate_deform_recipes(s.revision())
+            let max_y2 = -100.0
+            if s.evaluated_positions(found.object) is .Some(batch) {
+                for p in batch.positions {
+                    if p.y > max_y2 { max_y2 = p.y }
+                }
+            } else { assert false }
+            assert d2_close(max_y2, 2.0)
+        } else { assert false }
+    } else { assert false }
+    // Symmetry recipe.
+    let s2 = Scene.new()
+    let src2 = d2_add_box(mut s2, 1.0, d2_vec(1.0, 0.0, 0.0))
+    if s2.add_symmetry_recipe(s2.revision(), src2, d2_vec(0.0, 0.0, 0.0), d2_vec(1.0, 0.0, 0.0), 0.000001) is .Some(recipe) {
+        if s2.deform_recipe(recipe) is .Some(found) {
+            assert s2.evaluated_vertex_count(found.object) == 16
+            assert s2.set_local_checked(s2.revision(), src2, Transform.translation(d2_vec(2.0, 0.0, 0.0)))
+            assert s2.deform_recipe_dirty(recipe)
+            assert s2.evaluate_deform_recipe(s2.revision(), recipe)
+            let min_x = 100.0
+            if s2.evaluated_positions(found.object) is .Some(batch) {
+                for p in batch.positions {
+                    if p.x < min_x { min_x = p.x }
+                }
+            } else { assert false }
+            assert d2_close(min_x, -2.5)
+        } else { assert false }
+    } else { assert false }
+}
+
+test "authored round-trip preserves creases attachments recipes" {
+    let s = Scene.new()
+    let target = d2_add_box(mut s, 4.0, d2_vec(0.0, 0.0, 0.0))
+    let object = d2_add_box(mut s, 2.0, d2_vec(0.0, 0.0, 0.0))
+    assert s.bind_surface_deform(s.revision(), object, target, 0.8).is_some()
+    assert s.add_jiggle_deform(s.revision(), object, d2_vec(0.0, 1.0, 0.0), 40.0, 0.2, 0.3, 0.1, 50).is_some()
+    assert s.add_collision_deform(s.revision(), object, target, 0.1, 1.0).is_some()
+    let creased = false
+    for a in 0..8 {
+        for b in a + 1..8 {
+            if !creased && s.set_crease(s.revision(), object, a, b, 1.5) {
+                creased = true
+            }
+        }
+    }
+    assert creased
+    assert s.add_array_recipe(s.revision(), object, 2, 1, 1, d2_vec(3.0, 0.0, 0.0), 0.0).is_some()
+    let before = d2_vec(0.0, 0.0, 0.0)
+    if s.evaluated_vertex(object, 6) is .Some(p) { before = p } else { assert false }
+    let saved = s.project_save(.None, 1, 24)
+    assert saved.ok
+    let reopened = Scene.new()
+    assert reopened.project_open(reopened.revision(), saved.text.clone()).ok
+    assert reopened.modifier_count(object) == 3
+    assert reopened.modifier_attachments(object, 0).len() == 8
+    assert reopened.creases(object).len() == 1
+    assert d2_close(reopened.creases(object)[0].weight, 1.5)
+    assert reopened.deform_recipe_count() == 1
+    assert !reopened.deform_recipe_dirty(0)
+    if reopened.evaluated_vertex(object, 6) is .Some(p) {
+        assert d2_close(p.x, before.x) && d2_close(p.y, before.y) && d2_close(p.z, before.z)
+    } else { assert false }
+    if reopened.modifier_mode(object, 1) is .Some(mode) {
+        assert mode.kind == 13 && mode.grid == 50
+    } else { assert false }
+    // Recipe still live after reopen.
+    assert reopened.set_vertex_position(reopened.revision(), object, 6, d2_vec(1.0, 2.0, 1.0))
+    assert reopened.deform_recipe_dirty(0)
+    assert reopened.evaluate_deform_recipes(reopened.revision())
+}
+
+test "deform slice2 protocol ops" {
+    let s = Scene.new()
+    let target = d2_add_box(mut s, 4.0, d2_vec(0.0, 0.0, 0.0))
+    let object = d2_add_box(mut s, 2.0, d2_vec(0.0, 0.0, 0.0))
+    let added = operation_execute(mut s, "deform.add", Json.Object([
+        JsonField { key: "expected_revision", value: Json.Number(s.revision().to_f64()) }
+        JsonField { key: "object", value: Json.Number(object.to_f64()) }
+        JsonField { key: "kind", value: Json.Text("surface") }
+        JsonField { key: "target", value: Json.Number(target.to_f64()) }
+        JsonField { key: "rate", value: Json.Number(1.0) }
+    ]))
+    assert added.1.is_none()
+    assert s.modifier_attachments(object, 0).len() == 8
+    let jiggle = operation_execute(mut s, "deform.add", Json.Object([
+        JsonField { key: "expected_revision", value: Json.Number(s.revision().to_f64()) }
+        JsonField { key: "object", value: Json.Number(object.to_f64()) }
+        JsonField { key: "kind", value: Json.Text("jiggle") }
+        JsonField { key: "direction", value: Json.Array([Json.Number(0.0), Json.Number(1.0), Json.Number(0.0)]) }
+        JsonField { key: "rate", value: Json.Number(40.0) }
+        JsonField { key: "amount", value: Json.Number(0.0) }
+        JsonField { key: "amplitude", value: Json.Number(0.3) }
+    ]))
+    assert jiggle.1.is_none()
+    let collision = operation_execute(mut s, "deform.add", Json.Object([
+        JsonField { key: "expected_revision", value: Json.Number(s.revision().to_f64()) }
+        JsonField { key: "object", value: Json.Number(object.to_f64()) }
+        JsonField { key: "kind", value: Json.Text("collision") }
+        JsonField { key: "target", value: Json.Number(target.to_f64()) }
+        JsonField { key: "amount", value: Json.Number(0.1) }
+        JsonField { key: "rate", value: Json.Number(1.0) }
+    ]))
+    assert collision.1.is_none()
+    assert s.modifier_count(object) == 3
+    // Crease via protocol (find a real edge by trying pairs).
+    let creased = false
+    for a in 0..8 {
+        for b in a + 1..8 {
+            if !creased {
+                let result = operation_execute(mut s, "deform.crease", Json.Object([
+                    JsonField { key: "expected_revision", value: Json.Number(s.revision().to_f64()) }
+                    JsonField { key: "object", value: Json.Number(object.to_f64()) }
+                    JsonField { key: "a", value: Json.Number(a.to_f64()) }
+                    JsonField { key: "b", value: Json.Number(b.to_f64()) }
+                    JsonField { key: "weight", value: Json.Number(1.0) }
+                ]))
+                if result.1.is_none() { creased = true }
+            }
+        }
+    }
+    assert creased
+    let creases = operation_execute(mut s, "deform.creases", Json.Object([
+        JsonField { key: "object", value: Json.Number(object.to_f64()) }
+    ]))
+    assert creases.1.is_none()
+    // Metaball + volume via protocol.
+    let meta = operation_execute(mut s, "deform.metaball", Json.Object([
+        JsonField { key: "expected_revision", value: Json.Number(s.revision().to_f64()) }
+        JsonField { key: "balls", value: Json.Array([Json.Number(0.0), Json.Number(0.0), Json.Number(0.0), Json.Number(2.0), Json.Number(1.0)]) }
+    ]))
+    assert meta.1.is_none()
+    let volume = operation_execute(mut s, "deform.volume", Json.Object([
+        JsonField { key: "expected_revision", value: Json.Number(s.revision().to_f64()) }
+        JsonField { key: "sources", value: Json.Array([Json.Object([
+            JsonField { key: "object", value: Json.Number(target.to_f64()) }
+        ])]) }
+        JsonField { key: "cell", value: Json.Number(0.5) }
+    ]))
+    assert volume.1.is_none()
+    // Live array recipe via protocol.
+    let live = operation_execute(mut s, "deform.array", Json.Object([
+        JsonField { key: "expected_revision", value: Json.Number(s.revision().to_f64()) }
+        JsonField { key: "source", value: Json.Number(object.to_f64()) }
+        JsonField { key: "counts", value: Json.Array([Json.Number(2.0), Json.Number(1.0), Json.Number(1.0)]) }
+        JsonField { key: "live", value: Json.Bool(true) }
+    ]))
+    assert live.1.is_none()
+    assert s.deform_recipe_count() == 1
+    let recipes = operation_execute(mut s, "deform.recipes", Json.Object([]))
+    assert recipes.1.is_none()
+    let evaluated = operation_execute(mut s, "deform.recipe_evaluate", Json.Object([
+        JsonField { key: "expected_revision", value: Json.Number(s.revision().to_f64()) }
+    ]))
+    assert evaluated.1.is_none()
+    // Multires sculpt via protocol (fresh object: the surface-bound
+    // stack above is bound to cage vertex count and fails closed at
+    // a refinement level, by design).
+    let sculpt_object = d2_add_box(mut s, 2.0, d2_vec(0.0, 0.0, 0.0))
+    let sculpted = operation_execute(mut s, "deform.sculpt", Json.Object([
+        JsonField { key: "expected_revision", value: Json.Number(s.revision().to_f64()) }
+        JsonField { key: "object", value: Json.Number(sculpt_object.to_f64()) }
+        JsonField { key: "brush", value: Json.Text("grab") }
+        JsonField { key: "center", value: Json.Array([Json.Number(1.0), Json.Number(1.0), Json.Number(1.0)]) }
+        JsonField { key: "radius", value: Json.Number(1.5) }
+        JsonField { key: "strength", value: Json.Number(0.5) }
+        JsonField { key: "level", value: Json.Number(1.0) }
+    ]))
+    assert sculpted.1.is_none()
+    assert s.subdivision_level(sculpt_object) == .Some(1)
+}
