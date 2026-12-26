@@ -1,8 +1,9 @@
-# Animation curves, layers and bindings (M06)
+# Animation curves, layers, bindings and in-place key editing (M06/M25)
 
 Implementation: `animation.blood` (curves/layers/clips/bake + scene
-assets), protocol access via `animate.*` operations in
-`protocol.blood`, tests in `animation_tests.blood`. Issue: #109.
+assets + M25 key editing), protocol access via `animate.*` operations
+in `protocol.blood`, tests in `animation_tests.blood` and
+`animation_depth_tests.blood`. Issues: #109, #168.
 The original linear/step `Track` and pose `Motion` APIs remain.
 
 ## Model
@@ -72,21 +73,59 @@ binding purely, without mutating the scene.
   in_tangent, out_tangent}]}]`.
 - `animate.evaluate` — apply all bindings at a time (mutating).
 - `animate.sample` — sampled binding values at a time (read-only).
-- `animate.inspect` — binding list, stored time, evaluation count.
+- `animate.inspect` — binding list with per-layer keys, stored time,
+  evaluation count.
+- `animate.edit_keys` — atomic in-place key edit on one binding layer
+  (M25, below).
+- `animate.rebind` — move a binding to a new channel/target/mode in
+  place, preserving its stack and binding index.
+- `animate.layer` — add/remove/set-weight-mode a layer on an existing
+  binding (NLA-style stack editing without rebinding).
+- `text.set_content` / `text.inspect` — authored wording edit/inspect
+  (below).
 
 Mutations require `expected_revision` and are checkpoint-wrapped like
-every other registry operation.
+every other registry operation; session undo/redo therefore covers
+key edits, rebinds and wording edits as single steps.
+
+## In-place key editing (M25, #168)
+
+`Curve.apply_key_edit(KeyEdit)` stages the full key set and validates
+before committing, so a rejected edit leaves the curve byte-identical:
+selection times must be unique and name existing keys, results must
+stay finite and strictly increasing (a moved/scaled key landing on an
+unselected key time is a collision and rejects), and time factors
+must be positive. Operations: `move` selected keys by (dt, dv);
+`scale` selected keys about a (time, value) pivot (tangents scale by
+value_factor/time_factor, since they are slopes); `set` flagged
+fields (value/in/out tangent/interp) of one key; `retime` every key
+(`time' = offset + time * factor`, tangents divided by factor, so
+sampled shape is preserved at mapped times); `delete` selected keys;
+`insert` a key (replacing any key at that time). Scene wrappers
+(`Scene.edit_animation_keys`, `rebind_animation`,
+`add/remove/set_animation_layer`) are revision-guarded and preserve
+animation/binding/layer identity — retiming a title after authored
+project reload no longer needs a new animation asset (the Gate B
+fixture gap). Edited keys round-trip through `blood-project/1`.
+
+Authored text (`text.create` / `text.on_spline`) now records a
+`TextAsset` (wording, style, spline placement) on the scene and in
+the authored project document. `text.set_content` rebuilds the mesh
+from that record in place: object ID, pose, parent, material and
+visibility are preserved; face materials/UVs/selections from the old
+glyph topology are cleared. Per-glyph text objects have no single
+authored record and are not content-editable yet.
 
 ## Limitations / remaining M06 gaps
 
 - Scalar parameter animation only: no quaternion/rotation-channel
   tracks in bindings (pose `Motion` still covers TRS keyframes
-  separately), no constraints (aim/parent/spring), no NLA clip
-  blending beyond layer stacks, no motion-clip library or retargeting
-  (M25), no curve editor operations (key move/scale/retime as a batch,
-  tangent breaking is authored data only).
-- No serialization of curves/animations yet (M13 interchange); assets
-  live in scene state and checkpoint/rollback only.
+  separately), no constraints (aim/parent/spring), no drivers/
+  expressions, no motion-clip library or retargeting, no timeline
+  markers/takes, and layer stacks are the only NLA blending (no clip
+  time maps/masks on bindings yet) — remaining M25 scope.
+- Animation/text authored records serialize in `blood-project/1`;
+  interchange formats (glTF skins/animation) remain M27.
 - Cloner effector parameters are not bindable channels yet; animate
   clone instances or re-evaluate cloners at times instead.
 - Bake cache is uniform-rate only and not stored on the scene asset.

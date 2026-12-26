@@ -761,3 +761,324 @@ pub fn Scene.evaluate_animation(mut s: Scene, expected: u64, id: u64, time: f64)
     s = move staged
     true
 }
+
+// --- M25 in-place key editing (issue #168, Gate B) ------------------------
+//
+// Atomic authored-key edits on existing animation assets: an agent that
+// built a title can retime/reword it after reload without minting a new
+// animation asset or hitting the duplicate-binding rejection. Every edit
+// stages the full key set and validates (finite, strictly increasing,
+// no collision with unselected keys) before committing, so a rejected
+// edit leaves the curve byte-identical. Scene-level wrappers are
+// revision-guarded, so protocol session undo/redo covers them as one
+// step. Tangents are slopes (value/second): time scaling divides them,
+// value scaling multiplies them, keeping the authored shape.
+//
+// Edit kinds: 0 move selected keys by (dt, dv); 1 scale selected keys
+// about (pivot_time, pivot_value) by (time_factor > 0, value_factor);
+// 2 set fields of the single key at times[0] (only flagged fields);
+// 3 retime every key: time' = dt + time * time_factor (dt is the
+// offset); 4 delete selected keys; 5 insert/replace the key described
+// by times[0]/value/tangents/interp.
+
+pub struct KeyEdit {
+    pub kind: u64
+    pub times: Vec<f64>
+    pub dt: f64
+    pub dv: f64
+    pub pivot_time: f64
+    pub time_factor: f64
+    pub pivot_value: f64
+    pub value_factor: f64
+    pub value: f64
+    pub in_tangent: f64
+    pub out_tangent: f64
+    pub interp: u64
+    pub has_value: bool
+    pub has_in_tangent: bool
+    pub has_out_tangent: bool
+    pub has_interp: bool
+}
+
+fn key_edit_blank(kind: u64) -> KeyEdit {
+    KeyEdit {
+        kind: kind, times: [], dt: 0.0, dv: 0.0,
+        pivot_time: 0.0, time_factor: 1.0, pivot_value: 0.0, value_factor: 1.0,
+        value: 0.0, in_tangent: 0.0, out_tangent: 0.0, interp: 0,
+        has_value: false, has_in_tangent: false, has_out_tangent: false, has_interp: false
+    }
+}
+
+pub fn KeyEdit.move_keys(times: Vec<f64>, dt: f64, dv: f64) -> KeyEdit {
+    let edit = key_edit_blank(0)
+    edit.times = times.clone()
+    edit.dt = dt
+    edit.dv = dv
+    edit
+}
+
+pub fn KeyEdit.scale_keys(times: Vec<f64>, pivot_time: f64, time_factor: f64, pivot_value: f64, value_factor: f64) -> KeyEdit {
+    let edit = key_edit_blank(1)
+    edit.times = times.clone()
+    edit.pivot_time = pivot_time
+    edit.time_factor = time_factor
+    edit.pivot_value = pivot_value
+    edit.value_factor = value_factor
+    edit
+}
+
+pub fn KeyEdit.set_fields(time: f64) -> KeyEdit {
+    let edit = key_edit_blank(2)
+    edit.times = [time]
+    edit
+}
+
+pub fn KeyEdit.retime(offset: f64, factor: f64) -> KeyEdit {
+    let edit = key_edit_blank(3)
+    edit.dt = offset
+    edit.time_factor = factor
+    edit
+}
+
+pub fn KeyEdit.delete_keys(times: Vec<f64>) -> KeyEdit {
+    let edit = key_edit_blank(4)
+    edit.times = times.clone()
+    edit
+}
+
+pub fn KeyEdit.insert_key(key: CurveKey) -> KeyEdit {
+    let edit = key_edit_blank(5)
+    edit.times = [key.time]
+    edit.value = key.value
+    edit.in_tangent = key.in_tangent
+    edit.out_tangent = key.out_tangent
+    edit.interp = key.interp
+    edit.has_value = true
+    edit.has_in_tangent = true
+    edit.has_out_tangent = true
+    edit.has_interp = true
+    edit
+}
+
+fn anim_time_selected(times: Vec<f64>, time: f64) -> bool {
+    for i in 0..times.len() {
+        if times[i] == time { return true }
+    }
+    false
+}
+
+/// Apply one atomic key edit. Selection times must be unique and name
+/// existing keys (except insert/retime); collisions with unselected
+/// keys, non-finite results and invalid factors reject with the curve
+/// unchanged.
+pub fn Curve.apply_key_edit(mut c: Curve, edit: KeyEdit) -> bool {
+    if edit.kind > 5 { return false }
+    if edit.kind != 3 {
+        if edit.times.len() == 0 { return false }
+        for i in 0..edit.times.len() {
+            if !edit.times[i].is_finite() { return false }
+            for j in i + 1..edit.times.len() {
+                if edit.times[j] == edit.times[i] { return false }
+            }
+        }
+    }
+    if edit.kind == 0 && !(edit.dt.is_finite() && edit.dv.is_finite()) { return false }
+    if edit.kind == 1 {
+        if !edit.pivot_time.is_finite() || !edit.pivot_value.is_finite() { return false }
+        if !edit.time_factor.is_finite() || edit.time_factor <= 0.0 { return false }
+        if !edit.value_factor.is_finite() { return false }
+    }
+    if edit.kind == 3 {
+        if !edit.dt.is_finite() || !edit.time_factor.is_finite() || edit.time_factor <= 0.0 { return false }
+        if c.keys.len() == 0 { return false }
+    }
+    if edit.kind == 2 {
+        if edit.times.len() != 1 { return false }
+        if edit.has_value && !edit.value.is_finite() { return false }
+        if edit.has_in_tangent && !edit.in_tangent.is_finite() { return false }
+        if edit.has_out_tangent && !edit.out_tangent.is_finite() { return false }
+        if edit.has_interp && edit.interp > 3 { return false }
+        if !(edit.has_value || edit.has_in_tangent || edit.has_out_tangent || edit.has_interp) { return false }
+    }
+    if edit.kind == 5 {
+        if edit.times.len() != 1 { return false }
+        let key = CurveKey { time: edit.times[0], value: edit.value, in_tangent: edit.in_tangent, out_tangent: edit.out_tangent, interp: edit.interp }
+        if !anim_key_valid(key) { return false }
+    }
+    // Selection must name existing keys (insert may name a new time).
+    if edit.kind != 3 && edit.kind != 5 {
+        for i in 0..edit.times.len() {
+            let found = false
+            for k in 0..c.keys.len() {
+                if c.keys[k].time == edit.times[i] { found = true }
+            }
+            if !found { return false }
+        }
+    }
+    let staged: Vec<CurveKey> = []
+    for k in 0..c.keys.len() {
+        let key = c.keys[k]
+        let selected = edit.kind == 3 || anim_time_selected(edit.times, key.time)
+        if edit.kind == 4 && selected { continue }
+        if edit.kind == 5 && key.time == edit.times[0] { continue }
+        if selected {
+            if edit.kind == 0 {
+                key.time += edit.dt
+                key.value += edit.dv
+            } else if edit.kind == 1 {
+                key.time = edit.pivot_time + (key.time - edit.pivot_time) * edit.time_factor
+                key.value = edit.pivot_value + (key.value - edit.pivot_value) * edit.value_factor
+                let slope = edit.value_factor / edit.time_factor
+                key.in_tangent *= slope
+                key.out_tangent *= slope
+            } else if edit.kind == 2 {
+                if edit.has_value { key.value = edit.value }
+                if edit.has_in_tangent { key.in_tangent = edit.in_tangent }
+                if edit.has_out_tangent { key.out_tangent = edit.out_tangent }
+                if edit.has_interp { key.interp = edit.interp }
+            } else if edit.kind == 3 {
+                key.time = edit.dt + key.time * edit.time_factor
+                key.in_tangent /= edit.time_factor
+                key.out_tangent /= edit.time_factor
+            }
+        }
+        staged.push(key)
+    }
+    if edit.kind == 5 {
+        if staged.len() >= animation_max_keys() { return false }
+        staged.push(CurveKey { time: edit.times[0], value: edit.value, in_tangent: edit.in_tangent, out_tangent: edit.out_tangent, interp: edit.interp })
+    }
+    // Sort staged keys by time (insertion sort; edits are authored-size)
+    // and validate strict increase, which is exactly the collision rule.
+    for i in 1..staged.len() {
+        let key = staged[i]
+        let j = i
+        while j > 0 && staged[j - 1].time > key.time {
+            staged[j] = staged[j - 1]
+            j -= 1
+        }
+        staged[j] = key
+    }
+    for i in 0..staged.len() {
+        if !anim_key_valid(staged[i]) { return false }
+        if i > 0 && staged[i].time <= staged[i - 1].time { return false }
+    }
+    c.keys = move staged
+    true
+}
+
+/// Layer inspection summary for agents editing keys in place.
+@derive(Copy)
+pub struct AnimLayerInfo {
+    pub weight: f64
+    pub mode: u64
+    pub keys: u64
+    pub pre: u64
+    pub post: u64
+}
+
+pub fn LayerStack.layer_info(s: LayerStack, index: u64) -> Option<AnimLayerInfo> {
+    if index >= s.layers.len() { return .None }
+    let layer = s.layers[index].clone()
+    let modes = layer.curve.extrapolation()
+    .Some(AnimLayerInfo { weight: layer.weight, mode: layer.mode, keys: layer.curve.key_count(), pre: modes.0, post: modes.1 })
+}
+
+pub fn LayerStack.layer_key(s: LayerStack, layer: u64, index: u64) -> Option<CurveKey> {
+    if layer >= s.layers.len() { return .None }
+    s.layers[layer].curve.key(index)
+}
+
+pub fn LayerStack.apply_key_edit(mut s: LayerStack, layer: u64, edit: KeyEdit) -> bool {
+    if layer >= s.layers.len() { return false }
+    let curve = s.layers[layer].curve.clone()
+    if !curve.apply_key_edit(edit) { return false }
+    s.layers[layer].curve = curve
+    true
+}
+
+pub fn LayerStack.set_layer(mut s: LayerStack, layer: u64, weight: f64, mode: u64) -> bool {
+    if layer >= s.layers.len() { return false }
+    if !weight.is_finite() || weight < 0.0 || weight > 1.0 || mode > 2 { return false }
+    s.layers[layer].weight = weight
+    s.layers[layer].mode = mode
+    true
+}
+
+pub fn LayerStack.remove_layer(mut s: LayerStack, layer: u64) -> bool {
+    if layer >= s.layers.len() { return false }
+    let kept: Vec<AnimLayer> = []
+    for i in 0..s.layers.len() {
+        if i != layer { kept.push(s.layers[i].clone()) }
+    }
+    s.layers = move kept
+    true
+}
+
+fn anim_binding_at(s: Scene, id: u64, binding: u64) -> bool {
+    id < s.animations.len() && binding < s.animations[id].bindings.len()
+}
+
+/// In-place key edit on one binding layer of an authored animation.
+/// Identity (animation/binding/layer IDs) is preserved; one revision.
+pub fn Scene.edit_animation_keys(mut s: Scene, expected: u64, id: u64, binding: u64, layer: u64, edit: KeyEdit) -> bool {
+    if expected != s.revision || !anim_binding_at(s, id, binding) { return false }
+    let stack = s.animations[id].bindings[binding].stack.clone()
+    if !stack.apply_key_edit(layer, edit) { return false }
+    s.animations[id].bindings[binding].stack = stack
+    s.revision += 1
+    true
+}
+
+/// Rebind an existing binding to a new channel/target/mode in place,
+/// preserving its layer stack and binding index. The new slot's
+/// current value is recaptured as base. Duplicate (channel, target)
+/// against other bindings rejects; rebinding to the same slot is a
+/// base recapture.
+pub fn Scene.rebind_animation(mut s: Scene, expected: u64, id: u64, binding: u64, channel: u64, target: u64, mode: u64) -> bool {
+    if expected != s.revision || !anim_binding_at(s, id, binding) { return false }
+    if !anim_channel_valid(channel) || mode > 1 { return false }
+    for i in 0..s.animations[id].bindings.len() {
+        if i == binding { continue }
+        let existing = s.animations[id].bindings[i].clone()
+        if existing.channel == channel && existing.target == target { return false }
+    }
+    if anim_read_slot(s, channel, target) is .Some(base) {
+        s.animations[id].bindings[binding].channel = channel
+        s.animations[id].bindings[binding].target = target
+        s.animations[id].bindings[binding].mode = mode
+        s.animations[id].bindings[binding].base = base
+        s.revision += 1
+        return true
+    }
+    false
+}
+
+/// Append a layer to an existing binding (NLA-style stack growth
+/// without rebinding). One revision.
+pub fn Scene.add_animation_layer(mut s: Scene, expected: u64, id: u64, binding: u64, layer: AnimLayer) -> bool {
+    if expected != s.revision || !anim_binding_at(s, id, binding) { return false }
+    let stack = s.animations[id].bindings[binding].stack.clone()
+    if !stack.add_layer(layer) { return false }
+    s.animations[id].bindings[binding].stack = stack
+    s.revision += 1
+    true
+}
+
+pub fn Scene.remove_animation_layer(mut s: Scene, expected: u64, id: u64, binding: u64, layer: u64) -> bool {
+    if expected != s.revision || !anim_binding_at(s, id, binding) { return false }
+    let stack = s.animations[id].bindings[binding].stack.clone()
+    if !stack.remove_layer(layer) { return false }
+    s.animations[id].bindings[binding].stack = stack
+    s.revision += 1
+    true
+}
+
+pub fn Scene.set_animation_layer(mut s: Scene, expected: u64, id: u64, binding: u64, layer: u64, weight: f64, mode: u64) -> bool {
+    if expected != s.revision || !anim_binding_at(s, id, binding) { return false }
+    let stack = s.animations[id].bindings[binding].stack.clone()
+    if !stack.set_layer(layer, weight, mode) { return false }
+    s.animations[id].bindings[binding].stack = stack
+    s.revision += 1
+    true
+}
