@@ -52,6 +52,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
     if !job_smoke() { return 151 }
     if !gate_b_smoke() { return 152 }
     if !camera_smoke() { return 153 }
+    if !project_file_smoke() { return 154 }
     let c = spatial.Camera { fx: 800.0, fy: 800.0, cx: 640.0, cy: 360.0, near: 0.1, far: 100.0 }
     let t = spatial.Triangle {
         a: spatial.Vec3 { x: -1.0, y: -1.0, z: -4.0 }
@@ -699,6 +700,39 @@ fn authored_project_smoke() -> bool {
     if !fresh.handle_line(undo).contains("\"undone\":true") { return false }
     let describe = fresh.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"scene.describe\"}")
     !describe.contains("\"visible\":false")
+}
+
+fn project_file_smoke() -> bool {
+    // Gate A file transport: atomic save beside destination, staged
+    // file open in a fresh session, corrupt file rejection, all on
+    // the in-memory filesystem layer.
+    if spatial.project_file_max_path_bytes() != 4096 { return false }
+    if spatial.project_path_error("").is_none() { return false }
+    if spatial.project_path_error("/tmp/shot.blood").is_some() { return false }
+    if spatial.project_parent_path("/tmp/shot.blood") != "/tmp" { return false }
+    if spatial.project_base_name("/tmp/shot.blood") != "shot.blood" { return false }
+    if spatial.project_temp_path("/tmp/shot.blood", "fnv1a64:0123456789abcdef") != "/tmp/shot.blood.blood-tmp-0123456789abcdef" { return false }
+    provide { std.sys.MemFs } {
+        let session = spatial.AgentSession.new()
+        let created = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"object.create_box\",\"params\":{\"expected_revision\":0,\"size\":[1,1,1]}}")
+        if created.contains("\"error\"") { return false }
+        let saved = session.project_save_file("/shot.blood")
+        if !saved.ok || saved.replaced || saved.bytes == 0 { return false }
+        if !spatial.project_file_result_json(saved).encode().contains("\"objects\":1") { return false }
+        let inspected = spatial.project_inspect_file("/shot.blood")
+        if !inspected.ok || inspected.project.objects != 1 { return false }
+        let fresh = spatial.AgentSession.new()
+        let opened = fresh.project_open_file("/shot.blood")
+        if !opened.ok || fresh.object_count() != 1 { return false }
+        // Corrupt destination content rejects; live scene untouched.
+        let bad = try { std.sys.Fs.write("/bad.blood", b"{not a project")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !bad { return false }
+        let rejected = fresh.project_open_file("/bad.blood")
+        if rejected.ok || fresh.object_count() != 1 { return false }
+        true
+    }
 }
 
 fn scale_performance_smoke() -> bool {
@@ -1410,7 +1444,7 @@ fn mograph_smoke() -> bool {
 // object.inspect and query.raycast today.
 
 fn cli_usage() -> str {
-    "blood-engine ${spatial.agent_alpha_version()} (agent alpha)\nusage:\n  blood-engine serve            JSON-RPC 2.0 session on stdin/stdout (line-delimited)\n  blood-engine request <json>   one request, fresh scene\n  blood-engine script <file>    run .jsonl requests in one session\n  blood-engine discover         list operations with schemas\n  blood-engine version          print version\n  blood-engine                  reference scene smoke + render\n"
+    "blood-engine ${spatial.agent_alpha_version()} (agent alpha)\nusage:\n  blood-engine serve            JSON-RPC 2.0 session on stdin/stdout (line-delimited)\n  blood-engine request <json>   one request, fresh scene\n  blood-engine script <file>    run .jsonl requests in one session\n  blood-engine discover         list operations with schemas\n  blood-engine project inspect <path>          validate an authored project file\n  blood-engine project save <script> <path>    run script, atomically save authored project\n  blood-engine project open <path> [script]    open authored project file, then run script\n  blood-engine version          print version\n  blood-engine                  reference scene smoke + render\n"
 }
 
 fn cli_write_line(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -1455,9 +1489,79 @@ fn cli_serve() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     0
 }
 
+fn cli_read_script(path: str) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("script: io error reading ${path}")
+            "" }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("script: file is not valid UTF-8: ${path}")
+            "" }
+    }
+    if text.is_empty() {
+        std.sys.Stdio.eprintln("cannot read script file: ${path}")
+        return .None
+    }
+    .Some(text)
+}
+
+fn cli_run_script(mut session: spatial.AgentSession, text: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let failed = false
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let response = session.handle_line(trimmed)
+        if response.contains("\"error\"") { failed = true }
+        cli_write_line(response)?
+        if session.shutdown_requested() { break }
+    }
+    failed
+}
+
+fn cli_project(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("project needs inspect|save|open and a path")
+        std.sys.Stdio.eprintln(cli_usage())
+        return 2
+    }
+    let verb = args[1]
+    if verb == "inspect" {
+        let result = spatial.project_inspect_file(args[2])
+        cli_write_line(spatial.project_file_result_json(result).encode())?
+        if result.ok { return 0 }
+        return 1
+    }
+    if verb == "save" {
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("project save needs <script> <path>")
+            return 2
+        }
+        let text = cli_read_script(args[2]) ?? return 2
+        let session = spatial.AgentSession.new()
+        if cli_run_script(mut session, text)? { return 1 }
+        let result = session.project_save_file(args[3])
+        cli_write_line(spatial.project_file_result_json(result).encode())?
+        if result.ok { return 0 }
+        return 1
+    }
+    if verb == "open" {
+        let session = spatial.AgentSession.new()
+        let result = session.project_open_file(args[2])
+        cli_write_line(spatial.project_file_result_json(result).encode())?
+        if !result.ok { return 1 }
+        if args.len() >= 4 {
+            let text = cli_read_script(args[3]) ?? return 2
+            if cli_run_script(mut session, text)? { return 1 }
+        }
+        return 0
+    }
+    std.sys.Stdio.eprintln("unknown project verb: ${verb}")
+    std.sys.Stdio.eprintln(cli_usage())
+    2
+}
+
 fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let mode = args[0]
     if mode == "serve" { return cli_serve()? }
+    if mode == "project" { return cli_project(args)? }
     if mode == "version" || mode == "--version" {
         cli_write_line("blood-engine ${spatial.agent_alpha_version()}")?
         return 0
@@ -1487,27 +1591,9 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std
             std.sys.Stdio.eprintln("script needs a .jsonl file path")
             return 2
         }
-        let text = try { std.sys.Fs.read_text(args[1])? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("script: io error reading ${args[1]}")
-                "" }
-            std.Malformed { .. } => { std.sys.Stdio.eprintln("script: file is not valid UTF-8: ${args[1]}")
-                "" }
-        }
-        if text.is_empty() {
-            std.sys.Stdio.eprintln("cannot read script file: ${args[1]}")
-            return 2
-        }
+        let text = cli_read_script(args[1]) ?? return 2
         let session = spatial.AgentSession.new()
-        let failed = false
-        for line in text.lines() {
-            let trimmed = line.trim()
-            if trimmed.is_empty() || trimmed.starts_with("#") { continue }
-            let response = session.handle_line(trimmed)
-            if response.contains("\"error\"") { failed = true }
-            cli_write_line(response)?
-            if session.shutdown_requested() { break }
-        }
-        if failed { return 1 }
+        if cli_run_script(mut session, text)? { return 1 }
         return 0
     }
     std.sys.Stdio.eprintln("unknown mode: ${mode}")

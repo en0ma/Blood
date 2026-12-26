@@ -41,7 +41,11 @@ The document is canonical JSON: a manifest (`project_id`, FNV-1a
 `type`/`schema`/`id`). IDs must be sequential per record kind;
 duplicate/gap IDs, missing references, parent/source cycles by
 construction, invalid graphs and non-finite numbers reject. Documents
-are bounded at 1 MiB in this version.
+are bounded at 64 MiB (4M JSON nodes, 65,536 objects) in this
+version, which covers the Gate C 10k-instance fixture (~3.2 MiB).
+Documents carried as protocol text remain limited by the 1 MiB
+request line; larger documents travel through the file transport
+below.
 
 - **Corruption** — digest mismatch rejects before decode.
 - **Future versions** — `version` or `min_reader` above the reader
@@ -72,6 +76,13 @@ committing onto the reopened project (see `docs/agent-protocol.md`).
 
 ## Evidence
 
+`project_file_tests.blood` (7 tests, MemFs): atomic save/open
+round-trip, overwrite with stale-temp interruption, failed-save
+preservation, missing/corrupt/truncated/stale rejection, path
+bounds, session generation/undo, and the 10k-instance fixture
+saving/reopening past the old 1 MiB bound. Alpha tests cover the
+real filesystem across fresh engine processes, including an
+oversized sparse file rejecting on stat.
 `authored_project_tests.blood` (10 tests): turntable round-trip with
 stable IDs and out-of-order animation sampling, edit-after-reopen +
 session undo, corrupt/future/stale/truncated atomic rejection, v0
@@ -86,13 +97,49 @@ reopens that document in a fresh engine process, edits, and undoes.
 render/observation evidence, measurements); see
 `docs/gate-a-turntable.md`.
 
+## File transport
+
+`Scene.project_save_file` / `project_open_file` /
+`project_inspect_file` (native API, `needs { std.sys.Fs }`), the
+session delegators on `ProtocolSession`/`AgentSession`, and the CLI
+verbs move the same document through the filesystem:
+
+```sh
+blood-engine project save examples/turntable.jsonl shot.blood
+blood-engine project inspect shot.blood
+blood-engine project open shot.blood edit.jsonl   # fresh process
+blood-agent project-save|project-inspect|project-open ...  # same verbs
+```
+
+Save writes a temporary package beside the destination
+(`<path>.blood-tmp-<digest>`), syncs it to stable storage, reopens
+and verifies it (digest/counts/bytes), then atomically renames it
+over the destination and syncs the parent directory. Any failure
+before the rename removes the temporary package and leaves the
+previous file byte-identical; an interrupted save leaves at most a
+stale temporary file. Open stats first (regular file, within the
+64 MiB bound) so oversized paths reject before reading, then runs
+the staged open above. Paths are bounded (4096 bytes, no control
+bytes, no directory destination, parent must exist; no implicit
+mkdir). Rename replaces a destination symlink itself; open follows
+symlinks. Session file open advances the project generation and
+pushes one undo step, exactly like protocol `project.open`.
+
+The JSON-RPC protocol itself stays effect-free: there are no
+`project.*_file` protocol operations yet, because adding a
+filesystem effect to dispatch would propagate `needs { std.sys.Fs }`
+through every protocol caller and test. Agents use the CLI verbs
+(or the native/session API) for paths and protocol text for
+documents that fit the request line.
+
 ## Limitations
 
-- 1 MiB document bound (inherits the protocol JSON bound); large
-  scenes need asset packaging (M27) or a raised bound.
-- No file-path save/open yet: documents travel as protocol text, so
-  atomic file replacement / interrupted-save handling belongs to the
-  transport slice that adds paths.
+- 64 MiB document bound; larger scenes need asset packaging (M27)
+  or compact transform encoding (~322 B per authored instance
+  record today).
+- No `project.*_file` JSON-RPC operations yet (see above); MCP
+  tools are generated from protocol discovery, so file transport
+  is CLI/native only for now.
 - `project_id` is content-derived until a persistent identity asset
   exists; identical authored state yields the identical ID.
 - Camera is a document setting, not yet a scene asset (M17).

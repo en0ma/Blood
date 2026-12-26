@@ -178,6 +178,107 @@ class CliModes(unittest.TestCase):
             self.assertGreater(data["phases"][phase]["ops"], 0)
 
 
+class ProjectFileTransport(unittest.TestCase):
+    """Gate A #116: authored project files across fresh processes."""
+
+    def test_save_inspect_open_edit_in_fresh_processes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "turntable.blood")
+            proc = run_engine(["project", "save",
+                               os.path.join(ROOT, "examples",
+                                            "turntable.jsonl"), path])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            saved = json.loads(proc.stdout.splitlines()[-1])
+            self.assertTrue(saved["ok"])
+            self.assertFalse(saved["replaced"])
+            self.assertGreater(saved["bytes"], 1000)
+            self.assertTrue(os.path.exists(path))
+            # No temporary package survives a successful save.
+            self.assertEqual([n for n in os.listdir(tmp)
+                              if "blood-tmp" in n], [])
+            proc = run_engine(["project", "inspect", path])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            inspected = json.loads(proc.stdout)
+            self.assertEqual(inspected["digest"], saved["digest"])
+            self.assertEqual(inspected["objects"], saved["objects"])
+            # Fresh process: open the file, then edit + describe.
+            script = os.path.join(tmp, "edit.jsonl")
+            with open(script, "w") as fh:
+                fh.write(json.dumps(
+                    {"jsonrpc": "2.0", "id": 1, "method": "scene.describe",
+                     "params": {}}) + "\n")
+            proc = run_engine(["project", "open", path, script])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            lines = [json.loads(l) for l in proc.stdout.splitlines()]
+            self.assertTrue(lines[0]["ok"])
+            self.assertEqual(lines[1]["result"]["object_count"],
+                             saved["objects"])
+            # Overwrite is reported as a replacement.
+            proc = run_engine(["project", "save",
+                               os.path.join(ROOT, "examples",
+                                            "turntable.jsonl"), path])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue(json.loads(proc.stdout.splitlines()[-1])
+                            ["replaced"])
+
+    def test_corrupt_truncated_missing_oversized_reject(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "shot.blood")
+            proc = run_engine(["project", "save",
+                               os.path.join(ROOT, "examples",
+                                            "district.jsonl"), path])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(path) as fh:
+                good = fh.read()
+            truncated = os.path.join(tmp, "truncated.blood")
+            with open(truncated, "w") as fh:
+                fh.write(good[:len(good) // 2])
+            proc = run_engine(["project", "open", truncated])
+            self.assertEqual(proc.returncode, 1)
+            self.assertFalse(json.loads(proc.stdout)["ok"])
+            corrupt = os.path.join(tmp, "corrupt.blood")
+            with open(corrupt, "w") as fh:
+                fh.write(good.replace('"meters"', '"metres"'))
+            proc = run_engine(["project", "inspect", corrupt])
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("digest", json.loads(proc.stdout)["error"])
+            proc = run_engine(["project", "open",
+                               os.path.join(tmp, "missing.blood")])
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("not found", json.loads(proc.stdout)["error"])
+            # Oversized sparse file rejects on stat, before reading.
+            oversized = os.path.join(tmp, "oversized.blood")
+            with open(oversized, "wb") as fh:
+                fh.truncate(64 * 1024 * 1024 + 1)
+            proc = run_engine(["project", "inspect", oversized])
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("64 MiB", json.loads(proc.stdout)["error"])
+            # The good file is untouched by every failure above.
+            with open(path) as fh:
+                self.assertEqual(fh.read(), good)
+
+    def test_agent_cli_project_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "agent.blood")
+            agent = os.path.join(ROOT, "tools", "blood_agent.py")
+            env = {**os.environ, "BLOOD_ENGINE": ENGINE}
+            proc = subprocess.run(
+                [sys.executable, agent, "project-save",
+                 os.path.join(ROOT, "examples", "product.jsonl"), path],
+                capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            proc = subprocess.run(
+                [sys.executable, agent, "project-inspect", path],
+                capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue(json.loads(proc.stdout)["ok"])
+            proc = subprocess.run(
+                [sys.executable, agent, "project-open", path],
+                capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue(json.loads(proc.stdout)["ok"])
+
+
 class McpAdapter(unittest.TestCase):
     def run_mcp(self, messages):
         proc = subprocess.run(
