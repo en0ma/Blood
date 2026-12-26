@@ -93,15 +93,17 @@ most of its cost at 10k (~1.3 ms of the ~2 ms).
 | Save, 1k unique meshes | 503,020 B | — |
 | Save, 1k cloner clones | 333,626 B | — |
 | Open, 1k instances (322 KB document) | — | ~80–160 ms |
-| Save, 10k instances or 10k clones | **rejects** | — |
+| Save, 10k instances | ~3.2 MiB document | fits 64 MiB bound (#116 file transport) |
 
 - Authored size is linear at ~322 B per linked instance (full
-  transform basis per record). The 1 MiB `blood-project/1` bound
-  therefore caps a project at roughly 3k instance records: **the
-  10k-instance Gate C fixture cannot be saved today**. This is
-  pinned by a test; raising the bound or packaging assets (M27)
-  must update it. Compact transform encoding (origin + quaternion
-  + scale) would cut per-instance bytes several-fold.
+  transform basis per record). The format bound was raised to
+  64 MiB with the #116 file transport, so the 10k-instance Gate C
+  fixture (~3.2 MiB) saves and reopens through
+  `project_save_file`/`project_open_file` (pinned by tests in
+  `project_file_tests.blood` and `performance_tests.blood`).
+  Protocol-text documents remain capped by the 1 MiB request line.
+  Compact transform encoding (origin + quaternion + scale) would
+  still cut per-instance bytes several-fold (M27).
 - Open is ~15–30x slower than save at 1k objects and is the
   cold-open bottleneck for Gate A. Profiling the staged-open
   decode/validation path is the next measurement step; no
@@ -189,18 +191,19 @@ before any threshold is enforced.
 | Warm transform + evaluation p95 < 100 ms @ 10k instances | Edit + refit median ~10 ms (shared VM) | Plausible, unverified p95 |
 | First useful 512px preview < 1 s @ 10k | TLAS render 512x512 @ 10k median ~0.89 s incl. hierarchy build (shared VM) | Plausible, unverified p95 |
 | 10k instances / 10M evaluated triangles | 10k instances = 120k faces measured; 10M triangles not yet fixtured | Open |
-| Project save/open at gate scale | Save rejects above ~3k instances (1 MiB bound) | **Missed** |
+| Project save/open at gate scale | 10k instances save/reopen via file transport (64 MiB bound); timings shared-VM | Plausible, unverified p95 |
 | 2x faster median accepted revision vs C4D | No matched comparison run | Unverified |
 
 ## Next measurement steps
 
-1. Profile staged project open at 1k–3k objects; publish the
+1. Profile staged project open at 1k–10k objects; publish the
    decode/validation split.
 2. Cache/refit the render TLAS across calls and re-measure
    preview at 512px / 10k instances as a dedicated-hardware p95
    against the reference hits.
-3. Compact authored transform encoding and/or raise the document
-   bound with asset packaging; re-measure save/open at 10k.
+3. Compact authored transform encoding and asset packaging;
+   re-measure file save/open wall-clock at 10k (bound raised and
+   round-trip pinned; timing not yet published).
 4. Registry/dispatch cost per protocol operation and 100-op batch
    through `AgentSession` (kernel batch model measured here;
    JSON/protocol overhead not yet isolated).

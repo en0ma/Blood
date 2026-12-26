@@ -1,0 +1,242 @@
+namespace spatial
+
+// Gate A project file transport coverage (issue #116): atomic
+// temp-package save with verify-before-rename, interrupted-save and
+// failed-save preservation of the previous file, staged file open
+// rejection (missing/corrupt/truncated/directory/stale), path
+// safety bounds, session generation/undo bookkeeping, and the
+// 10k-instance gate fixture saving/opening past the old 1 MiB bound.
+// All filesystem behavior runs on std.sys.MemFs; the CLI alpha tests
+// cover the real filesystem in fresh processes.
+
+fn pft_scene() -> Scene {
+    let s = Scene.new()
+    if Mesh.box(1.2, 0.8, 0.4) is .Some(m) {
+        assert s.add(move m, Transform.translation(Vec3 { x: 0.0, y: 0.4, z: 0.0 }), .None).is_some()
+    } else { assert false }
+    assert s.add_instance(s.revision(), 0, Transform.translation(Vec3 { x: 2.0, y: 0.4, z: 0.0 }), .None).is_some()
+    s
+}
+
+fn pft_read(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "<unreadable>"
+        std.Malformed { .. } => "<unreadable>"
+    }
+}
+
+fn pft_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn pft_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "atomic file save and staged file open round-trip" {
+    provide { std.sys.MemFs } {
+        let s = pft_scene()
+        let saved = s.project_save_file("/projects/shot.blood", .None, 1, 24)
+        // Parent does not exist yet: no implicit mkdir, nothing written.
+        assert !saved.ok
+        assert !pft_exists("/projects/shot.blood")
+        let made = try { std.sys.Fs.make_dir_all("/projects")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert made
+        let saved = s.project_save_file("/projects/shot.blood", .None, 1, 24)
+        assert saved.ok && !saved.replaced && saved.bytes > 0
+        assert saved.project.objects == 2
+        // Temporary package is gone after the rename.
+        assert !pft_exists(project_temp_path("/projects/shot.blood", saved.project.digest.clone()))
+        let inspected = project_inspect_file("/projects/shot.blood")
+        assert inspected.ok && inspected.bytes == saved.bytes
+        assert inspected.project.digest == saved.project.digest
+        assert inspected.project.project_id == saved.project.project_id
+        // Staged open into an unrelated live scene preserves IDs.
+        let fresh = Scene.new()
+        let opened = fresh.project_open_file(fresh.revision(), "/projects/shot.blood")
+        assert opened.ok && fresh.object_count() == 2
+        assert fresh.instance_source(1).is_some()
+        // Result JSON is the CLI/agent summary shape.
+        let summary = project_file_result_json(opened).encode()
+        assert summary.contains("\"ok\":true") && summary.contains("\"objects\":2")
+        assert summary.contains("\"path\":\"/projects/shot.blood\"")
+    }
+}
+
+test "overwrite replaces atomically and stale temp does not tear destination" {
+    provide { std.sys.MemFs } {
+        let s = pft_scene()
+        let first = s.project_save_file("/shot.blood", .None, 1, 24)
+        assert first.ok && !first.replaced
+        let first_text = pft_read("/shot.blood")
+        assert first_text.len() == first.bytes
+        // Edit, then simulate an interrupted save: garbage sitting in
+        // the exact temporary package the next save will use.
+        assert s.set_visible(s.revision(), 1, false)
+        let encoded = s.project_save(.None, 1, 24)
+        assert encoded.ok && encoded.digest != first.project.digest
+        let temp = project_temp_path("/shot.blood", encoded.digest.clone())
+        assert pft_write(temp.clone(), "torn partial write")
+        // Destination still holds the last good file.
+        assert pft_read("/shot.blood") == first_text
+        let second = s.project_save_file("/shot.blood", .None, 1, 24)
+        assert second.ok && second.replaced
+        assert second.project.digest == encoded.digest
+        assert pft_read("/shot.blood") == encoded.text
+        assert !pft_exists(temp)
+        let fresh = Scene.new()
+        assert fresh.project_open_file(fresh.revision(), "/shot.blood").ok
+        assert fresh.object_count() == 2
+    }
+}
+
+test "failed saves preserve the previous file byte-identically" {
+    provide { std.sys.MemFs } {
+        let s = pft_scene()
+        let first = s.project_save_file("/shot.blood", .None, 1, 24)
+        assert first.ok
+        let good = pft_read("/shot.blood")
+        // Encode failure (bad timebase) never touches the file.
+        let bad_encode = s.project_save_file("/shot.blood", .None, 0, 24)
+        assert !bad_encode.ok
+        assert pft_read("/shot.blood") == good
+        // Missing parent rejects before writing anywhere.
+        let bad_parent = s.project_save_file("/missing/shot.blood", .None, 1, 24)
+        assert !bad_parent.ok
+        assert pft_read("/shot.blood") == good
+        // Directory destination rejects; directory contents untouched.
+        let made = try { std.sys.Fs.make_dir_all("/dir")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert made
+        assert pft_write("/dir/keep.txt", "keep")
+        let bad_dest = s.project_save_file("/dir", .None, 1, 24)
+        assert !bad_dest.ok
+        assert pft_read("/dir/keep.txt") == "keep"
+        assert pft_read("/shot.blood") == good
+    }
+}
+
+test "file open rejects missing corrupt truncated and stale atomically" {
+    provide { std.sys.MemFs } {
+        let s = pft_scene()
+        let saved = s.project_save_file("/shot.blood", .None, 1, 24)
+        assert saved.ok
+        let good = pft_read("/shot.blood")
+        let live = pft_scene()
+        let revision = live.revision()
+        let missing = live.project_open_file(revision, "/nope.blood")
+        assert !missing.ok && missing.error.contains("not found")
+        assert live.revision() == revision && live.object_count() == 2
+        // Truncated document.
+        assert pft_write("/truncated.blood", good[0..good.len() / 2])
+        let truncated = live.project_open_file(revision, "/truncated.blood")
+        assert !truncated.ok
+        assert live.revision() == revision && live.object_count() == 2
+        // Corrupt payload byte: digest mismatch.
+        let corrupt = good.replace("\"meters\"", "\"metres\"")
+        assert corrupt != good
+        assert pft_write("/corrupt.blood", corrupt)
+        let corrupted = live.project_open_file(revision, "/corrupt.blood")
+        assert !corrupted.ok && corrupted.error.contains("digest")
+        assert live.revision() == revision
+        // Non-UTF8 and directory and stale revision.
+        let raw = try { std.sys.Fs.write("/raw.blood", [255u8, 254u8, 0u8])?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert raw
+        assert !live.project_open_file(revision, "/raw.blood").ok
+        let made = try { std.sys.Fs.make_dir_all("/adir")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert made
+        assert !live.project_open_file(revision, "/adir").ok
+        let stale = live.project_open_file(revision + 1, "/shot.blood")
+        assert !stale.ok && stale.error.contains("stale")
+        assert live.revision() == revision && live.object_count() == 2
+        // Inspect agrees without touching a scene.
+        assert project_inspect_file("/shot.blood").ok
+        assert !project_inspect_file("/corrupt.blood").ok
+        assert !project_inspect_file("/nope.blood").ok
+    }
+}
+
+test "project path safety bounds" {
+    assert project_path_error("").is_some()
+    assert project_path_error("/").is_some()
+    assert project_path_error("/tmp/").is_some()
+    assert project_path_error(".").is_some()
+    assert project_path_error("..").is_some()
+    assert project_path_error("/tmp/shot.blood").is_none()
+    assert project_path_error("shot.blood").is_none()
+    assert project_path_error("a/b/../shot.blood").is_none()
+    let long = ""
+    for _ in 0..5000 { long.push("a") }
+    assert project_path_error(long).is_some()
+    assert project_parent_path("shot.blood") == "."
+    assert project_parent_path("/shot.blood") == "/"
+    assert project_parent_path("a/b/shot.blood") == "a/b"
+    assert project_base_name("a/b/shot.blood") == "shot.blood"
+    assert project_base_name("shot.blood") == "shot.blood"
+    assert project_temp_path("shot.blood", "fnv1a64:0123456789abcdef") == "shot.blood.blood-tmp-0123456789abcdef"
+    assert project_max_bytes() == 67108864
+    assert project_max_objects() == 65536
+}
+
+test "session file open advances generation and undo restores prior scene" {
+    provide { std.sys.MemFs } {
+        let session = AgentSession.new()
+        let created = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"object.create_box\",\"params\":{\"expected_revision\":0,\"size\":[1,1,1]}}")
+        assert !created.contains("\"error\"")
+        let saved = session.project_save_file("/session.blood")
+        assert saved.ok && saved.project.objects == 1
+        // Fresh session: branch created before the file open must
+        // fail closed afterwards (generation race), undo restores
+        // the empty pre-open scene.
+        let fresh = ProtocolSession.new()
+        let branch = fresh.execute("branch.create", Json.Object([
+            JsonField { key: "name", value: Json.Text("stale") }
+        ]))
+        assert branch.1.is_none()
+        let generation = fresh.generation()
+        let opened = fresh.project_open_file("/session.blood")
+        assert opened.ok
+        assert fresh.generation() == generation + 1
+        assert fresh.project_id() == saved.project.project_id
+        assert fresh.object_count() == 1
+        let raced = fresh.execute("branch.commit", Json.Object([
+            JsonField { key: "name", value: Json.Text("stale") }
+        ]))
+        assert raced.1.is_some()
+        let undo = fresh.execute("scene.undo", Json.Object([
+            JsonField { key: "expected_revision", value: json_number(fresh.revision()) }
+        ]))
+        assert undo.1.is_none()
+        assert fresh.object_count() == 0
+    }
+}
+
+test "10k instance project saves and reopens through file transport" {
+    provide { std.sys.MemFs } {
+        if scale_instance_fixture(10000) is .Some(s) {
+            let saved = s.project_save_file("/gate-c.blood", .None, 1, 24)
+            assert saved.ok
+            // Past the old 1 MiB protocol-text bound, inside the
+            // 64 MiB format bound.
+            assert saved.bytes > 1048576 && saved.bytes < project_max_bytes()
+            assert saved.project.objects == 10000
+            let inspected = project_inspect_file("/gate-c.blood")
+            assert inspected.ok && inspected.project.objects == 10000
+            let fresh = Scene.new()
+            let opened = fresh.project_open_file(fresh.revision(), "/gate-c.blood")
+            assert opened.ok && fresh.object_count() == 10000
+            assert fresh.scale_report().linked_instances == 9999
+        } else { assert false }
+    }
+}
