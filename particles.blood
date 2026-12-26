@@ -98,7 +98,10 @@ pub fn ParticleForce.valid(f: ParticleForce) -> bool {
 /// Scene-mesh collider: world triangles baked from a scene object.
 /// Scene stepping re-bakes triangles from the object each call, so a
 /// moving object sweeps against particles; `velocity` is the object
-/// origin delta over the stepped interval (rigid translation part).
+/// origin delta over the stepped interval and `angular_velocity`
+/// (rad/s, world axis) is estimated from the world basis delta, so
+/// contact response uses the full rigid surface velocity
+/// v + omega x (point - origin) (M21 slice 2, #164).
 pub struct ParticleMeshCollider {
     pub object: Option<u64>
     pub triangles: Vec<Triangle>
@@ -107,6 +110,13 @@ pub struct ParticleMeshCollider {
     pub thickness: f64
     pub velocity: Vec3
     pub last_origin: Vec3
+    pub angular_velocity: Vec3
+    pub last_basis: Vec<Vec3>
+}
+
+/// Rigid surface velocity of a mesh collider at a world point.
+pub fn ParticleMeshCollider.surface_velocity(c: ParticleMeshCollider, point: Vec3) -> Vec3 {
+    c.velocity.add(c.angular_velocity.cross(point.sub(c.last_origin)))
 }
 
 /// Per-ID trail history, oldest first, capped at trail_length.
@@ -377,6 +387,11 @@ pub fn ParticleSystem.add_mesh_collider(mut s: ParticleSystem, collider: Particl
     if !(collider.friction >= 0.0 && collider.friction.is_finite()) { return .None }
     if !(collider.restitution >= 0.0 && collider.restitution <= 1.0) { return .None }
     if !(collider.thickness >= 0.0 && collider.thickness.is_finite()) { return .None }
+    if !ss_finite(collider.velocity) || !ss_finite(collider.angular_velocity) || !ss_finite(collider.last_origin) { return .None }
+    if collider.last_basis.len() != 0 && collider.last_basis.len() != 3 { return .None }
+    for i in 0..collider.last_basis.len() {
+        if !ss_finite(collider.last_basis[i]) { return .None }
+    }
     for i in 0..collider.triangles.len() {
         let t = collider.triangles[i]
         if !ss_finite(t.a) || !ss_finite(t.b) || !ss_finite(t.c) { return .None }
@@ -674,10 +689,11 @@ fn pt_collide_mesh(mut s: ParticleSystem, index: u64, prev: Vec3) -> u64 {
             // Face the normal against the incoming motion.
             let normal = if best_normal.dot(move_vec) > 0.0 { best_normal.scale(-1.0) } else { best_normal }
             let placed = best_point.add(normal.scale(collider.thickness))
-            let rel = p.velocity.sub(collider.velocity)
+            let surface = collider.surface_velocity(best_point)
+            let rel = p.velocity.sub(surface)
             let responded = pt_respond(rel, normal, collider.friction, collider.restitution)
             s.particles[index].position = placed
-            s.particles[index].velocity = responded.add(collider.velocity)
+            s.particles[index].velocity = responded.add(surface)
             contacts += 1
             continue
         }
@@ -706,9 +722,10 @@ fn pt_collide_mesh(mut s: ParticleSystem, index: u64, prev: Vec3) -> u64 {
                 closest_normal
             }
             s.particles[index].position = closest_point.add(normal.scale(collider.thickness))
-            let rel = s.particles[index].velocity.sub(collider.velocity)
+            let surface = collider.surface_velocity(closest_point)
+            let rel = s.particles[index].velocity.sub(surface)
             let responded = pt_respond(rel, normal, collider.friction, collider.restitution)
-            s.particles[index].velocity = responded.add(collider.velocity)
+            s.particles[index].velocity = responded.add(surface)
             contacts += 1
         }
     }
@@ -1102,7 +1119,14 @@ pub fn Scene.particle_add_force(mut s: Scene, expected: u64, id: u64, force: Par
 pub fn Scene.particle_add_mesh_collider(mut s: Scene, expected: u64, id: u64, object: u64, friction: f64, restitution: f64, thickness: f64) -> Option<u64> {
     if expected != s.revision || id >= s.particle_systems.len() { return .None }
     if pt_object_triangles(s, object) is .Some(triangles) {
-        let origin = if s.world(object) is .Some(world) { world.origin } else { ss_zero() }
+        let world = s.world(object)
+        let origin = if world is .Some(found) { found.origin } else { ss_zero() }
+        let basis: Vec<Vec3> = []
+        if world is .Some(found) {
+            basis.push(found.x)
+            basis.push(found.y)
+            basis.push(found.z)
+        }
         let staged = s.clone()
         let collider = ParticleMeshCollider {
             object: .Some(object)
@@ -1112,6 +1136,8 @@ pub fn Scene.particle_add_mesh_collider(mut s: Scene, expected: u64, id: u64, ob
             thickness: thickness
             velocity: ss_zero()
             last_origin: origin
+            angular_velocity: ss_zero()
+            last_basis: basis
         }
         if staged.particle_systems[id].system.add_mesh_collider(collider) is .Some(collider_id) {
             staged.revision += 1
@@ -1122,24 +1148,92 @@ pub fn Scene.particle_add_mesh_collider(mut s: Scene, expected: u64, id: u64, ob
     .None
 }
 
+// Angular velocity from a world-basis delta: for orthonormal
+// columns, omega = (1/(2*span)) * sum_i cross(col_old_i, col_new_i)
+// is exact for infinitesimal rotation and a bounded estimate for
+// finite steps (it under-reads by sin(theta)/theta). Columns are
+// normalized first so uniform/non-uniform scale does not leak in.
+fn pt_angular_velocity(old_basis: Vec<Vec3>, world: Transform, span: f64) -> Vec3 {
+    if old_basis.len() != 3 || !(span > 0.0) { return ss_zero() }
+    let new_cols = [world.x, world.y, world.z]
+    let sum = ss_zero()
+    for i in 0..3 {
+        let old_len = ss_len(old_basis[i])
+        let new_len = ss_len(new_cols[i])
+        if old_len == 0.0 || new_len == 0.0 { return ss_zero() }
+        let old_unit = old_basis[i].scale(1.0 / old_len)
+        let new_unit = new_cols[i].scale(1.0 / new_len)
+        sum = sum.add(old_unit.cross(new_unit))
+    }
+    sum.scale(0.5 / span)
+}
+
 // Re-bake mesh colliders from their scene objects and estimate
-// collider velocity from origin motion over the stepped interval.
+// collider linear + angular velocity from world-transform motion
+// over the stepped interval (M21 slice 2 rotational response).
 fn pt_refresh_mesh_colliders(mut staged: Scene, id: u64, steps: u64) -> bool {
     let dt = staged.particle_systems[id].system.dt
     for k in 0..staged.particle_systems[id].system.mesh_colliders.len() {
         if staged.particle_systems[id].system.mesh_colliders[k].object is .Some(object) {
             if pt_object_triangles(staged, object) is .Some(triangles) {
-                let origin = if staged.world(object) is .Some(world) { world.origin } else { ss_zero() }
+                let world = staged.world(object)
+                let origin = if world is .Some(found) { found.origin } else { ss_zero() }
                 let last = staged.particle_systems[id].system.mesh_colliders[k].last_origin
                 let span = dt * steps.to_f64()
                 staged.particle_systems[id].system.mesh_colliders[k].velocity =
                     if span > 0.0 { origin.sub(last).scale(1.0 / span) } else { ss_zero() }
+                if world is .Some(found) {
+                    let old_basis = staged.particle_systems[id].system.mesh_colliders[k].last_basis.clone()
+                    staged.particle_systems[id].system.mesh_colliders[k].angular_velocity =
+                        pt_angular_velocity(old_basis, found, span)
+                    staged.particle_systems[id].system.mesh_colliders[k].last_basis =
+                        [found.x, found.y, found.z]
+                }
                 staged.particle_systems[id].system.mesh_colliders[k].last_origin = origin
                 staged.particle_systems[id].system.mesh_colliders[k].triangles = triangles
             } else {
                 return false
             }
         }
+    }
+    true
+}
+
+// Live emitter sources (M21 slice 2): when live_source is on, scene
+// step/evaluate re-bakes a surface/spline emitter from its scene
+// object/spline, so editing or animating the source moves births.
+// An unchanged source is a no-op (cache stays valid); a changed
+// source replaces the baked samples and invalidates the cache,
+// because baked frames were emitted from the old geometry. A
+// source that no longer resolves (deleted/degenerate) fails the
+// step atomically instead of silently emitting from stale geometry.
+fn pt_refresh_live_source(mut staged: Scene, id: u64) -> bool {
+    let system = staged.particle_systems[id].system.clone()
+    if !system.live_source { return true }
+    if system.emitter_kind == particle_emitter_surface() {
+        if system.emitter_object is .Some(object) {
+            if pt_object_triangles(staged, object) is .Some(triangles) {
+                return staged.particle_systems[id].system.refresh_surface_source(triangles)
+            }
+            return false
+        }
+        return true
+    }
+    if system.emitter_kind == particle_emitter_spline() {
+        if system.emitter_object is .Some(spline) {
+            let segments = if system.spline_points.len() >= 2 {
+                system.spline_points.len() - 1
+            } else {
+                256
+            }
+            if staged.spline(spline) is .Some(asset) {
+                if asset.curve.resample_uniform(segments, segments * 4) is .Some(points) {
+                    return staged.particle_systems[id].system.refresh_spline_source(points, asset.curve.closed)
+                }
+            }
+            return false
+        }
+        return true
     }
     true
 }
@@ -1170,6 +1264,21 @@ fn pt_particle_transform(p: EmittedParticle) -> Transform {
 // source on a staged scene; pool slots reuse by index, surplus
 // slots hide. Returns false on any scene write failure.
 fn pt_materialize(mut staged: Scene, id: u64) -> bool {
+    if staged.particle_systems[id].system.render_mode != 0 {
+        // Sprite/ribbon modes render through the compositing pass
+        // (particles2.blood); the instanced pool hides so particles
+        // are never drawn twice.
+        let instances = staged.particle_systems[id].instances.clone()
+        for i in 0..instances.len() {
+            if staged.visible(instances[i]) {
+                if !staged.set_visible(staged.revision, instances[i], false) { return false }
+            }
+        }
+        staged.particle_systems[id].active_instances = 0
+        staged.particle_systems[id].slot_particles = []
+        staged.particle_systems[id].slot_colors = []
+        return true
+    }
     if staged.particle_systems[id].source is .Some(source) {
         let system = staged.particle_systems[id].system.clone()
         let instances = staged.particle_systems[id].instances.clone()
@@ -1262,6 +1371,7 @@ pub fn Scene.particle_step_sync(mut s: Scene, expected: u64, id: u64, steps: u64
     if expected != s.revision || id >= s.particle_systems.len() { return false }
     if steps == 0 || steps > 100000 { return false }
     let staged = s.clone()
+    if !pt_refresh_live_source(mut staged, id) { return false }
     if !pt_refresh_mesh_colliders(mut staged, id, steps) { return false }
     if !staged.particle_systems[id].system.step_n(steps) { return false }
     if !pt_materialize(mut staged, id) { return false }
@@ -1277,6 +1387,7 @@ pub fn Scene.particle_step_sync(mut s: Scene, expected: u64, id: u64, steps: u64
 pub fn Scene.particle_evaluate_to(mut s: Scene, expected: u64, id: u64, time: f64) -> bool {
     if expected != s.revision || id >= s.particle_systems.len() { return false }
     let staged = s.clone()
+    if !pt_refresh_live_source(mut staged, id) { return false }
     if !pt_refresh_mesh_colliders(mut staged, id, 1) { return false }
     if !staged.particle_systems[id].system.seek_time(time) { return false }
     if !pt_materialize(mut staged, id) { return false }

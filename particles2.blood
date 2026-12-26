@@ -1,0 +1,1095 @@
+namespace spatial
+
+// M21 particles slice 2 (issue #164): live emitter sources,
+// sprite rendering, trail ribbons, compressed cache frames.
+// Rotational mesh-collider surface velocity lives in
+// particles.blood; particles in temporal sequences live in
+// render_depth.blood (subframe evaluation + sprite compositing).
+//
+// - Live sources: surface/spline emitters re-bake from their scene
+//   object/spline on scene step/evaluate when live_source is on
+//   (default). Unchanged geometry is a no-op; changed geometry
+//   invalidates the cache. live_source=false restores the slice-1
+//   baked-at-configure behaviour exactly.
+// - Render modes: 0 instanced geometry (slice 1), 1 camera-facing
+//   soft-disc sprites, 2 trail ribbons, 3 sprites+ribbons. Sprite
+//   and ribbon modes hide the instance pool and composite over the
+//   ray-traced beauty/coverage with a depth test against the
+//   center-ray AOV depth; object/material/face AOVs remain the
+//   geometry center-ray identity (like volume compositing).
+// - Cache compression is lossless: XOR-delta + varint over exact
+//   f64 bit patterns, so a decompressed frame restarts
+//   bit-identically. Authored projects store cache frames
+//   compressed (base64) and still decode slice-1 flat frames.
+
+pub fn particle_render_instances() -> u64 { 0 }
+pub fn particle_render_sprites() -> u64 { 1 }
+pub fn particle_render_ribbons() -> u64 { 2 }
+pub fn particle_render_sprites_ribbons() -> u64 { 3 }
+
+/// Splat work bound for one composite call (bounding-box pixels).
+pub fn particle_max_splat_pixels() -> u64 { 67108864 }
+/// Particles drawn by one composite call.
+pub fn particle_max_composite_particles() -> u64 { 262144 }
+
+pub fn ParticleSystem.live_source(s: ParticleSystem) -> bool { s.live_source }
+pub fn ParticleSystem.render_mode(s: ParticleSystem) -> u64 { s.render_mode }
+pub fn ParticleSystem.sprite_scale(s: ParticleSystem) -> f64 { s.sprite_scale }
+pub fn ParticleSystem.sprite_opacity(s: ParticleSystem) -> f64 { s.sprite_opacity }
+pub fn ParticleSystem.sprite_softness(s: ParticleSystem) -> f64 { s.sprite_softness }
+pub fn ParticleSystem.ribbon_width(s: ParticleSystem) -> f64 { s.ribbon_width }
+pub fn ParticleSystem.ribbon_opacity(s: ParticleSystem) -> f64 { s.ribbon_opacity }
+pub fn ParticleSystem.ribbon_fade(s: ParticleSystem) -> f64 { s.ribbon_fade }
+
+/// Live emitter source following scene edits (default on). Turning
+/// it off keeps the currently baked samples frozen.
+pub fn ParticleSystem.set_live_source(mut s: ParticleSystem, live: bool) {
+    s.live_source = live
+}
+
+/// Render mode + sprite/ribbon shading parameters. Mode changes do
+/// not touch simulation state or the cache; invalid values reject
+/// without mutation.
+pub fn ParticleSystem.set_render_mode(mut s: ParticleSystem, mode: u64, sprite_scale: f64, sprite_opacity: f64, sprite_softness: f64, ribbon_width: f64, ribbon_opacity: f64, ribbon_fade: f64) -> bool {
+    if mode > 3 { return false }
+    if !(sprite_scale > 0.0 && sprite_scale.is_finite()) { return false }
+    if !(sprite_opacity >= 0.0 && sprite_opacity <= 1.0) { return false }
+    if !(sprite_softness >= 0.0 && sprite_softness <= 1.0) { return false }
+    if !(ribbon_width > 0.0 && ribbon_width.is_finite()) { return false }
+    if !(ribbon_opacity >= 0.0 && ribbon_opacity <= 1.0) { return false }
+    if !(ribbon_fade >= 0.0 && ribbon_fade <= 1.0) { return false }
+    s.render_mode = mode
+    s.sprite_scale = sprite_scale
+    s.sprite_opacity = sprite_opacity
+    s.sprite_softness = sprite_softness
+    s.ribbon_width = ribbon_width
+    s.ribbon_opacity = ribbon_opacity
+    s.ribbon_fade = ribbon_fade
+    true
+}
+
+fn pt2_vec_eq(a: Vec3, b: Vec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+/// Re-bake a live surface source. Identical geometry keeps the
+/// cache; changed geometry replaces samples and invalidates it.
+/// Degenerate/oversized sources reject without mutation.
+pub fn ParticleSystem.refresh_surface_source(mut s: ParticleSystem, triangles: Vec<Triangle>) -> bool {
+    if triangles.len() == 0 || triangles.len() > particle_max_surface_triangles() { return false }
+    let kept: Vec<Triangle> = []
+    let areas: Vec<f64> = []
+    let total: f64 = 0.0
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        if !ss_finite(t.a) || !ss_finite(t.b) || !ss_finite(t.c) { return false }
+        let area = 0.5 * ss_len(t.normal())
+        if area > 0.0 {
+            kept.push(t)
+            total += area
+            areas.push(total)
+        }
+    }
+    if kept.len() == 0 || !(total > 0.0) { return false }
+    if kept.len() == s.surface_triangles.len() {
+        let same = true
+        for i in 0..kept.len() {
+            let a = kept[i]
+            let b = s.surface_triangles[i]
+            if !pt2_vec_eq(a.a, b.a) || !pt2_vec_eq(a.b, b.b) || !pt2_vec_eq(a.c, b.c) {
+                same = false
+            }
+        }
+        if same { return true }
+    }
+    s.surface_triangles = kept
+    s.surface_areas = areas
+    s.surface_total_area = total
+    pt_invalidate_cache(mut s)
+    true
+}
+
+/// Re-bake a live spline source; same cache contract as surface.
+pub fn ParticleSystem.refresh_spline_source(mut s: ParticleSystem, points: Vec<Vec3>, closed: bool) -> bool {
+    if points.len() < 2 || points.len() > particle_max_spline_points() { return false }
+    for i in 0..points.len() {
+        if !ss_finite(points[i]) { return false }
+    }
+    let lengths: Vec<f64> = []
+    let total: f64 = 0.0
+    let segments = if closed { points.len() } else { points.len() - 1 }
+    for i in 0..segments {
+        let a = points[i]
+        let b = points[(i + 1) % points.len()]
+        total += ss_len(b.sub(a))
+        lengths.push(total)
+    }
+    if !(total > 0.0) { return false }
+    if closed == s.spline_closed && points.len() == s.spline_points.len() {
+        let same = true
+        for i in 0..points.len() {
+            if !pt2_vec_eq(points[i], s.spline_points[i]) { same = false }
+        }
+        if same { return true }
+    }
+    s.spline_points = points.clone()
+    s.spline_lengths = lengths
+    s.spline_total_length = total
+    s.spline_closed = closed
+    pt_invalidate_cache(mut s)
+    true
+}
+
+// ------------------------------------------------------------- sprites
+
+/// One camera-facing sprite quad. `right`/`up` are the rotated
+/// in-plane axes; corners are center +/- right*half +/- up*half in
+/// (right+up, right-up, -right-up, -right+up) order, ready for an
+/// agent-side textured quad. The built-in renderer draws the
+/// matching soft disc (untextured) via composite_particles.
+pub struct ParticleSprite {
+    pub id: u64
+    pub center: Vec3
+    pub right: Vec3
+    pub up: Vec3
+    pub half_extent: f64
+    pub color: Vec3
+    pub rotation: f64
+    pub corners: Vec<Vec3>
+}
+
+fn pt2_billboard_basis(center: Vec3, eye: Vec3, up_hint: Vec3) -> Option<(Vec3, Vec3)> {
+    let forward = center.sub(eye)
+    if ss_len(forward) < 0.000000001 { return .None }
+    let forward = forward.scale(1.0 / ss_len(forward))
+    let right = up_hint.cross(forward)
+    if ss_len(right) < 0.000000001 {
+        let fallback = Vec3 { x: 1.0, y: 0.0, z: 0.0 }.cross(forward)
+        if ss_len(fallback) < 0.000000001 { return .None }
+        let right = fallback.scale(1.0 / ss_len(fallback))
+        return .Some((right, forward.cross(right)))
+    }
+    let right = right.scale(1.0 / ss_len(right))
+    .Some((right, forward.cross(right)))
+}
+
+/// Camera-facing sprite quads for every live particle, in live
+/// order. Half extent is radius * sprite_scale.
+pub fn ParticleSystem.sprites(s: ParticleSystem, eye: Vec3, up_hint: Vec3) -> Option<Vec<ParticleSprite>> {
+    if !ss_finite(eye) || !ss_finite(up_hint) || ss_len(up_hint) == 0.0 { return .None }
+    let out: Vec<ParticleSprite> = []
+    for i in 0..s.particles.len() {
+        let p = s.particles[i]
+        let basis = pt2_billboard_basis(p.position, eye, up_hint) ?? return .None
+        let cos_r = p.rotation.cos()
+        let sin_r = p.rotation.sin()
+        let right = basis.0.scale(cos_r).add(basis.1.scale(sin_r))
+        let up = basis.1.scale(cos_r).sub(basis.0.scale(sin_r))
+        let half = p.radius * s.sprite_scale
+        let corners: Vec<Vec3> = [
+            p.position.add(right.scale(half)).add(up.scale(half))
+            p.position.add(right.scale(half)).sub(up.scale(half))
+            p.position.sub(right.scale(half)).sub(up.scale(half))
+            p.position.sub(right.scale(half)).add(up.scale(half))
+        ]
+        out.push(ParticleSprite {
+            id: p.id
+            center: p.position
+            right: right
+            up: up
+            half_extent: half
+            color: p.color
+            rotation: p.rotation
+            corners: corners
+        })
+    }
+    .Some(move out)
+}
+
+// ------------------------------------------------------------- ribbons
+
+/// One trail ribbon strip: two vertices per trail point (tail to
+/// head), two triangles per segment, per-vertex color/alpha/uv
+/// (u along trail 0..1, v across 0..1). Width tapers to 25% at
+/// the tail; alpha fades to ribbon_fade at the tail.
+pub struct ParticleRibbon {
+    pub id: u64
+    pub vertices: Vec<Vec3>
+    pub indices: Vec<u64>
+    pub colors: Vec<Vec3>
+    pub alphas: Vec<f64>
+    pub uvs: Vec<f64>
+    pub length: f64
+}
+
+fn pt2_ribbon_side(tangent: Vec3, point: Vec3, eye: Vec3) -> Vec3 {
+    let view = point.sub(eye)
+    if ss_len(tangent) > 0.000000001 && ss_len(view) > 0.000000001 {
+        let side = tangent.cross(view)
+        if ss_len(side) > 0.000000001 {
+            return side.scale(1.0 / ss_len(side))
+        }
+    }
+    let fallback = tangent.cross(Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    if ss_len(fallback) > 0.000000001 {
+        return fallback.scale(1.0 / ss_len(fallback))
+    }
+    Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+}
+
+/// Ribbon strips for every trail with at least two points, facing
+/// the given eye. Live particles tint by current color; dead
+/// trails use the end color.
+pub fn ParticleSystem.ribbons(s: ParticleSystem, eye: Vec3) -> Option<Vec<ParticleRibbon>> {
+    if !ss_finite(eye) { return .None }
+    let out: Vec<ParticleRibbon> = []
+    for t in 0..s.trails.len() {
+        let trail = s.trails[t].clone()
+        if trail.points.len() < 2 { continue }
+        let color = if s.particle_by_id(trail.id) is .Some(p) { p.color } else { s.color_end }
+        let vertices: Vec<Vec3> = []
+        let indices: Vec<u64> = []
+        let colors: Vec<Vec3> = []
+        let alphas: Vec<f64> = []
+        let uvs: Vec<f64> = []
+        let length: f64 = 0.0
+        for i in 0..trail.points.len() {
+            let point = trail.points[i]
+            let tangent = if i == 0 {
+                trail.points[1].sub(point)
+            } else if i + 1 == trail.points.len() {
+                point.sub(trail.points[i - 1])
+            } else {
+                trail.points[i + 1].sub(trail.points[i - 1])
+            }
+            if i > 0 {
+                length += ss_len(point.sub(trail.points[i - 1]))
+            }
+            let f = i.to_f64() / (trail.points.len() - 1).to_f64()
+            let half = 0.5 * s.ribbon_width * (0.25 + 0.75 * f)
+            let side = pt2_ribbon_side(tangent, point, eye)
+            vertices.push(point.add(side.scale(half)))
+            vertices.push(point.sub(side.scale(half)))
+            let alpha = s.ribbon_opacity * (s.ribbon_fade + (1.0 - s.ribbon_fade) * f)
+            colors.push(color)
+            colors.push(color)
+            alphas.push(alpha)
+            alphas.push(alpha)
+            uvs.push(f)
+            uvs.push(0.0)
+            uvs.push(f)
+            uvs.push(1.0)
+            if i > 0 {
+                let base = (i - 1) * 2
+                indices.push(base)
+                indices.push(base + 1)
+                indices.push(base + 2)
+                indices.push(base + 1)
+                indices.push(base + 3)
+                indices.push(base + 2)
+            }
+        }
+        out.push(ParticleRibbon {
+            id: trail.id
+            vertices: vertices
+            indices: indices
+            colors: colors
+            alphas: alphas
+            uvs: uvs
+            length: length
+        })
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------- compositing
+
+fn pt2_pixel_radius(camera: RenderCamera, width: u64, half_extent: f64, axial_depth: f64) -> f64 {
+    if camera.projection == 0 {
+        let fx = camera.focal_mm / camera.sensor_width_mm * width.to_f64()
+        return half_extent * fx / axial_depth
+    }
+    half_extent / camera.ortho_width * width.to_f64()
+}
+
+fn pt2_soft_alpha(normalized: f64, softness: f64) -> f64 {
+    if normalized >= 1.0 { return 0.0 }
+    if softness <= 0.0 { return 1.0 }
+    let t = ss_clamp((1.0 - normalized) / softness, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn pt2_blend(mut image: RenderImage, index: u64, color: Vec3, alpha: f64) {
+    if alpha <= 0.0 { return }
+    let a = ss_clamp(alpha, 0.0, 1.0)
+    image.pixels[index].rgb = image.pixels[index].rgb.scale(1.0 - a).add(color.scale(a))
+    image.pixels[index].direct = image.pixels[index].direct.scale(1.0 - a).add(color.scale(a))
+    if index < image.coverage.len() {
+        image.coverage[index] = image.coverage[index] + (1.0 - image.coverage[index]) * a
+    }
+}
+
+fn pt2_bounds(center: f64, radius: f64, limit: u64) -> (u64, u64) {
+    let lo = (center - radius).floor()
+    let hi = (center + radius).ceil()
+    let start: u64 = if lo <= 0.0 { 0 } else if lo >= limit.to_f64() { limit } else { lo.to_u64() }
+    let end: u64 = if hi <= 0.0 { 0 } else if hi >= limit.to_f64() { limit } else { hi.to_u64() }
+    (start, end)
+}
+
+/// Composite sprite/ribbon-mode particle systems over a rendered
+/// image: depth-tested soft discs and ribbon strips, far-to-near,
+/// alpha-blended into rgb/direct/coverage. Instance-mode systems
+/// are ignored (they already rendered as geometry). alpha_scale
+/// weights the whole pass (temporal subframe averaging). Rejects
+/// unknown/duplicate IDs and splat work over budget.
+pub fn Scene.composite_particles(s: Scene, move image: RenderImage, camera: RenderCamera, ids: Vec<u64>, alpha_scale: f64) -> Option<RenderImage> {
+    if !camera.valid() || !(alpha_scale >= 0.0 && alpha_scale <= 1.0) { return .None }
+    if image.width == 0 || image.height == 0 { return .None }
+    if image.pixels.len() != image.width * image.height { return .None }
+    for i in 0..ids.len() {
+        if ids[i] >= s.particle_systems.len() { return .None }
+        for j in 0..i {
+            if ids[j] == ids[i] { return .None }
+        }
+    }
+    let out = move image
+    if alpha_scale == 0.0 { return .Some(out) }
+    // Work estimate first: reject before drawing anything.
+    let work: u64 = 0
+    let total_particles: u64 = 0
+    for n in 0..ids.len() {
+        let system = s.particle_systems[ids[n]].system.clone()
+        if system.render_mode == 0 { continue }
+        total_particles += system.particles.len()
+        if total_particles > particle_max_composite_particles() { return .None }
+        if system.render_mode == 1 || system.render_mode == 3 {
+            for i in 0..system.particles.len() {
+                let p = system.particles[i]
+                if camera.project_point(out.width, out.height, p.position) is .Some(projected) {
+                    let radius = pt2_pixel_radius(camera, out.width, p.radius * system.sprite_scale, projected.axial_depth)
+                    let limit = if out.width > out.height { out.width } else { out.height }
+                    let radius = radius.max(0.75).min(limit.to_f64())
+                    work += (2.0 * radius + 1.0).ceil().to_u64() * (2.0 * radius + 1.0).ceil().to_u64()
+                    if work > particle_max_splat_pixels() { return .None }
+                }
+            }
+        }
+        if system.render_mode == 2 || system.render_mode == 3 {
+            for t in 0..system.trails.len() {
+                let points = system.trails[t].points.len()
+                if points >= 2 {
+                    work += (points - 1) * (if out.width > out.height { out.width } else { out.height }) * 4
+                    if work > particle_max_splat_pixels() { return .None }
+                }
+            }
+        }
+    }
+    // Ribbons first, then sprites far-to-near.
+    for n in 0..ids.len() {
+        let system = s.particle_systems[ids[n]].system.clone()
+        if system.render_mode != 2 && system.render_mode != 3 { continue }
+        for t in 0..system.trails.len() {
+            let trail = system.trails[t].clone()
+            if trail.points.len() < 2 { continue }
+            let color = if system.particle_by_id(trail.id) is .Some(p) { p.color } else { system.color_end }
+            for seg in 0..trail.points.len() - 1 {
+                let a = camera.project_point(out.width, out.height, trail.points[seg])
+                let b = camera.project_point(out.width, out.height, trail.points[seg + 1])
+                if a is .Some(pa) {
+                    if b is .Some(pb) {
+                        let f = seg.to_f64() / (trail.points.len() - 1).to_f64()
+                        let alpha = alpha_scale * system.ribbon_opacity
+                            * (system.ribbon_fade + (1.0 - system.ribbon_fade) * f)
+                        let half_world = 0.5 * system.ribbon_width * (0.25 + 0.75 * f)
+                        let half_px = pt2_pixel_radius(camera, out.width, half_world, (pa.axial_depth + pb.axial_depth) * 0.5)
+                        let half_px = half_px.max(0.5)
+                        let x_bounds = pt2_bounds((pa.u + pb.u) * 0.5, (pa.u - pb.u).abs() * 0.5 + half_px, out.width)
+                        let y_bounds = pt2_bounds((pa.v + pb.v) * 0.5, (pa.v - pb.v).abs() * 0.5 + half_px, out.height)
+                        let dx = pb.u - pa.u
+                        let dy = pb.v - pa.v
+                        let len_sq = dx * dx + dy * dy
+                        for y in y_bounds.0..y_bounds.1 {
+                            for x in x_bounds.0..x_bounds.1 {
+                                let px = x.to_f64() + 0.5
+                                let py = y.to_f64() + 0.5
+                                let along = if len_sq > 0.0 {
+                                    ss_clamp(((px - pa.u) * dx + (py - pa.v) * dy) / len_sq, 0.0, 1.0)
+                                } else {
+                                    0.0
+                                }
+                                let closest_x = pa.u + dx * along
+                                let closest_y = pa.v + dy * along
+                                let dist = ((px - closest_x) * (px - closest_x)
+                                    + (py - closest_y) * (py - closest_y)).sqrt()
+                                if dist >= half_px { continue }
+                                let index = y * out.width + x
+                                let depth = pa.ray_distance + (pb.ray_distance - pa.ray_distance) * along
+                                if out.pixels[index].valid && depth > out.pixels[index].depth + 0.001 {
+                                    continue
+                                }
+                                let edge = pt2_soft_alpha(dist / half_px, 0.5)
+                                pt2_blend(mut out, index, color, alpha * edge)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Sprites sorted far-to-near by exact depth bits.
+    let order: Vec<(u64, u64, u64)> = []
+    for n in 0..ids.len() {
+        let system = s.particle_systems[ids[n]].system.clone()
+        if system.render_mode != 1 && system.render_mode != 3 { continue }
+        for i in 0..system.particles.len() {
+            let p = system.particles[i]
+            if camera.project_point(out.width, out.height, p.position) is .Some(projected) {
+                if pt2_f64_bits(projected.ray_distance) is .Some(bits) {
+                    order.push((bits, n, i))
+                }
+            }
+        }
+    }
+    order.sort()
+    let at = order.len()
+    while at > 0 {
+        at -= 1
+        let entry = order[at]
+        let system = s.particle_systems[ids[entry.1]].system.clone()
+        let p = system.particles[entry.2]
+        if camera.project_point(out.width, out.height, p.position) is .Some(projected) {
+            let radius = pt2_pixel_radius(camera, out.width, p.radius * system.sprite_scale, projected.axial_depth)
+            let radius = radius.max(0.75)
+            let x_bounds = pt2_bounds(projected.u, radius, out.width)
+            let y_bounds = pt2_bounds(projected.v, radius, out.height)
+            for y in y_bounds.0..y_bounds.1 {
+                for x in x_bounds.0..x_bounds.1 {
+                    let dx = x.to_f64() + 0.5 - projected.u
+                    let dy = y.to_f64() + 0.5 - projected.v
+                    let dist = (dx * dx + dy * dy).sqrt()
+                    if dist >= radius { continue }
+                    let index = y * out.width + x
+                    if out.pixels[index].valid && projected.ray_distance > out.pixels[index].depth + 0.001 {
+                        continue
+                    }
+                    let alpha = alpha_scale * system.sprite_opacity
+                        * pt2_soft_alpha(dist / radius, system.sprite_softness)
+                    pt2_blend(mut out, index, p.color, alpha)
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Still render with sprite/ribbon compositing for the listed
+/// systems (instance-mode systems render as geometry as before;
+/// the caller evaluates systems to the desired time first).
+pub fn Scene.render_image_particles(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, ids: Vec<u64>) -> Option<RenderImage> {
+    let image = s.render_image(camera, lights, settings) ?? return .None
+    s.composite_particles(move image, camera, ids, 1.0)
+}
+
+// ------------------------------------------------------- scene helpers
+
+@derive(Copy)
+pub struct ParticleRenderInfo {
+    pub mode: u64
+    pub live_source: bool
+    pub alive: u64
+    pub trails: u64
+    pub ribbon_vertices: u64
+    pub ribbon_faces: u64
+    pub cache_frames: u64
+    pub cache_compressed_bytes: u64
+    pub cache_raw_bytes: u64
+}
+
+pub fn Scene.particle_render_info(s: Scene, id: u64) -> Option<ParticleRenderInfo> {
+    if id >= s.particle_systems.len() { return .None }
+    let system = s.particle_systems[id].system.clone()
+    let vertices: u64 = 0
+    let faces: u64 = 0
+    for t in 0..system.trails.len() {
+        let points = system.trails[t].points.len()
+        if points >= 2 {
+            vertices += points * 2
+            faces += (points - 1) * 2
+        }
+    }
+    .Some(ParticleRenderInfo {
+        mode: system.render_mode
+        live_source: system.live_source
+        alive: system.particles.len()
+        trails: system.trails.len()
+        ribbon_vertices: vertices
+        ribbon_faces: faces
+        cache_frames: system.cache.len()
+        cache_compressed_bytes: system.cache_compressed_bytes()
+        cache_raw_bytes: system.cache_raw_bytes()
+    })
+}
+
+/// Set render mode/shading on a scene system and sync the instance
+/// pool (hidden in sprite/ribbon modes, restored in instance mode).
+pub fn Scene.particle_set_render_mode(mut s: Scene, expected: u64, id: u64, mode: u64, sprite_scale: f64, sprite_opacity: f64, sprite_softness: f64, ribbon_width: f64, ribbon_opacity: f64, ribbon_fade: f64) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    let staged = s.clone()
+    if !staged.particle_systems[id].system.set_render_mode(mode, sprite_scale, sprite_opacity, sprite_softness, ribbon_width, ribbon_opacity, ribbon_fade) {
+        return false
+    }
+    if !pt_materialize(mut staged, id) { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    staged.placement_revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.particle_set_live_source(mut s: Scene, expected: u64, id: u64, live: bool) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    let staged = s.clone()
+    staged.particle_systems[id].system.set_live_source(live)
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+// --------------------------------------------------- compressed cache
+
+fn pt2_f64_bits(v: f64) -> Option<u64> {
+    if !v.is_finite() { return .None }
+    if v == 0.0 {
+        // Preserve the sign of zero.
+        if 1.0 / v < 0.0 { return .Some(9223372036854775808) }
+        return .Some(0)
+    }
+    let sign: u64 = if v < 0.0 { 9223372036854775808 } else { 0 }
+    let m = v.abs()
+    let e: i64 = 0
+    // Scale into [1, 2) by exact powers of two, coarse to fine.
+    let steps: Vec<u64> = [512, 256, 128, 64, 32, 16, 8, 4, 2, 1]
+    for i in 0..steps.len() {
+        let step = steps[i]
+        let factor: f64 = 1.0
+        for _ in 0..step { factor *= 2.0 }
+        if m >= factor {
+            m = m / factor
+            e += step.to_i64()
+        }
+    }
+    if m >= 2.0 {
+        m = m / 2.0
+        e += 1
+    }
+    if m < 1.0 {
+        for i in 0..steps.len() {
+            let step = steps[i]
+            let factor: f64 = 1.0
+            for _ in 0..step { factor *= 2.0 }
+            if m * factor < 2.0 {
+                m = m * factor
+                e -= step.to_i64()
+            }
+        }
+        if m < 1.0 {
+            m = m * 2.0
+            e -= 1
+        }
+    }
+    if e < -1022 {
+        // Subnormal: value = frac * 2^-1074.
+        let shift = e + 1074
+        if shift < 0 { return .None }
+        let frac_value = m
+        for _ in 0..shift.to_u64() { frac_value *= 2.0 }
+        let frac = (frac_value + 0.5).floor()
+        if frac >= 4503599627370496.0 { return .None }
+        return .Some(sign + frac.to_u64())
+    }
+    let exp = e + 1023
+    if exp <= 0 || exp >= 2047 { return .None }
+    let frac = ((m - 1.0) * 4503599627370496.0 + 0.5).floor()
+    if frac >= 4503599627370496.0 { return .None }
+    .Some(sign + exp.to_u64() * 4503599627370496 + frac.to_u64())
+}
+
+fn pt2_bits_f64(bits: u64) -> Option<f64> {
+    let sign = if bits >= 9223372036854775808 { -1.0 } else { 1.0 }
+    let rest = bits % 9223372036854775808
+    let exp = rest / 4503599627370496
+    let frac = rest % 4503599627370496
+    if exp == 2047 { return .None }
+    if exp == 0 {
+        if frac == 0 { return .Some(sign * 0.0) }
+        let v = frac.to_f64() / 4503599627370496.0
+        for _ in 0..1022 { v = v / 2.0 }
+        return .Some(sign * v)
+    }
+    let v = 1.0 + frac.to_f64() / 4503599627370496.0
+    let e = exp.to_i64() - 1023
+    if e > 0 {
+        for _ in 0..e.to_u64() { v = v * 2.0 }
+    } else if e < 0 {
+        for _ in 0..(0 - e).to_u64() { v = v / 2.0 }
+    }
+    if v.is_finite() { .Some(sign * v) } else { .None }
+}
+
+fn pt2_push_varint(mut out: Vec<u8>, value: u64) {
+    let v = value
+    loop {
+        let byte = v % 128
+        v = v / 128
+        if v == 0 {
+            out.push(byte.to_u8())
+            break
+        }
+        out.push((byte + 128).to_u8())
+    }
+}
+
+struct Pt2Reader {
+    priv bytes: Vec<u8>
+    priv pos: u64
+}
+
+fn Pt2Reader.varint(mut r: Pt2Reader) -> Option<u64> {
+    let value: u64 = 0
+    let shift: u64 = 0
+    for _ in 0..10 {
+        if r.pos >= r.bytes.len() { return .None }
+        let byte = r.bytes[r.pos].to_u64()
+        r.pos += 1
+        if shift == 63 && byte > 1 { return .None }
+        value += (byte % 128) * pt2_pow2(shift)
+        if byte < 128 { return .Some(value) }
+        shift += 7
+        if shift > 63 { return .None }
+    }
+    .None
+}
+
+fn pt2_pow2(shift: u64) -> u64 {
+    let value: u64 = 1
+    for _ in 0..shift { value *= 2 }
+    value
+}
+
+fn pt2_push_f64_xor(mut out: Vec<u8>, value: f64, prev_bits: u64) -> Option<u64> {
+    let bits = pt2_f64_bits(value) ?? return .None
+    pt2_push_varint(mut out, bits ^ prev_bits)
+    .Some(bits)
+}
+
+fn pt2_read_f64_xor(mut r: Pt2Reader, prev_bits: u64) -> Option<(f64, u64)> {
+    let delta = r.varint() ?? return .None
+    let bits = delta ^ prev_bits
+    let value = pt2_bits_f64(bits) ?? return .None
+    .Some((value, bits))
+}
+
+/// Byte-plane PackBits encoding of one f64 field stream: bits are
+/// transposed into 8 planes (most significant first) and each
+/// plane is PackBits run-length encoded. Sign/exponent/high
+/// mantissa bytes repeat heavily in simulation state; low
+/// mantissa bytes stay near raw. Lossless for every f64 pattern.
+fn pt2_push_plane(mut out: Vec<u8>, stream: Vec<u64>) {
+    for plane in 0..8 {
+        let shift = (7 - plane) * 8
+        let bytes: Vec<u8> = []
+        for i in 0..stream.len() {
+            bytes.push(((stream[i] >> shift) % 256).to_u8())
+        }
+        // PackBits: header 0..127 copies header+1 literals,
+        // header 129..255 repeats the next byte 257-header times.
+        let at: u64 = 0
+        while at < bytes.len() {
+            let run: u64 = 1
+            while at + run < bytes.len() && bytes[at + run] == bytes[at] && run < 128 {
+                run += 1
+            }
+            if run >= 3 {
+                out.push((257 - run).to_u8())
+                out.push(bytes[at])
+                at += run
+            } else {
+                let start = at
+                while at < bytes.len() && at - start < 128 {
+                    let ahead: u64 = 1
+                    while at + ahead < bytes.len() && bytes[at + ahead] == bytes[at] && ahead < 3 {
+                        ahead += 1
+                    }
+                    if ahead >= 3 && at > start { break }
+                    at += 1
+                }
+                out.push((at - start - 1).to_u8())
+                for i in start..at { out.push(bytes[i]) }
+            }
+        }
+    }
+}
+
+fn Pt2Reader.plane(mut r: Pt2Reader, count: u64) -> Option<Vec<u64>> {
+    let stream: Vec<u64> = []
+    for _ in 0..count { stream.push(0) }
+    for plane in 0..8 {
+        let shift = (7 - plane) * 8
+        let produced: u64 = 0
+        while produced < count {
+            if r.pos >= r.bytes.len() { return .None }
+            let header = r.bytes[r.pos].to_u64()
+            r.pos += 1
+            if header <= 127 {
+                let literals = header + 1
+                if produced + literals > count { return .None }
+                if r.pos + literals > r.bytes.len() { return .None }
+                for i in 0..literals {
+                    stream[produced + i] += r.bytes[r.pos + i].to_u64() * pt2_pow2(shift)
+                }
+                r.pos += literals
+                produced += literals
+            } else if header == 128 {
+                return .None
+            } else {
+                let repeats = 257 - header
+                if produced + repeats > count { return .None }
+                if r.pos >= r.bytes.len() { return .None }
+                let byte = r.bytes[r.pos].to_u64()
+                r.pos += 1
+                for i in 0..repeats {
+                    stream[produced + i] += byte * pt2_pow2(shift)
+                }
+                produced += repeats
+            }
+        }
+    }
+    .Some(move stream)
+}
+
+/// Lossless compressed cache frame ("BPC1" v2): counters and IDs
+/// as varints, every f64 field stream byte-plane PackBits over
+/// exact bit patterns. Smooth simulation state compresses below
+/// the raw restart form and far below flat JSON; random state
+/// stays bounded near raw. v1 XOR-varint frames still decode.
+pub fn ParticleCacheFrame.compress(frame: ParticleCacheFrame) -> Option<Vec<u8>> {
+    if frame.particles.len() > 1000000 { return .None }
+    if frame.trails.len() > 1000000 { return .None }
+    let out: Vec<u8> = []
+    out.push("B".byte(0))
+    out.push("P".byte(0))
+    out.push("C".byte(0))
+    out.push("1".byte(0))
+    pt2_push_varint(mut out, 2)
+    pt2_push_varint(mut out, frame.tick)
+    pt2_push_varint(mut out, frame.next_id)
+    pt2_push_varint(mut out, frame.emitted_total)
+    pt2_push_varint(mut out, frame.requested_total)
+    pt2_push_varint(mut out, frame.dropped_total)
+    pt2_push_varint(mut out, frame.deaths_total)
+    pt2_push_varint(mut out, frame.burst_cursor)
+    pt2_push_varint(mut out, frame.last_contacts)
+    let accumulator_bits = pt2_f64_bits(frame.accumulator) ?? return .None
+    pt2_push_varint(mut out, accumulator_bits)
+    pt2_push_varint(mut out, frame.particles.len())
+    let streams: Vec<Vec<u64>> = []
+    for _ in 0..14 { streams.push([]) }
+    let prev_id: u64 = 0
+    let have_prev = false
+    for i in 0..frame.particles.len() {
+        let p = frame.particles[i]
+        if have_prev && p.id <= prev_id { return .None }
+        if p.id >= frame.next_id && frame.next_id > 0 { return .None }
+        if p.birth_tick > frame.tick || p.source > 3 { return .None }
+        if !(p.age >= 0.0) || !(p.lifetime > 0.0) || !(p.radius >= 0.0) { return .None }
+        pt2_push_varint(mut out, if have_prev { p.id - prev_id - 1 } else { p.id })
+        pt2_push_varint(mut out, p.birth_tick)
+        pt2_push_varint(mut out, p.source)
+        let fields = [
+            p.position.x, p.position.y, p.position.z
+            p.velocity.x, p.velocity.y, p.velocity.z
+            p.age, p.lifetime, p.radius
+            p.color.x, p.color.y, p.color.z
+            p.rotation, p.angular_velocity
+        ]
+        for f in 0..14 {
+            let bits = pt2_f64_bits(fields[f]) ?? return .None
+            streams[f].push(bits)
+        }
+        prev_id = p.id
+        have_prev = true
+    }
+    for f in 0..14 {
+        pt2_push_plane(mut out, streams[f].clone())
+    }
+    pt2_push_varint(mut out, frame.trails.len())
+    let point_streams: Vec<Vec<u64>> = [[], [], []]
+    let prev_trail: u64 = 0
+    let have_trail = false
+    let total_points: u64 = 0
+    for t in 0..frame.trails.len() {
+        let trail = frame.trails[t].clone()
+        if have_trail && trail.id <= prev_trail { return .None }
+        if trail.points.len() > particle_max_trail_length() { return .None }
+        total_points += trail.points.len()
+        if total_points > particle_max_trail_points() { return .None }
+        pt2_push_varint(mut out, if have_trail { trail.id - prev_trail - 1 } else { trail.id })
+        pt2_push_varint(mut out, trail.points.len())
+        for i in 0..trail.points.len() {
+            let point = trail.points[i]
+            point_streams[0].push(pt2_f64_bits(point.x) ?? return .None)
+            point_streams[1].push(pt2_f64_bits(point.y) ?? return .None)
+            point_streams[2].push(pt2_f64_bits(point.z) ?? return .None)
+        }
+        prev_trail = trail.id
+        have_trail = true
+    }
+    for axis in 0..3 {
+        pt2_push_plane(mut out, point_streams[axis].clone())
+    }
+    .Some(move out)
+}
+
+fn pt2_decompress_v1(mut reader: Pt2Reader, tick: u64, next_id: u64, emitted_total: u64, requested_total: u64, dropped_total: u64, deaths_total: u64, burst_cursor: u64, last_contacts: u64, accumulator: f64, total_len: u64) -> Option<ParticleCacheFrame> {
+    let particle_count = reader.varint() ?? return .None
+    if particle_count > 1000000 { return .None }
+    let particles: Vec<EmittedParticle> = []
+    let prev_id: u64 = 0
+    let have_prev = false
+    let prev_bits: Vec<u64> = []
+    for _ in 0..14 { prev_bits.push(0) }
+    for _ in 0..particle_count {
+        let delta = reader.varint() ?? return .None
+        let id = if have_prev { prev_id + delta + 1 } else { delta }
+        if next_id > 0 && id >= next_id { return .None }
+        let birth_tick = reader.varint() ?? return .None
+        if birth_tick > tick { return .None }
+        let source = reader.varint() ?? return .None
+        if source > 3 { return .None }
+        let fields: Vec<f64> = []
+        for f in 0..14 {
+            let decoded = pt2_read_f64_xor(mut reader, prev_bits[f]) ?? return .None
+            fields.push(decoded.0)
+            prev_bits[f] = decoded.1
+        }
+        if !(fields[6] >= 0.0) || !(fields[7] > 0.0) || !(fields[8] >= 0.0) { return .None }
+        particles.push(EmittedParticle {
+            id: id
+            birth_tick: birth_tick
+            position: Vec3 { x: fields[0], y: fields[1], z: fields[2] }
+            velocity: Vec3 { x: fields[3], y: fields[4], z: fields[5] }
+            age: fields[6]
+            lifetime: fields[7]
+            radius: fields[8]
+            color: Vec3 { x: fields[9], y: fields[10], z: fields[11] }
+            rotation: fields[12]
+            angular_velocity: fields[13]
+            source: source
+        })
+        prev_id = id
+        have_prev = true
+    }
+    let trail_count = reader.varint() ?? return .None
+    if trail_count > 1000000 { return .None }
+    let trails: Vec<ParticleTrail> = []
+    let prev_trail: u64 = 0
+    let have_trail = false
+    let total_points: u64 = 0
+    let point_bits: Vec<u64> = [0, 0, 0]
+    for _ in 0..trail_count {
+        let delta = reader.varint() ?? return .None
+        let id = if have_trail { prev_trail + delta + 1 } else { delta }
+        let count = reader.varint() ?? return .None
+        if count > particle_max_trail_length() { return .None }
+        total_points += count
+        if total_points > particle_max_trail_points() { return .None }
+        let points: Vec<Vec3> = []
+        for _ in 0..count {
+            let coords: Vec<f64> = []
+            for axis in 0..3 {
+                let decoded = pt2_read_f64_xor(mut reader, point_bits[axis]) ?? return .None
+                coords.push(decoded.0)
+                point_bits[axis] = decoded.1
+            }
+            points.push(Vec3 { x: coords[0], y: coords[1], z: coords[2] })
+        }
+        trails.push(ParticleTrail { id: id, points: points })
+        prev_trail = id
+        have_trail = true
+    }
+    if reader.pos != total_len { return .None }
+    .Some(ParticleCacheFrame {
+        tick: tick
+        particles: particles
+        trails: trails
+        accumulator: accumulator
+        next_id: next_id
+        emitted_total: emitted_total
+        requested_total: requested_total
+        dropped_total: dropped_total
+        deaths_total: deaths_total
+        burst_cursor: burst_cursor
+        last_contacts: last_contacts
+    })
+}
+
+/// Decode a compressed cache frame. Malformed, truncated,
+/// oversized or trailing-byte input rejects; counts and field
+/// ranges are validated exactly as the flat authored form.
+pub fn particle_cache_decompress(bytes: Vec<u8>) -> Option<ParticleCacheFrame> {
+    if bytes.len() < 5 || bytes.len() > 268435456 { return .None }
+    if bytes[0] != "B".byte(0) || bytes[1] != "P".byte(0)
+        || bytes[2] != "C".byte(0) || bytes[3] != "1".byte(0) {
+        return .None
+    }
+    let reader = Pt2Reader { bytes: bytes.clone(), pos: 4 }
+    let version = reader.varint() ?? return .None
+    if version != 1 && version != 2 { return .None }
+    let tick = reader.varint() ?? return .None
+    let next_id = reader.varint() ?? return .None
+    let emitted_total = reader.varint() ?? return .None
+    let requested_total = reader.varint() ?? return .None
+    let dropped_total = reader.varint() ?? return .None
+    let deaths_total = reader.varint() ?? return .None
+    let burst_cursor = reader.varint() ?? return .None
+    let last_contacts = reader.varint() ?? return .None
+    let accumulator_bits = reader.varint() ?? return .None
+    let accumulator = pt2_bits_f64(accumulator_bits) ?? return .None
+    if version == 1 {
+        return pt2_decompress_v1(mut reader, tick, next_id, emitted_total, requested_total, dropped_total, deaths_total, burst_cursor, last_contacts, accumulator, bytes.len())
+    }
+    let particle_count = reader.varint() ?? return .None
+    if particle_count > 1000000 { return .None }
+    let ids: Vec<u64> = []
+    let births: Vec<u64> = []
+    let sources: Vec<u64> = []
+    let prev_id: u64 = 0
+    let have_prev = false
+    for _ in 0..particle_count {
+        let delta = reader.varint() ?? return .None
+        let id = if have_prev { prev_id + delta + 1 } else { delta }
+        if next_id > 0 && id >= next_id { return .None }
+        let birth_tick = reader.varint() ?? return .None
+        if birth_tick > tick { return .None }
+        let source = reader.varint() ?? return .None
+        if source > 3 { return .None }
+        ids.push(id)
+        births.push(birth_tick)
+        sources.push(source)
+        prev_id = id
+        have_prev = true
+    }
+    let streams: Vec<Vec<f64>> = []
+    for _ in 0..14 {
+        let bits_stream = reader.plane(particle_count) ?? return .None
+        let values: Vec<f64> = []
+        for i in 0..bits_stream.len() {
+            values.push(pt2_bits_f64(bits_stream[i]) ?? return .None)
+        }
+        streams.push(values)
+    }
+    let particles: Vec<EmittedParticle> = []
+    for i in 0..particle_count {
+        if !(streams[6][i] >= 0.0) || !(streams[7][i] > 0.0) || !(streams[8][i] >= 0.0) {
+            return .None
+        }
+        particles.push(EmittedParticle {
+            id: ids[i]
+            birth_tick: births[i]
+            position: Vec3 { x: streams[0][i], y: streams[1][i], z: streams[2][i] }
+            velocity: Vec3 { x: streams[3][i], y: streams[4][i], z: streams[5][i] }
+            age: streams[6][i]
+            lifetime: streams[7][i]
+            radius: streams[8][i]
+            color: Vec3 { x: streams[9][i], y: streams[10][i], z: streams[11][i] }
+            rotation: streams[12][i]
+            angular_velocity: streams[13][i]
+            source: sources[i]
+        })
+    }
+    let trail_count = reader.varint() ?? return .None
+    if trail_count > 1000000 { return .None }
+    let trail_ids: Vec<u64> = []
+    let trail_counts: Vec<u64> = []
+    let prev_trail: u64 = 0
+    let have_trail = false
+    let total_points: u64 = 0
+    for _ in 0..trail_count {
+        let delta = reader.varint() ?? return .None
+        let id = if have_trail { prev_trail + delta + 1 } else { delta }
+        let count = reader.varint() ?? return .None
+        if count > particle_max_trail_length() { return .None }
+        total_points += count
+        if total_points > particle_max_trail_points() { return .None }
+        trail_ids.push(id)
+        trail_counts.push(count)
+        prev_trail = id
+        have_trail = true
+    }
+    let point_streams: Vec<Vec<f64>> = []
+    for _ in 0..3 {
+        let bits_stream = reader.plane(total_points) ?? return .None
+        let values: Vec<f64> = []
+        for i in 0..bits_stream.len() {
+            values.push(pt2_bits_f64(bits_stream[i]) ?? return .None)
+        }
+        point_streams.push(values)
+    }
+    if reader.pos != bytes.len() { return .None }
+    let trails: Vec<ParticleTrail> = []
+    let at: u64 = 0
+    for t in 0..trail_count {
+        let points: Vec<Vec3> = []
+        for i in 0..trail_counts[t] {
+            points.push(Vec3 {
+                x: point_streams[0][at + i]
+                y: point_streams[1][at + i]
+                z: point_streams[2][at + i]
+            })
+        }
+        at += trail_counts[t]
+        trails.push(ParticleTrail { id: trail_ids[t], points: points })
+    }
+    .Some(ParticleCacheFrame {
+        tick: tick
+        particles: particles
+        trails: trails
+        accumulator: accumulator
+        next_id: next_id
+        emitted_total: emitted_total
+        requested_total: requested_total
+        dropped_total: dropped_total
+        deaths_total: deaths_total
+        burst_cursor: burst_cursor
+        last_contacts: last_contacts
+    })
+}
+
+
+/// Total compressed size of the baked cache (0 when a frame cannot
+/// compress, which authored save then stores flat instead).
+pub fn ParticleSystem.cache_compressed_bytes(s: ParticleSystem) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.cache.len() {
+        if s.cache[i].clone().compress() is .Some(bytes) {
+            total += bytes.len()
+        } else {
+            return 0
+        }
+    }
+    total
+}
+
+/// Raw restart-state size estimate: 17 f64 per particle plus
+/// 3 f64 per trail point plus per-frame counters.
+pub fn ParticleSystem.cache_raw_bytes(s: ParticleSystem) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.cache.len() {
+        total += 80 + s.cache[i].particles.len() * 136
+        for t in 0..s.cache[i].trails.len() {
+            total += 16 + s.cache[i].trails[t].points.len() * 24
+        }
+    }
+    total
+}
