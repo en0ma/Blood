@@ -59,13 +59,15 @@ adapters can wrap it without re-implementing semantics.
 
 ### Limitations of this slice
 
-- No transport, authentication, persistent sessions or multi-scene
-  routing yet; one scene per dispatch call, caller owns the scene.
+- Transport landed in the agent alpha (`server.blood` AgentSession +
+  `blood-engine serve` stdio, CLI, MCP adapter; see
+  `docs/agent-alpha.md`). Still no authentication or multi-scene
+  routing; one scene per server process.
 - No object delete in the engine: `object.set_visible(false)` is the
   removal mechanism and discovery says so.
 - No local references inside batches (entries use real IDs and the
   evolving revision), no idempotency keys, jobs, preview/branch
-  sessions, render/observation operations, or CLI/Python/MCP adapters.
+  sessions, or render/observation operations.
 - IDs and revisions are JSON numbers, exact up to 2^53-1.
 - Checkpoint-per-mutation is a full scene clone; fine for correctness,
   not yet a performance story for large scenes.

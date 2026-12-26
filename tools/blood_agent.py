@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Blood agent CLI client (agent alpha, M12 #115). Stdlib only.
+
+  blood_agent.py discover                 list operations with schemas
+  blood_agent.py request '<json>'         one request, fresh scene
+  blood_agent.py script examples/district.jsonl
+                                          run requests in one session
+  blood_agent.py serve                    passthrough to engine serve
+
+Engine location: $BLOOD_ENGINE, else repo-root app/blood-engine, else
+blood-engine on PATH. Exit code 1 if any response is a JSON-RPC error.
+Render/observe are not protocol operations yet; observe via
+scene.describe, object.inspect and query.raycast. `blood-engine` with
+no arguments renders the reference scene.
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from blood_mcp import Engine, find_engine  # noqa: E402
+
+
+def emit(resp):
+    print(json.dumps(resp))
+    return 1 if "error" in resp else 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("help", "--help", "-h"):
+        print(__doc__)
+        return 0
+    mode = argv[0]
+    if mode == "serve":
+        os.execv(find_engine(), [find_engine(), "serve"])
+    engine = Engine()
+    try:
+        if mode == "discover":
+            return emit(engine.call("protocol.discover", {"limit": 100}))
+        if mode == "request":
+            if len(argv) < 2:
+                print("request needs a JSON argument", file=sys.stderr)
+                return 2
+            req = json.loads(" ".join(argv[1:]))
+            return emit(engine.call(req["method"], req.get("params")))
+        if mode == "script":
+            if len(argv) < 2:
+                print("script needs a .jsonl file path", file=sys.stderr)
+                return 2
+            code = 0
+            with open(argv[1]) as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    req = json.loads(line)
+                    code = emit(engine.call(req["method"], req.get("params"))) or code
+            return code
+        print(f"unknown mode: {mode}", file=sys.stderr)
+        return 2
+    finally:
+        engine.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
