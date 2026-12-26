@@ -1,6 +1,6 @@
 # Solid Boolean authoring
 
-Modes: 0 union, 1 intersection, 2 difference A minus B. GeometryPacket.boolean_solid works in a shared coordinate space. Scene.preview_boolean takes an expected revision and evaluates operands in world space without mutating the scene. The preview packet retains UV and source face attribution. Scene.create_boolean recomputes at the guarded revision and installs a new root object, leaving operands unchanged. Empty results are rejected at installation; preview remains available. Installed objects retain per-face provenance and live face-material bindings (below). The current implementation does not guarantee general crossing-solid success, coplanar ownership or global seam normalization. Unsupported contacts fail closed. Issue #104 tracks production acceptance.
+Modes: 0 union, 1 intersection, 2 difference A minus B. GeometryPacket.boolean_solid works in a shared coordinate space. Scene.preview_boolean takes an expected revision and evaluates operands in world space without mutating the scene. The preview packet retains UV and source face attribution. Scene.create_boolean recomputes at the guarded revision and installs a new root object, leaving operands unchanged. Empty results are rejected at installation; preview remains available. Installed objects retain per-face provenance and live face-material bindings (below). The current implementation covers the fixture matrix below (rotated, axis-aligned, nested, disjoint, touching, coplanar, thin, concave/concave) with analytical volumes, manifold/provenance checks and atomic rejection, but does not guarantee unrestricted general crossing-solid success: exact-predicate corefinement is not yet integrated into the arrangement, pinched (point/edge-touching) results reject, and large-mesh scaling is unmeasured. Unsupported contacts fail closed. Issue #104 tracks production acceptance.
 
 ## Convex intersection
 Mode 1 attempts outward-oriented convex halfspace clipping before general fragmentation. Each new cap receives planar UVs and representative supporting-face provenance, not exact opposing triangle UVs. Convexity is checked against all vertices and supporting planes. Empty or lower-dimensional intersections return an empty packet. The crossing-box fixture expects volume 3.375; CI must verify this. General union and difference are unchanged.
@@ -9,19 +9,19 @@ Mode 1 attempts outward-oriented convex halfspace clipping before general fragme
 `GeometryPacket.partition_convex` returns the intersection and disjoint-interior closed exterior cells of A relative to B. Each split is attributed and convexity checked. The exterior cells retain internal shared boundaries; they are not a single manifold difference mesh. The crossing-box fixture expects three exterior cells with total volume 4.625 and intersection volume 3.375. Caps retain representative plane provenance and planar UVs.
 
 ## Convex boundary reconstruction
-Modes 0 and 2 attempt original-surface clipping, patch selection, cavity winding reversal and T-junction reconciliation before general fragmentation. Coplanar surface ownership is rejected by this path. Original corner UV interpolation and face provenance are retained. Results must pass closed-edge and self-contact checks. Surface partition area is covered by regression; crossing union and difference volumes are not yet verified.
+Modes 0 and 2 attempt original-surface clipping, patch selection, cavity winding reversal and T-junction reconciliation before general fragmentation. Coplanar surface ownership is rejected by this path. Original corner UV interpolation and face provenance are retained. Results must pass closed-edge and self-contact checks. Surface partition area and crossing union/difference volumes are covered by regression.
 
-The overlapping 2m cube fixture offset by (0.5,0.5,0.5) passed all three unified Boolean volume regressions at 95bd82c (CI 51819406916): union 12.625, intersection 3.375, difference 4.625. Nested provenance is preserved by prioritizing noncrossing evaluation. Expanded executable preview and guarded installation checks await CI. Rotated and coplanar fixtures remain outstanding.
+The overlapping 2m cube fixture offset by (0.5,0.5,0.5) passed all three unified Boolean volume regressions at 95bd82c (CI 51819406916): union 12.625, intersection 3.375, difference 4.625. Nested provenance is preserved by prioritizing noncrossing evaluation. Executable preview, guarded installation, rotated and coplanar fixtures are covered below.
 
 ## Coplanar ownership
-The convex fallback separates strictly interior, exterior, aligned and opposed surface fragments. Union retains one aligned owner and cancels opposed contact patches; difference retains opposed A patches and reverses strictly interior B patches. Coincident union rejection remains the existing contract. Aligned overlap and face-touching volume fixtures plus scene preview smoke await CI. This is tolerance-based and not a general coplanar arrangement solver.
+The convex fallback separates strictly interior, exterior, aligned and opposed surface fragments. Union retains one aligned owner and cancels opposed contact patches; difference retains opposed A patches and reverses strictly interior B patches. Coincident union rejection remains the existing contract. Aligned overlap and face-touching volume fixtures plus scene preview smoke are covered by regression. This path is tolerance-based; the general arrangement below handles the coplanar concave matrix.
 
 Coplanar aligned overlap and face touching passed CI 51819815167 and merged at dcb4537. The rotated fixture uses centered 2m square cross sections at 45 degrees, overlap area 8 sqrt(2)-8, and axial overlap 1.75m. All three modes in both operand orders must match analytical volumes and preserve manifold topology and attribution. Rotated acceptance awaits CI.
 
 Rotated acceptance passed CI 51820287046 and merged at a2f9a9e.
 
 ## Diagnostics
-`boolean_report` distinguishes invalid request (0), invalid input topology (1), unresolved operation (2), successful empty (3), and successful solid (4), with signed volumes, face count and optional packet. `Scene.inspect_boolean` adds revision and operand guards. State 2 does not diagnose the exact solver failure. These APIs await CI.
+`boolean_report` distinguishes invalid request (0), invalid input topology (1), unresolved operation (2), successful empty (3), and successful solid (4), with signed volumes, face count and optional packet. `Scene.inspect_boolean` adds revision and operand guards. State 2 does not diagnose the exact solver failure.
 
 ## Installed provenance
 Installed packets retain historical face origins, exposed through `Scene.packet_face_origin` and subsequent geometry packet extraction while topology revision and face count match. Linked instances and subdivided results do not expose this stored mapping. Topology edits invalidate rather than guess attribution; duplicate objects do not inherit historical provenance.
@@ -189,7 +189,7 @@ touching holes, and configurations whose greedy diagonal set does not
 certify. Complexity is quartic in vertex count in the worst case
 (all-pairs diagonals, all-triples extraction), so it is bounded to cap
 sections and similarly small domains, not large-mesh retriangulation.
-Exact-predicate robustness remains an open M01 limitation.
+Exact orientation predicates now exist (below); integrating them into arrangement sign decisions remains open.
 
 ## Thin-feature and coplanar robustness
 
@@ -228,3 +228,59 @@ that contract. Offsets of at least 2 epsilon, thin features down to
 still tolerance-based geometry, not exact-predicate corefinement;
 arbitrary coplanar overlap between general concave operands and
 features below epsilon remain uncertified.
+
+## Exact orientation predicates
+
+`orient2d_sign(a,b,c)` and `orient3d_sign(a,b,c,d)` return the exact sign
+(1, 0 or -1) of the orientation determinant for finite f64 inputs, or
+`.None` for non-finite input. A floating-point filter with a conservative
+error bound decides well-separated cases; near-degenerate cases fall back
+to expansion arithmetic (error-free two-sum/two-product transformations),
+so the sign is mathematically exact barring overflow/underflow in
+intermediate products. Regression covers Cassini near-degenerate cases
+whose determinant is +-1 with products beyond 2^53, exact coplanarity,
+dyadic 2^-40 lifts, large dyadic translation, and a 200-case integer
+sweep checked against exact i64 determinants. This is groundwork:
+existing epsilon contact/classification paths keep their tolerance
+semantics, and arrangement sign decisions have not yet been migrated to
+exact predicates, so corefinement robustness is improved in capability,
+not yet in the Boolean pipeline itself.
+
+## Coplanar concave matrix and pinched differences
+
+Beyond the thin/coplanar matrix, `robustness_tests.blood` covers the
+two-box concave operand against itself at offsets where constituent
+faces are flush in one or two planes ((0.5,0,0) permutations, two-axis
+flush, notch-aligned (1,0.5,0), (-0.5,0.25,0), opposed flush
+(0.5,1.5,0)). Union and intersection satisfy volume identities with
+closed manifold edges, adjacent-contact validity and complete
+provenance in every case. At those offsets the exact difference is two
+components touching at a single vertex — a pinched, non-manifold solid —
+so difference rejects cleanly with report state 2 in both operand orders
+under the current contract. Supporting point-touching multi-shell
+results would require a deliberate contract change across vertex-link,
+shell-orientation and adjacent-contact validation; it is not silently
+accepted.
+
+## M01 acceptance audit (closure review)
+
+Against issue #104's criteria, on merged main through PR #157 plus this
+work: (1) fixture coverage — rotated and axis-aligned, nested, disjoint,
+touching, coplanar (including general concave flush matrix), thin
+features, expected volumes, closed manifold/winding, UV/provenance,
+atomic rejection, scene undo/rollback and checkpoint rollback are all
+regression-covered; the known exceptions are pinched results (clean
+rejection, above) and unrestricted general geometry. (2) Native Blood
+public APIs and scene lifecycle: done (checkbox already closed).
+(3) Regression and executable coverage with numerical/performance
+evidence: dedicated matrices (`composition_tests.blood`,
+`boolean_scene_tests.blood`, `robustness_tests.blood`,
+`geometry_tests.blood` predicates), executable smoke in `main.blood`,
+measured benchmarks with allocation counts; no CI bench step (GitHub App
+lacks `workflows` permission) and no large-mesh scaling curve.
+(4) Documentation/limitations: this file; historical per-PR notes above
+record CI state at the time and are superseded by later sections where
+they conflict. Remaining before unrestricted production claims:
+exact-predicate integration into arrangement/corefinement, pinched
+multi-shell contract decision, large-mesh scaling evidence, and the CI
+benchmark smoke step.

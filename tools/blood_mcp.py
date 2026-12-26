@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Blood MCP adapter (agent alpha, M12 #115).
+
+Zero-dependency Python 3 stdlib. Speaks MCP over stdio (line-delimited
+JSON-RPC 2.0) and forwards to a `blood-engine serve` subprocess speaking
+the engine's own line-delimited JSON-RPC protocol. The tool list is
+built dynamically from protocol.discover, so new engine operations
+appear as tools without adapter changes.
+
+Engine location: $BLOOD_ENGINE, else `app`/`blood-engine` next to this
+script's repo root, else `blood-engine` on PATH.
+
+Mutating tools require expected_revision (optimistic concurrency). If
+the caller omits it, the adapter reads the current revision via
+scene.describe and fills it in — convenient for a single agent, and the
+engine still rejects if the scene moved in between.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+VERSION = "0.1.0-alpha"
+DEFAULT_PROTOCOL = "2024-11-05"
+
+
+def find_engine():
+    env = os.environ.get("BLOOD_ENGINE")
+    if env:
+        return env
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "..", "app"),
+                 os.path.join(here, "..", "blood-engine"),
+                 os.path.join(here, "blood-engine")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return os.path.abspath(cand)
+    found = shutil.which("blood-engine")
+    if found:
+        return found
+    raise SystemExit("blood-engine binary not found: set BLOOD_ENGINE or run install.sh")
+
+
+class Engine:
+    """One persistent blood-engine serve session."""
+
+    def __init__(self, argv=None):
+        self.proc = subprocess.Popen(
+            argv or [find_engine(), "serve"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.next_id = 1
+
+    def call(self, method, params=None):
+        req = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
+        self.next_id += 1
+        if params is not None:
+            req["params"] = params
+        self.proc.stdin.write(json.dumps(req) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError("blood-engine exited unexpectedly")
+        return json.loads(line)
+
+    def close(self):
+        try:
+            self.call("server.shutdown")
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            self.proc.kill()
+
+
+KIND_SCHEMA = {
+    "integer": {"type": "integer"},
+    "number": {"type": "number"},
+    "boolean": {"type": "boolean"},
+    "string": {"type": "string"},
+    "vec2": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+    "vec3": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+    "transform": {"type": "object",
+                  "properties": {k: {"type": "array", "items": {"type": "number"},
+                                     "minItems": 3, "maxItems": 3}
+                                 for k in ("x", "y", "z", "origin")},
+                  "required": ["x", "y", "z", "origin"]},
+    "array": {"type": "array", "items": {"type": "object"}},
+    "integer|null": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+}
+
+
+def tool_name(op_name):
+    return "blood_" + op_name.replace(".", "_")
+
+
+class McpServer:
+    def __init__(self, engine):
+        self.engine = engine
+        self.operations = {}  # tool name -> registry entry
+
+    def discover(self):
+        resp = self.engine.call("protocol.discover", {"limit": 100})
+        ops = resp["result"]["operations"]
+        self.operations = {tool_name(op["name"]): op for op in ops}
+        return ops
+
+    def tools(self):
+        if not self.operations:
+            self.discover()
+        tools = []
+        for name, op in self.operations.items():
+            props, required = {}, []
+            for p in op["params"]:
+                schema = dict(KIND_SCHEMA.get(p["type"], {}))
+                schema["description"] = p["summary"]
+                props[p["name"]] = schema
+                if p["required"] and p["name"] != "expected_revision":
+                    required.append(p["name"])
+            tools.append({
+                "name": name,
+                "description": op["summary"] + (
+                    " Mutates the scene; expected_revision is filled from "
+                    "the current revision when omitted." if op["mutates"] else ""),
+                "inputSchema": {"type": "object", "properties": props,
+                                "required": required},
+            })
+        return tools
+
+    def call_tool(self, name, arguments):
+        if not self.operations:
+            self.discover()
+        op = self.operations.get(name)
+        if op is None:
+            return {"content": [{"type": "text", "text": f"unknown tool: {name}"}],
+                    "isError": True}
+        params = dict(arguments or {})
+        if op["mutates"] and "expected_revision" not in params:
+            described = self.engine.call("scene.describe")
+            params["expected_revision"] = described["result"]["revision"]
+        resp = self.engine.call(op["name"], params)
+        if "error" in resp:
+            return {"content": [{"type": "text", "text": json.dumps(resp["error"])}],
+                    "isError": True}
+        result = resp["result"]
+        return {"content": [{"type": "text", "text": json.dumps(result)}],
+                "structuredContent": result, "isError": False}
+
+    def handle(self, msg):
+        """Return response dict or None for notifications."""
+        method = msg.get("method", "")
+        msg_id = msg.get("id")
+        params = msg.get("params") or {}
+        if msg_id is None:
+            return None  # notification (incl. notifications/initialized)
+        try:
+            if method == "initialize":
+                result = {
+                    "protocolVersion": params.get("protocolVersion", DEFAULT_PROTOCOL),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "blood", "version": VERSION},
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": self.tools()}
+            elif method == "tools/call":
+                result = self.call_tool(params.get("name", ""),
+                                        params.get("arguments"))
+            else:
+                return {"jsonrpc": "2.0", "id": msg_id,
+                        "error": {"code": -32601, "message": f"method not found: {method}"}}
+        except Exception as exc:  # never crash the MCP loop
+            return {"jsonrpc": "2.0", "id": msg_id,
+                    "error": {"code": -32603, "message": str(exc)}}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+
+def main():
+    server = McpServer(Engine())
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            print(json.dumps({"jsonrpc": "2.0", "id": None,
+                              "error": {"code": -32700, "message": "parse error"}}),
+                  flush=True)
+            continue
+        response = server.handle(msg)
+        if response is not None:
+            print(json.dumps(response), flush=True)
+    server.engine.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
