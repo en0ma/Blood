@@ -391,6 +391,58 @@ class CliModes(unittest.TestCase):
                 self.assertEqual(fh.read(8), b"\x89PNG\r\n\x1a\n")
 
 
+class MographDepth2(unittest.TestCase):
+    """M20 slice 2 (#163): matrix cloner, layered fields, fracture,
+    tracer over the real serve transport."""
+
+    def test_matrix_layers_fracture_tracer(self):
+        proc = subprocess.Popen([ENGINE, "serve"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        revision = 0
+        def call(method, params):
+            nonlocal revision
+            params = dict(params)
+            if method != "mograph.inspect":
+                params["expected_revision"] = revision
+            proc.stdin.write(json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": method,
+                 "params": params}) + "\n")
+            proc.stdin.flush()
+            out = json.loads(proc.stdout.readline())
+            self.assertIn("result", out, out)
+            revision = out["result"]["revision"]
+            return out["result"]
+        try:
+            call("object.create_box", {"size": [1, 1, 1]})
+            created = call("mograph.create_cloner", {
+                "source": 0, "distribution": "matrix", "counts": [2, 2, 1],
+                "step": [2, 2, 1], "radius": 0.5, "angle": 0.3, "seed": 9})
+            self.assertEqual(created["clones"], 4)
+            call("mograph.add_effector", {
+                "cloner": 0, "kind": "plain", "offset": [0, 1, 0],
+                "field": {"kind": "sphere", "center": [0, 0, 0], "radius": 3},
+                "layers": [{"field": {"kind": "noise", "seed": 7, "scale": 1,
+                                      "detail": 3},
+                            "blend": "screen", "space": "distribution",
+                            "opacity": 0.8}]})
+            inspected = call("mograph.inspect", {"cloner": 0})
+            self.assertEqual(
+                len(inspected["sample"][0]["field_weights"]), 2)
+            fractured = call("mograph.fracture", {
+                "count": 6, "seed": 4, "glue_threshold": 2})
+            cells = fractured["cells"]
+            self.assertEqual(len(cells), 6)
+            self.assertAlmostEqual(
+                sum(c["volume"] for c in cells), 8.0, places=5)
+            self.assertTrue(fractured["glue"])
+            traced = call("mograph.tracer", {
+                "cloner": 0, "times": [0, 0.5, 1], "width": 0.1})
+            self.assertEqual(len(traced["trails"]), 4)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=60)
+
+
 class ProjectFileTransport(unittest.TestCase):
     """Gate A #116: authored project files across fresh processes."""
 

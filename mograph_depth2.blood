@@ -1,0 +1,603 @@
+// M20 fields/MoGraph depth slice 2 (#163): fracture/Voronoi cells
+// with glue links and rigid-dynamics coupling, tracer histories,
+// MoSpline-style growth, and an explicit delay-history buffer.
+//
+// Fracture model: seed points are exactly the fracture distribution
+// origins (`mo_seed_point` over ClonerDistribution.fracture), so a
+// fracture cloner and the fractured geometry always agree. Each
+// cell is the box clipped against every bisector half-space
+// (Sutherland-Hodgman per polygon face plus a cap face tagged with
+// the neighbour it came from). The cap face area is the glue area
+// between the two cells. Cell volumes conserve the box volume by
+// construction; the test matrix pins that analytically.
+//
+// Glue/dynamics coupling: `fracture_glue_links` derives breakable
+// links (break impulse = glue area * threshold). `glue_step` is the
+// deterministic break test over per-link impulses. Scene fracture
+// objects are ordinary mesh objects (authored persistence is
+// automatic) and `Scene.fracture_bind_physics` binds each cell to
+// the M08 rigid world with mass = density * cell volume; the agent
+// steps physics and feeds impulses to `glue_step` to decide breaks
+// (two-way constraint solving inside the rigid solver is not
+// claimed; see docs/mograph.md).
+
+namespace spatial
+
+@derive(Copy) pub struct FractureSpec {
+    pub center: Vec3
+    pub half_extents: Vec3
+    pub count: u64
+    pub seed: u64
+    pub glue_threshold: f64
+}
+
+pub struct FractureCell {
+    pub id: u64
+    pub seed_point: Vec3
+    pub centroid: Vec3
+    pub volume: f64
+    pub mesh: Mesh
+    pub neighbors: Vec<u64>
+    pub glue_areas: Vec<f64>
+}
+
+@derive(Copy) pub struct FractureGlue {
+    pub a: u64
+    pub b: u64
+    pub area: f64
+    pub break_impulse: f64
+}
+
+pub fn FractureSpec.new(center: Vec3, half_extents: Vec3, count: u64, seed: u64, glue_threshold: f64) -> FractureSpec {
+    FractureSpec { center: center, half_extents: half_extents, count: count, seed: seed, glue_threshold: glue_threshold }
+}
+
+pub fn fracture_spec_valid(spec: FractureSpec) -> bool {
+    if spec.count == 0 || spec.count > mograph_max_fracture_cells() { return false }
+    if !spec.center.x.is_finite() || !spec.center.y.is_finite() || !spec.center.z.is_finite() { return false }
+    if !(spec.half_extents.x > 0.0 && spec.half_extents.y > 0.0 && spec.half_extents.z > 0.0) { return false }
+    if !spec.half_extents.x.is_finite() || !spec.half_extents.y.is_finite() || !spec.half_extents.z.is_finite() { return false }
+    if !(spec.glue_threshold.is_finite() && spec.glue_threshold >= 0.0) { return false }
+    true
+}
+
+/// Seed points shared with the fracture cloner distribution.
+pub fn fracture_seed_points(spec: FractureSpec) -> Vec<Vec3> {
+    let d = ClonerDistribution.fracture(spec.count, spec.half_extents, spec.center)
+    let points: Vec<Vec3> = []
+    for i in 0..spec.count { points.push(mo_seed_point(d, spec.seed, i)) }
+    move points
+}
+
+fn mo_norm(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+struct MoPoly {
+    verts: Vec<Vec3>
+    faces: Vec<Vec<u64>>
+    tags: Vec<u64>
+}
+
+fn mo_box_poly(center: Vec3, half: Vec3) -> MoPoly {
+    let verts: Vec<Vec3> = []
+    for i in 0..8 {
+        let sx: f64 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        let sy: f64 = if (i / 2) % 2 == 0 { -1.0 } else { 1.0 }
+        let sz: f64 = if (i / 4) % 2 == 0 { -1.0 } else { 1.0 }
+        verts.push(Vec3 { x: center.x + sx * half.x, y: center.y + sy * half.y, z: center.z + sz * half.z })
+    }
+    // Outward-oriented faces (CCW seen from outside).
+    let faces: Vec<Vec<u64>> = [
+        [0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4],
+        [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]
+    ]
+    MoPoly { verts: verts, faces: faces, tags: [0, 0, 0, 0, 0, 0] }
+}
+
+fn mo_poly_vertex(mut poly: MoPoly, p: Vec3) -> u64 {
+    for i in 0..poly.verts.len() {
+        let v = poly.verts[i]
+        if v.x == p.x && v.y == p.y && v.z == p.z { return i }
+    }
+    poly.verts.push(p)
+    poly.verts.len() - 1
+}
+
+/// Clip against n.x <= c; the cap face (if any) is tagged `tag`.
+fn mo_clip_poly(poly: MoPoly, n: Vec3, c: f64, tag: u64) -> MoPoly {
+    let out = MoPoly { verts: poly.verts.clone(), faces: [], tags: [] }
+    let cap: Vec<Vec3> = []
+    for f in 0..poly.faces.len() {
+        let face = poly.faces[f].clone()
+        let clipped: Vec<Vec3> = []
+        for e in 0..face.len() {
+            let a = poly.verts[face[e]]
+            let b = poly.verts[face[(e + 1) % face.len()]]
+            let da = a.dot(n) - c
+            let db = b.dot(n) - c
+            if da <= 0.0 { clipped.push(a) }
+            if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+                let t = da / (da - db)
+                let hit = Vec3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }
+                clipped.push(hit)
+                cap.push(hit)
+            }
+        }
+        if clipped.len() >= 3 {
+            let ids: Vec<u64> = []
+            for p in clipped { ids.push(mo_poly_vertex(mut out, p)) }
+            // Drop consecutive duplicates from exact plane hits.
+            let clean: Vec<u64> = []
+            for i in 0..ids.len() {
+                if clean.len() == 0 || clean[clean.len() - 1] != ids[i] { clean.push(ids[i]) }
+            }
+            if clean.len() > 1 && clean[0] == clean[clean.len() - 1] {
+                let trimmed: Vec<u64> = []
+                for t in 0..clean.len() - 1 { trimmed.push(clean[t]) }
+                clean = move trimmed
+            }
+            if clean.len() >= 3 {
+                out.faces.push(clean)
+                out.tags.push(poly.tags[f])
+            }
+        }
+    }
+    // Cap: unique intersection points sorted around their centroid.
+    let unique: Vec<Vec3> = []
+    for p in cap {
+        let seen = false
+        for q in unique { if q.x == p.x && q.y == p.y && q.z == p.z { seen = true } }
+        if !seen { unique.push(p) }
+    }
+    if unique.len() >= 3 {
+        let centroid = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        for p in unique { centroid = centroid.add(p) }
+        centroid = centroid.scale(1.0 / unique.len().to_f64())
+        let helper = if n.x.abs() < 0.9 { Vec3 { x: 1.0, y: 0.0, z: 0.0 } } else { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+        if n.cross(helper).unit() is .Some(u) {
+            if n.cross(u).unit() is .Some(v) {
+                // Insertion sort by polar angle (cap sizes are small).
+                for i in 1..unique.len() {
+                    let j = i
+                    while j > 0 {
+                        let a = unique[j].sub(centroid)
+                        let b = unique[j - 1].sub(centroid)
+                        let aa = a.dot(v).atan2(a.dot(u))
+                        let bb = b.dot(v).atan2(b.dot(u))
+                        if aa < bb {
+                            let tmp = unique[j]
+                            unique[j] = unique[j - 1]
+                            unique[j - 1] = tmp
+                            j -= 1
+                        } else { break }
+                    }
+                }
+                // Orient so the cap normal points along +n (outward,
+                // toward the neighbour seed).
+                let normal = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                for i in 0..unique.len() {
+                    let a = unique[i]
+                    let b = unique[(i + 1) % unique.len()]
+                    normal = normal.add(Vec3 {
+                        x: (a.y - b.y) * (a.z + b.z)
+                        y: (a.z - b.z) * (a.x + b.x)
+                        z: (a.x - b.x) * (a.y + b.y)
+                    })
+                }
+                if normal.dot(n) < 0.0 {
+                    let reversed: Vec<Vec3> = []
+                    for i in 0..unique.len() { reversed.push(unique[unique.len() - 1 - i]) }
+                    unique = move reversed
+                }
+                let ids: Vec<u64> = []
+                for p in unique { ids.push(mo_poly_vertex(mut out, p)) }
+                out.faces.push(ids)
+                out.tags.push(tag)
+            }
+        }
+    }
+    move out
+}
+
+fn mo_poly_volume_centroid(poly: MoPoly) -> (f64, Vec3) {
+    let volume: f64 = 0.0
+    let weighted = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for f in 0..poly.faces.len() {
+        let face = poly.faces[f].clone()
+        for e in 1..face.len() - 1 {
+            let a = poly.verts[face[0]]
+            let b = poly.verts[face[e]]
+            let c = poly.verts[face[e + 1]]
+            let tetra = a.dot(b.cross(c)) / 6.0
+            volume += tetra
+            weighted = weighted.add(a.add(b).add(c).scale(tetra * 0.25))
+        }
+    }
+    if volume == 0.0 { return (0.0, Vec3 { x: 0.0, y: 0.0, z: 0.0 }) }
+    (volume, weighted.scale(1.0 / volume))
+}
+
+fn mo_face_area(poly: MoPoly, face: Vec<u64>) -> f64 {
+    let area: f64 = 0.0
+    for e in 1..face.len() - 1 {
+        let a = poly.verts[face[0]]
+        let b = poly.verts[face[e]]
+        let c = poly.verts[face[e + 1]]
+        area += mo_norm(b.sub(a).cross(c.sub(a))) * 0.5
+    }
+    area
+}
+
+/// Voronoi fracture of the spec box. Rejects invalid specs,
+/// (near-)duplicate seeds, and degenerate/empty cells before any
+/// publication. Neighbour/glue lists are sorted by neighbour ID;
+/// glue area is the surviving bisector face area (0 when the
+/// bisector does not bound the cell).
+pub fn fracture_box(spec: FractureSpec) -> Option<Vec<FractureCell>> {
+    if !fracture_spec_valid(spec) { return .None }
+    let seeds = fracture_seed_points(spec)
+    for i in 0..seeds.len() {
+        for j in i + 1..seeds.len() {
+            if mo_norm(seeds[i].sub(seeds[j])) < 1e-9 { return .None }
+        }
+    }
+    let cells: Vec<FractureCell> = []
+    for i in 0..spec.count {
+        let poly = mo_box_poly(spec.center, spec.half_extents)
+        for j in 0..spec.count {
+            if j == i { continue }
+            let n = seeds[j].sub(seeds[i])
+            let mid = seeds[i].add(seeds[j]).scale(0.5)
+            poly = mo_clip_poly(poly, n, mid.dot(n), j + 1)
+            if poly.faces.len() == 0 { return .None }
+        }
+        let vc = mo_poly_volume_centroid(poly.clone())
+        if !(vc.0 > 1e-12) { return .None }
+        // Neighbours + glue areas from cap tags.
+        let neighbors: Vec<u64> = []
+        let glue_areas: Vec<f64> = []
+        for f in 0..poly.faces.len() {
+            if poly.tags[f] == 0 { continue }
+            let neighbor = poly.tags[f] - 1
+            let area = mo_face_area(poly.clone(), poly.faces[f].clone())
+            let found = false
+            for k in 0..neighbors.len() {
+                if neighbors[k] == neighbor {
+                    glue_areas[k] += area
+                    found = true
+                }
+            }
+            if !found {
+                neighbors.push(neighbor)
+                glue_areas.push(area)
+            }
+        }
+        // Sort neighbours ascending (insertion; lists are short).
+        for a in 1..neighbors.len() {
+            let b = a
+            while b > 0 && neighbors[b] < neighbors[b - 1] {
+                let tn = neighbors[b]
+                neighbors[b] = neighbors[b - 1]
+                neighbors[b - 1] = tn
+                let ta = glue_areas[b]
+                glue_areas[b] = glue_areas[b - 1]
+                glue_areas[b - 1] = ta
+                b -= 1
+            }
+        }
+        // Mesh in cell-local coordinates (origin at centroid),
+        // fan-triangulated with exact vertex welding.
+        let mesh = Mesh.new()
+        let welded: Vec<u64> = []
+        for v in 0..poly.verts.len() { welded.push(u64.MAX) }
+        for f in 0..poly.faces.len() {
+            let face = poly.faces[f].clone()
+            let local: Vec<u64> = []
+            for e in 0..face.len() {
+                if welded[face[e]] == u64.MAX {
+                    welded[face[e]] = mesh.add_vertex(poly.verts[face[e]].sub(vc.1))
+                }
+                local.push(welded[face[e]])
+            }
+            for e in 1..local.len() - 1 {
+                if mesh.add_face(Face { a: local[0], b: local[e], c: local[e + 1] }).is_none() { return .None }
+            }
+        }
+        cells.push(FractureCell {
+            id: i, seed_point: seeds[i], centroid: vc.1, volume: vc.0,
+            mesh: move mesh, neighbors: neighbors, glue_areas: glue_areas
+        })
+    }
+    .Some(move cells)
+}
+
+/// Breakable glue links between neighbouring cells (a < b, sorted).
+/// break_impulse = glue area * threshold.
+pub fn fracture_glue_links(cells: Vec<FractureCell>, threshold: f64) -> Option<Vec<FractureGlue>> {
+    if !(threshold.is_finite() && threshold >= 0.0) { return .None }
+    let links: Vec<FractureGlue> = []
+    for i in 0..cells.len() {
+        for k in 0..cells[i].neighbors.len() {
+            let j = cells[i].neighbors[k]
+            if j > i && cells[i].glue_areas[k] > 0.0 {
+                links.push(FractureGlue {
+                    a: i, b: j, area: cells[i].glue_areas[k],
+                    break_impulse: cells[i].glue_areas[k] * threshold
+                })
+            }
+        }
+    }
+    .Some(move links)
+}
+
+/// Deterministic glue break step: given per-link impulses (same
+/// order/length as links), returns (remaining, broken). A link
+/// breaks when impulse strictly exceeds its break impulse.
+pub fn glue_step(links: Vec<FractureGlue>, impulses: Vec<f64>) -> Option<(Vec<FractureGlue>, Vec<FractureGlue>)> {
+    if links.len() != impulses.len() { return .None }
+    let remaining: Vec<FractureGlue> = []
+    let broken: Vec<FractureGlue> = []
+    for i in 0..links.len() {
+        if !impulses[i].is_finite() || impulses[i] < 0.0 { return .None }
+        if impulses[i] > links[i].break_impulse { broken.push(links[i]) } else { remaining.push(links[i]) }
+    }
+    .Some((remaining, broken))
+}
+
+/// Create one scene mesh object per fracture cell (pose origin at
+/// the cell centroid, mesh in centroid-local coordinates). Atomic:
+/// invalid specs reject with the scene untouched; one revision bump.
+pub fn Scene.add_fracture(mut s: Scene, expected: u64, spec: FractureSpec, parent: Option<u64>) -> Option<Vec<u64>> {
+    if expected != s.revision { return .None }
+    if parent is .Some(p) { if p >= s.object_count() { return .None } }
+    let cells = fracture_box(spec) ?? return .None
+    let staged = s.clone()
+    let objects: Vec<u64> = []
+    for i in 0..cells.len() {
+        let pose = Transform { x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, z: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, origin: cells[i].centroid }
+        if staged.add(cells[i].mesh.clone(), pose, parent) is .Some(object) {
+            objects.push(object)
+        } else { return .None }
+    }
+    staged.revision = expected + 1
+    s = move staged
+    .Some(move objects)
+}
+
+/// Bind fracture cell objects to an M08 physics world: box collider
+/// from cell bounds, mass = density * cell volume. Atomic, one
+/// revision bump; returns body IDs in cell order.
+pub fn Scene.fracture_bind_physics(mut s: Scene, expected: u64, world: u64, objects: Vec<u64>, cells: Vec<FractureCell>, density: f64) -> Option<Vec<u64>> {
+    if expected != s.revision || world >= s.physics_worlds.len() { return .None }
+    if objects.len() != cells.len() || objects.len() == 0 { return .None }
+    if !(density.is_finite() && density > 0.0) { return .None }
+    let staged = s.clone()
+    let bodies: Vec<u64> = []
+    for i in 0..objects.len() {
+        let lo = Vec3 { x: 1e30, y: 1e30, z: 1e30 }
+        let hi = Vec3 { x: -1e30, y: -1e30, z: -1e30 }
+        for v in 0..cells[i].mesh.vertex_count() {
+            if cells[i].mesh.vertex(v) is .Some(p) {
+                if p.x < lo.x { lo.x = p.x }
+                if p.y < lo.y { lo.y = p.y }
+                if p.z < lo.z { lo.z = p.z }
+                if p.x > hi.x { hi.x = p.x }
+                if p.y > hi.y { hi.y = p.y }
+                if p.z > hi.z { hi.z = p.z }
+            } else { return .None }
+        }
+        let half = Vec3 {
+            x: ((hi.x - lo.x) * 0.5).max(1e-4)
+            y: ((hi.y - lo.y) * 0.5).max(1e-4)
+            z: ((hi.z - lo.z) * 0.5).max(1e-4)
+        }
+        if staged.physics_add_body(staged.revision, world, objects[i], Collider.box(half), density * cells[i].volume, true) is .Some(body) {
+            bodies.push(body)
+        } else { return .None }
+    }
+    staged.revision = expected + 1
+    s = move staged
+    .Some(move bodies)
+}
+
+// Tracer: per-clone origin histories keyed by clone index, with
+// camera-independent ribbon geometry. State is explicit data the
+// agent owns; `tracer_record` is deterministic in evaluation order.
+@derive(Copy) pub struct TracerSpec {
+    pub max_points: u64
+    pub min_distance: f64
+    pub width: f64
+}
+
+pub struct TracerState {
+    pub trails: Vec<Vec<Vec3>>
+}
+
+pub fn TracerSpec.new(max_points: u64, min_distance: f64, width: f64) -> TracerSpec {
+    TracerSpec { max_points: max_points, min_distance: min_distance, width: width }
+}
+
+pub fn tracer_spec_valid(spec: TracerSpec) -> bool {
+    if spec.max_points == 0 || spec.max_points > 10000 { return false }
+    if !(spec.min_distance.is_finite() && spec.min_distance >= 0.0) { return false }
+    if !(spec.width.is_finite() && spec.width > 0.0) { return false }
+    true
+}
+
+pub fn TracerState.new() -> TracerState { TracerState { trails: [] } }
+
+/// Append clone origins from an evaluation to their trails. A point
+/// is recorded when the clone moved at least min_distance from its
+/// last recorded point (first point always records); trails are
+/// FIFO-capped at max_points. Clone count changes extend trails;
+/// surplus trails are retained (stable by index).
+pub fn tracer_record(mut state: TracerState, evaluation: ClonerEvaluation, spec: TracerSpec) -> Option<u64> {
+    if !tracer_spec_valid(spec) { return .None }
+    while state.trails.len() < evaluation.clones.len() { state.trails.push([]) }
+    let recorded: u64 = 0
+    for i in 0..evaluation.clones.len() {
+        let origin = evaluation.clones[i].transform.origin
+        if !origin.x.is_finite() || !origin.y.is_finite() || !origin.z.is_finite() { return .None }
+        let trail = state.trails[i].clone()
+        let take = trail.len() == 0
+        if !take && mo_norm(origin.sub(trail[trail.len() - 1])) >= spec.min_distance { take = true }
+        if take {
+            trail.push(origin)
+            while trail.len() > spec.max_points {
+                let shifted: Vec<Vec3> = []
+                for k in 1..trail.len() { shifted.push(trail[k]) }
+                trail = move shifted
+            }
+            state.trails[i] = trail
+            recorded += 1
+        }
+    }
+    .Some(recorded)
+}
+
+pub fn tracer_lengths(state: TracerState) -> Vec<f64> {
+    let lengths: Vec<f64> = []
+    for i in 0..state.trails.len() {
+        let total: f64 = 0.0
+        for k in 1..state.trails[i].len() {
+            total += mo_norm(state.trails[i][k].sub(state.trails[i][k - 1]))
+        }
+        lengths.push(total)
+    }
+    move lengths
+}
+
+/// Ribbon mesh per trail with at least two points (others yield an
+/// empty mesh). Side vector is tangent x up with a deterministic
+/// fallback for vertical tangents; width is full ribbon width.
+pub fn tracer_ribbons(state: TracerState, width: f64) -> Option<Vec<Mesh>> {
+    if !(width.is_finite() && width > 0.0) { return .None }
+    let meshes: Vec<Mesh> = []
+    for i in 0..state.trails.len() {
+        let mesh = Mesh.new()
+        let trail = state.trails[i].clone()
+        if trail.len() >= 2 {
+            for k in 0..trail.len() {
+                let tangent = if k == 0 { trail[1].sub(trail[0]) } else if k == trail.len() - 1 { trail[k].sub(trail[k - 1]) } else { trail[k + 1].sub(trail[k - 1]) }
+                let side = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+                if tangent.unit() is .Some(t) {
+                    if t.cross(Vec3 { x: 0.0, y: 1.0, z: 0.0 }).unit() is .Some(s) {
+                        side = s
+                    } else if t.cross(Vec3 { x: 1.0, y: 0.0, z: 0.0 }).unit() is .Some(s) {
+                        side = s
+                    }
+                }
+                mesh.add_vertex(trail[k].sub(side.scale(width * 0.5)))
+                mesh.add_vertex(trail[k].add(side.scale(width * 0.5)))
+            }
+            for k in 0..trail.len() - 1 {
+                let a = k * 2
+                if mesh.add_face(Face { a: a, b: a + 1, c: a + 3 }).is_none() { return .None }
+                if mesh.add_face(Face { a: a, b: a + 3, c: a + 2 }).is_none() { return .None }
+            }
+        }
+        meshes.push(move mesh)
+    }
+    .Some(move meshes)
+}
+
+// MoSpline-style growth: reveal fraction of a spline cloner over
+// time. Pure curve + scene application that scales the authored
+// count (documented: growth edits the authored spec count; the
+// full count is the caller's to restore).
+pub fn growth_fraction(start: f64, rate: f64, time: f64) -> Option<f64> {
+    if !start.is_finite() || !rate.is_finite() || !time.is_finite() { return .None }
+    if rate <= 0.0 { return .None }
+    let f = (time - start) * rate
+    .Some(f.max(0.0).min(1.0))
+}
+
+pub fn growth_count(total: u64, start: f64, rate: f64, time: f64) -> Option<u64> {
+    if total == 0 { return .None }
+    let f = growth_fraction(start, rate, time) ?? return .None
+    let n = (f * total.to_f64()).ceil().to_u64()
+    let clamped = if n < 1 { 1 } else if n > total { total } else { n }
+    .Some(clamped)
+}
+
+/// Apply growth to a spline-distribution cloner: set its count to
+/// the revealed prefix of `total` at `time` and re-evaluate.
+/// Arc-length spacing means revealed clones keep their positions
+/// only when count is the full total; at partial counts clones
+/// redistribute along the spline (documented limitation).
+pub fn Scene.grow_cloner(mut s: Scene, expected: u64, id: u64, total: u64, start: f64, rate: f64, time: f64) -> Option<u64> {
+    if expected != s.revision || id >= s.cloners.len() { return .None }
+    let spec = s.cloners[id].spec.clone()
+    if spec.distribution.kind != 5 { return .None }
+    let revealed = growth_count(total, start, rate, time) ?? return .None
+    spec.distribution.count = revealed
+    if s.set_cloner(expected, id, spec, time) { return .Some(revealed) }
+    .None
+}
+
+// Explicit delay-history buffer: recorded upstream clone states
+// keyed by (time, clone index) with linear interpolation between
+// samples. This complements the delay-history effector (which
+// reconstructs upstream state from the spec): agents that drive
+// clones externally can record states and sample delayed states
+// with the same semantics. Samples must be recorded in
+// non-decreasing time; recording an existing time replaces it.
+pub struct DelayHistory {
+    pub times: Vec<f64>
+    pub states: Vec<Vec<Transform>>
+    pub capacity: u64
+}
+
+pub fn DelayHistory.new(capacity: u64) -> DelayHistory {
+    DelayHistory { times: [], states: [], capacity: capacity }
+}
+
+pub fn delay_history_record(mut history: DelayHistory, time: f64, evaluation: ClonerEvaluation) -> bool {
+    if !time.is_finite() || history.capacity == 0 || history.capacity > 10000 { return false }
+    if evaluation.clones.len() == 0 { return false }
+    let transforms: Vec<Transform> = []
+    for i in 0..evaluation.clones.len() { transforms.push(evaluation.clones[i].transform) }
+    if history.times.len() > 0 {
+        let last = history.times[history.times.len() - 1]
+        if time < last { return false }
+        if time == last {
+            history.states[history.states.len() - 1] = transforms
+            return true
+        }
+        if transforms.len() != history.states[0].len() { return false }
+    }
+    history.times.push(time)
+    history.states.push(transforms)
+    while history.times.len() > history.capacity {
+        let times: Vec<f64> = []
+        let states: Vec<Vec<Transform>> = []
+        for k in 1..history.times.len() {
+            times.push(history.times[k])
+            states.push(history.states[k].clone())
+        }
+        history.times = times
+        history.states = states
+    }
+    true
+}
+
+/// Delayed clone transform at `time - delay`, linearly interpolated
+/// between recorded samples and clamped to the recorded range.
+/// Exact at recorded times.
+pub fn delay_history_sample(history: DelayHistory, index: u64, time: f64, delay: f64) -> Option<Transform> {
+    if !time.is_finite() || !(delay.is_finite() && delay >= 0.0) { return .None }
+    if history.times.len() == 0 { return .None }
+    if index >= history.states[0].len() { return .None }
+    let target = time - delay
+    if target <= history.times[0] { return .Some(history.states[0][index]) }
+    let last = history.times.len() - 1
+    if target >= history.times[last] { return .Some(history.states[last][index]) }
+    for k in 1..history.times.len() {
+        if target <= history.times[k] {
+            let span = history.times[k] - history.times[k - 1]
+            if span <= 0.0 { return .None }
+            let f = (target - history.times[k - 1]) / span
+            return .Some(mo_lerp_transform(history.states[k - 1][index], history.states[k][index], f))
+        }
+    }
+    .None
+}
