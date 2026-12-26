@@ -8,7 +8,7 @@ recompute only that, and prove nothing else moved.
 
 `Scene.evaluation_graph()` returns `EvalGraph { nodes, order, cycle }`.
 Node kinds: `0` spline, `1` generator, `2` composition, `3` object,
-`4` material. Edges (`dependencies`, node indices that must evaluate
+`4` material, `5` cloner. Edges (`dependencies`, node indices that must evaluate
 first) cover:
 
 - spline → generator (generator sources)
@@ -18,6 +18,7 @@ first) cover:
 - generator/composition → its output object
 - parent object → child object; instance source → instance
 - material → assigned object
+- cloner source/anchor objects and effector materials → cloner → clone instances
 
 `order` is a deterministic topological order (lowest ready index first).
 If the graph contains a cycle — possible across subsystems, e.g. a
