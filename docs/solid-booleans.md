@@ -146,12 +146,11 @@ surface edge, not coplanar with it) are now decided by ray parity at the
 centroid instead of rejecting the operation, genuine coplanar ownership
 is decided from face-normal alignment, and dispatch validates each solver
 candidate and falls through to the next solver instead of failing when an
-earlier candidate is invalid. Known gaps, rejecting cleanly with report
-state 2 rather than returning invalid solids: two-concave operands at
-diagonal offset 1.2 (boundary ownership unresolved) and rotated
-convex-vs-concave intersection/difference at 45 degrees (arrangement
-candidate fails adjacent-contact validation). Both are pinned by tests in
-`composition_tests.blood` that must flip when fixed.
+earlier candidate is invalid. The two gaps recorded here previously
+(two-concave operands at diagonal offset 1.2, and rotated
+convex-vs-concave intersection/difference at 45 degrees) were closed by
+the thin/coplanar robustness work below; their tests in
+`composition_tests.blood` now assert full volume identities.
 
 Reading of the numbers, honestly bounded:
 
@@ -190,5 +189,42 @@ touching holes, and configurations whose greedy diagonal set does not
 certify. Complexity is quartic in vertex count in the worst case
 (all-pairs diagonals, all-triples extraction), so it is bounded to cap
 sections and similarly small domains, not large-mesh retriangulation.
-Thin features, arbitrary coplanar overlap and exact-predicate robustness
-remain open M01 limitations.
+Exact-predicate robustness remains an open M01 limitation.
+
+## Thin-feature and coplanar robustness
+
+`robustness_tests.blood` is the dedicated fixture matrix: thin slabs
+(thickness down to 1e-5 at epsilon 1e-6) through boxes and concave
+operands, thin walls left by near-flush differences, partial coplanar
+overlap flush on one/two/three sides, opposed face contact, nested thin
+cavities and slots, near-coplanar offsets, determinism, scene material
+provenance, and pinched edge/vertex-touching rejection. Axis-aligned
+fixtures assert closed-form volumes in all modes and both operand
+orders, plus validity, closed manifold edges and provenance
+completeness.
+
+Root causes fixed to pass it: `Triangle.contact` used a separating-axis
+test that false-positived on near-touching thin features (vertex against
+edge interior) and on near-parallel sliver faces; it now decides
+transverse pairs by plane-intersection interval overlap, coplanar pairs
+by 2D separating axes, and near-parallel pairs by projected overlap.
+Coplanar intersection clipping dropped its spurious epsilon wedge beyond
+sliver apexes. Adjacent/self-contact validation now accepts T-junction
+touches along edges of both triangles within one shell (still rejecting
+crossings, area overlaps beyond epsilon times edge length, duplicate
+faces and touching between separate shells, so pinched unions reject
+with report state 2). Face-point insertion picks the closest edge on
+sliver triangles. Coplanar ownership in the convex solver applies only
+within epsilon/100 of the plane, so sub-epsilon offsets are decided by
+signed distance. Boundary-fragment classification samples barycentric
+interior points when the centroid lies on a solid edge plane.
+
+Limits, honestly bounded: offsets at or below epsilon (1e-6 in the
+fixtures) are ambiguous; operations there either succeed with the
+analytical volume (regularized) or reject cleanly with report state 2,
+never returning an invalid or wrong-volume solid, and the matrix pins
+that contract. Offsets of at least 2 epsilon, thin features down to
+10 epsilon, and exact coplanar contact succeed in all modes. This is
+still tolerance-based geometry, not exact-predicate corefinement;
+arbitrary coplanar overlap between general concave operands and
+features below epsilon remain uncertified.
