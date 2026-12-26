@@ -1,8 +1,11 @@
 # MoGraph cloners, effectors and fields (M04 + M20 depth)
 
-Implementation: `mograph.blood` (pure evaluation + scene assets),
-protocol access via `mograph.*` operations in `protocol.blood`, tests in
-`mograph_tests.blood` and `mograph_depth_tests.blood`. Issues: #107, #163.
+Implementation: `mograph.blood` (pure evaluation + scene assets) and
+`mograph_depth2.blood` (fracture/glue, tracer, growth, delay-history
+buffer), protocol access via `mograph.*` operations in
+`protocol.blood`, tests in `mograph_tests.blood`,
+`mograph_depth_tests.blood` and `mograph_depth2_tests.blood`.
+Issues: #107, #163.
 
 ## Model
 
@@ -33,6 +36,10 @@ checkpoint/rollback.
 | `object_surface` | `count` deterministic area-weighted samples on the anchor object's evaluated triangles, oriented to the face normal | sample index |
 | `spline` | `count` clones arc-length spaced along a spline asset, parallel-transport frames (x normal, y binormal, z tangent), start offset fraction wraps around the length | index |
 | `honeycomb` | offset-row packing, row pitch `step.y*sqrt(3)/2`, alternate rows/layers offset half x spacing, centered | packed (x, y, z) |
+| `matrix` | centered grid of matrices with per-cell hashed jitter (fraction of step) and Euler rotation (bounded radians), keyed by packed ID | packed (x, y, z) |
+| `fracture` | Voronoi seed points hashed inside box `center ± step` (count ≤ 512); origins are the seed points shared with fracture cell construction | index |
+| `volume` | seeded points filling box `center ± step`, or sphere of `radius` (cube-root radial profile) when radius > 0; raising count appends | index |
+| `inheritance` | evaluated transforms of another cloner asset (`object` = cloner ID), full basis | source clone ID |
 
 Clone count is capped at 10,000 (`mograph_max_clones`); effector stacks
 at 64 (`mograph_max_effectors`). Object distributions read the anchor
@@ -61,6 +68,19 @@ Effectors apply in stack order. Each effector's influence is
   analytic in time (no stored integrator state), so backward and
   random seeks reproduce sequential evaluation exactly — verified in
   `mograph_depth_tests.blood`.
+- **inheritance** — morphs each clone's transform (origin + basis
+  columns lerp) toward the corresponding anchor transform by clamped
+  `strength * field weight`; anchors come from `inherit_from` cloner's
+  evaluated clones, or the distribution anchors. Offset/rotation/scale
+  still compose on top. Self-inheritance and feedback cycles reject
+  (depth cap 8).
+- **delay_history** — blends the upstream stack's current clone state
+  (transform/color/weight) toward the same upstream stack evaluated at
+  `time - delay`, by clamped `strength * field weight`. The delayed
+  state is reconstructed deterministically from the spec, so
+  sequential, scrubbed and backward seeks agree exactly; nesting depth
+  is capped at 8. An explicit `DelayHistory` buffer (record/sample
+  with interpolation, FIFO capacity) covers externally driven clones.
 
 Offset, Euler rotation (XYZ, applied X then Y then Z) and scale are
 interpolated by the shaped influence: `offset * u * w`,
@@ -86,6 +106,16 @@ the noise/shader lattice domain reject. Per-clone intermediate field
 weights are recorded in stack order (`field_weights`, exposed by
 `mograph.inspect`) for diagnosis.
 
+**Layered field stack:** an effector may carry up to 16 `MoFieldLayer`s
+over its base field. Each layer declares a blend mode (multiply, add,
+max, min, screen, subtract, average, difference — clamped to [0, 1]
+after blending, then lerped by opacity), a coordinate space (world,
+distribution-local, clone-local, index fraction) and an optional
+source-object provenance ID validated at scene evaluation. Layers
+apply in order; `field_weights` records the base weight then the
+running weight after each layer. No layers = legacy single-field
+behaviour, byte-identical evaluation and authored documents.
+
 Each evaluation returns deterministic work counters (clones, effectors,
 anchors, field samples, transform composes) — a machine-independent
 cost model. Measured on the shared VM (Blood v0.0.22, `-O3`):
@@ -96,17 +126,51 @@ materialized evaluation are stored on the cloner asset, survive
 authored project save/open, and the color tints the renderer's base
 color per clone instance.
 
+## Fracture, tracer, growth
+
+**Fracture/Voronoi** (`mograph_depth2.blood`): `fracture_box` clips the
+spec box against every seed bisector half-space; cap faces are tagged
+with the neighbour they came from, so cap area is the glue area between
+cells. Cell volumes conserve the box volume (pinned analytically),
+centroids/neighbours/glue areas are derived, and meshes are
+centroid-local. `fracture_glue_links` gives breakable links
+(`break_impulse = area * threshold`); `glue_step` is the deterministic
+break test over per-link impulses. `Scene.add_fracture` creates one
+ordinary mesh object per cell (authored persistence automatic);
+`Scene.fracture_bind_physics` binds cells to an M08 rigid world with
+box colliders from cell bounds and mass = density × volume. Two-way
+glue constraint solving inside the rigid solver is not claimed: agents
+step physics and feed impulses to `glue_step`.
+
+**Tracer:** `TracerState` records per-clone origin trails (min-distance
+filter, FIFO cap) from successive evaluations; `tracer_ribbons` builds
+camera-independent ribbon meshes and `tracer_lengths` reports trail
+lengths. **Growth:** `growth_fraction`/`growth_count` reveal curve;
+`Scene.grow_cloner` applies it to a spline cloner's authored count
+(partial counts redistribute clones along the spline — documented).
+
+**Clone attributes into shade graphs:** the `clone_attribute` shade
+node (kind 16) reads per-clone color/weight/stable ID/index
+fraction/seeded value from the shade context, filled by surface
+shading for clone instances (`Scene.cloner_instance_identity`), with an
+authored fallback for non-clone surfaces.
+
 ## Protocol
 
-- `mograph.create_cloner` — source, distribution name (incl. `spline`
-  with spline asset ID in `object` and offset fraction in `angle`,
-  `honeycomb` with `counts`), count/counts, step/center/axis/radius/
-  angle, anchor object, parent, seed, time.
-- `mograph.add_effector` — kind (incl. `shader`/`delay`/`spring` with
-  `delay`/`stiffness`/`damping`), strength, offset/rotation/scale/
-  color, seed, phase/phase_step/frequency, nested field object
-  (sphere/box/linear/radial/noise/shader with direction/seed/scale/
-  detail/remap_min/remap_max/gamma), material.
+- `mograph.create_cloner` — source, distribution name (incl. `spline`,
+  `honeycomb`/`matrix` with `counts`, `fracture`/`volume` with `step`
+  as half extents, `inheritance` with source cloner ID in `object`),
+  count/counts, step/center/axis/radius/angle, anchor object, parent,
+  seed, time.
+- `mograph.add_effector` — kind (incl. `inheritance` with
+  `inherit_from`, `delay_history` with `delay`), strength,
+  offset/rotation/scale/color, seed, phase/phase_step/frequency,
+  nested field object, `layers` array of
+  `{field, blend, space, opacity, source}`, material.
+- `mograph.fracture` — Voronoi cells + glue links, optional physics
+  world binding (`world`, `density`).
+- `mograph.tracer` — sample a cloner at `times`, build ribbon objects.
+- `mograph.growth` — reveal a spline cloner prefix by growth curve.
 - `mograph.evaluate` — re-evaluate at a time.
 - `mograph.inspect` — clone count, time, evaluation counters, and a
   sample (first 64) of per-clone ID/index/instance/origin/weight/
@@ -118,17 +182,19 @@ every other registry operation.
 ## Limitations / remaining gaps
 
 - No object-edge distribution, no per-clone source-object cycling
-  (multi-object cloners), no matrix/fracture-Voronoi cloner, tracer or
-  growth yet (#163 remaining scope).
-- No inheritance effector, no rigid-body/dynamics coupling with
-  clones, no layered field stack with blend modes (one field per
-  effector; stack effectors for layering), no volume fields.
-- Delay/spring are analytic step responses toward the effector's own
-  offset/rotation/scale, not a history buffer of upstream effector
-  output.
-- Per-clone attributes are weight/color/material/field_weights; color
-  tints renderer base color, but attributes are not yet written into
-  the M03 attribute system or consumed by shade graphs.
+  (multi-object cloners), no sound effector (excluded by spec), no
+  volume (SDF-sampled) field kind — volume distribution exists, fields
+  remain analytic/noise/shader.
+- Fracture is box-domain Voronoi only (no arbitrary-mesh fracture, no
+  inside/outside detail noise on cut faces); glue breaks are decided
+  by `glue_step` over agent-supplied impulses, not solved as two-way
+  constraints inside the rigid solver. Clone dynamics coupling beyond
+  fracture cells (per-clone rigid bodies for arbitrary cloners) is not
+  claimed.
+- Tracer ribbons are camera-independent strips (no curve renderer, no
+  UVs); growth redistributes spline clones at partial counts.
+- Clone attributes reach shade graphs and the renderer tint, but are
+  not written into the M03 attribute system as named sets.
 - Clone instances are individual scene objects (shared geometry,
   separate transforms); there is no GPU-style instanced draw path yet.
   10k evaluation is measured above; dedicated-hardware p95 budgets
