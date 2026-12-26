@@ -1,0 +1,296 @@
+namespace spatial
+
+// Authored project file transport (M13 / Gate A, issue #116).
+//
+// The document codec in project.blood travels as protocol text, which
+// caps it at the 1 MiB request line. This layer moves the same
+// blood-project/1 document through the filesystem so gate-scale
+// scenes (10k instances, ~3.2 MiB) save and reopen durably:
+//
+// - Save encodes an immutable revision, writes it to a temporary
+//   package beside the destination (`<path>.blood-tmp-<digest>`),
+//   flushes it to stable storage, reopens and verifies it (digest
+//   and counts) and only then atomically renames it over the
+//   destination, followed by a parent-directory sync. Any failure
+//   before the rename removes the temporary package and leaves the
+//   previous file byte-identical; an interrupted save can leave at
+//   most a stale temporary file, never a torn destination.
+// - Open stats the file first (regular file, within the 64 MiB
+//   format bound) so oversized or non-file paths reject before any
+//   bytes are read, then runs the staged project_open: corrupt,
+//   truncated or future-version files reject with the live scene
+//   untouched.
+// - Paths are bounded and validated (no empty/NUL/control bytes, no
+//   directory destination, parent must exist; no implicit mkdir).
+//   Rename replaces a destination symlink itself rather than
+//   following it; open follows symlinks like any reader.
+//
+// The protocol/session layer stays effect-free: file operations are
+// exposed on Scene / ProtocolSession / AgentSession with an explicit
+// `needs { std.sys.Fs }` and through the `blood-engine project`
+// CLI verbs, so tests swap in std.sys.MemFs and production wires
+// std.sys.Host.
+
+pub fn project_file_max_path_bytes() -> u64 { 4096 }
+
+pub struct ProjectFileResult {
+    pub ok: bool
+    pub error: str
+    pub path: str
+    pub bytes: u64
+    pub replaced: bool
+    pub dir_synced: bool
+    pub project: ProjectResult
+}
+
+fn pf_fail(path: str, error: str) -> ProjectFileResult {
+    ProjectFileResult {
+        ok: false, error: error.clone(), path: path.clone(), bytes: 0,
+        replaced: false, dir_synced: false,
+        project: ProjectResult {
+            ok: false, error: error.clone(), text: "", project_id: "",
+            digest: "", source_revision: 0, revision: 0, objects: 0,
+            materials: 0, lights: 0, cloners: 0, animations: 0, camera: .None
+        }
+    }
+}
+
+fn pf_wrap(path: str, bytes: u64, replaced: bool, dir_synced: bool, move project: ProjectResult) -> ProjectFileResult {
+    ProjectFileResult {
+        ok: project.ok, error: project.error.clone(), path: path.clone(),
+        bytes: bytes, replaced: replaced, dir_synced: dir_synced,
+        project: project
+    }
+}
+
+// Path safety bounds shared by save/open/inspect. Returns the
+// rejection reason, or .None when the path shape is acceptable
+// (existence/kind checks happen against the filesystem afterwards).
+pub fn project_path_error(path: str) -> Option<str> {
+    if path.is_empty() { return .Some("project path must not be empty") }
+    if path.len() > project_file_max_path_bytes() {
+        return .Some("project path exceeds the 4096-byte bound")
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 {
+            return .Some("project path contains control bytes")
+        }
+    }
+    if path.ends_with("/") {
+        return .Some("project path must name a file, not a directory")
+    }
+    let base = project_base_name(path)
+    if base.is_empty() || base == "." || base == ".." {
+        return .Some("project path must name a file")
+    }
+    .None
+}
+
+pub fn project_base_name(path: str) -> str {
+    let at: u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47 { at = i + 1; found = true }
+    }
+    if found { return path[at..path.len()] }
+    path.clone()
+}
+
+pub fn project_parent_path(path: str) -> str {
+    let at: u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47 { at = i; found = true }
+    }
+    if !found { return "." }
+    if at == 0 { return "/" }
+    path[0..at]
+}
+
+// Temporary package beside the destination, named by content digest
+// so a stale temp from an interrupted save is identifiable and a
+// retry of the same revision reuses (truncates) the same name.
+pub fn project_temp_path(path: str, digest: str) -> str {
+    if digest.len() > 16 {
+        return "${path}.blood-tmp-${digest[digest.len() - 16..digest.len()]}"
+    }
+    "${path}.blood-tmp-${digest}"
+}
+
+fn pf_write_sync(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn pf_sync_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn pf_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn pf_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// Read a project file under the format bound. Stat first so a huge
+// or non-regular file rejects before allocation; the staged codec
+// still validates digest/version/records after the read.
+fn pf_read_bounded(path: str) -> (Option<str>, str) needs { std.sys.Fs } {
+    if project_path_error(path.clone()) is .Some(reason) {
+        return (.None, reason)
+    }
+    if !pf_exists(path.clone()) {
+        return (.None, "project file not found: ${path}")
+    }
+    let stat = try { std.sys.Fs.stat(path.clone())? } catch {
+        std.sys.IoError { .. } => { return (.None, "cannot stat project file: ${path}") }
+    }
+    if stat.kind == std.sys.FileKind.Dir {
+        return (.None, "project path is a directory: ${path}")
+    }
+    if stat.kind != std.sys.FileKind.File && stat.kind != std.sys.FileKind.Symlink {
+        return (.None, "project path is not a regular file: ${path}")
+    }
+    if stat.len > project_max_bytes() {
+        return (.None, "project file exceeds the 64 MiB blood-project/1 bound: ${path} (${stat.len} bytes)")
+    }
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => { return (.None, "cannot read project file: ${path}") }
+        std.Malformed { .. } => { return (.None, "project file is not valid UTF-8 text: ${path}") }
+    }
+    if text.len() > project_max_bytes() {
+        return (.None, "project file exceeds the 64 MiB blood-project/1 bound: ${path}")
+    }
+    (.Some(text), "")
+}
+
+// Atomically save the authored scene to `path`. See the header for
+// the temp-package/verify/rename protocol; on any failure the
+// previous destination (if any) is left byte-identical.
+pub fn Scene.project_save_file(s: Scene, path: str, camera: Option<RenderCamera>, timebase_num: u64, timebase_den: u64) -> ProjectFileResult needs { std.sys.Fs } {
+    if project_path_error(path.clone()) is .Some(reason) {
+        return pf_fail(path, reason)
+    }
+    let parent = project_parent_path(path.clone())
+    let parent_stat = try { std.sys.Fs.stat(parent.clone())? } catch {
+        std.sys.IoError { .. } => {
+            return pf_fail(path, "project parent directory does not exist: ${parent}")
+        }
+    }
+    if parent_stat.kind != std.sys.FileKind.Dir {
+        return pf_fail(path, "project parent is not a directory: ${parent}")
+    }
+    let replaced = pf_exists(path.clone())
+    if replaced {
+        let dest_stat = try { std.sys.Fs.stat(path.clone())? } catch {
+            std.sys.IoError { .. } => {
+                return pf_fail(path, "cannot stat existing project file: ${path}")
+            }
+        }
+        if dest_stat.kind == std.sys.FileKind.Dir {
+            return pf_fail(path, "project path is a directory: ${path}")
+        }
+    }
+    let saved = s.project_save(camera, timebase_num, timebase_den)
+    if !saved.ok {
+        return pf_wrap(path, 0, false, false, move saved)
+    }
+    let temp = project_temp_path(path.clone(), saved.digest.clone())
+    if !pf_write_sync(temp.clone(), saved.text.clone()) {
+        pf_remove_quiet(temp)
+        return pf_fail(path, "failed writing temporary project package; previous file intact: ${path}")
+    }
+    // Reopen and verify the temporary package before replacement:
+    // digest, counts and byte length must match the encoded revision.
+    let verify = pf_read_bounded(temp.clone())
+    if verify.0 is .Some(text) {
+        let inspected = project_inspect(text.clone())
+        if !inspected.ok || inspected.digest != saved.digest || text.len() != saved.text.len() {
+            pf_remove_quiet(temp)
+            return pf_fail(path, "temporary project package failed verification; previous file intact: ${path}")
+        }
+    } else {
+        pf_remove_quiet(temp)
+        return pf_fail(path, "temporary project package could not be reopened for verification; previous file intact: ${path}")
+    }
+    let renamed = try { std.sys.Fs.rename(temp.clone(), path.clone())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !renamed {
+        pf_remove_quiet(temp)
+        return pf_fail(path, "atomic replacement of project file failed; previous file intact: ${path}")
+    }
+    let dir_synced = pf_sync_dir(parent)
+    pf_wrap(path, saved.text.len(), replaced, dir_synced, move saved)
+}
+
+// Staged open from a file: bound-checked read, then the codec's
+// staged validation/evaluation under the expected live revision.
+pub fn Scene.project_open_file(mut s: Scene, expected: u64, path: str) -> ProjectFileResult needs { std.sys.Fs } {
+    if expected != s.revision {
+        return pf_fail(path, "stale expected_revision: project open rejected without mutation")
+    }
+    let read = pf_read_bounded(path.clone())
+    if read.0 is .Some(text) {
+        let bytes = text.len()
+        let opened = s.project_open(expected, text)
+        return pf_wrap(path, bytes, false, false, move opened)
+    }
+    pf_fail(path, read.1)
+}
+
+// Validate a project file (version, digest, counts) without
+// touching any scene.
+pub fn project_inspect_file(path: str) -> ProjectFileResult needs { std.sys.Fs } {
+    let read = pf_read_bounded(path.clone())
+    if read.0 is .Some(text) {
+        let bytes = text.len()
+        let inspected = project_inspect(text)
+        return pf_wrap(path, bytes, false, false, move inspected)
+    }
+    pf_fail(path, read.1)
+}
+
+// Canonical JSON summary for CLI/agent surfaces (never includes the
+// document text itself).
+pub fn project_file_result_json(result: ProjectFileResult) -> Json {
+    let project = result.project
+    Json.Object([
+        JsonField { key: "ok", value: Json.Bool(result.ok) }
+        JsonField { key: "error", value: Json.Text(result.error.clone()) }
+        JsonField { key: "path", value: Json.Text(result.path.clone()) }
+        JsonField { key: "bytes", value: json_number(result.bytes) }
+        JsonField { key: "replaced", value: Json.Bool(result.replaced) }
+        JsonField { key: "dir_synced", value: Json.Bool(result.dir_synced) }
+        JsonField { key: "project_id", value: Json.Text(project.project_id.clone()) }
+        JsonField { key: "digest", value: Json.Text(project.digest.clone()) }
+        JsonField { key: "source_revision", value: json_number(project.source_revision) }
+        JsonField { key: "revision", value: json_number(project.revision) }
+        JsonField { key: "objects", value: json_number(project.objects) }
+        JsonField { key: "materials", value: json_number(project.materials) }
+        JsonField { key: "lights", value: json_number(project.lights) }
+        JsonField { key: "cloners", value: json_number(project.cloners) }
+        JsonField { key: "animations", value: json_number(project.animations) }
+    ])
+}

@@ -86,7 +86,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/perception.md` — BVH spatial queries and structured defect inspection (M11)
 - `docs/splines-text.md` — spline depth, stroke-font text, sweep/wrap and title paths (M18)
 - `docs/materials.md` — shade node graphs, procedural/image textures, presets (M15)
-- `docs/project.md` — authored project save/open, staged reopen, session undo (Gate A, M13)
+- `docs/project.md` — authored project save/open, atomic file transport, staged reopen, session undo (Gate A, M13)
 - `docs/performance.md` — scale fixtures, transaction-cost budgets and measured actuals (M26)
 - `docs/gate-a-turntable.md` — Gate A product-turntable fixture: branch/reopen/defect-repair evidence and measurements (#172/#169)
 - `docs/gate-b-title.md` — Gate B 120-frame title fixture: deterministic frame sequences, per-frame AOV manifests, chunked sequence jobs (#172/#168)
