@@ -28,12 +28,46 @@ into a new object. Protocol: `spline.create`, `spline.inspect`,
 
 ## Text
 
+Two explicit modes: the built-in stroke font and user-supplied
+filled-outline fonts (`font.blood`, M18 #161). No font is bundled.
+
+### Outline fonts (user-supplied)
+
+`font.import` (base64, max 4 MiB decoded) or `Scene.add_font` parses
+a TrueType/OpenType **glyf** font into an authored asset with a
+content digest; invalid bytes reject atomically. Supported: sfnt
+1.0/`true`, cmap format 4 and 12, `hmtx` advances, `kern` format 0
+pairs, simple and composite glyphs (xy offsets, uniform/xy/2x2
+scales, bounded recursion, cycle rejection). Every directory entry,
+table, offset and count is bounds-checked.
+
+Geometry: quadratic contours flatten within a chord tolerance of
+0.05% of em size, rings classify by nesting depth (exterior vs
+counter hole), caps triangulate with the certified planar
+triangulator, side walls plus miter-offset bevel rings close the
+solid. Each exterior ring is one watertight solid, so unbeveled
+signed volume equals filled area × depth exactly and per-glyph
+objects report zero `inspect_defects` defects. Bevels that would
+self-intersect reject. `size` is the em size; layout supports
+Unicode codepoints through cmap, kern pairs, tracking, leading,
+word wrap and alignment. Text ops take an optional `font` ID
+(`text.measure`/`text.create`/`text.on_spline`); per-glyph meshes
+support per-glyph animation. Font assets and the text→font
+reference persist in `blood-project/1` (digest verified on open;
+font-free documents stay byte-identical), and wording edits after
+reopen rebuild from the stored font/style/spline placement.
+
+Not supported: CFF/CFF2 (`OTTO`), TrueType Collections, GPOS
+kerning, ligatures/complex shaping, hinting (ignored),
+colour/variable fonts, point-matching composites. Missing glyphs
+reject the whole operation; nothing is substituted.
+
+### Built-in stroke font
+
 The built-in font is an original deterministic **vector stroke font**
 authored in-repo as polylines on a grid (baseline, cap height,
-x-height, descenders). It is not TrueType/OpenType, no proprietary font
-is bundled, and user font-file loading is not implemented yet.
-Coverage: printable ASCII (letters, digits, punctuation, space).
-Missing glyphs reject the whole operation; nothing is substituted.
+x-height, descenders). Coverage: printable ASCII (letters, digits,
+punctuation, space). Missing glyphs reject.
 
 - `glyph_supported`, `glyph_advance`, `glyph_strokes`, `glyph_kern`
   (classic display kerning pairs).
@@ -53,8 +87,8 @@ Missing glyphs reject the whole operation; nothing is substituted.
 
 ## Limitations
 
-- Stroke font only: no font-file loading, no filled-outline glyphs,
-  no ligatures/complex shaping, ASCII only, kerning table is small.
+- Outline fonts: glyf only (no CFF/collections/GPOS/shaping);
+  stroke font remains ASCII-only with a small kerning table.
 - Text volume double-counts stroke-joint overlaps (no Boolean union).
 - Sweep profile is a single closed polygon; no profile holes, no
   rail curves, scale is linear between the two end scales.
