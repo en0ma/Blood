@@ -104,6 +104,18 @@ struct JobState {
     priv gi_crypto_material_coverage: Vec<f64>
     priv gi_rays: u64
     priv gi_emissive_triangles: u64
+    // M16 slice 4: volume component, secondary cryptomatte,
+    // guiding/volume counters, temporal motion rows.
+    priv gi_volume: Vec<Vec3>
+    priv gi_secondary_object_ids: Vec<i64>
+    priv gi_secondary_object_coverage: Vec<f64>
+    priv gi_secondary_material_ids: Vec<i64>
+    priv gi_secondary_material_coverage: Vec<f64>
+    priv gi_volume_steps: u64
+    priv gi_guided_bounces: u64
+    priv gi_motion: Vec<MotionVector>
+    priv gi_temporal_samples: u64
+    priv gi_frame_manifests: Vec<GiFrameManifest>
     priv frame_manifests: Vec<FrameManifest>
     priv temporal_frame_manifests: Vec<TemporalFrameManifest>
     priv result: Option<Json>
@@ -233,20 +245,22 @@ fn job_plan(method: str, params: Json, pinned: Scene) -> (u64, u64, Option<Proto
         let decoded = decode_render_request(pinned, params.clone())
         if decoded.clone().1 is .Some(e) { return (0, 0, .Some(e)) }
         if decoded.0 is .Some(request) {
-            // Temporal single frames are bounded one-shot work;
-            // long temporal work chunks by frames as a
-            // render.sequence job. Reject rather than silently
-            // rendering the still path in row chunks.
-            if render_request_temporal(request.clone()) {
-                return (0, 0, .Some(invalid_params("temporal render.image/observe.buffers jobs are not chunked; run one-shot or as a render.sequence job")))
+            // M16 slice 4: temporal GI jobs chunk by rows
+            // (motion AOV included). Temporal non-GI single
+            // frames stay one-shot / render.sequence.
+            if render_request_temporal(request.clone()) && resolve_gi(request.clone()).is_none() {
+                return (0, 0, .Some(invalid_params("temporal render.image/observe.buffers jobs need GI (gi_bounces/gi_samples) to chunk by rows; run one-shot or as a render.sequence job")))
             }
             if request.camera_output != 0 {
                 return (0, 0, .Some(invalid_params("camera_output stereo/equirect/rolling_shutter jobs are not chunked; run render.image one-shot")))
             }
-            if request.volumes {
-                // Volume compositing has no row-chunk path; reject
-                // rather than silently rendering without volumes.
-                return (0, 0, .Some(invalid_params("volumes render.image/observe.buffers jobs are not chunked; run one-shot")))
+            if request.volumes && resolve_gi(request.clone()).is_none() {
+                // Volume compositing has no row-chunk path; with
+                // GI, volumes scatter inside the path tracer.
+                return (0, 0, .Some(invalid_params("volumes render.image/observe.buffers jobs need GI (gi_bounces/gi_samples) to chunk by rows; run one-shot")))
+            }
+            if request.gi_temporal_denoise {
+                return (0, 0, .Some(invalid_params("gi_temporal_denoise needs a render.sequence job; single frames have no history")))
             }
             if request.particles.len() > 0 {
                 // Particle evaluation/compositing has no row-chunk
@@ -256,17 +270,41 @@ fn job_plan(method: str, params: Json, pinned: Scene) -> (u64, u64, Option<Proto
                 return (0, 0, .Some(invalid_params("particles render.image/observe.buffers jobs are not chunked; run one-shot or as a render.sequence job")))
             }
             if resolve_gi(request.clone()) is .Some(gi) {
-                // M16 slice 3: GI jobs chunk by rows (physical
-                // camera and portals included; denoise applies at
-                // assembly). Temporal GI stays one-shot /
-                // render.sequence, rejected above.
+                // GI jobs chunk by rows (physical camera, portals,
+                // volumetrics and guiding included; denoise at
+                // assembly). Temporal GI (slice 4) chunks the
+                // same way with motion rows.
                 let settings = request.settings
                 let aperture: u64 = 1
                 if request.aperture_samples is .Some(value) { aperture = value }
-                if settings.width * settings.height * settings.samples * aperture * gi.path_samples > 1048576 {
-                    return (0, 0, .Some(invalid_params("protocol GI budget: width * height * samples * aperture_samples * gi_samples <= 1048576")))
+                let temporal_multiplier: u64 = 1
+                if render_request_temporal(request.clone()) || render_request_wants_motion(params.clone()) {
+                    if request.particles.len() > 0 {
+                        return (0, 0, .Some(invalid_params("particles with temporal GI are not supported yet; use temporal render without GI or still GI with particles")))
+                    }
+                    let default_shutter = 0.0
+                    if request.physical is .Some(physical) {
+                        default_shutter = physical.shutter_seconds()
+                    } else if request.temporal_samples is .Some(count) {
+                        if count > 1 { default_shutter = 1.0 / 48.0 }
+                    }
+                    let spec = resolve_temporal(request.clone(), default_shutter)
+                    if spec.is_none() {
+                        let shutter = if default_shutter > 0.0 { default_shutter } else { 1.0 / 48.0 }
+                        spec = .Some(TemporalSpec.new(shutter, 8, aperture, settings.seed))
+                    }
+                    if spec is .Some(resolved) {
+                        aperture = resolved.aperture_samples
+                        if resolved.shutter_seconds > 0.0 { temporal_multiplier = resolved.temporal_samples }
+                    }
+                    if temporal_physical_camera(request.clone()).is_none() {
+                        return (0, 0, .Some(invalid_params("temporal GI render needs a perspective camera or physical_camera/camera_id")))
+                    }
                 }
-                return (settings.height, settings.width * settings.samples * aperture * gi.path_samples, .None)
+                if settings.width * settings.height * settings.samples * aperture * gi.path_samples * temporal_multiplier > 1048576 {
+                    return (0, 0, .Some(invalid_params("protocol GI budget: width * height * samples * aperture_samples * gi_samples * temporal_samples <= 1048576")))
+                }
+                return (settings.height, settings.width * settings.samples * aperture * gi.path_samples * temporal_multiplier, .None)
             }
             if params.clone().field("buffers") is .Some(v) {
                 if v.as_array() is .Some(items) {
@@ -292,6 +330,9 @@ fn job_plan(method: str, params: Json, pinned: Scene) -> (u64, u64, Option<Proto
             let joint = settings.samples
             if sequence_temporal(request.clone()) is .Some(temporal) {
                 joint = temporal.joint_samples(settings.samples)
+            }
+            if resolve_gi(request.render.clone()) is .Some(gi) {
+                joint = joint * gi.path_samples
             }
             return (request.spec.frame_count, settings.width * settings.height * joint, .None)
         }
@@ -465,6 +506,16 @@ fn job_submit(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64>
         gi_crypto_material_coverage: []
         gi_rays: 0
         gi_emissive_triangles: 0
+        gi_volume: []
+        gi_secondary_object_ids: []
+        gi_secondary_object_coverage: []
+        gi_secondary_material_ids: []
+        gi_secondary_material_coverage: []
+        gi_volume_steps: 0
+        gi_guided_bounces: 0
+        gi_motion: []
+        gi_temporal_samples: 1
+        gi_frame_manifests: []
         frame_manifests: []
         temporal_frame_manifests: []
         result: .None
@@ -488,6 +539,7 @@ fn job_append_gi(mut job: JobState, chunk: GiImage) {
         job.gi_specular.push(chunk.specular[i])
         job.gi_emission.push(chunk.emission[i])
         job.gi_indirect.push(chunk.indirect[i])
+        job.gi_volume.push(chunk.volume[i])
         job.gi_variance.push(chunk.variance[i])
         job.gi_sample_counts.push(chunk.sample_counts[i])
     }
@@ -496,8 +548,14 @@ fn job_append_gi(mut job: JobState, chunk: GiImage) {
         job.gi_crypto_object_coverage.push(chunk.crypto_object_coverage[i])
         job.gi_crypto_material_ids.push(chunk.crypto_material_ids[i])
         job.gi_crypto_material_coverage.push(chunk.crypto_material_coverage[i])
+        job.gi_secondary_object_ids.push(chunk.crypto_secondary_object_ids[i])
+        job.gi_secondary_object_coverage.push(chunk.crypto_secondary_object_coverage[i])
+        job.gi_secondary_material_ids.push(chunk.crypto_secondary_material_ids[i])
+        job.gi_secondary_material_coverage.push(chunk.crypto_secondary_material_coverage[i])
     }
     job.gi_rays += chunk.rays_traced
+    job.gi_volume_steps += chunk.volume_steps
+    job.gi_guided_bounces += chunk.guided_bounces
     job.gi_emissive_triangles = chunk.emissive_triangles
 }
 
@@ -514,6 +572,12 @@ fn job_clear_gi(mut job: JobState) {
     job.gi_crypto_object_coverage = []
     job.gi_crypto_material_ids = []
     job.gi_crypto_material_coverage = []
+    job.gi_volume = []
+    job.gi_secondary_object_ids = []
+    job.gi_secondary_object_coverage = []
+    job.gi_secondary_material_ids = []
+    job.gi_secondary_material_coverage = []
+    job.gi_motion = []
 }
 
 // Execute one chunk. Returns an error only for job-level failures that
@@ -532,14 +596,55 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
             if resolve_gi(request.clone()) is .Some(gi) {
                 let aperture: u64 = 1
                 if request.aperture_samples is .Some(value) { aperture = value }
-                let chunk: Option<GiImage> = if request.physical is .Some(physical) {
-                    job.staged.render_image_gi_physical_rows(physical, aperture, request.lights.clone(), request.settings, gi, request.gi_portals.clone(), y0, y1)
+                let temporal = render_request_temporal(request.clone()) || render_request_wants_motion(job.params.clone())
+                let chunk: Option<GiImage> = .None
+                let motion_rows: Vec<MotionVector> = []
+                let temporal_samples: u64 = 1
+                let shutter_open = request.time
+                let shutter_close = request.time
+                let subframe_times: Vec<f64> = []
+                if temporal {
+                    // Temporal GI row chunk on a fresh pinned
+                    // clone: absolute subframe evaluation makes
+                    // chunk boundaries invisible, identical to
+                    // the one-shot temporal GI frame.
+                    let default_shutter = 0.0
+                    if request.physical is .Some(physical) {
+                        default_shutter = physical.shutter_seconds()
+                    } else if request.temporal_samples is .Some(count) {
+                        if count > 1 { default_shutter = 1.0 / 48.0 }
+                    }
+                    let spec = resolve_temporal(request.clone(), default_shutter)
+                    if spec.is_none() {
+                        let shutter = if default_shutter > 0.0 { default_shutter } else { 1.0 / 48.0 }
+                        spec = .Some(TemporalSpec.new(shutter, 8, aperture, request.settings.seed))
+                    }
+                    if spec is .Some(resolved) {
+                        aperture = resolved.aperture_samples
+                        if temporal_physical_camera(request.clone()) is .Some(physical) {
+                            let staged = job.pinned.clone()
+                            if staged.render_temporal_gi_rows(request.time, physical, .None, request.lights.clone(), request.settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), y0, y1) is .Some(frame) {
+                                chunk = .Some(frame.gi)
+                                motion_rows = frame.motion
+                                temporal_samples = frame.temporal_samples
+                                shutter_open = frame.shutter_open
+                                shutter_close = frame.shutter_close
+                                subframe_times = frame.subframe_times
+                            }
+                        }
+                    }
+                } else if request.physical is .Some(physical) {
+                    chunk = job.staged.render_image_gi_physical_rows(physical, aperture, request.lights.clone(), request.settings, gi, request.gi_portals.clone(), y0, y1)
                 } else {
-                    job.staged.render_image_gi_portals_rows(request.camera, request.lights.clone(), request.settings, gi, request.gi_portals.clone(), y0, y1)
+                    chunk = job.staged.render_image_gi_portals_rows(request.camera, request.lights.clone(), request.settings, gi, request.gi_portals.clone(), y0, y1)
                 }
                 if chunk is .Some(rows) {
                     let updated = session.jobs[at].clone()
                     job_append_gi(mut updated, rows)
+                    for i in 0..motion_rows.len() {
+                        updated.gi_motion.push(motion_rows[i])
+                    }
+                    updated.gi_temporal_samples = temporal_samples
                     updated.units_done = y1
                     updated.chunks += 1
                     session.jobs[at] = updated
@@ -560,10 +665,11 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
                             specular: session.jobs[at].gi_specular.clone()
                             emission: session.jobs[at].gi_emission.clone()
                             indirect: session.jobs[at].gi_indirect.clone()
+                            volume: session.jobs[at].gi_volume.clone()
                             variance: session.jobs[at].gi_variance.clone()
                             bounces: gi.bounces
                             path_samples: gi.path_samples
-                            paths_per_pixel: settings.samples * aperture * gi.path_samples
+                            paths_per_pixel: settings.samples * aperture * gi.path_samples * session.jobs[at].gi_temporal_samples
                             rays_traced: session.jobs[at].gi_rays
                             sample_counts: session.jobs[at].gi_sample_counts.clone()
                             crypto_rank: cryptomatte_rank()
@@ -571,11 +677,31 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
                             crypto_object_coverage: session.jobs[at].gi_crypto_object_coverage.clone()
                             crypto_material_ids: session.jobs[at].gi_crypto_material_ids.clone()
                             crypto_material_coverage: session.jobs[at].gi_crypto_material_coverage.clone()
+                            crypto_secondary_object_ids: session.jobs[at].gi_secondary_object_ids.clone()
+                            crypto_secondary_object_coverage: session.jobs[at].gi_secondary_object_coverage.clone()
+                            crypto_secondary_material_ids: session.jobs[at].gi_secondary_material_ids.clone()
+                            crypto_secondary_material_coverage: session.jobs[at].gi_secondary_material_coverage.clone()
                             emissive_triangles: session.jobs[at].gi_emissive_triangles
                             portal_count: request.gi_portals.len()
+                            volume_steps: session.jobs[at].gi_volume_steps
+                            guided_bounces: session.jobs[at].gi_guided_bounces
                         }
                         let denoised = apply_gi_denoise(request.clone(), move assembled)
-                        let encoded = render_result_json(job.staged, denoised.0.image.clone(), request.camera, job.params.clone(), job.method == "observe.buffers", .None, .Some(denoised.0), denoised.1)
+                        let temporal_image: Option<TemporalImage> = .None
+                        if temporal {
+                            temporal_image = .Some(TemporalImage {
+                                image: denoised.0.image.clone()
+                                motion: session.jobs[at].gi_motion.clone()
+                                center_time: request.time
+                                shutter_open: shutter_open
+                                shutter_close: shutter_close
+                                temporal_samples: session.jobs[at].gi_temporal_samples
+                                aperture_samples: aperture
+                                subframe_times: subframe_times.clone()
+                                evaluated_samples: settings.samples * aperture * gi.path_samples * session.jobs[at].gi_temporal_samples
+                            })
+                        }
+                        let encoded = render_result_json(job.staged, denoised.0.image.clone(), request.camera, job.params.clone(), job.method == "observe.buffers", temporal_image, .Some(denoised.0), denoised.1)
                         if encoded.clone().1 is .Some(e) { job_fail(mut session, at, e); return }
                         session.jobs[at].result = encoded.0
                         session.jobs[at].state = "completed"
@@ -636,6 +762,32 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
         if decoded.0 is .Some(request) {
             let staged = session.jobs[at].staged.clone()
             let render = request.render
+            if resolve_gi(render.clone()) is .Some(gi) {
+                // GI sequence chunk by frames; temporal denoising
+                // renders its raw seed frame inside the range, so
+                // chunked == one-shot manifest exactly.
+                let temporal = sequence_temporal(request.clone())
+                let physical = temporal_physical_camera(render.clone())
+                if staged.render_sequence_gi_range(request.spec, job.units_done, take, render.camera, physical, render.lights.clone(), render.settings, temporal, gi, render.gi_portals.clone(), request.animation, request.cloners.clone(), gi_temporal_denoise_settings(render.clone()), gi_denoise_settings(render.clone())) is .Some(entries) {
+                    session.jobs[at].staged = staged
+                    for i in 0..entries.len() {
+                        session.jobs[at].gi_frame_manifests.push(entries[i].clone())
+                    }
+                    session.jobs[at].units_done += take
+                    session.jobs[at].chunks += 1
+                    if session.jobs[at].units_done >= job.units_total {
+                        let frames = session.jobs[at].gi_frame_manifests.clone()
+                        let builds = session.jobs[at].staged.object_hierarchy_builds()
+                        let refits = session.jobs[at].staged.object_hierarchy_refits()
+                        session.jobs[at].result = .Some(gi_sequence_result_json(job.base_revision, request, frames, builds, refits))
+                        session.jobs[at].state = "completed"
+                        session.jobs[at].gi_frame_manifests = []
+                    }
+                    return
+                }
+                job_fail(mut session, at, rejected("GI sequence chunk rejected (invalid evaluated scene, animation/cloner evaluation, or settings)"))
+                return
+            }
             if sequence_temporal(request.clone()) is .Some(temporal) {
                 if temporal_physical_camera(render.clone()) is .Some(physical) {
                     if staged.render_sequence_temporal_range_particles(request.spec, job.units_done, take, physical, .None, render.lights.clone(), render.settings, temporal, request.animation, request.cloners.clone(), request.particles.clone()) is .Some(entries) {

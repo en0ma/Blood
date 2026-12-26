@@ -1,0 +1,505 @@
+namespace spatial
+
+// M16 slice 4 matrix (issue #159): volumetrics inside the GI
+// path tracer (volume component partition, shadow attenuation,
+// off = identical), light-guided diffuse continuation (mixture
+// pdf, portal pdf probe, mean agreement, counters), secondary
+// cryptomatte (first-bounce ranked coverage), temporal
+// denoising (identity, static history, disocclusion rejection,
+// partition), tiled rendering + checkpoint resume (assembly
+// identity, out-of-order, text round-trip, tamper rejection),
+// temporal GI row bands, GI frame sequences (still/temporal/
+// temporal-denoised chunk == sequential), per-vertex velocity
+// (analytical rigid motion, barycentric face interpolation,
+// motion projection, rejection), protocol params/buffers and
+// temporal GI + GI sequence jobs.
+
+fn rd4_vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+
+fn rd4_close(a: f64, b: f64, tolerance: f64) -> bool {
+    (a - b).abs() <= tolerance
+}
+
+fn rd4_camera() -> RenderCamera {
+    RenderCamera.perspective(rd4_vec(0.0, 1.2, 5.0), rd4_vec(0.0, 0.6, 0.0), rd4_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 100.0)
+}
+
+fn rd4_physical() -> PhysicalCamera {
+    PhysicalCamera.default(rd4_vec(0.0, 1.2, 5.0), rd4_vec(0.0, 0.6, 0.0), rd4_vec(0.0, 1.0, 0.0))
+}
+
+fn rd4_settings(width: u64, height: u64) -> RenderSettings {
+    let settings = RenderSettings.default(width, height)
+    settings.samples = 1
+    settings.seed = 11
+    settings.environment = false
+    settings.background = rd4_vec(0.0, 0.0, 0.0)
+    settings
+}
+
+/// Floor (0) + box (1) + emissive ceiling panel (2).
+fn rd4_room() -> Scene {
+    let s = Scene.new()
+    if Mesh.box(8.0, 0.2, 8.0) is .Some(m) {
+        assert s.add(move m, Transform.translation(rd4_vec(0.0, -0.1, 0.0)), .None).is_some()
+    } else { assert false }
+    if Mesh.box(1.0, 1.0, 1.0) is .Some(m) {
+        assert s.add(move m, Transform.translation(rd4_vec(0.0, 0.5, 0.0)), .None).is_some()
+    } else { assert false }
+    if Mesh.box(2.0, 0.1, 2.0) is .Some(m) {
+        assert s.add(move m, Transform.translation(rd4_vec(0.0, 2.6, 0.0)), .None).is_some()
+    } else { assert false }
+    assert s.add_material(Material { base: rd4_vec(0.8, 0.8, 0.8), roughness: 0.9, metallic: 0.0, emission: rd4_vec(0.0, 0.0, 0.0) }).is_some()
+    assert s.add_material(Material { base: rd4_vec(0.0, 0.0, 0.0), roughness: 1.0, metallic: 0.0, emission: rd4_vec(3.0, 3.0, 3.0) }).is_some()
+    assert s.assign_material(0, 0)
+    assert s.assign_material(1, 0)
+    assert s.assign_material(2, 1)
+    s
+}
+
+fn rd4_portal_down() -> GiPortal {
+    GiPortal.new(rd4_vec(0.0, 2.0, 0.0), rd4_vec(1.0, 0.0, 0.0), rd4_vec(0.0, 0.0, 1.0), rd4_vec(2.0, 2.0, 2.0))
+}
+
+fn rd4_mean(image: GiImage) -> f64 {
+    image.stats().mean_rgb.x
+}
+
+/// Room + a dense smoke block between camera and box.
+fn rd4_smoky_room() -> Scene {
+    let s = rd4_room()
+    if SmokeGrid.new(8, 8, 8, rd4_vec(-0.5, 0.0, 1.0), 0.125, 1.0 / 60.0) is .Some(grid) {
+        for x in 0..8 {
+            for y in 0..8 {
+                for z in 0..8 {
+                    assert grid.set_cell(x, y, z, 2.0, 0.0, 0.0)
+                }
+            }
+        }
+        assert s.add_smoke(s.revision(), move grid).is_some()
+    } else { assert false }
+    s
+}
+
+test "slice4 settings validation and guide pdf math" {
+    assert !GiSettings.new(4, 64).guiding
+    assert !GiSettings.new(4, 64).volumetrics
+    let bad = GiSettings.new(4, 64)
+    bad.guide_strength = 1.0
+    assert !bad.valid()
+    bad.guide_strength = -0.1
+    assert !bad.valid()
+    bad.guide_strength = 0.9
+    bad.guiding = true
+    assert bad.valid()
+    // Mixture pdf: strength 0 is pure cosine, strength scales.
+    let pi = 3.141592653589793
+    assert rd4_close(gi_guide_mixture_pdf(0.5, 0.0, 0.0), 0.5 / pi, 0.000000001)
+    assert rd4_close(gi_guide_mixture_pdf(0.5, 0.25, 0.5), 0.5 * 0.5 / pi + 0.125, 0.000000001)
+    assert gi_guide_mixture_pdf(0.0, 0.0, 0.5) == 0.0
+    assert gi_guide_mixture_pdf(0.5, 0.25, 2.0) == gi_guide_mixture_pdf(0.5, 0.25, 0.9)
+    // Portal guide pdf: positive toward the portal, zero away.
+    let portal = rd4_portal_down()
+    assert gi_portal_guide_pdf(rd4_vec(0.0, 0.0, 0.0), rd4_vec(0.0, 1.0, 0.0), [portal]) > 0.0
+    assert gi_portal_guide_pdf(rd4_vec(0.0, 0.0, 0.0), rd4_vec(0.0, -1.0, 0.0), [portal]) == 0.0
+    assert gi_portal_guide_pdf(rd4_vec(0.0, 0.0, 0.0), rd4_vec(0.0, 1.0, 0.0), []) == 0.0
+    assert TemporalDenoiseSettings.new(0.7).valid()
+    assert !TemporalDenoiseSettings.new(1.5).valid()
+    assert !TemporalDenoiseSettings.new(-0.1).valid()
+}
+
+test "guided continuation keeps the mean and counts bounces" {
+    let s = rd4_room()
+    let settings = rd4_settings(16, 12)
+    let plain = s.render_image_gi(rd4_camera(), [], settings, GiSettings.new(3, 64)) ?? assert false
+    assert plain.guided_bounces == 0
+    let guided_settings = GiSettings.new(3, 64)
+    guided_settings.guiding = true
+    guided_settings.guide_strength = 0.7
+    let guided = s.render_image_gi(rd4_camera(), [], settings, guided_settings) ?? assert false
+    assert guided.guided_bounces > 0
+    // Same estimator target: means agree within sampling error.
+    let ratio = rd4_mean(guided.clone()) / rd4_mean(plain)
+    assert ratio > 0.75 && ratio < 1.33
+    assert guided.stats().reconstruction_error <= 0.000000001
+    // Deterministic and row-chunk identical with guiding on.
+    let again = s.render_image_gi(rd4_camera(), [], settings, guided_settings) ?? assert false
+    assert again.image.pixels[40].rgb.x == guided.image.pixels[40].rgb.x
+    let top = s.render_image_gi_portals_rows(rd4_camera(), [], settings, guided_settings, [], 0, 5) ?? assert false
+    let bottom = s.render_image_gi_portals_rows(rd4_camera(), [], settings, guided_settings, [], 5, 12) ?? assert false
+    assert top.guided_bounces + bottom.guided_bounces == guided.guided_bounces
+    for i in 0..top.image.pixels.len() {
+        assert top.image.pixels[i].rgb.x == guided.image.pixels[i].rgb.x
+    }
+    for i in 0..bottom.image.pixels.len() {
+        assert bottom.image.pixels[i].rgb.x == guided.image.pixels[5 * 16 + i].rgb.x
+    }
+    // Portal-guided: guiding toward a portal lights the room.
+    let portal_settings = GiSettings.new(2, 64)
+    portal_settings.guiding = true
+    let portal_guided = s.render_image_gi_portals(rd4_camera(), [], settings, portal_settings, [rd4_portal_down()]) ?? assert false
+    assert portal_guided.guided_bounces > 0
+    assert rd4_mean(portal_guided) > 0.0
+}
+
+test "volumetrics scatter inside gi and attenuate" {
+    let s = rd4_smoky_room()
+    let settings = rd4_settings(16, 12)
+    let off = s.render_image_gi(rd4_camera(), [], settings, GiSettings.new(2, 32)) ?? assert false
+    assert off.volume_steps == 0
+    assert off.stats().mean_volume.x == 0.0
+    let on_settings = GiSettings.new(2, 32)
+    on_settings.volumetrics = true
+    let on = s.render_image_gi(rd4_camera(), [], settings, on_settings) ?? assert false
+    assert on.volume_steps > 0
+    // Inscatter is its own component; partition still exact.
+    assert on.stats().mean_volume.x > 0.0
+    assert on.stats().reconstruction_error <= 0.000000001
+    // Dense volume between camera and box attenuates the
+    // surface return relative to the clear render.
+    assert on.stats().mean_diffuse.x < off.stats().mean_diffuse.x
+    // Volumetrics off on a smoky scene is identical to no smoke.
+    let clear = rd4_room().render_image_gi(rd4_camera(), [], settings, GiSettings.new(2, 32)) ?? assert false
+    for i in 0..off.image.pixels.len() {
+        assert off.image.pixels[i].rgb.x == clear.image.pixels[i].rgb.x
+    }
+    // Region/tile identity with volumetrics on.
+    let tile_region = s.render_image_gi_region(rd4_camera(), [], settings, on_settings, [], 3, 11, 2, 9) ?? assert false
+    for y in 0..7 {
+        for x in 0..8 {
+            assert tile_region.image.pixels[y * 8 + x].rgb.x == on.image.pixels[(y + 2) * 16 + x + 3].rgb.x
+            assert tile_region.volume[y * 8 + x].x == on.volume[(y + 2) * 16 + x + 3].x
+        }
+    }
+}
+
+test "secondary cryptomatte ranks first bounce coverage" {
+    let s = rd4_room()
+    let settings = rd4_settings(16, 12)
+    let image = s.render_image_gi(rd4_camera(), [], settings, GiSettings.new(3, 32)) ?? assert false
+    let rank = cryptomatte_rank()
+    assert image.crypto_secondary_object_ids.len() == 16 * 12 * rank
+    let seen_secondary = false
+    for pixel in 0..192 {
+        let total = 0.0
+        let previous = 1.000001
+        for r in 0..rank {
+            let coverage = image.crypto_secondary_object_coverage[pixel * rank + r]
+            assert coverage >= 0.0 && coverage <= previous
+            previous = coverage
+            total += coverage
+            if image.crypto_secondary_object_ids[pixel * rank + r] >= 0 && coverage > 0.0 {
+                seen_secondary = true
+            }
+        }
+        assert total <= 1.000001
+    }
+    assert seen_secondary
+    // Bounces 0: no continuation, all background rank.
+    let direct = s.render_image_gi(rd4_camera(), [], settings, GiSettings.new(0, 16)) ?? assert false
+    for pixel in 0..192 {
+        assert direct.crypto_secondary_object_ids[pixel * rank] == -1
+        assert rd4_close(direct.crypto_secondary_object_coverage[pixel * rank], 1.0, 0.000000001)
+    }
+}
+
+test "temporal denoise identity static history and rejection" {
+    let s = rd4_room()
+    let settings = rd4_settings(16, 12)
+    let current = s.render_image_gi(rd4_camera(), [], settings, GiSettings.new(2, 16)) ?? assert false
+    let other_settings = rd4_settings(16, 12)
+    other_settings.seed = 23
+    let previous = s.render_image_gi(rd4_camera(), [], other_settings, GiSettings.new(2, 16)) ?? assert false
+    let motion: Vec<MotionVector> = []
+    for i in 0..current.image.pixels.len() {
+        motion.push(MotionVector { dx: 0.0, dy: 0.0, valid: current.image.pixels[i].valid })
+    }
+    // Strength 0 is identity.
+    let identity = current.clone().temporal_denoise(previous.clone(), motion.clone(), TemporalDenoiseSettings.new(0.0)) ?? assert false
+    assert identity.history_pixels == 0
+    assert identity.mean_abs_change == 0.0
+    for i in 0..current.image.pixels.len() {
+        assert identity.gi.image.pixels[i].rgb.x == current.image.pixels[i].rgb.x
+    }
+    // Static scene: history accepted, variance estimate drops,
+    // partition preserved.
+    let blended = current.clone().temporal_denoise(previous.clone(), motion.clone(), TemporalDenoiseSettings.new(0.7)) ?? assert false
+    assert blended.history_pixels > 0
+    assert blended.mean_history_weight > 0.0
+    assert blended.mean_variance_after < blended.mean_variance_before
+    assert blended.gi.stats().reconstruction_error <= 0.000000001
+    // Disocclusion: previous frame from a shifted camera has
+    // disagreeing depth/identity; history is rejected there.
+    let shifted_camera = RenderCamera.perspective(rd4_vec(2.5, 1.2, 5.0), rd4_vec(0.0, 0.6, 0.0), rd4_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 100.0)
+    let shifted = s.render_image_gi(shifted_camera, [], other_settings, GiSettings.new(2, 16)) ?? assert false
+    let rejected = current.clone().temporal_denoise(shifted, motion.clone(), TemporalDenoiseSettings.new(0.7)) ?? assert false
+    assert rejected.rejected_pixels > 0
+    // Rejection matrix.
+    assert current.clone().temporal_denoise(previous.clone(), [], TemporalDenoiseSettings.new(0.7)).is_none()
+    assert current.clone().temporal_denoise(previous, motion, TemporalDenoiseSettings.new(2.0)).is_none()
+}
+
+test "tiled gi assembly checkpoint resume and tamper rejection" {
+    let s = rd4_room()
+    let settings = rd4_settings(16, 12)
+    let gi = GiSettings.new(2, 16)
+    let one_shot = s.render_image_gi(rd4_camera(), [], settings, gi) ?? assert false
+    let tiles = gi_tile_grid(16, 12, 6, 5)
+    assert tiles.len() == 9
+    assert tiles[8].x1 == 16 && tiles[8].y1 == 12
+    assert gi_tile_grid(16, 12, 0, 5).len() == 0
+    assert gi_tile_grid(256, 256, 1, 1).len() == 0
+    // Render half, checkpoint to text, restore, resume.
+    let checkpoint = GiTileCheckpoint.new(16, 12, 6, 5) ?? assert false
+    let rendered = s.render_tiled_gi(rd4_camera(), [], settings, gi, [], mut checkpoint, 4) ?? 999
+    assert rendered == 4
+    assert !checkpoint.is_complete()
+    assert (checkpoint.next_tile() ?? 999) == 4
+    assert checkpoint.assemble().is_none()
+    let text = checkpoint.checkpoint_text()
+    let restored = gi_tile_checkpoint_restore(text) ?? assert false
+    assert restored.completed == 4
+    assert restored.digest() == checkpoint.digest()
+    let resumed = s.render_tiled_gi(rd4_camera(), [], settings, gi, [], mut restored, 100) ?? 999
+    assert resumed == 5
+    assert restored.is_complete()
+    let assembled = restored.assemble() ?? assert false
+    assert assembled.rays_traced == one_shot.rays_traced
+    for i in 0..one_shot.image.pixels.len() {
+        assert assembled.image.pixels[i].rgb.x == one_shot.image.pixels[i].rgb.x
+        assert assembled.diffuse[i].x == one_shot.diffuse[i].x
+        assert assembled.sample_counts[i] == one_shot.sample_counts[i]
+    }
+    for i in 0..one_shot.crypto_object_ids.len() {
+        assert assembled.crypto_object_ids[i] == one_shot.crypto_object_ids[i]
+        assert assembled.crypto_secondary_object_ids[i] == one_shot.crypto_secondary_object_ids[i]
+    }
+    // Tampered checkpoint rejects whole.
+    assert gi_tile_checkpoint_restore(text.replace("\"completed\":4", "\"completed\":3")).is_none()
+    assert gi_tile_checkpoint_restore("{\"schema\":\"nope\"}").is_none()
+    assert gi_tile_checkpoint_restore("not json").is_none()
+    // Out-of-order recording assembles identically.
+    let manual = GiTileCheckpoint.new(16, 12, 16, 6) ?? assert false
+    let bottom = s.render_image_gi_region(rd4_camera(), [], settings, gi, [], 0, 16, 6, 12) ?? assert false
+    let top = s.render_image_gi_region(rd4_camera(), [], settings, gi, [], 0, 16, 0, 6) ?? assert false
+    assert manual.record(1, bottom)
+    assert manual.record(0, top.clone())
+    assert manual.record(0, top)
+    assert manual.completed == 2
+    assert !manual.record(7, top)
+    let manual_image = manual.assemble() ?? assert false
+    for i in 0..one_shot.image.pixels.len() {
+        assert manual_image.image.pixels[i].rgb.x == one_shot.image.pixels[i].rgb.x
+    }
+}
+
+test "temporal gi row bands assemble to one shot" {
+    let s = rd4_room()
+    let settings = rd4_settings(16, 12)
+    let temporal = TemporalSpec.new(1.0 / 48.0, 4, 1, 11)
+    let gi = GiSettings.new(2, 8)
+    let whole = s.render_temporal_gi_frame(0.5, rd4_physical(), .None, [], settings, temporal, gi, [], .None, []) ?? assert false
+    let top = s.render_temporal_gi_rows(0.5, rd4_physical(), .None, [], settings, temporal, gi, [], .None, [], 0, 5) ?? assert false
+    let bottom = s.render_temporal_gi_rows(0.5, rd4_physical(), .None, [], settings, temporal, gi, [], .None, [], 5, 12) ?? assert false
+    assert top.gi.rays_traced + bottom.gi.rays_traced == whole.gi.rays_traced
+    for i in 0..top.gi.image.pixels.len() {
+        assert top.gi.image.pixels[i].rgb.x == whole.gi.image.pixels[i].rgb.x
+        assert top.motion[i].dx == whole.motion[i].dx
+    }
+    for i in 0..bottom.gi.image.pixels.len() {
+        assert bottom.gi.image.pixels[i].rgb.x == whole.gi.image.pixels[5 * 16 + i].rgb.x
+        assert bottom.motion[i].dy == whole.motion[5 * 16 + i].dy
+    }
+    assert s.render_temporal_gi_rows(0.5, rd4_physical(), .None, [], settings, temporal, gi, [], .None, [], 5, 5).is_none()
+}
+
+test "gi sequence chunk scrub and temporal denoise identity" {
+    let s = rd4_room()
+    let settings = rd4_settings(16, 12)
+    let spec = SequenceSpec.new(0, 4, 24, 1)
+    let gi = GiSettings.new(2, 8)
+    // Still GI sequence.
+    let staged_whole = s.clone()
+    let whole = staged_whole.render_sequence_gi(spec, rd4_camera(), .None, [], settings, .None, gi, [], .None, [], .None, .None) ?? assert false
+    assert whole.frames.len() == 4
+    assert whole.frames[0].rays_traced > 0
+    assert whole.frames[0].mean_diffuse.x > 0.0
+    let staged_chunk = s.clone()
+    let chunk = staged_chunk.render_sequence_gi_range(spec, 2, 2, rd4_camera(), .None, [], settings, .None, gi, [], .None, [], .None, .None) ?? assert false
+    assert chunk[0].digest == whole.frames[2].digest
+    assert chunk[1].digest == whole.frames[3].digest
+    // Temporal GI + temporal denoise: chunk with seed frame
+    // equals sequential.
+    let temporal = TemporalSpec.new(1.0 / 48.0, 2, 1, 11)
+    let denoise = TemporalDenoiseSettings.new(0.7)
+    let staged_temporal_whole = s.clone()
+    let temporal_whole = staged_temporal_whole.render_sequence_gi(spec, rd4_camera(), .Some(rd4_physical()), [], settings, .Some(temporal), gi, [], .None, [], .Some(denoise), .None) ?? assert false
+    assert temporal_whole.frames[0].history_pixels == 0
+    assert temporal_whole.frames[1].history_pixels > 0
+    let staged_temporal_chunk = s.clone()
+    let temporal_chunk = staged_temporal_chunk.render_sequence_gi_range(spec, 2, 2, rd4_camera(), .Some(rd4_physical()), [], settings, .Some(temporal), gi, [], .None, [], .Some(denoise), .None) ?? assert false
+    assert temporal_chunk[0].digest == temporal_whole.frames[2].digest
+    assert temporal_chunk[1].digest == temporal_whole.frames[3].digest
+    assert temporal_chunk[0].history_pixels == temporal_whole.frames[2].history_pixels
+    // Rejection matrix.
+    let staged_off = s.clone()
+    assert staged_off.render_sequence_gi(spec, rd4_camera(), .None, [], settings, .None, GiSettings.off(), [], .None, [], .None, .None).is_none()
+    let staged_range = s.clone()
+    assert staged_range.render_sequence_gi_range(spec, 3, 2, rd4_camera(), .None, [], settings, .None, gi, [], .None, [], .None, .None).is_none()
+    let staged_temporal = s.clone()
+    assert staged_temporal.render_sequence_gi(spec, rd4_camera(), .None, [], settings, .Some(temporal), gi, [], .None, [], .None, .None).is_none()
+}
+
+test "per vertex velocity analytical and barycentric" {
+    let scene = Scene.new()
+    if Mesh.box(1.0, 1.0, 1.0) is .Some(m) {
+        assert scene.add(move m, Transform.translation(rd4_vec(0.0, 0.5, 0.0)), .None).is_some()
+    } else { assert false }
+    assert scene.add_animation(scene.revision()).is_some()
+    let curve = Curve.new()
+    assert curve.set_key(CurveKey.linear(0.0, -1.0))
+    assert curve.set_key(CurveKey.linear(2.0, 1.0))
+    let stack = LayerStack.new(0.0)
+    if AnimLayer.new(curve, 1.0, 0) is .Some(layer) { assert stack.add_layer(layer) } else { assert false }
+    // Channel 0 = position.x: -1 -> 1 over 2 s, velocity 1 m/s.
+    assert scene.bind_animation(scene.revision(), 0, 0, 0, 0, stack)
+    let field = scene.vertex_velocity_field(0.0, 2.0, .Some(0), []) ?? assert false
+    assert field.len() == scene.evaluated_vertex_count(0)
+    for i in 0..field.len() {
+        assert rd4_close(field[i].velocity.x, 1.0, 0.000001)
+        assert rd4_close(field[i].velocity.y, 0.0, 0.000001)
+        assert rd4_close(field[i].velocity.z, 0.0, 0.000001)
+    }
+    let first = vertex_velocity_at(field.clone(), 0, 0) ?? assert false
+    assert first.object == 0 && first.vertex == 0
+    assert vertex_velocity_at(field.clone(), 0, 9999).is_none()
+    // Barycentric face velocity equals the rigid velocity.
+    let face_velocity = scene.face_vertex_velocity(0, 0, 0.25, 0.25, field.clone()) ?? assert false
+    assert rd4_close(face_velocity.x, 1.0, 0.000001)
+    assert scene.face_vertex_velocity(0, 0, 0.75, 0.75, field.clone()).is_none()
+    // Static field is zero; motion projection moves right.
+    let still = scene.vertex_velocity_field(0.0, 1.0, .None, []) ?? assert false
+    assert still[0].velocity.x == 0.0
+    let motion = motion_from_vertex_velocity(rd4_physical(), rd4_vec(0.0, 0.5, 0.0), rd4_vec(1.0, 0.0, 0.0), 0.1, 64, 48) ?? assert false
+    assert motion.valid && motion.dx > 0.0
+    // Rejection matrix.
+    assert scene.vertex_velocity_field(1.0, 1.0, .None, []).is_none()
+    assert scene.vertex_velocity_field(0.0, 1.0, .Some(9), []).is_none()
+    assert scene.vertex_velocity_field(0.0, 1.0, .None, [9]).is_none()
+    assert motion_from_vertex_velocity(rd4_physical(), rd4_vec(0.0, 0.5, 0.0), rd4_vec(1.0, 0.0, 0.0), 0.0, 64, 48).is_none()
+}
+
+fn rd4_exec(mut session: ProtocolSession, method: str, params: str) -> (Json, i64) {
+    let parsed = json_parse(params.clone())
+    if parsed is .Some(value) {
+        let outcome = session.execute(method.clone(), value)
+        if outcome.clone().1 is .Some(e) { return (Json.Null, e.code) }
+        if outcome.0 is .Some(result) { return (result, 0) }
+    }
+    (Json.Null, -1)
+}
+
+fn rd4_field(value: Json, key: str) -> Json {
+    if value.clone().field(key) is .Some(found) { return found }
+    Json.Null
+}
+
+test "protocol slice4 params buffers and rejections" {
+    let session = ProtocolSession.new()
+    let created = rd4_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1],"origin":[0,0.5,0]}"#)
+    assert created.1 == 0
+    let observe = rd4_exec(mut session, "observe.buffers", r#"{"width":16,"height":12,"seed":7,"gi_samples":16,"gi_guiding":true,"volumes":true,"buffers":["volume","cryptomatte_secondary_object_ids","cryptomatte_secondary_object_coverage","cryptomatte_secondary_material_ids"]}"#)
+    assert observe.1 == 0
+    assert rd4_field(observe.0.clone(), "mean_volume").as_array().is_some()
+    assert rd4_field(observe.0.clone(), "guided_bounces").as_u64().is_some()
+    assert rd4_field(observe.0.clone(), "volume_steps").as_u64().is_some()
+    if rd4_field(observe.0.clone(), "volume").as_array() is .Some(volume) {
+        assert volume.len() == 16 * 12
+    } else { assert false }
+    if rd4_field(observe.0.clone(), "cryptomatte_secondary_object_ids").as_array() is .Some(secondary) {
+        assert secondary.len() == 16 * 12 * 4
+    } else { assert false }
+    // Guide strength implies guiding.
+    let strength = rd4_exec(mut session, "render.image", r#"{"width":8,"height":8,"gi_samples":8,"gi_guide_strength":0.5}"#)
+    assert strength.1 == 0
+    // Rejection matrix.
+    let bad_strength = rd4_exec(mut session, "render.image", r#"{"width":8,"height":8,"gi_samples":8,"gi_guide_strength":1.5}"#)
+    assert bad_strength.1 != 0
+    let secondary_no_gi = rd4_exec(mut session, "observe.buffers", r#"{"width":8,"height":8,"buffers":["cryptomatte_secondary_object_ids"]}"#)
+    assert secondary_no_gi.1 != 0
+    let volume_no_gi = rd4_exec(mut session, "observe.buffers", r#"{"width":8,"height":8,"buffers":["volume"]}"#)
+    assert volume_no_gi.1 != 0
+    let denoise_single = rd4_exec(mut session, "render.image", r#"{"width":8,"height":8,"gi_samples":8,"gi_temporal_denoise":true}"#)
+    assert denoise_single.1 != 0
+    // Temporal denoise alone implies a GI sequence.
+    let denoise_seq = rd4_exec(mut session, "render.sequence", r#"{"width":8,"height":8,"frame_count":2,"gi_temporal_denoise":true}"#)
+    assert denoise_seq.1 == 0
+    assert rd4_field(denoise_seq.0.clone(), "gi_temporal_denoise").as_bool() ?? false
+}
+
+test "protocol gi sequence and temporal denoise manifest" {
+    let session = ProtocolSession.new()
+    let created = rd4_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1],"origin":[0,0.5,0]}"#)
+    assert created.1 == 0
+    let sequence = rd4_exec(mut session, "render.sequence", r#"{"width":16,"height":12,"seed":7,"frame_count":3,"gi_samples":8,"gi_guiding":true,"physical_camera":{"eye":[0,1.2,5],"target":[0,0.6,0]},"temporal_samples":2,"gi_temporal_denoise_strength":0.7}"#)
+    assert sequence.1 == 0
+    assert (rd4_field(sequence.0.clone(), "gi_samples").as_u64() ?? 0) == 8
+    assert rd4_field(sequence.0.clone(), "gi_temporal_denoise").as_bool() ?? false
+    if rd4_field(sequence.0.clone(), "frames").as_array() is .Some(frames) {
+        assert frames.len() == 3
+        assert rd4_field(frames[1].clone(), "mean_volume").as_array().is_some()
+        assert rd4_field(frames[1].clone(), "rays_traced").as_u64().is_some()
+        assert (rd4_field(frames[1].clone(), "history_pixels").as_u64() ?? 0) > 0
+    } else { assert false }
+    // Still GI sequence (no physical camera) also works.
+    let still = rd4_exec(mut session, "render.sequence", r#"{"width":8,"height":8,"frame_count":2,"gi_samples":4}"#)
+    assert still.1 == 0
+}
+
+test "temporal gi and gi sequence jobs match one shot" {
+    let session = ProtocolSession.new()
+    let created = rd4_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1],"origin":[0,0.5,0]}"#)
+    assert created.1 == 0
+    // Temporal GI job by rows == one-shot observe.
+    let params = r#"{"width":16,"height":12,"seed":7,"gi_samples":8,"temporal_samples":2,"buffers":["motion_vectors","volume","cryptomatte_secondary_object_ids"]}"#
+    let direct = rd4_exec(mut session, "observe.buffers", params)
+    assert direct.1 == 0
+    let submitted = rd4_exec(mut session, "job.submit", "{\"method\":\"observe.buffers\",\"chunk_size\":5,\"params\":${params}}")
+    assert submitted.1 == 0
+    let handle = rd4_field(submitted.0.clone(), "handle").as_u64() ?? assert false
+    let job_result = Json.Null
+    for attempt in 0..10 {
+        let polled = rd4_exec(mut session, "job.poll", "{\"handle\":${handle},\"chunks\":2}")
+        assert polled.1 == 0
+        if rd4_field(polled.0.clone(), "state").as_text() is .Some(state) {
+            if state == "completed" {
+                job_result = rd4_field(polled.0.clone(), "result")
+                break
+            }
+        }
+    }
+    assert job_result.clone().field("mean_rgb").is_some()
+    assert Json.encode(job_result) == Json.encode(direct.0)
+    // GI sequence job by frames == one-shot sequence.
+    let seq_params = r#"{"width":16,"height":12,"seed":7,"frame_count":3,"gi_samples":8,"physical_camera":{"eye":[0,1.2,5],"target":[0,0.6,0]},"temporal_samples":2,"gi_temporal_denoise":true}"#
+    let seq_direct = rd4_exec(mut session, "render.sequence", seq_params)
+    assert seq_direct.1 == 0
+    let seq_submitted = rd4_exec(mut session, "job.submit", "{\"method\":\"render.sequence\",\"chunk_size\":1,\"params\":${seq_params}}")
+    assert seq_submitted.1 == 0
+    let seq_handle = rd4_field(seq_submitted.0.clone(), "handle").as_u64() ?? assert false
+    let seq_result = Json.Null
+    for attempt in 0..10 {
+        let polled = rd4_exec(mut session, "job.poll", "{\"handle\":${seq_handle},\"chunks\":1}")
+        assert polled.1 == 0
+        if rd4_field(polled.0.clone(), "state").as_text() is .Some(state) {
+            if state == "completed" {
+                seq_result = rd4_field(polled.0.clone(), "result")
+                break
+            }
+        }
+    }
+    assert Json.encode(seq_result) == Json.encode(seq_direct.0)
+    // Temporal non-GI job still rejects at submit.
+    let temporal_plain = rd4_exec(mut session, "job.submit", r#"{"method":"render.image","params":{"width":8,"height":8,"temporal_samples":4}}"#)
+    assert temporal_plain.1 != 0
+}

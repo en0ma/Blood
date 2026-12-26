@@ -1,0 +1,1291 @@
+namespace spatial
+
+// M16 rendering depth slice 4 (issue #159): temporal
+// denoising, tiled GI rendering with checkpoint/resume, GI in
+// frame sequences, and per-vertex velocity. Volumetric GI,
+// light guiding, secondary cryptomatte and rectangular region
+// rendering live in gi.blood; temporal GI row bands (the job
+// chunk unit) live in render_depth3.blood.
+//
+// Temporal denoising reprojects the previous frame's GI result
+// through the motion AOV, rejects history whose surface
+// identity/depth/normal disagree (disocclusion), clamps history
+// luminance to the current 3x3 neighborhood range (variance
+// clipping against ghosting), and blends components with one
+// shared weight so the component partition survives. History
+// is the raw previous frame, never the denoised output, so a
+// sequence chunk that renders one seed frame before its range
+// reproduces sequential denoising exactly.
+//
+// Tiled rendering splits the frame into a tile grid; each tile
+// is a gi_render_region call whose sample addresses are
+// full-frame, so tiles assemble identically to the one-shot
+// render in any order. GiTileCheckpoint records finished
+// tiles, serializes them (blood-gi-tile-checkpoint/1 JSON with
+// an FNV digest over the recorded data), and restores them in
+// a fresh process to resume only the missing tiles.
+
+fn rd4_luminance(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+fn rd4_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+// --- Temporal denoising -----------------------------------------------------
+
+@derive(Copy)
+pub struct TemporalDenoiseSettings {
+    /// History blend strength 0..1 (0 = identity). The applied
+    /// per-pixel history weight is strength * confidence,
+    /// capped at 0.9 so the current frame always contributes.
+    pub strength: f64
+    /// Relative depth agreement for history acceptance.
+    pub depth_tolerance: f64
+    /// Minimum normal dot for history acceptance.
+    pub normal_threshold: f64
+}
+
+pub fn TemporalDenoiseSettings.new(strength: f64) -> TemporalDenoiseSettings {
+    TemporalDenoiseSettings { strength: strength, depth_tolerance: 0.05, normal_threshold: 0.5 }
+}
+
+pub fn TemporalDenoiseSettings.valid(settings: TemporalDenoiseSettings) -> bool {
+    settings.strength.is_finite() && settings.strength >= 0.0 && settings.strength <= 1.0
+        && settings.depth_tolerance.is_finite() && settings.depth_tolerance > 0.0 && settings.depth_tolerance <= 1.0
+        && settings.normal_threshold.is_finite() && settings.normal_threshold >= -1.0 && settings.normal_threshold <= 1.0
+}
+
+pub struct TemporalDenoisedImage {
+    pub gi: GiImage
+    pub mean_abs_change: f64
+    /// Pixels that accepted reprojected history.
+    pub history_pixels: u64
+    /// Pixels whose history was rejected (disocclusion,
+    /// identity/depth/normal disagreement, out of frame, or
+    /// invalid motion).
+    pub rejected_pixels: u64
+    pub mean_history_weight: f64
+    pub mean_variance_before: f64
+    pub mean_variance_after: f64
+}
+
+fn rd4_same_surface(a: Pixel, b: Pixel) -> bool {
+    if a.valid != b.valid { return false }
+    if !a.valid { return true }
+    if a.object != b.object { return false }
+    if a.material is .Some(ma) {
+        if b.material is .Some(mb) { return ma == mb }
+        return false
+    }
+    b.material.is_none()
+}
+
+/// Denoise `current` against the raw previous frame reprojected
+/// through `motion` (current-frame motion vectors in pixels:
+/// history for pixel (x, y) is read at (x - dx, y - dy),
+/// nearest texel). Components blend with one shared weight;
+/// AOVs, coverage, cryptomatte and sample counts carry over.
+pub fn GiImage.temporal_denoise(current: GiImage, previous: GiImage, motion: Vec<MotionVector>, settings: TemporalDenoiseSettings) -> Option<TemporalDenoisedImage> {
+    if !settings.valid() { return .None }
+    let width = current.image.width
+    let height = current.image.height
+    let count = width * height
+    if width == 0 || height == 0 { return .None }
+    if previous.image.width != width || previous.image.height != height { return .None }
+    if current.image.pixels.len() != count || previous.image.pixels.len() != count { return .None }
+    if motion.len() != count { return .None }
+    if current.diffuse.len() != count || current.specular.len() != count
+        || current.emission.len() != count || current.volume.len() != count
+        || current.indirect.len() != count || current.variance.len() != count { return .None }
+    if previous.diffuse.len() != count || previous.specular.len() != count
+        || previous.emission.len() != count || previous.volume.len() != count
+        || previous.indirect.len() != count || previous.variance.len() != count { return .None }
+    let variance_before = 0.0
+    for i in 0..count { variance_before += current.variance[i] }
+    let mean_before = variance_before / count.to_f64()
+    if settings.strength == 0.0 {
+        return .Some(TemporalDenoisedImage {
+            gi: current.clone()
+            mean_abs_change: 0.0
+            history_pixels: 0
+            rejected_pixels: count
+            mean_history_weight: 0.0
+            mean_variance_before: mean_before
+            mean_variance_after: mean_before
+        })
+    }
+    let diffuse: Vec<Vec3> = []
+    let specular: Vec<Vec3> = []
+    let emission: Vec<Vec3> = []
+    let volume: Vec<Vec3> = []
+    let indirect: Vec<Vec3> = []
+    let variance: Vec<f64> = []
+    let pixels = current.image.pixels.clone()
+    let history_pixels: u64 = 0
+    let rejected_pixels: u64 = 0
+    let weight_sum = 0.0
+    let change_sum = 0.0
+    let variance_after = 0.0
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x
+            let center = current.image.pixels[i]
+            let d = current.diffuse[i]
+            let sp = current.specular[i]
+            let e = current.emission[i]
+            let v = current.volume[i]
+            let ind = current.indirect[i]
+            let var = current.variance[i]
+            let accepted = false
+            let weight = 0.0
+            if motion[i].valid && motion[i].dx.is_finite() && motion[i].dy.is_finite() {
+                let hx = (x.to_f64() - motion[i].dx).round()
+                let hy = (y.to_f64() - motion[i].dy).round()
+                if hx >= 0.0 && hy >= 0.0 && hx < width.to_f64() && hy < height.to_f64() {
+                    let j = hy.to_u64() * width + hx.to_u64()
+                    let history_pixel = previous.image.pixels[j]
+                    if rd4_same_surface(center, history_pixel) {
+                        let confidence = 1.0
+                        let agree = true
+                        if center.valid {
+                            let depth_delta = (history_pixel.depth - center.depth).abs()
+                            let depth_scale = settings.depth_tolerance * (1.0 + center.depth.abs())
+                            if depth_delta > depth_scale {
+                                agree = false
+                            } else {
+                                confidence *= 1.0 - 0.5 * depth_delta / depth_scale
+                            }
+                            let facing = center.normal.dot(history_pixel.normal)
+                            if facing < settings.normal_threshold {
+                                agree = false
+                            } else {
+                                confidence *= facing.max(0.0).min(1.0)
+                            }
+                        }
+                        if agree && confidence > 0.0 {
+                            // Variance clipping: clamp history
+                            // luminance into the current 3x3
+                            // neighborhood range so stale bright
+                            // history cannot ghost.
+                            let lum_min = rd4_luminance(center.rgb)
+                            let lum_max = lum_min
+                            for ny_index in 0..3 {
+                                for nx_index in 0..3 {
+                                    let nx = x.to_f64() + nx_index.to_f64() - 1.0
+                                    let ny = y.to_f64() + ny_index.to_f64() - 1.0
+                                    if nx >= 0.0 && ny >= 0.0 && nx < width.to_f64() && ny < height.to_f64() {
+                                        let lum = rd4_luminance(current.image.pixels[ny.to_u64() * width + nx.to_u64()].rgb)
+                                        if lum < lum_min { lum_min = lum }
+                                        if lum > lum_max { lum_max = lum }
+                                    }
+                                }
+                            }
+                            let history_beauty = previous.diffuse[j].add(previous.specular[j]).add(previous.emission[j]).add(previous.volume[j])
+                            let history_lum = rd4_luminance(history_beauty)
+                            let clamp_scale = 1.0
+                            if history_lum > lum_max && history_lum > 0.0 {
+                                clamp_scale = lum_max / history_lum
+                            } else if history_lum < lum_min && history_lum > 0.0 {
+                                clamp_scale = lum_min / history_lum
+                            }
+                            weight = (settings.strength * confidence).min(0.9)
+                            if weight > 0.0 {
+                                accepted = true
+                                let keep = 1.0 - weight
+                                d = d.scale(keep).add(previous.diffuse[j].scale(weight * clamp_scale))
+                                sp = sp.scale(keep).add(previous.specular[j].scale(weight * clamp_scale))
+                                e = e.scale(keep).add(previous.emission[j].scale(weight * clamp_scale))
+                                v = v.scale(keep).add(previous.volume[j].scale(weight * clamp_scale))
+                                ind = ind.scale(keep).add(previous.indirect[j].scale(weight * clamp_scale))
+                                var = keep * keep * var + weight * weight * previous.variance[j]
+                            }
+                        }
+                    }
+                }
+            }
+            if accepted {
+                history_pixels += 1
+                weight_sum += weight
+            } else {
+                rejected_pixels += 1
+            }
+            let beauty = d.add(sp).add(e).add(v)
+            change_sum += ((beauty.x - center.rgb.x).abs() + (beauty.y - center.rgb.y).abs() + (beauty.z - center.rgb.z).abs()) / 3.0
+            pixels[i].rgb = beauty
+            diffuse.push(d)
+            specular.push(sp)
+            emission.push(e)
+            volume.push(v)
+            indirect.push(ind)
+            variance.push(var)
+            variance_after += var
+        }
+    }
+    let image = current.image.clone()
+    image.pixels = pixels
+    let out = current.clone()
+    out.image = image
+    out.diffuse = diffuse
+    out.specular = specular
+    out.emission = emission
+    out.volume = volume
+    out.indirect = indirect
+    out.variance = variance
+    .Some(TemporalDenoisedImage {
+        gi: out
+        mean_abs_change: change_sum / count.to_f64()
+        history_pixels: history_pixels
+        rejected_pixels: rejected_pixels
+        mean_history_weight: weight_sum / count.to_f64()
+        mean_variance_before: mean_before
+        mean_variance_after: variance_after / count.to_f64()
+    })
+}
+
+// --- Tiled GI rendering + checkpoint/resume ---------------------------------
+
+@derive(Copy)
+pub struct GiTile {
+    pub index: u64
+    pub x0: u64
+    pub y0: u64
+    pub x1: u64
+    pub y1: u64
+}
+
+pub fn gi_tile_max_tiles() -> u64 { 4096 }
+
+/// Row-major tile grid covering the frame; edge tiles clip.
+/// Empty when dimensions are invalid or the grid exceeds the
+/// tile cap.
+pub fn gi_tile_grid(width: u64, height: u64, tile_width: u64, tile_height: u64) -> Vec<GiTile> {
+    let tiles: Vec<GiTile> = []
+    if width == 0 || height == 0 || tile_width == 0 || tile_height == 0 {
+        return tiles
+    }
+    let columns = (width + tile_width - 1) / tile_width
+    let rows = (height + tile_height - 1) / tile_height
+    if columns * rows > gi_tile_max_tiles() {
+        return tiles
+    }
+    let index: u64 = 0
+    for row in 0..rows {
+        for column in 0..columns {
+            let x0 = column * tile_width
+            let y0 = row * tile_height
+            tiles.push(GiTile {
+                index: index
+                x0: x0
+                y0: y0
+                x1: if x0 + tile_width < width { x0 + tile_width } else { width }
+                y1: if y0 + tile_height < height { y0 + tile_height } else { height }
+            })
+            index += 1
+        }
+    }
+    tiles
+}
+
+pub struct GiTileCheckpoint {
+    pub width: u64
+    pub height: u64
+    pub tile_width: u64
+    pub tile_height: u64
+    pub tiles: Vec<GiTile>
+    pub done: Vec<bool>
+    pub images: Vec<Option<GiImage>>
+    pub completed: u64
+}
+
+pub fn GiTileCheckpoint.new(width: u64, height: u64, tile_width: u64, tile_height: u64) -> Option<GiTileCheckpoint> {
+    let tiles = gi_tile_grid(width, height, tile_width, tile_height)
+    if tiles.len() == 0 { return .None }
+    let done: Vec<bool> = []
+    let images: Vec<Option<GiImage>> = []
+    for i in 0..tiles.len() {
+        done.push(false)
+        images.push(.None)
+    }
+    .Some(GiTileCheckpoint {
+        width: width, height: height
+        tile_width: tile_width, tile_height: tile_height
+        tiles: tiles, done: done, images: images, completed: 0
+    })
+}
+
+pub fn GiTileCheckpoint.tile_count(checkpoint: GiTileCheckpoint) -> u64 {
+    checkpoint.tiles.len()
+}
+
+pub fn GiTileCheckpoint.is_complete(checkpoint: GiTileCheckpoint) -> bool {
+    checkpoint.completed >= checkpoint.tiles.len() && checkpoint.tiles.len() > 0
+}
+
+pub fn GiTileCheckpoint.next_tile(checkpoint: GiTileCheckpoint) -> Option<u64> {
+    for i in 0..checkpoint.tiles.len() {
+        if !checkpoint.done[i] { return .Some(i) }
+    }
+    .None
+}
+
+fn rd4_gi_image_valid(image: GiImage) -> bool {
+    let count = image.image.width * image.image.height
+    if image.image.width == 0 || image.image.height == 0 { return false }
+    if image.image.pixels.len() != count || image.image.coverage.len() != count { return false }
+    if image.diffuse.len() != count || image.specular.len() != count
+        || image.emission.len() != count || image.volume.len() != count
+        || image.indirect.len() != count || image.variance.len() != count
+        || image.sample_counts.len() != count { return false }
+    let crypto = count * image.crypto_rank
+    image.crypto_rank > 0
+        && image.crypto_object_ids.len() == crypto
+        && image.crypto_object_coverage.len() == crypto
+        && image.crypto_material_ids.len() == crypto
+        && image.crypto_material_coverage.len() == crypto
+        && image.crypto_secondary_object_ids.len() == crypto
+        && image.crypto_secondary_object_coverage.len() == crypto
+        && image.crypto_secondary_material_ids.len() == crypto
+        && image.crypto_secondary_material_coverage.len() == crypto
+}
+
+/// Record one finished tile. Re-recording a tile replaces it
+/// (completed count unchanged); dimension/buffer mismatches
+/// reject with the checkpoint untouched.
+pub fn GiTileCheckpoint.record(mut checkpoint: GiTileCheckpoint, index: u64, image: GiImage) -> bool {
+    if index >= checkpoint.tiles.len() { return false }
+    let tile = checkpoint.tiles[index]
+    if image.image.width != tile.x1 - tile.x0 || image.image.height != tile.y1 - tile.y0 {
+        return false
+    }
+    if !rd4_gi_image_valid(image) { return false }
+    if !checkpoint.done[index] {
+        checkpoint.completed += 1
+    }
+    checkpoint.done[index] = true
+    checkpoint.images[index] = .Some(image.clone())
+    true
+}
+
+fn rd4_mix(acc: u64, value: u64) -> u64 {
+    (acc ^ value).wrapping_mul(1099511628211u64)
+}
+
+fn rd4_quantize(v: f64) -> u64 {
+    if !v.is_finite() { return 18446744073709551615u64 }
+    let scaled = (v + 10000.0) * 1000000.0
+    if scaled <= 0.0 { return 0 }
+    if scaled >= 18000000000000000000.0 { return 18000000000000000000u64 }
+    scaled.to_u64()
+}
+
+/// Digest over checkpoint identity, completion mask and every
+/// recorded tile's beauty/sample counts. A restored checkpoint
+/// must reproduce it exactly or restore rejects.
+pub fn GiTileCheckpoint.digest(checkpoint: GiTileCheckpoint) -> u64 {
+    let acc: u64 = 14695981039346656037u64
+    acc = rd4_mix(acc, checkpoint.width)
+    acc = rd4_mix(acc, checkpoint.height)
+    acc = rd4_mix(acc, checkpoint.tile_width)
+    acc = rd4_mix(acc, checkpoint.tile_height)
+    acc = rd4_mix(acc, checkpoint.completed)
+    for i in 0..checkpoint.tiles.len() {
+        acc = rd4_mix(acc, if checkpoint.done[i] { 1 } else { 0 })
+        if checkpoint.images[i] is .Some(image) {
+            acc = rd4_mix(acc, image.rays_traced)
+            acc = rd4_mix(acc, image.volume_steps)
+            acc = rd4_mix(acc, image.guided_bounces)
+            for j in 0..image.image.pixels.len() {
+                acc = rd4_mix(acc, rd4_quantize(image.image.pixels[j].rgb.x))
+                acc = rd4_mix(acc, rd4_quantize(image.image.pixels[j].rgb.y))
+                acc = rd4_mix(acc, rd4_quantize(image.image.pixels[j].rgb.z))
+                acc = rd4_mix(acc, image.sample_counts[j])
+            }
+        }
+    }
+    acc
+}
+
+/// Assemble the full frame from recorded tiles; .None until
+/// every tile is present. Scalars sum across tiles; identity
+/// fields come from tile 0.
+pub fn GiTileCheckpoint.assemble(checkpoint: GiTileCheckpoint) -> Option<GiImage> {
+    if !checkpoint.is_complete() { return .None }
+    let first = checkpoint.images[0] ?? return .None
+    let width = checkpoint.width
+    let height = checkpoint.height
+    let count = width * height
+    let zero = rd4_zero()
+    let placeholder = Pixel { valid: false, object: 0, face: 0, depth: 0.0, normal: zero, geometric_normal: zero, rgb: zero, material: .None, direct: zero, shadowed: 0, lit: 0 }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    let diffuse: Vec<Vec3> = []
+    let specular: Vec<Vec3> = []
+    let emission: Vec<Vec3> = []
+    let volume: Vec<Vec3> = []
+    let indirect: Vec<Vec3> = []
+    let variance: Vec<f64> = []
+    let sample_counts: Vec<u64> = []
+    for i in 0..count {
+        pixels.push(placeholder)
+        coverage.push(0.0)
+        diffuse.push(zero)
+        specular.push(zero)
+        emission.push(zero)
+        volume.push(zero)
+        indirect.push(zero)
+        variance.push(0.0)
+        sample_counts.push(0)
+    }
+    let rank = first.crypto_rank
+    let crypto_object_ids: Vec<i64> = []
+    let crypto_object_coverage: Vec<f64> = []
+    let crypto_material_ids: Vec<i64> = []
+    let crypto_material_coverage: Vec<f64> = []
+    let secondary_object_ids: Vec<i64> = []
+    let secondary_object_coverage: Vec<f64> = []
+    let secondary_material_ids: Vec<i64> = []
+    let secondary_material_coverage: Vec<f64> = []
+    for i in 0..count * rank {
+        crypto_object_ids.push(-1)
+        crypto_object_coverage.push(0.0)
+        crypto_material_ids.push(-1)
+        crypto_material_coverage.push(0.0)
+        secondary_object_ids.push(-1)
+        secondary_object_coverage.push(0.0)
+        secondary_material_ids.push(-1)
+        secondary_material_coverage.push(0.0)
+    }
+    let rays_total: u64 = 0
+    let volume_steps_total: u64 = 0
+    let guided_total: u64 = 0
+    for t in 0..checkpoint.tiles.len() {
+        let tile = checkpoint.tiles[t]
+        let image = checkpoint.images[t] ?? return .None
+        if image.crypto_rank != rank { return .None }
+        rays_total += image.rays_traced
+        volume_steps_total += image.volume_steps
+        guided_total += image.guided_bounces
+        for y in tile.y0..tile.y1 {
+            for x in tile.x0..tile.x1 {
+                let at = y * width + x
+                let local = (y - tile.y0) * image.image.width + (x - tile.x0)
+                pixels[at] = image.image.pixels[local]
+                coverage[at] = image.image.coverage[local]
+                diffuse[at] = image.diffuse[local]
+                specular[at] = image.specular[local]
+                emission[at] = image.emission[local]
+                volume[at] = image.volume[local]
+                indirect[at] = image.indirect[local]
+                variance[at] = image.variance[local]
+                sample_counts[at] = image.sample_counts[local]
+                for r in 0..rank {
+                    let dst = at * rank + r
+                    let src = local * rank + r
+                    crypto_object_ids[dst] = image.crypto_object_ids[src]
+                    crypto_object_coverage[dst] = image.crypto_object_coverage[src]
+                    crypto_material_ids[dst] = image.crypto_material_ids[src]
+                    crypto_material_coverage[dst] = image.crypto_material_coverage[src]
+                    secondary_object_ids[dst] = image.crypto_secondary_object_ids[src]
+                    secondary_object_coverage[dst] = image.crypto_secondary_object_coverage[src]
+                    secondary_material_ids[dst] = image.crypto_secondary_material_ids[src]
+                    secondary_material_coverage[dst] = image.crypto_secondary_material_coverage[src]
+                }
+            }
+        }
+    }
+    .Some(GiImage {
+        image: RenderImage {
+            revision: first.image.revision
+            width: width
+            height: height
+            samples: first.image.samples
+            seed: first.image.seed
+            pixels: pixels
+            coverage: coverage
+            display: first.image.display
+        }
+        diffuse: diffuse
+        specular: specular
+        emission: emission
+        volume: volume
+        indirect: indirect
+        variance: variance
+        bounces: first.bounces
+        path_samples: first.path_samples
+        paths_per_pixel: first.paths_per_pixel
+        rays_traced: rays_total
+        sample_counts: sample_counts
+        crypto_rank: rank
+        crypto_object_ids: crypto_object_ids
+        crypto_object_coverage: crypto_object_coverage
+        crypto_material_ids: crypto_material_ids
+        crypto_material_coverage: crypto_material_coverage
+        emissive_triangles: first.emissive_triangles
+        portal_count: first.portal_count
+        crypto_secondary_object_ids: secondary_object_ids
+        crypto_secondary_object_coverage: secondary_object_coverage
+        crypto_secondary_material_ids: secondary_material_ids
+        crypto_secondary_material_coverage: secondary_material_coverage
+        volume_steps: volume_steps_total
+        guided_bounces: guided_total
+    })
+}
+
+/// Render up to max_tiles missing tiles into the checkpoint
+/// (index order); returns how many were rendered. Already
+/// recorded tiles are never re-rendered, which is the resume
+/// contract. Settings dimensions must match the checkpoint.
+pub fn Scene.render_tiled_gi(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, mut checkpoint: GiTileCheckpoint, max_tiles: u64) -> Option<u64> {
+    if settings.width != checkpoint.width || settings.height != checkpoint.height {
+        return .None
+    }
+    let rendered: u64 = 0
+    while rendered < max_tiles {
+        let next = checkpoint.next_tile() ?? break
+        let tile = checkpoint.tiles[next]
+        let image = s.render_image_gi_region(camera, lights, settings, gi, portals, tile.x0, tile.x1, tile.y0, tile.y1) ?? return .None
+        if !checkpoint.record(next, image) { return .None }
+        rendered += 1
+    }
+    .Some(rendered)
+}
+
+// --- Tile checkpoint serialization ------------------------------------------
+
+fn rd4_hex_u64(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 60
+    while true {
+        let nibble = (value / (1u64 << shift)) % 16
+        out.push(digits[nibble..nibble + 1])
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}
+
+fn rd4_parse_hex_u64(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 16 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit: u64 = 0
+        if b >= 48 && b <= 57 {
+            digit = (b - 48).to_u64()
+        } else if b >= 97 && b <= 102 {
+            digit = (b - 97 + 10).to_u64()
+        } else {
+            return .None
+        }
+        value = value * 16 + digit
+    }
+    .Some(value)
+}
+
+fn rd4_json_f64s(values: Vec<f64>) -> Json {
+    let items: Vec<Json> = []
+    for i in 0..values.len() { items.push(Json.Number(values[i])) }
+    Json.Array(items)
+}
+
+fn rd4_json_vec3s(values: Vec<Vec3>) -> Json {
+    let items: Vec<Json> = []
+    for i in 0..values.len() { items.push(json_vec3(values[i])) }
+    Json.Array(items)
+}
+
+fn rd4_json_i64s(values: Vec<i64>) -> Json {
+    let items: Vec<Json> = []
+    for i in 0..values.len() { items.push(Json.Number(values[i].to_f64())) }
+    Json.Array(items)
+}
+
+fn rd4_json_u64s(values: Vec<u64>) -> Json {
+    let items: Vec<Json> = []
+    for i in 0..values.len() { items.push(json_number(values[i])) }
+    Json.Array(items)
+}
+
+fn rd4_gi_image_json(image: GiImage) -> Json {
+    let pixels: Vec<Json> = []
+    for i in 0..image.image.pixels.len() {
+        let p = image.image.pixels[i]
+        let material: i64 = -1
+        if p.material is .Some(id) { material = id.to_f64().to_i64() }
+        pixels.push(Json.Array([
+            Json.Bool(p.valid)
+            json_number(p.object)
+            json_number(p.face)
+            Json.Number(p.depth)
+            json_vec3(p.normal)
+            json_vec3(p.geometric_normal)
+            json_vec3(p.rgb)
+            Json.Number(material.to_f64())
+            json_vec3(p.direct)
+            json_number(p.shadowed)
+            json_number(p.lit)
+        ]))
+    }
+    Json.Object([
+        JsonField { key: "width", value: json_number(image.image.width) }
+        JsonField { key: "height", value: json_number(image.image.height) }
+        JsonField { key: "samples", value: json_number(image.image.samples) }
+        JsonField { key: "seed", value: Json.Text(rd4_hex_u64(image.image.seed)) }
+        JsonField { key: "revision", value: Json.Text(rd4_hex_u64(image.image.revision)) }
+        JsonField { key: "exposure", value: Json.Number(image.image.display.exposure) }
+        JsonField { key: "curve", value: json_number(image.image.display.curve) }
+        JsonField { key: "srgb", value: Json.Bool(image.image.display.srgb) }
+        JsonField { key: "pixels", value: Json.Array(pixels) }
+        JsonField { key: "coverage", value: rd4_json_f64s(image.image.coverage) }
+        JsonField { key: "diffuse", value: rd4_json_vec3s(image.diffuse) }
+        JsonField { key: "specular", value: rd4_json_vec3s(image.specular) }
+        JsonField { key: "emission", value: rd4_json_vec3s(image.emission) }
+        JsonField { key: "volume", value: rd4_json_vec3s(image.volume) }
+        JsonField { key: "indirect", value: rd4_json_vec3s(image.indirect) }
+        JsonField { key: "variance", value: rd4_json_f64s(image.variance) }
+        JsonField { key: "sample_counts", value: rd4_json_u64s(image.sample_counts) }
+        JsonField { key: "bounces", value: json_number(image.bounces) }
+        JsonField { key: "path_samples", value: json_number(image.path_samples) }
+        JsonField { key: "paths_per_pixel", value: json_number(image.paths_per_pixel) }
+        JsonField { key: "rays_traced", value: Json.Text(rd4_hex_u64(image.rays_traced)) }
+        JsonField { key: "crypto_rank", value: json_number(image.crypto_rank) }
+        JsonField { key: "crypto_object_ids", value: rd4_json_i64s(image.crypto_object_ids) }
+        JsonField { key: "crypto_object_coverage", value: rd4_json_f64s(image.crypto_object_coverage) }
+        JsonField { key: "crypto_material_ids", value: rd4_json_i64s(image.crypto_material_ids) }
+        JsonField { key: "crypto_material_coverage", value: rd4_json_f64s(image.crypto_material_coverage) }
+        JsonField { key: "emissive_triangles", value: json_number(image.emissive_triangles) }
+        JsonField { key: "portal_count", value: json_number(image.portal_count) }
+        JsonField { key: "crypto_secondary_object_ids", value: rd4_json_i64s(image.crypto_secondary_object_ids) }
+        JsonField { key: "crypto_secondary_object_coverage", value: rd4_json_f64s(image.crypto_secondary_object_coverage) }
+        JsonField { key: "crypto_secondary_material_ids", value: rd4_json_i64s(image.crypto_secondary_material_ids) }
+        JsonField { key: "crypto_secondary_material_coverage", value: rd4_json_f64s(image.crypto_secondary_material_coverage) }
+        JsonField { key: "volume_steps", value: Json.Text(rd4_hex_u64(image.volume_steps)) }
+        JsonField { key: "guided_bounces", value: Json.Text(rd4_hex_u64(image.guided_bounces)) }
+    ])
+}
+
+/// Serialize recorded tiles as blood-gi-tile-checkpoint/1 JSON.
+/// Floats travel as JSON numbers (exact round-trip through the
+/// in-repo encoder/parser); 64-bit counters that can exceed
+/// f64 integer precision travel as hex strings. The digest
+/// binds the whole checkpoint; restore verifies it.
+pub fn GiTileCheckpoint.checkpoint_text(checkpoint: GiTileCheckpoint) -> str {
+    let tiles: Vec<Json> = []
+    for i in 0..checkpoint.tiles.len() {
+        if checkpoint.images[i] is .Some(image) {
+            tiles.push(Json.Object([
+                JsonField { key: "index", value: json_number(i) }
+                JsonField { key: "image", value: rd4_gi_image_json(image) }
+            ]))
+        }
+    }
+    Json.Object([
+        JsonField { key: "schema", value: Json.Text("blood-gi-tile-checkpoint/1") }
+        JsonField { key: "width", value: json_number(checkpoint.width) }
+        JsonField { key: "height", value: json_number(checkpoint.height) }
+        JsonField { key: "tile_width", value: json_number(checkpoint.tile_width) }
+        JsonField { key: "tile_height", value: json_number(checkpoint.tile_height) }
+        JsonField { key: "completed", value: json_number(checkpoint.completed) }
+        JsonField { key: "digest", value: Json.Text(rd4_hex_u64(checkpoint.digest())) }
+        JsonField { key: "tiles", value: Json.Array(tiles) }
+    ]).encode()
+}
+
+fn rd4_field_u64(value: Json, key: str) -> Option<u64> {
+    if value.clone().field(key) is .Some(found) {
+        return found.as_u64()
+    }
+    .None
+}
+
+fn rd4_field_f64(value: Json, key: str) -> Option<f64> {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_f64() is .Some(n) {
+            if n.is_finite() { return .Some(n) }
+        }
+    }
+    .None
+}
+
+fn rd4_field_hex(value: Json, key: str) -> Option<u64> {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_text() is .Some(text) {
+            return rd4_parse_hex_u64(text)
+        }
+    }
+    .None
+}
+
+fn rd4_decode_vec3(value: Json) -> Option<Vec3> {
+    if value.clone().as_array() is .Some(items) {
+        if items.len() != 3 { return .None }
+        let x = items[0].clone().as_f64() ?? return .None
+        let y = items[1].clone().as_f64() ?? return .None
+        let z = items[2].clone().as_f64() ?? return .None
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            return .Some(Vec3 { x: x, y: y, z: z })
+        }
+    }
+    .None
+}
+
+fn rd4_field_f64s(value: Json, key: str, expected: u64) -> Option<Vec<f64>> {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_array() is .Some(items) {
+            if items.len() != expected { return .None }
+            let out: Vec<f64> = []
+            for i in 0..items.len() {
+                let n = items[i].clone().as_f64() ?? return .None
+                if !n.is_finite() { return .None }
+                out.push(n)
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+fn rd4_field_vec3s(value: Json, key: str, expected: u64) -> Option<Vec<Vec3>> {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_array() is .Some(items) {
+            if items.len() != expected { return .None }
+            let out: Vec<Vec3> = []
+            for i in 0..items.len() {
+                out.push(rd4_decode_vec3(items[i].clone()) ?? return .None)
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+fn rd4_field_i64s(value: Json, key: str, expected: u64) -> Option<Vec<i64>> {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_array() is .Some(items) {
+            if items.len() != expected { return .None }
+            let out: Vec<i64> = []
+            for i in 0..items.len() {
+                let n = items[i].clone().as_f64() ?? return .None
+                if !n.is_finite() || n != n.trunc() || n.abs() > 9007199254740991.0 { return .None }
+                out.push(n.to_i64())
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+fn rd4_field_u64s(value: Json, key: str, expected: u64) -> Option<Vec<u64>> {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_array() is .Some(items) {
+            if items.len() != expected { return .None }
+            let out: Vec<u64> = []
+            for i in 0..items.len() {
+                out.push(items[i].clone().as_u64() ?? return .None)
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+fn rd4_decode_gi_image(value: Json) -> Option<GiImage> {
+    let width = rd4_field_u64(value.clone(), "width") ?? return .None
+    let height = rd4_field_u64(value.clone(), "height") ?? return .None
+    if width == 0 || height == 0 || width > 16384 || height > 16384 { return .None }
+    let count = width * height
+    let rank = rd4_field_u64(value.clone(), "crypto_rank") ?? return .None
+    if rank == 0 || rank > 64 { return .None }
+    let crypto = count * rank
+    let pixels: Vec<Pixel> = []
+    if value.clone().field("pixels") is .Some(found) {
+        if found.as_array() is .Some(items) {
+            if items.len() != count { return .None }
+            for i in 0..items.len() {
+                if items[i].clone().as_array() is .Some(parts) {
+                    if parts.len() != 11 { return .None }
+                    let valid = parts[0].clone().as_bool() ?? return .None
+                    let object = parts[1].clone().as_u64() ?? return .None
+                    let face = parts[2].clone().as_u64() ?? return .None
+                    let depth = parts[3].clone().as_f64() ?? return .None
+                    if !depth.is_finite() { return .None }
+                    let normal = rd4_decode_vec3(parts[4].clone()) ?? return .None
+                    let geometric = rd4_decode_vec3(parts[5].clone()) ?? return .None
+                    let rgb = rd4_decode_vec3(parts[6].clone()) ?? return .None
+                    let material_raw = parts[7].clone().as_f64() ?? return .None
+                    if material_raw != material_raw.trunc() || material_raw < -1.0 { return .None }
+                    let material: Option<u64> = if material_raw < 0.0 { .None } else { .Some(material_raw.to_u64()) }
+                    let direct = rd4_decode_vec3(parts[8].clone()) ?? return .None
+                    let shadowed = parts[9].clone().as_u64() ?? return .None
+                    let lit = parts[10].clone().as_u64() ?? return .None
+                    pixels.push(Pixel {
+                        valid: valid, object: object, face: face, depth: depth
+                        normal: normal, geometric_normal: geometric, rgb: rgb
+                        material: material, direct: direct, shadowed: shadowed, lit: lit
+                    })
+                } else { return .None }
+            }
+        } else { return .None }
+    } else { return .None }
+    let srgb = false
+    if value.clone().field("srgb") is .Some(found) {
+        srgb = found.as_bool() ?? return .None
+    }
+    let image = GiImage {
+        image: RenderImage {
+            revision: rd4_field_hex(value.clone(), "revision") ?? return .None
+            width: width
+            height: height
+            samples: rd4_field_u64(value.clone(), "samples") ?? return .None
+            seed: rd4_field_hex(value.clone(), "seed") ?? return .None
+            pixels: pixels
+            coverage: rd4_field_f64s(value.clone(), "coverage", count) ?? return .None
+            display: DisplayTransform {
+                exposure: rd4_field_f64(value.clone(), "exposure") ?? return .None
+                curve: rd4_field_u64(value.clone(), "curve") ?? return .None
+                srgb: srgb
+            }
+        }
+        diffuse: rd4_field_vec3s(value.clone(), "diffuse", count) ?? return .None
+        specular: rd4_field_vec3s(value.clone(), "specular", count) ?? return .None
+        emission: rd4_field_vec3s(value.clone(), "emission", count) ?? return .None
+        volume: rd4_field_vec3s(value.clone(), "volume", count) ?? return .None
+        indirect: rd4_field_vec3s(value.clone(), "indirect", count) ?? return .None
+        variance: rd4_field_f64s(value.clone(), "variance", count) ?? return .None
+        bounces: rd4_field_u64(value.clone(), "bounces") ?? return .None
+        path_samples: rd4_field_u64(value.clone(), "path_samples") ?? return .None
+        paths_per_pixel: rd4_field_u64(value.clone(), "paths_per_pixel") ?? return .None
+        rays_traced: rd4_field_hex(value.clone(), "rays_traced") ?? return .None
+        sample_counts: rd4_field_u64s(value.clone(), "sample_counts", count) ?? return .None
+        crypto_rank: rank
+        crypto_object_ids: rd4_field_i64s(value.clone(), "crypto_object_ids", crypto) ?? return .None
+        crypto_object_coverage: rd4_field_f64s(value.clone(), "crypto_object_coverage", crypto) ?? return .None
+        crypto_material_ids: rd4_field_i64s(value.clone(), "crypto_material_ids", crypto) ?? return .None
+        crypto_material_coverage: rd4_field_f64s(value.clone(), "crypto_material_coverage", crypto) ?? return .None
+        emissive_triangles: rd4_field_u64(value.clone(), "emissive_triangles") ?? return .None
+        portal_count: rd4_field_u64(value.clone(), "portal_count") ?? return .None
+        crypto_secondary_object_ids: rd4_field_i64s(value.clone(), "crypto_secondary_object_ids", crypto) ?? return .None
+        crypto_secondary_object_coverage: rd4_field_f64s(value.clone(), "crypto_secondary_object_coverage", crypto) ?? return .None
+        crypto_secondary_material_ids: rd4_field_i64s(value.clone(), "crypto_secondary_material_ids", crypto) ?? return .None
+        crypto_secondary_material_coverage: rd4_field_f64s(value.clone(), "crypto_secondary_material_coverage", crypto) ?? return .None
+        volume_steps: rd4_field_hex(value.clone(), "volume_steps") ?? return .None
+        guided_bounces: rd4_field_hex(value.clone(), "guided_bounces") ?? return .None
+    }
+    if !rd4_gi_image_valid(image) { return .None }
+    .Some(image)
+}
+
+/// Restore a checkpoint written by checkpoint_text. Schema,
+/// dimensions, tile indices (unique, in range), completed
+/// count and digest all validate; any mismatch rejects whole.
+pub fn gi_tile_checkpoint_restore(text: str) -> Option<GiTileCheckpoint> {
+    let parsed = json_parse_bounded(text, 67108864, 4194304) ?? return .None
+    if parsed.clone().field("schema") is .Some(schema) {
+        if schema.as_text() is .Some(name) {
+            if name != "blood-gi-tile-checkpoint/1" { return .None }
+        } else { return .None }
+    } else { return .None }
+    let width = rd4_field_u64(parsed.clone(), "width") ?? return .None
+    let height = rd4_field_u64(parsed.clone(), "height") ?? return .None
+    let tile_width = rd4_field_u64(parsed.clone(), "tile_width") ?? return .None
+    let tile_height = rd4_field_u64(parsed.clone(), "tile_height") ?? return .None
+    let completed = rd4_field_u64(parsed.clone(), "completed") ?? return .None
+    let expected_digest = rd4_field_hex(parsed.clone(), "digest") ?? return .None
+    let checkpoint = GiTileCheckpoint.new(width, height, tile_width, tile_height) ?? return .None
+    if parsed.clone().field("tiles") is .Some(found) {
+        if found.as_array() is .Some(items) {
+            if items.len() != completed { return .None }
+            for i in 0..items.len() {
+                let index = rd4_field_u64(items[i].clone(), "index") ?? return .None
+                if index >= checkpoint.tiles.len() || checkpoint.done[index] { return .None }
+                if items[i].clone().field("image") is .Some(image_json) {
+                    let image = rd4_decode_gi_image(image_json) ?? return .None
+                    if !checkpoint.record(index, image) { return .None }
+                } else { return .None }
+            }
+        } else { return .None }
+    } else { return .None }
+    if checkpoint.completed != completed { return .None }
+    if checkpoint.digest() != expected_digest { return .None }
+    .Some(checkpoint)
+}
+
+// --- GI in frame sequences --------------------------------------------------
+
+pub struct GiFrameManifest {
+    pub entry: FrameManifest
+    /// GI-aware digest: frame AOV digest mixed with component
+    /// means, variance, rays, volume/guided counters and motion.
+    pub digest: u64
+    pub mean_diffuse: Vec3
+    pub mean_specular: Vec3
+    pub mean_emission: Vec3
+    pub mean_volume: Vec3
+    pub mean_indirect: Vec3
+    pub mean_variance: f64
+    pub mean_standard_error: f64
+    pub reconstruction_error: f64
+    pub rays_traced: u64
+    pub volume_steps: u64
+    pub guided_bounces: u64
+    pub motion_valid_pixels: u64
+    pub mean_motion_px: f64
+    pub max_motion_px: f64
+    pub temporal_samples: u64
+    /// Temporal-denoise evidence for this frame (0 when off or
+    /// first frame with no history).
+    pub denoise_mean_abs_change: f64
+    pub history_pixels: u64
+}
+
+pub struct GiSequenceResult {
+    pub start_frame: u64
+    pub frame_count: u64
+    pub fps_num: u64
+    pub fps_den: u64
+    pub width: u64
+    pub height: u64
+    pub samples: u64
+    pub seed: u64
+    pub frames: Vec<GiFrameManifest>
+    pub manifest_digest: u64
+    pub total_valid_pixels: u64
+    pub hierarchy_builds: u64
+    pub hierarchy_refits: u64
+}
+
+pub fn gi_sequence_manifest_digest(frames: Vec<GiFrameManifest>) -> u64 {
+    let acc: u64 = 14695981039346656037u64
+    acc = rd4_mix(acc, frames.len())
+    for i in 0..frames.len() {
+        acc = rd4_mix(acc, frames[i].entry.frame)
+        acc = rd4_mix(acc, frames[i].entry.time_num)
+        acc = rd4_mix(acc, frames[i].entry.time_den)
+        acc = rd4_mix(acc, frames[i].digest)
+    }
+    acc
+}
+
+fn rd4_distinct(values: Vec<i64>) -> u64 {
+    let seen: Vec<i64> = []
+    for i in 0..values.len() {
+        if values[i] >= 0 {
+            let found = false
+            for j in 0..seen.len() {
+                if seen[j] == values[i] { found = true }
+            }
+            if !found { seen.push(values[i]) }
+        }
+    }
+    seen.len()
+}
+
+fn rd4_evaluate(mut s: Scene, time: f64, animation: Option<u64>, cloners: Vec<u64>) -> bool {
+    if animation is .Some(id) {
+        if !s.evaluate_animation(s.revision(), id, time) { return false }
+    }
+    for i in 0..cloners.len() {
+        if !s.evaluate_cloner(s.revision(), cloners[i], time) { return false }
+    }
+    true
+}
+
+// One GI sequence frame (still or temporal) plus its motion
+// AOV. Seed decorrelates by frame number exactly as the
+// temporal sequence path, so chunked/scrubbed/sequential agree.
+fn rd4_gi_frame(mut s: Scene, spec: SequenceSpec, index: u64, camera: RenderCamera, physical: Option<PhysicalCamera>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: Option<TemporalSpec>, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>) -> Option<(GiImage, Vec<MotionVector>, u64)> {
+    let time = spec.frame_time(index) ?? return .None
+    let frame_settings = settings
+    frame_settings.seed = settings.seed % 1000003 + spec.start_frame + index
+    if temporal is .Some(temporal_spec) {
+        let cam = physical ?? return .None
+        let frame_temporal = temporal_spec
+        frame_temporal.seed = frame_settings.seed
+        let frame = s.render_temporal_gi_frame(time, cam, .None, lights, frame_settings, frame_temporal, gi, portals, animation, cloners) ?? return .None
+        return .Some((frame.gi, frame.motion, frame.temporal_samples))
+    }
+    if !rd4_evaluate(mut s, time, animation, cloners) { return .None }
+    let image = if physical is .Some(cam) {
+        s.render_image_gi_physical(cam, 1, lights, frame_settings, gi, portals) ?? return .None
+    } else {
+        s.render_image_gi_portals(camera, lights, frame_settings, gi, portals) ?? return .None
+    }
+    let motion: Vec<MotionVector> = []
+    for i in 0..image.image.pixels.len() {
+        motion.push(MotionVector { dx: 0.0, dy: 0.0, valid: image.image.pixels[i].valid })
+    }
+    .Some((image, motion, 1))
+}
+
+/// GI sequence range [first_index, first_index + count):
+/// path-traced frames (still GI, physical-camera GI, or
+/// temporal GI when a temporal spec + physical camera are
+/// given) with per-frame component/variance/motion manifest.
+/// Optional temporal denoising uses the raw previous frame as
+/// history; a chunk starting after frame 0 renders that one
+/// seed frame first, so chunked, scrubbed and sequential
+/// manifests agree exactly. The scene value is advanced by
+/// absolute evaluation; callers pass a pinned clone.
+pub fn Scene.render_sequence_gi_range(mut s: Scene, spec: SequenceSpec, first_index: u64, count: u64, camera: RenderCamera, physical: Option<PhysicalCamera>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: Option<TemporalSpec>, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>, temporal_denoise: Option<TemporalDenoiseSettings>, denoise: Option<DenoiseSettings>) -> Option<Vec<GiFrameManifest>> {
+    if !spec.valid() || !settings.valid() || !gi.valid() || !gi.enabled { return .None }
+    if count == 0 || first_index >= spec.frame_count || count > spec.frame_count - first_index { return .None }
+    if temporal is .Some(temporal_spec) {
+        if !temporal_spec.valid() || physical.is_none() { return .None }
+    }
+    if temporal_denoise is .Some(denoise_settings) {
+        if !denoise_settings.valid() { return .None }
+    }
+    if animation is .Some(id) {
+        if id >= s.animation_count() { return .None }
+    }
+    for i in 0..cloners.len() {
+        if cloners[i] >= s.cloner_count() { return .None }
+        for j in 0..i {
+            if cloners[j] == cloners[i] { return .None }
+        }
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    if portals.len() > 64 { return .None }
+    for i in 0..portals.len() {
+        if !portals[i].valid() { return .None }
+    }
+    let temporal_multiplier: u64 = 1
+    if temporal is .Some(temporal_spec) {
+        temporal_multiplier = temporal_spec.temporal_samples * temporal_spec.aperture_samples
+    }
+    if count * settings.width * settings.height * settings.samples * gi.path_samples * temporal_multiplier > sequence_max_samples() {
+        return .None
+    }
+    // Raw-history seed frame for temporal denoising.
+    let history: Option<GiImage> = .None
+    if temporal_denoise.is_some() && first_index > 0 {
+        let seed_frame = rd4_gi_frame(mut s, spec, first_index - 1, camera, physical, lights.clone(), settings, temporal, gi, portals.clone(), animation, cloners.clone()) ?? return .None
+        let seed_image = seed_frame.0
+        if denoise is .Some(denoise_settings) {
+            seed_image = (seed_image.clone().denoise(denoise_settings) ?? return .None).gi
+        }
+        history = .Some(seed_image)
+    }
+    let entries: Vec<GiFrameManifest> = []
+    for offset in 0..count {
+        let index = first_index + offset
+        let rational = spec.frame_time_rational(index) ?? return .None
+        let time = spec.frame_time(index) ?? return .None
+        let rendered = rd4_gi_frame(mut s, spec, index, camera, physical, lights, settings, temporal, gi, portals, animation, cloners) ?? return .None
+        let raw = rendered.0
+        if denoise is .Some(denoise_settings) {
+            raw = (raw.clone().denoise(denoise_settings) ?? return .None).gi
+        }
+        let motion = rendered.1
+        let image = raw.clone()
+        let denoise_change = 0.0
+        let history_pixels: u64 = 0
+        if temporal_denoise is .Some(denoise_settings) {
+            if history is .Some(previous) {
+                let denoised = raw.clone().temporal_denoise(previous, motion.clone(), denoise_settings) ?? return .None
+                image = denoised.gi
+                denoise_change = denoised.mean_abs_change
+                history_pixels = denoised.history_pixels
+            }
+        }
+        history = .Some(raw)
+        let stats = image.image.stats()
+        let gi_stats = image.stats()
+        let entry = FrameManifest {
+            index: index
+            frame: spec.start_frame + index
+            time_num: rational.0
+            time_den: rational.1
+            time: time
+            digest: frame_digest(image.image.clone(), spec.start_frame + index, rational.0, rational.1)
+            valid_pixels: stats.valid_pixels
+            coverage: stats.coverage
+            mean_rgb: stats.mean_rgb
+            min_depth: stats.min_depth
+            max_depth: stats.max_depth
+            objects_present: rd4_distinct(image.image.object_ids())
+            materials_present: rd4_distinct(image.image.material_ids())
+            lit: stats.lit
+            shadowed: stats.shadowed
+            hierarchy_builds: s.object_hierarchy_builds()
+            hierarchy_refits: s.object_hierarchy_refits()
+        }
+        let motion_valid: u64 = 0
+        let motion_sum: f64 = 0.0
+        let motion_max: f64 = 0.0
+        for i in 0..motion.len() {
+            if motion[i].valid {
+                motion_valid += 1
+                motion_sum += motion[i].magnitude()
+                motion_max = motion_max.max(motion[i].magnitude())
+            }
+        }
+        let entry_digest: u64 = entry.digest
+        let digest: u64 = rd4_mix(entry_digest, rd4_quantize(gi_stats.mean_diffuse.x))
+        digest = rd4_mix(digest, rd4_quantize(gi_stats.mean_specular.x))
+        digest = rd4_mix(digest, rd4_quantize(gi_stats.mean_emission.x))
+        digest = rd4_mix(digest, rd4_quantize(gi_stats.mean_volume.x))
+        digest = rd4_mix(digest, rd4_quantize(gi_stats.mean_indirect.x))
+        digest = rd4_mix(digest, rd4_quantize(gi_stats.mean_variance))
+        digest = rd4_mix(digest, image.rays_traced)
+        digest = rd4_mix(digest, image.volume_steps)
+        digest = rd4_mix(digest, image.guided_bounces)
+        digest = rd4_mix(digest, motion_valid)
+        digest = rd4_mix(digest, rd4_quantize(denoise_change))
+        entries.push(GiFrameManifest {
+            entry: entry
+            digest: digest
+            mean_diffuse: gi_stats.mean_diffuse
+            mean_specular: gi_stats.mean_specular
+            mean_emission: gi_stats.mean_emission
+            mean_volume: gi_stats.mean_volume
+            mean_indirect: gi_stats.mean_indirect
+            mean_variance: gi_stats.mean_variance
+            mean_standard_error: gi_stats.mean_standard_error
+            reconstruction_error: gi_stats.reconstruction_error
+            rays_traced: image.rays_traced
+            volume_steps: image.volume_steps
+            guided_bounces: image.guided_bounces
+            motion_valid_pixels: motion_valid
+            mean_motion_px: if motion_valid > 0 { motion_sum / motion_valid.to_f64() } else { 0.0 }
+            max_motion_px: motion_max
+            temporal_samples: rendered.2
+            denoise_mean_abs_change: denoise_change
+            history_pixels: history_pixels
+        })
+    }
+    .Some(move entries)
+}
+
+pub fn Scene.render_sequence_gi(mut s: Scene, spec: SequenceSpec, camera: RenderCamera, physical: Option<PhysicalCamera>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: Option<TemporalSpec>, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>, temporal_denoise: Option<TemporalDenoiseSettings>, denoise: Option<DenoiseSettings>) -> Option<GiSequenceResult> {
+    if s.render_sequence_gi_range(spec, 0, spec.frame_count, camera, physical, lights, settings, temporal, gi, portals, animation, cloners, temporal_denoise, denoise) is .Some(frames) {
+        let total_valid: u64 = 0
+        for i in 0..frames.len() {
+            total_valid += frames[i].entry.valid_pixels
+        }
+        return .Some(GiSequenceResult {
+            start_frame: spec.start_frame
+            frame_count: spec.frame_count
+            fps_num: spec.fps_num
+            fps_den: spec.fps_den
+            width: settings.width
+            height: settings.height
+            samples: settings.samples
+            seed: settings.seed
+            manifest_digest: gi_sequence_manifest_digest(frames.clone())
+            frames: frames
+            total_valid_pixels: total_valid
+            hierarchy_builds: s.object_hierarchy_builds()
+            hierarchy_refits: s.object_hierarchy_refits()
+        })
+    }
+    .None
+}
+
+// --- Per-vertex velocity ------------------------------------------------------
+
+@derive(Copy)
+pub struct VertexVelocity {
+    pub object: u64
+    pub vertex: u64
+    /// World position at the interval midpoint evaluation
+    /// (mean of the two endpoint positions).
+    pub position: Vec3
+    /// World-space velocity (position_b - position_a) / dt,
+    /// from absolute evaluations at both endpoints, so rigid
+    /// motion, skinning, modifiers and cloner placement all
+    /// contribute per evaluated vertex.
+    pub velocity: Vec3
+}
+
+pub fn vertex_velocity_max_vertices() -> u64 { 1048576 }
+
+fn rd4_world_vertex(s: Scene, object: u64, vertex: u64) -> Option<Vec3> {
+    if s.evaluated_vertex(object, vertex) is .Some(local) {
+        if s.world(object) is .Some(world) {
+            return .Some(world.point(local))
+        }
+        return .Some(local)
+    }
+    .None
+}
+
+/// Per-vertex world velocity field between two absolute
+/// evaluations. Vertex counts must match at both endpoints
+/// (topology change rejects rather than inventing
+/// correspondence); the caller's scene is untouched.
+pub fn Scene.vertex_velocity_field(s: Scene, time_a: f64, time_b: f64, animation: Option<u64>, cloners: Vec<u64>) -> Option<Vec<VertexVelocity>> {
+    if !time_a.is_finite() || !time_b.is_finite() || time_b == time_a { return .None }
+    if animation is .Some(id) {
+        if id >= s.animation_count() { return .None }
+    }
+    for i in 0..cloners.len() {
+        if cloners[i] >= s.cloner_count() { return .None }
+        for j in 0..i {
+            if cloners[j] == cloners[i] { return .None }
+        }
+    }
+    let scene_a = s.clone()
+    if !rd4_evaluate(mut scene_a, time_a, animation, cloners.clone()) { return .None }
+    let scene_b = s.clone()
+    if !rd4_evaluate(mut scene_b, time_b, animation, cloners) { return .None }
+    let dt = time_b - time_a
+    let field: Vec<VertexVelocity> = []
+    for object in 0..s.object_count() {
+        if s.object_deleted(object) { continue }
+        let count_a = scene_a.evaluated_vertex_count(object)
+        let count_b = scene_b.evaluated_vertex_count(object)
+        if count_a != count_b { return .None }
+        if field.len() + count_a > vertex_velocity_max_vertices() { return .None }
+        for vertex in 0..count_a {
+            let a = rd4_world_vertex(scene_a, object, vertex) ?? return .None
+            let b = rd4_world_vertex(scene_b, object, vertex) ?? return .None
+            field.push(VertexVelocity {
+                object: object
+                vertex: vertex
+                position: a.add(b).scale(0.5)
+                velocity: b.sub(a).scale(1.0 / dt)
+            })
+        }
+    }
+    .Some(move field)
+}
+
+pub fn vertex_velocity_at(field: Vec<VertexVelocity>, object: u64, vertex: u64) -> Option<VertexVelocity> {
+    for i in 0..field.len() {
+        if field[i].object == object && field[i].vertex == vertex {
+            return .Some(field[i])
+        }
+    }
+    .None
+}
+
+/// Barycentric-interpolated velocity at a face point: the
+/// deforming-topology motion the tracked-point AOV measures,
+/// expressed from the per-vertex field.
+pub fn Scene.face_vertex_velocity(s: Scene, object: u64, face: u64, u: f64, v: f64, field: Vec<VertexVelocity>) -> Option<Vec3> {
+    if !u.is_finite() || !v.is_finite() || u < 0.0 || v < 0.0 || u + v > 1.0 { return .None }
+    if s.evaluated_face(object, face) is .Some(indices) {
+        let a = vertex_velocity_at(field.clone(), object, indices.a) ?? return .None
+        let b = vertex_velocity_at(field.clone(), object, indices.b) ?? return .None
+        let c = vertex_velocity_at(field, object, indices.c) ?? return .None
+        let w = 1.0 - u - v
+        return .Some(a.velocity.scale(w).add(b.velocity.scale(u)).add(c.velocity.scale(v)))
+    }
+    .None
+}
+
+/// Project a world point + velocity over an interval into a
+/// pixel motion vector through a physical camera.
+pub fn motion_from_vertex_velocity(camera: PhysicalCamera, point: Vec3, velocity: Vec3, dt: f64, width: u64, height: u64) -> Option<MotionVector> {
+    if !dt.is_finite() || dt == 0.0 || width == 0 || height == 0 { return .None }
+    if camera.project(point, width, height) is .Some(open_uv) {
+        if camera.project(point.add(velocity.scale(dt)), width, height) is .Some(close_uv) {
+            return .Some(MotionVector { dx: close_uv.u - open_uv.u, dy: close_uv.v - open_uv.v, valid: true })
+        }
+    }
+    .None
+}
