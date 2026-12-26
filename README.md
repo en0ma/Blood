@@ -24,7 +24,7 @@ rendering and observation.
   reflections, and synchronized observation output (RGB, depth, normals,
   object/material IDs) as PPM/CSV artifacts.
 - Animation tracks, deformers, rigid-body and simulation primitives.
-- 155 native tests plus executable smoke scenes, run in CI on every push.
+- 290+ native tests plus executable smoke scenes, run in CI on every push.
 
 ## Roadmap
 
@@ -34,6 +34,18 @@ covers M01–M14, from production solid geometry through MoGraph, animation,
 rigging, simulation, production rendering, agent perception and authoring,
 extensibility/interchange, and final production acceptance. A capability is
 only closed when its acceptance criteria are verified on `main`.
+
+## Agent alpha: install and connect
+
+```sh
+sh install.sh                 # toolchain (checksum-verified) + build + install
+blood-engine discover        # typed operation registry
+blood-agent script ~/.local/share/blood/examples/district.jsonl
+```
+
+Agents connect over MCP (`blood-mcp`, tools generated from the registry)
+or raw line-delimited JSON-RPC (`blood-engine serve`). See
+`docs/agent-alpha.md` for the on-ramp and honest alpha limits.
 
 ## Building
 
@@ -69,8 +81,9 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/uv-attributes.md` — UV unwrap/packing, attribute domains and propagation (M03)
 - `docs/modeling.md` — modeling operations and remaps (M02)
 - `docs/mograph.md` — cloners, distributions, effectors and fields (M04)
+- `docs/agent-alpha.md` — install/connect on-ramp
+- `docs/agent-authoring.md`, `docs/agent-protocol.md` — agent interface design and implemented protocol
 - `docs/animation.md` — curves, tangents, layers, clips and parameter bindings (M06)
-- `docs/agent-authoring.md`, `docs/agent-protocol.md` — agent interface design
 - `docs/primitives.md`, `docs/semantic-world.md`, `docs/core-boundary.md`
 
 ## License
