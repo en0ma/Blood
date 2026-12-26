@@ -282,6 +282,8 @@ class CliModes(unittest.TestCase):
                 data["evidence"]["sequence"]["distinct_digests"], 36)
             self.assertGreater(
                 data["evidence"]["document"]["bytes"], 1048576)
+            self.assertGreater(data["evidence"]["defect"]
+                               ["pixels_before"], 0)
             self.assertEqual(data["evidence"]["defect"]
                              ["pixels_after"], 0)
             self.assertGreater(
@@ -489,6 +491,54 @@ class MographDepth2(unittest.TestCase):
             traced = call("mograph.tracer", {
                 "cloner": 0, "times": [0, 0.5, 1], "width": 0.1})
             self.assertEqual(len(traced["trails"]), 4)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=60)
+
+
+    def test_fluids_slice2_sparse_levelset_coupling(self):
+        proc = subprocess.Popen([ENGINE, "serve"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        revision = 0
+        def call(method, params, mutating=True):
+            nonlocal revision
+            params = dict(params)
+            if mutating:
+                params["expected_revision"] = revision
+            proc.stdin.write(json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": method,
+                 "params": params}) + "\n")
+            proc.stdin.flush()
+            out = json.loads(proc.stdout.readline())
+            self.assertIn("result", out, out)
+            if mutating:
+                revision = out["result"]["revision"]
+            return out["result"]
+        try:
+            smoke = call("fluid.create_smoke", {
+                "divergence_limit": 0.5, "residual_limit": 0.25,
+                "adaptive_max_iterations": 200, "shadow_steps": 8,
+                "multiple_scatter": 0.5,
+                "source": {"center": [0, 0.2, 0], "density_rate": 2,
+                           "temperature_rate": 3,
+                           "velocity": [0, 0.8, 0]}})
+            self.assertIn("active_tiles", smoke)
+            self.assertIn("sparse_memory_bytes", smoke)
+            call("fluid.step", {"kind": "smoke", "id": 0, "steps": 20})
+            inspected = call("fluid.inspect", {"kind": "smoke", "id": 0},
+                             mutating=False)
+            self.assertEqual(inspected["tick"], 20)
+            self.assertGreater(inspected["active_tiles"], 0)
+            self.assertEqual(inspected["rejected_steps"], 0)
+            liquid = call("fluid.create_liquid", {
+                "level_band": 3, "liquid_density": 2})
+            self.assertGreater(liquid["level_band_nodes"], 0)
+            self.assertGreater(liquid["level_set_volume"], 0)
+            call("fluid.add_solid", {
+                "kind": "liquid", "id": 0, "shape": "box",
+                "center": [0, 0.3, 0], "half_extents": [0.6, 0.15, 0.6],
+                "mass": 0.5})
+            call("fluid.step", {"kind": "liquid", "id": 0, "steps": 10})
         finally:
             proc.stdin.close()
             proc.wait(timeout=60)
