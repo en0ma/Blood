@@ -1,0 +1,541 @@
+namespace spatial
+
+// M24 character depth slice 2 matrix (#167): rig-pose animation
+// channels + sequence evaluation, BVH import/contacts, muscles,
+// pose volumes, templates, weight smoothing/mirroring, scene-object
+// constraint targets, authored round-trip, protocol ops.
+
+fn c2t_approx(a: f64, b: f64) -> bool { (a - b).abs() < 0.000001 }
+fn c2t_vec(a: Vec3, b: Vec3) -> bool {
+    c2t_approx(a.x, b.x) && c2t_approx(a.y, b.y) && c2t_approx(a.z, b.z)
+}
+fn c2t_v(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+fn c2t_zero() -> Vec3 { c2t_v(0.0, 0.0, 0.0) }
+fn c2t_iq() -> Quaternion { Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+fn c2t_chain3() -> Skeleton {
+    let skeleton = Skeleton.new()
+    assert skeleton.add_joint(.None, Transform.translation(c2t_zero()), JointLimit.none()).is_some()
+    assert skeleton.add_joint(.Some(0), Transform.translation(c2t_v(0.0, 1.0, 0.0)), JointLimit.none()).is_some()
+    assert skeleton.add_joint(.Some(1), Transform.translation(c2t_v(0.0, 1.0, 0.0)), JointLimit.none()).is_some()
+    skeleton
+}
+
+fn c2t_bar(segments: u64) -> Mesh {
+    let mesh = Mesh.new()
+    for ring in 0..segments + 1 {
+        let y = ring.to_f64()
+        mesh.add_vertex(c2t_v(-0.25, y, -0.25))
+        mesh.add_vertex(c2t_v(0.25, y, -0.25))
+        mesh.add_vertex(c2t_v(0.25, y, 0.25))
+        mesh.add_vertex(c2t_v(-0.25, y, 0.25))
+    }
+    for ring in 0..segments {
+        let a = ring * 4
+        let b = (ring + 1) * 4
+        for side in 0..4 {
+            let next = (side + 1) % 4
+            assert mesh.add_quad(a + side, a + next, b + next, b + side)
+        }
+    }
+    assert mesh.add_quad(3, 2, 1, 0)
+    let top = segments * 4
+    assert mesh.add_quad(top, top + 1, top + 2, top + 3)
+    mesh
+}
+
+fn c2t_rig_scene() -> Scene {
+    let scene = Scene.new()
+    assert scene.add(move c2t_bar(2), Transform.translation(c2t_zero()), .None).is_some()
+    let skeleton = c2t_chain3()
+    if skin_weights_geodesic(c2t_bar(2), skeleton.clone(), 2, 2.0) is .Some(weights) {
+        assert scene.add_rig(scene.revision(), 0, skeleton, weights, rig_skin_linear()).is_some()
+    } else { assert false }
+    scene
+}
+
+fn c2t_stack(keys: Vec<CurveKey>) -> LayerStack {
+    let curve = Curve.new()
+    for i in 0..keys.len() { assert curve.set_key(keys[i]) }
+    let stack = LayerStack.new(0.0)
+    if AnimLayer.new(curve, 1.0, 0) is .Some(layer) {
+        assert stack.add_layer(layer)
+    } else { assert false }
+    stack
+}
+
+fn c2t_bvh() -> str {
+    "HIERARCHY\nROOT Hips\n{\n OFFSET 0 100 0\n CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n JOINT Spine\n {\n  OFFSET 0 10 0\n  CHANNELS 3 Zrotation Xrotation Yrotation\n  JOINT Head\n  {\n   OFFSET 0 10 0\n   CHANNELS 3 Zrotation Xrotation Yrotation\n   End Site\n   {\n    OFFSET 0 10 0\n   }\n  }\n }\n JOINT Foot\n {\n  OFFSET 10 -90 0\n  CHANNELS 3 Xposition Yposition Zposition\n  End Site\n  {\n   OFFSET 0 -10 0\n  }\n }\n}\nMOTION\nFrames: 4\nFrame Time: 0.25\n0 100 0 0 0 0 0 0 0 0 0 0 0 0 0\n0 100 0 90 0 0 0 0 0 0 0 0 0 0 0\n10 90 0 90 0 0 -90 0 0 0 0 0 0 0 0\n10 90 0 90 0 0 -90 0 0 45 0 0 0 0 0\n"
+}
+
+test "rig channel encoding round-trips joint and component" {
+    assert rig_anim_channel(0, 0) == 30
+    assert rig_anim_channel(2, 5) == 47
+    assert rig_anim_joint(47) == 2
+    assert rig_anim_component(47) == 5
+    assert rig_anim_is_rig_channel(30)
+    assert !rig_anim_is_rig_channel(29)
+    // Euler <-> quaternion round-trip, including gimbal-adjacent.
+    let cases = [c2t_v(0.3, -0.5, 1.2), c2t_v(0.0, 0.0, 0.0), c2t_v(-1.0, 1.4, 0.2)]
+    for i in 0..cases.len() {
+        if rig_euler_quaternion(cases[i]) is .Some(q) {
+            if rig_pose_euler(q) is .Some(euler) {
+                assert c2t_vec(euler, cases[i])
+            } else { assert false }
+        } else { assert false }
+    }
+}
+
+test "rig pose channels animate and re-skin through evaluate_animation" {
+    let scene = c2t_rig_scene()
+    let output: u64 = 0
+    if scene.rig_output(0) is .Some(found) { output = found }
+    let top_before = scene.objects[output].mesh.vertex(8) ?? c2t_zero()
+    if scene.add_animation(scene.revision()) is .Some(animation) {
+        // Joint 1 rotation.z: 0 -> -90deg over 1s; joint 0 translation.x 0->0.5.
+        let stack = c2t_stack([CurveKey.linear(0.0, 0.0), CurveKey.linear(1.0, -std.f64.PI / 2.0)])
+        assert scene.bind_animation(scene.revision(), animation, rig_anim_channel(1, 2), 0, 0, stack)
+        let stack2 = c2t_stack([CurveKey.linear(0.0, 0.0), CurveKey.linear(1.0, 0.5)])
+        assert scene.bind_animation(scene.revision(), animation, rig_anim_channel(0, 3), 0, 0, stack2)
+        // Duplicate binding rejects; unknown joint rejects.
+        let dup = c2t_stack([CurveKey.linear(0.0, 0.0)])
+        assert !scene.bind_animation(scene.revision(), animation, rig_anim_channel(1, 2), 0, 0, dup)
+        let bad = c2t_stack([CurveKey.linear(0.0, 0.0)])
+        assert !scene.bind_animation(scene.revision(), animation, rig_anim_channel(9, 0), 0, 0, bad)
+        assert scene.evaluate_animation(scene.revision(), animation, 1.0)
+        if scene.rig_joint_world(0, 2) is .Some(world) {
+            // Root shifted +0.5x; joint1 at (0.5,1,0), joint2 rotated
+            // -90 about Z from joint1: (0.5+1, 1, 0).
+            assert c2t_vec(world.origin, c2t_v(1.5, 1.0, 0.0))
+        } else { assert false }
+        let top_after = scene.objects[output].mesh.vertex(8) ?? c2t_zero()
+        assert !c2t_vec(top_before, top_after)
+        // Scrub back to 0 restores rest exactly (idempotent absolute).
+        assert scene.evaluate_animation(scene.revision(), animation, 0.0)
+        if scene.rig_joint_world(0, 2) is .Some(world) {
+            assert c2t_vec(world.origin, c2t_v(0.0, 2.0, 0.0))
+        } else { assert false }
+        let top_rest = scene.objects[output].mesh.vertex(8) ?? c2t_zero()
+        assert c2t_vec(top_before, top_rest)
+    } else { assert false }
+}
+
+test "rig pose channels drive render sequence frames" {
+    let scene = c2t_rig_scene()
+    if scene.add_animation(scene.revision()) is .Some(animation) {
+        let stack = c2t_stack([CurveKey.linear(0.0, 0.0), CurveKey.linear(1.0, -std.f64.PI / 2.0)])
+        assert scene.bind_animation(scene.revision(), animation, rig_anim_channel(1, 2), 0, 0, stack)
+        let camera = RenderCamera.perspective(c2t_v(0.0, 1.0, 6.0), c2t_v(0.0, 1.0, 0.0), c2t_v(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 100.0)
+        let settings = RenderSettings.default(32, 24)
+        let spec = SequenceSpec.new(0, 5, 4, 1)
+        if scene.render_sequence(spec, camera, [], settings, .Some(animation), []) is .Some(result) {
+            assert result.frames.len() == 5
+            // Every frame distinct: the character actually moves.
+            for i in 0..5 {
+                for j in i + 1..5 {
+                    assert result.frames[i].digest != result.frames[j].digest
+                }
+            }
+        } else { assert false }
+    } else { assert false }
+}
+
+test "templates build named skeletons with mirror pairs" {
+    if character_template(character_template_humanoid(), 1.8) is .Some(t) {
+        assert t.skeleton.joint_count() == 24
+        assert t.names.len() == 24
+        assert t.names[0] == "hips"
+        assert t.mirror_left.len() == t.mirror_right.len()
+        assert t.mirror_left.len() == 9
+        if t.skeleton.joint_rest_world(0) is .Some(hips) {
+            assert c2t_approx(hips.origin.y, 0.53 * 1.8)
+        } else { assert false }
+        // Left/right feet symmetric about x=0, near ground.
+        let left_foot = t.mirror_left[7]
+        let right_foot = t.mirror_right[7]
+        if t.skeleton.joint_rest_world(left_foot) is .Some(l) {
+            if t.skeleton.joint_rest_world(right_foot) is .Some(r) {
+                assert c2t_approx(l.origin.x, -r.origin.x)
+                assert l.origin.y < 0.1
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    if character_template(character_template_quadruped(), 1.0) is .Some(t) {
+        assert t.skeleton.joint_count() == 20
+        assert t.names[4] == "head"
+        assert t.mirror_left.len() == 6
+    } else { assert false }
+    if character_template(character_template_biped(), 2.0) is .Some(t) {
+        assert t.skeleton.joint_count() == 17
+    } else { assert false }
+    assert character_template(9, 1.8).is_none()
+    assert character_template(0, 0.0).is_none()
+    assert character_template(0, -1.0).is_none()
+}
+
+test "template rig creation binds weights and poses" {
+    let scene = Scene.new()
+    assert scene.add(move c2t_bar(4), Transform.translation(c2t_zero()), .None).is_some()
+    if scene.add_template_rig(scene.revision(), 0, character_template_biped(), 2.0, 1, 4, 2.0, rig_skin_linear()) is .Some(rig) {
+        if scene.rig_skeleton(rig) is .Some(skeleton) {
+            assert skeleton.joint_count() == 17
+        } else { assert false }
+        assert scene.set_rig_pose(scene.revision(), rig, 1, c2t_iq(), c2t_zero())
+    } else { assert false }
+    assert scene.add_template_rig(scene.revision(), 0, 9, 1.8, 1, 4, 2.0, rig_skin_linear()).is_none()
+}
+
+test "bvh parse builds skeleton poses and end sites" {
+    if bvh_parse(c2t_bvh(), 0.01) is .Some(clip) {
+        assert clip.joint_count() == 6
+        assert clip.frame_count() == 4
+        assert c2t_approx(clip.frame_time, 0.25)
+        assert c2t_approx(clip.duration(), 0.75)
+        assert clip.names[0] == "Hips"
+        assert clip.end_sites[3]
+        assert clip.end_sites[5]
+        assert !clip.end_sites[1]
+        // Frame 0: hips at y=1.0 (100cm scaled), head at 1.2.
+        if bvh_joint_positions(clip.clone(), 2) is .Some(positions) {
+            assert positions.len() == 4
+            assert c2t_vec(positions[0], c2t_v(0.0, 1.2, 0.0))
+            // Frame 2: hips moved to (0.1, 0.9), spine counter-rotated.
+            assert c2t_vec(positions[2], c2t_v(0.0, 1.0, 0.0))
+        } else { assert false }
+        if bvh_joint_positions(clip, 0) is .Some(hips) {
+            assert c2t_vec(hips[0], c2t_v(0.0, 1.0, 0.0))
+            assert c2t_vec(hips[2], c2t_v(0.1, 0.9, 0.0))
+        } else { assert false }
+    } else { assert false }
+    // Rejections: truncated, bad channel, wrong frame count, scale.
+    assert bvh_parse("HIERARCHY\nROOT Hips\n{\n OFFSET 0 0 0\n}\n", 1.0).is_none()
+    assert bvh_parse(c2t_bvh(), 0.0).is_none()
+    assert bvh_parse("", 1.0).is_none()
+}
+
+test "bvh import creates rig animation that evaluates to clip poses" {
+    let scene = Scene.new()
+    assert scene.add(move c2t_bar(2), Transform.translation(c2t_zero()), .None).is_some()
+    if bvh_parse(c2t_bvh(), 0.01) is .Some(clip) {
+        let weights = skin_weights_auto(c2t_bar(2), clip.skeleton.clone(), 2, 2.0) ?? SkinWeights.new([])
+        assert scene.add_rig(scene.revision(), 0, clip.skeleton.clone(), weights, rig_skin_linear()).is_some()
+        // Identity map including end sites.
+        if scene.import_bvh_animation(scene.revision(), 0, clip.clone(), [0, 1, 2, 3, 4, 5], 0.0) is .Some(animation) {
+            assert scene.animation_binding_count(animation) == .Some(36)
+            assert scene.evaluate_animation(scene.revision(), animation, 0.25)
+            if scene.rig_joint_world(0, 0) is .Some(world) {
+                assert c2t_vec(world.origin, c2t_v(0.0, 1.0, 0.0))
+            } else { assert false }
+            // Frame 1: hips rotated 90deg about Z; spine world x = -0.1.
+            if scene.rig_joint_world(0, 1) is .Some(world) {
+                assert c2t_vec(world.origin, c2t_v(-0.1, 1.0, 0.0))
+            } else { assert false }
+            assert scene.evaluate_animation(scene.revision(), animation, 0.75)
+            if scene.rig_joint_world(0, 0) is .Some(world) {
+                assert c2t_vec(world.origin, c2t_v(0.1, 0.9, 0.0))
+            } else { assert false }
+        } else { assert false }
+        // Skip sentinel + duplicate rejection.
+        assert scene.import_bvh_animation(scene.revision(), 0, clip.clone(), [0, 1, 2, 6, 4, 6], 0.0).is_some()
+        assert scene.import_bvh_animation(scene.revision(), 0, clip, [0, 1, 1, 3, 4, 5], 0.0).is_none()
+    } else { assert false }
+}
+
+test "contact intervals detect planted frames with gap merging" {
+    // Foot planted frames 2..5 (y=0.05, still), lifts, plants 9..11.
+    let positions: Vec<Vec3> = []
+    for i in 0..13 {
+        let y: f64 = 0.5
+        let x = i.to_f64() * 0.1
+        if i >= 2 && i <= 5 { y = 0.05 }
+        if i >= 9 && i <= 11 { y = 0.05 }
+        positions.push(c2t_v(x, y, 0.0))
+    }
+    // Planted frames still move in x at 0.1/frame; frame_time 1s and
+    // speed_max 0.15 keeps them in contact, transitions exceed height.
+    if contact_intervals(positions, 4, 1.0, 0.15, 0.3, 2, 0) is .Some(intervals) {
+        assert intervals.len() == 2
+        assert intervals[0].start_frame == 2
+        assert intervals[0].end_frame == 5
+        assert intervals[1].start_frame == 9
+        assert intervals[1].end_frame == 11
+        assert c2t_approx(intervals[0].start_time, 2.0)
+    } else { assert false }
+    // min_frames filters short plants.
+    let short: Vec<Vec3> = [c2t_v(0.0, 0.05, 0.0), c2t_v(0.0, 0.05, 0.0), c2t_v(0.0, 0.9, 0.0)]
+    if contact_intervals(short, 0, 0.1, 0.15, 1.0, 3, 0) is .Some(intervals) {
+        assert intervals.len() == 0
+    } else { assert false }
+    assert contact_intervals([], 0, 0.1, 0.15, 1.0, 1, 0).is_none()
+    assert contact_intervals(short, 0, 0.0, 0.15, 1.0, 1, 0).is_none()
+    // BVH hips stay near y=1.0 at low speed: one contact interval.
+    if bvh_parse(c2t_bvh(), 0.01) is .Some(clip) {
+        if bvh_contact_intervals(clip, 0, 1.05, 1.0, 2, 0) is .Some(intervals) {
+            assert intervals.len() == 1
+            assert intervals[0].start_frame == 0
+            assert intervals[0].end_frame == 3
+        } else { assert false }
+    } else { assert false }
+}
+
+test "muscle bulge and slide follow driver contraction" {
+    let skeleton = c2t_chain3()
+    let points: Vec<Vec3> = [c2t_v(0.2, 0.5, 0.0), c2t_v(0.2, 0.0, 0.0), c2t_v(2.0, 0.5, 0.0)]
+    let weights = SkinWeights.new([
+        [SkinInfluence { joint: 0, weight: 1.0 }],
+        [SkinInfluence { joint: 0, weight: 1.0 }],
+        [SkinInfluence { joint: 0, weight: 1.0 }]
+    ])
+    let muscle = Muscle { joint_a: 0, joint_b: 1, radius: 0.5, bulge: 0.1, slide: 0.05, driver_angle: std.f64.PI / 2.0 }
+    // Rest: no deformation.
+    if skin_points_character(points, skeleton.clone(), weights.clone(), rig_skin_linear(), [], [], [muscle.clone()], []) is .Some(out) {
+        assert c2t_vec(out[0], points[0])
+    } else { assert false }
+    // Contract joint 1 by driver_angle: belly vertex bulges +x and
+    // slides +y; attachment vertex (t=0) only slides; far vertex fixed.
+    if Quaternion.axis_angle(c2t_v(0.0, 0.0, 1.0), std.f64.PI / 2.0) is .Some(q) {
+        assert skeleton.set_pose(1, q, c2t_zero())
+    } else { assert false }
+    if muscle_factor(muscle.clone(), skeleton.clone()) is .Some(f) {
+        assert c2t_approx(f, 1.0)
+    } else { assert false }
+    if skin_points_character(points, skeleton, weights, rig_skin_linear(), [], [], [muscle], []) is .Some(out) {
+        assert out[0].x > 0.2
+        assert out[0].y > 0.5
+        assert c2t_approx(out[1].x, 0.2)
+        assert out[1].y > 0.0
+        assert c2t_vec(out[2], points[2])
+    } else { assert false }
+    let bad = Muscle { joint_a: 1, joint_b: 1, radius: 0.5, bulge: 0.1, slide: 0.0, driver_angle: 1.0 }
+    assert !bad.valid(3)
+}
+
+test "pose volume interpolates samples exactly and masks by sphere" {
+    let skeleton = c2t_chain3()
+    let points: Vec<Vec3> = [c2t_v(0.0, 1.0, 0.0), c2t_v(5.0, 5.0, 0.0)]
+    let weights = SkinWeights.new([
+        [SkinInfluence { joint: 0, weight: 1.0 }],
+        [SkinInfluence { joint: 0, weight: 1.0 }]
+    ])
+    let bent = c2t_iq()
+    if Quaternion.axis_angle(c2t_v(0.0, 0.0, 1.0), std.f64.PI / 2.0) is .Some(q) { bent = q } else { assert false }
+    let volume = PoseVolume {
+        driver_joint: 1, center: c2t_v(0.0, 1.0, 0.0), radius: 1.0, width: 0.5,
+        samples: [
+            PoseVolumeSample { rotation: c2t_iq(), deltas: [c2t_zero(), c2t_v(1.0, 0.0, 0.0)] },
+            PoseVolumeSample { rotation: bent, deltas: [c2t_v(0.0, 0.0, 0.4), c2t_v(1.0, 0.0, 0.0)] }
+        ]
+    }
+    assert volume.valid(2, 3)
+    // Rest pose = sample 0 exactly; far vertex masked out.
+    if skin_points_character(points, skeleton.clone(), weights.clone(), rig_skin_linear(), [], [], [], [volume.clone()]) is .Some(out) {
+        assert c2t_vec(out[0], points[0])
+        assert c2t_vec(out[1], points[1])
+    } else { assert false }
+    // Bent pose = sample 1 exactly at mask center (mask 1).
+    assert skeleton.set_pose(1, bent, c2t_zero())
+    if pose_volume_weights(volume.clone(), skeleton.clone()) is .Some(w) {
+        assert c2t_approx(w[0], 0.0)
+        assert c2t_approx(w[1], 1.0)
+    } else { assert false }
+    if skin_points_character(points, skeleton.clone(), weights.clone(), rig_skin_linear(), [], [], [], [volume.clone()]) is .Some(out) {
+        assert c2t_vec(out[0], c2t_v(0.0, 1.0, 0.4))
+        assert c2t_vec(out[1], points[1])
+    } else { assert false }
+    // Halfway pose: weights sum to 1, delta between samples.
+    if Quaternion.axis_angle(c2t_v(0.0, 0.0, 1.0), std.f64.PI / 4.0) is .Some(q) {
+        assert skeleton.set_pose(1, q, c2t_zero())
+    } else { assert false }
+    if pose_volume_weights(volume, skeleton) is .Some(w) {
+        assert c2t_approx(w[0] + w[1], 1.0)
+        assert w[0] > 0.4 && w[0] < 0.6
+    } else { assert false }
+}
+
+test "weight smoothing diffuses and mirroring remaps joints" {
+    let mesh = c2t_bar(2)
+    // Hard weights: bottom rings joint 0, top ring joint 1.
+    let per_vertex: Vec<Vec<SkinInfluence>> = []
+    for v in 0..mesh.vertex_count() {
+        if v < 8 {
+            per_vertex.push([SkinInfluence { joint: 0, weight: 1.0 }])
+        } else {
+            per_vertex.push([SkinInfluence { joint: 1, weight: 1.0 }])
+        }
+    }
+    let weights = SkinWeights.new(per_vertex)
+    if skin_weights_smooth(mesh.clone(), weights.clone(), 2, 4, 0.5, 4) is .Some(smoothed) {
+        assert smoothed.valid(2, 4)
+        // Boundary ring (y=1, vertices 4..7) now blends both joints.
+        let list = smoothed.influences(4)
+        assert list.len() == 2
+        let total: f64 = 0.0
+        for i in 0..list.len() { total += list[i].weight }
+        assert c2t_approx(total, 1.0)
+    } else { assert false }
+    assert skin_weights_smooth(mesh.clone(), weights.clone(), 2, 0, 0.5, 4).is_none()
+    assert skin_weights_smooth(mesh.clone(), weights.clone(), 2, 4, 0.0, 4).is_none()
+    // Mirror: left vertices (x<0) weighted joint 1, right joint 2;
+    // mirrored result swaps them.
+    let points: Vec<Vec3> = []
+    let mirror_rows: Vec<Vec<SkinInfluence>> = []
+    for v in 0..mesh.vertex_count() {
+        if mesh.vertex(v) is .Some(p) {
+            points.push(p)
+            if p.x < 0.0 {
+                mirror_rows.push([SkinInfluence { joint: 1, weight: 1.0 }])
+            } else {
+                mirror_rows.push([SkinInfluence { joint: 2, weight: 1.0 }])
+            }
+        } else { assert false }
+    }
+    let mirror_weights = SkinWeights.new(mirror_rows)
+    if skin_weights_mirror(points, mirror_weights, 3, 0.0, [1], [2], 4) is .Some(mirrored) {
+        // Vertex 0 is left (x=-0.25): takes right weights remapped 2->1... 
+        // source is its mirror twin (right, joint 2), remap sends 2->1.
+        let list = mirrored.influences(0)
+        assert list.len() == 1
+        assert list[0].joint == 1
+        let right_list = mirrored.influences(1)
+        assert right_list[0].joint == 2
+    } else { assert false }
+    assert skin_weights_mirror(points, mirror_weights, 3, 0.0, [1], [1], 4).is_none()
+}
+
+test "scene smooth and mirror weight strokes commit atomically" {
+    let scene = c2t_rig_scene()
+    let before = scene.revision()
+    assert scene.smooth_rig_weights(scene.revision(), 0, 2, 0.5, 4)
+    assert scene.revision() == before + 1
+    assert !scene.smooth_rig_weights(scene.revision(), 0, 0, 0.5, 4)
+    assert scene.mirror_rig_weights(scene.revision(), 0, 0.0, [1], [2], 4)
+    if scene.rig_weights(0) is .Some(weights) {
+        assert weights.valid(3, 4)
+    } else { assert false }
+}
+
+test "scene-object constraint targets follow the object" {
+    let scene = c2t_rig_scene()
+    // Target object at (1, 2, 0).
+    assert scene.add(move c2t_bar(1), Transform.translation(c2t_v(1.0, 2.0, 0.0)), .None).is_some()
+    let target_object: u64 = 2
+    let constraint = RigConstraint {
+        kind: rig_constraint_point(), joint: 2, target_joint: .None,
+        target_position: c2t_zero(), target_rotation: c2t_iq(),
+        aim_axis: c2t_v(0.0, 1.0, 0.0), weight: 1.0, maintain_offset: false,
+        offset_position: c2t_zero(), offset_rotation: c2t_iq(),
+        target_object: .Some(target_object)
+    }
+    if scene.add_rig_constraint(scene.revision(), 0, constraint) is .Some(residual) {
+        assert residual < 0.000001
+    } else { assert false }
+    if scene.rig_joint_world(0, 2) is .Some(world) {
+        assert c2t_vec(world.origin, c2t_v(1.0, 2.0, 0.0))
+    } else { assert false }
+    // Move the object; re-solving follows it.
+    assert scene.set_local_checked(scene.revision(), target_object, Transform.translation(c2t_v(-1.0, 2.5, 0.0)))
+    if scene.apply_rig_constraints(scene.revision(), 0) is .Some(residual) {
+        assert residual < 0.000001
+    } else { assert false }
+    if scene.rig_joint_world(0, 2) is .Some(world) {
+        assert c2t_vec(world.origin, c2t_v(-1.0, 2.5, 0.0))
+    } else { assert false }
+    // Pose edits keep the lock (constraint stack re-solves on commit).
+    assert scene.set_rig_pose(scene.revision(), 0, 1, c2t_iq(), c2t_v(0.3, 0.0, 0.0))
+    if scene.rig_joint_world(0, 2) is .Some(world) {
+        assert c2t_vec(world.origin, c2t_v(-1.0, 2.5, 0.0))
+    } else { assert false }
+    // Output object as target rejects (feedback loop).
+    let output: u64 = 0
+    if scene.rig_output(0) is .Some(found) { output = found }
+    let bad = RigConstraint {
+        kind: rig_constraint_point(), joint: 2, target_joint: .None,
+        target_position: c2t_zero(), target_rotation: c2t_iq(),
+        aim_axis: c2t_v(0.0, 1.0, 0.0), weight: 1.0, maintain_offset: false,
+        offset_position: c2t_zero(), offset_rotation: c2t_iq(),
+        target_object: .Some(output)
+    }
+    assert scene.add_rig_constraint(scene.revision(), 0, bad).is_none()
+}
+
+test "authored round-trip preserves muscles volumes and object targets" {
+    let scene = c2t_rig_scene()
+    assert scene.add(move c2t_bar(1), Transform.translation(c2t_v(1.0, 2.0, 0.0)), .None).is_some()
+    let muscle = Muscle { joint_a: 0, joint_b: 1, radius: 0.5, bulge: 0.1, slide: 0.02, driver_angle: 1.0 }
+    assert scene.add_rig_muscle(scene.revision(), 0, muscle).is_some()
+    let deltas: Vec<Vec3> = []
+    for v in 0..12 { deltas.push(c2t_zero()) }
+    deltas[8] = c2t_v(0.0, 0.0, 0.3)
+    let bent = c2t_iq()
+    if Quaternion.axis_angle(c2t_v(0.0, 0.0, 1.0), 1.0) is .Some(q) { bent = q } else { assert false }
+    let volume = PoseVolume {
+        driver_joint: 1, center: c2t_v(0.0, 2.0, 0.0), radius: 1.0, width: 0.5,
+        samples: [
+            PoseVolumeSample { rotation: c2t_iq(), deltas: deltas.clone() },
+            PoseVolumeSample { rotation: bent, deltas: deltas }
+        ]
+    }
+    assert scene.add_rig_pose_volume(scene.revision(), 0, volume).is_some()
+    let constraint = RigConstraint {
+        kind: rig_constraint_point(), joint: 2, target_joint: .None,
+        target_position: c2t_zero(), target_rotation: c2t_iq(),
+        aim_axis: c2t_v(0.0, 1.0, 0.0), weight: 1.0, maintain_offset: false,
+        offset_position: c2t_zero(), offset_rotation: c2t_iq(),
+        target_object: .Some(2)
+    }
+    assert scene.add_rig_constraint(scene.revision(), 0, constraint).is_some()
+    // Animation with rig channels also persists.
+    if scene.add_animation(scene.revision()) is .Some(animation) {
+        let stack = c2t_stack([CurveKey.linear(0.0, 0.0), CurveKey.linear(1.0, 0.5)])
+        assert scene.bind_animation(scene.revision(), animation, rig_anim_channel(1, 2), 0, 0, stack)
+    } else { assert false }
+    let saved = scene.project_save(.None, 1, 24)
+    assert saved.ok
+    let reopened = Scene.new()
+    let opened = reopened.project_open(reopened.revision(), saved.text.clone())
+    assert opened.ok
+    assert reopened.rig_muscle_count(0) == .Some(1)
+    assert reopened.rig_pose_volume_count(0) == .Some(1)
+    assert reopened.rig_constraint_count(0) == .Some(1)
+    // Object-target lock still resolves after reopen.
+    if reopened.rig_joint_world(0, 2) is .Some(world) {
+        assert c2t_vec(world.origin, c2t_v(1.0, 2.0, 0.0))
+    } else { assert false }
+    // Resave reopens with identical character2 state
+    // (source_revision is monotonic across open, so bytes differ).
+    let resaved = reopened.project_save(.None, 1, 24)
+    assert resaved.ok
+    let again = Scene.new()
+    assert again.project_open(again.revision(), resaved.text).ok
+    assert again.rig_muscle_count(0) == .Some(1)
+    assert again.rig_pose_volume_count(0) == .Some(1)
+    assert again.rig_constraint_count(0) == .Some(1)
+    // Rig-channel animation evaluates after reopen.
+    assert reopened.evaluate_animation(reopened.revision(), 0, 1.0)
+}
+
+test "protocol rig template bvh muscle volume and channels" {
+    let session = AgentSession.new()
+    let create = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"object.create_box\",\"params\":{\"expected_revision\":0,\"size\":[0.5,2,0.5],\"origin\":[0,1,0]}}")
+    assert !create.contains("\"error\"")
+    let template = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"rig.template\",\"params\":{\"expected_revision\":1,\"object\":0,\"template\":\"biped\",\"height\":2.0}}")
+    assert !template.contains("\"error\"")
+    assert template.contains("\"joints\":17")
+    assert template.contains("left_foot")
+    let muscle = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"rig.muscle\",\"params\":{\"expected_revision\":3,\"rig\":0,\"joint_a\":1,\"joint_b\":2,\"radius\":0.4,\"bulge\":0.05}}")
+    assert !muscle.contains("\"error\"")
+    let inspect = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"rig.inspect\",\"params\":{\"rig\":0}}")
+    assert inspect.contains("\"muscles\":1")
+    assert inspect.contains("\"pose_volumes\":0")
+    // Bind a rig channel and evaluate.
+    let anim = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"animate.create\",\"params\":{\"expected_revision\":4}}")
+    assert !anim.contains("\"error\"")
+    let bind = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"animate.bind\",\"params\":{\"expected_revision\":5,\"animation\":0,\"channel\":\"rig.rotation.z\",\"target\":0,\"joint\":1,\"layers\":[{\"weight\":1,\"mode\":\"override\",\"keys\":[{\"time\":0,\"value\":0,\"interp\":\"linear\"},{\"time\":1,\"value\":-1.0,\"interp\":\"linear\"}]}]}}")
+    assert !bind.contains("\"error\"")
+    assert bind.contains("rig.rotation.z")
+    let evaluate = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"animate.evaluate\",\"params\":{\"expected_revision\":6,\"animation\":0,\"time\":1.0}}")
+    assert !evaluate.contains("\"error\"")
+    // Rig channel without joint rejects.
+    let bad_bind = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"animate.bind\",\"params\":{\"expected_revision\":7,\"animation\":0,\"channel\":\"rig.rotation.x\",\"target\":0,\"layers\":[{\"weight\":1,\"mode\":\"override\",\"keys\":[{\"time\":0,\"value\":0,\"interp\":\"linear\"}]}]}}")
+    assert bad_bind.contains("\"error\"")
+}
