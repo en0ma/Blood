@@ -4,7 +4,7 @@ Production material authoring for agents: a typed shade graph over the
 existing PBR `Material` (linear base color, roughness, metallic,
 emission), procedural and image textures, presets as data, and
 protocol operations. Implementation: `materials.blood`, tests:
-`materials_tests.blood`.
+`materials_tests.blood`, `materials_depth_tests.blood`.
 
 ## Shade graph
 
@@ -86,14 +86,65 @@ before when no graph is present). Checkpoint/rollback covers graphs.
 Mutations require `expected_revision` and are checkpoint-atomic like
 every other operation.
 
+## Layered closures (M15 depth, #158)
+
+Graphs may also drive layered outputs: `clearcoat` /
+`clearcoat_roughness`, `sheen` (color) / `sheen_roughness`,
+`transmission` / `ior` / `transmission_tint`, `subsurface` /
+`subsurface_color` / `subsurface_radius`, `anisotropy` /
+`anisotropy_rotation`, and `displacement`. Evaluation returns them as
+`MaterialLayers` beside the legacy `Material`; scalar channels clamp
+like roughness, colors clamp to [0,1]. A graph driving none of them
+shades byte-identically to the legacy renderer (pinned in tests,
+including a clearcoat-0 graph rendering identically to graphless).
+
+`layered_brdf_components` splits diffuse/specular for GI AOVs:
+clearcoat is a second GGX lobe (F0 0.04) attenuating the base by
+(1 − clearcoat·F(view)); sheen is a grazing retroreflective lobe added
+to diffuse; subsurface is a documented wrap-diffuse approximation
+(diffuse blends toward subsurface_color/π · wrap(n·l, radius));
+anisotropy stretches GGX alpha along the (rotated) tangent with
+isotropic Smith G. Transmission is not a BRDF term: it derives the
+authored `Transmission` record, so still rendering composites it and
+GI path-traces refraction/Fresnel exactly as authored records.
+
+Displacement is a signed height in world units with a declared
+`displacement_bound` (default 1). Evaluation beyond the bound rejects
+instead of clamping. `material.displace` /
+`Scene.apply_graph_displacement` bakes per-vertex heights along vertex
+normals into the object's modifier stack (geometry owner,
+unsubdivided, UV-assigned; heights averaged over incident faces).
+
+## Texture formats and UDIM
+
+`material.import_texture` / `parse_texture` dispatch by magic bytes:
+PNG (in-repo inflate; 8/16-bit, gray/RGB/RGBA/palette), baseline JPEG
+(Huffman DCT, 4:4:4/4:2:2/4:2:0), OpenEXR scanline (half/float/uint,
+HDR texels preserved above 1), and PPM P3/P6. Input is bounded at
+64 MiB; malformed or truncated files reject atomically with the scene
+unchanged. `srgb` (default true) decodes texels to linear at import;
+EXR is always linear.
+
+Images may carry UDIM tile numbers (1001–1999) via the `tile`
+parameter or graph image `tile` field. When any image is tiled, image
+nodes resolve the tile from the sample UV (tile = 1001 + floor(u) +
+10·floor(v)) and a missing tile rejects evaluation — never a silent
+substitute. Duplicate tiles reject at import.
+
+Graph serialization in `blood-project/1` emits layered outputs, UDIM
+tiles and a non-default displacement bound only when driven, so legacy
+documents stay byte-identical.
+
+
 ## Limitations (honest gaps)
 
-- The `Material` model still has only base/roughness/metallic/
-  emission: no clearcoat, sheen, transmission, subsurface or
-  anisotropy channels yet. The glass preset is an appearance
-  approximation (smooth dielectric + fresnel tint), not refraction.
-- No displacement output or bounds; normal perturb is shading-only.
-- Image import is PPM only (no PNG/JPEG/EXR), no UDIM tiles, no
+- Subsurface is a wrap-diffuse approximation, not a BSSRDF profile;
+  sheen/clearcoat use documented lobe approximations with isotropic
+  Smith G under anisotropy.
+- Displacement bakes to the modifier stack at current tessellation;
+  no render-time tessellation or vector displacement.
+- JPEG is baseline DCT only (no progressive/arithmetic); EXR is
+  uncompressed scanline only; PNG interlace (Adam7) rejects. No
   mip/trilinear selection inside graph image nodes (scene material
   maps keep their existing mip path).
 - Graphs are not serialized by interchange formats yet (OBJ/glTF/

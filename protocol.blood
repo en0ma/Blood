@@ -1417,16 +1417,23 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             revision_param(true)
             param("material", "integer", true, "Material ID")
             param("nodes", "array", true, "Nodes [{kind, a, b, c, value, value2, scalar, scalar2, extra, procedural:{kind,a,b,scale,seed,detail,extra}, image, wrap_u, wrap_v, linear}]; a/b/c are node indices")
-            param("outputs", "object", false, "{base, roughness, metallic, emission, normal} node indices; omitted channels keep stored parameters")
-            param("images", "array", false, "Graph images [{width, height, pixels:[[r,g,b],...], srgb}] for image nodes")
+            param("outputs", "object", false, "{base, roughness, metallic, emission, normal, clearcoat, clearcoat_roughness, sheen, sheen_roughness, transmission, ior, transmission_tint, subsurface, subsurface_color, subsurface_radius, anisotropy, anisotropy_rotation, displacement} node indices; omitted channels keep stored parameters")
+            param("images", "array", false, "Graph images [{width, height, pixels:[[r,g,b],...], srgb, tile}] for image nodes; tile is a UDIM number 1001..1999")
+            param("displacement_bound", "number", false, "Declared displacement bound in world units (default 1); heights beyond it reject")
             param("clear", "boolean", false, "Remove the graph instead (nodes must then be empty)")
         ])
-        spec("material.import_texture", true, "Import a PPM (P3 text in data, or P6/P3 base64 in data_base64) into a material's graph images; returns the image index", [
+        spec("material.import_texture", true, "Import a PNG/JPEG/EXR/PPM texture (P3 text in data, or base64 in data_base64; format by magic bytes) into a material's graph images; returns the image index", [
             revision_param(true)
             param("material", "integer", true, "Material ID")
             param("data", "string", false, "PPM P3 ASCII text")
-            param("data_base64", "string", false, "Base64 PPM (P3 or P6 binary)")
+            param("data_base64", "string", false, "Base64 PNG/JPEG/EXR/PPM bytes")
+            param("tile", "integer", false, "UDIM tile number 1001..1999 for this image")
             param("srgb", "boolean", false, "Decode sRGB texels to linear (default true)")
+        ])
+        spec("material.displace", true, "Bake a material graph's displacement output into an object's modifier stack (per-vertex height along normals, bounded by displacement_bound); returns the modifier index", [
+            revision_param(true)
+            param("object", "integer", true, "Object ID (geometry owner, unsubdivided, UV-assigned)")
+            param("material", "integer", true, "Material ID with a displacement output")
         ])
         spec("material.evaluate", false, "Evaluate a material's shade graph at a UV/normal/view context; graphless materials return stored parameters", [
             revision_param(false)
@@ -6893,8 +6900,12 @@ fn decode_shade_node(value: Json) -> Option<ShadeNode> {
     .Some(node)
 }
 
-fn decode_shade_image(value: Json) -> Option<ImageTexture> {
-    if check_known_fields(value, ["width", "height", "pixels", "srgb"]).is_some() { return .None }
+fn decode_shade_image(value: Json) -> Option<(ImageTexture, u64)> {
+    if check_known_fields(value, ["width", "height", "pixels", "srgb", "tile"]).is_some() { return .None }
+    let tile: u64 = 0
+    if value.clone().field("tile") is .Some(v) {
+        if v.as_u64() is .Some(n) { tile = n } else { return .None }
+    }
     let width: u64 = 0
     let height: u64 = 0
     if value.clone().field("width") is .Some(v) {
@@ -6917,12 +6928,20 @@ fn decode_shade_image(value: Json) -> Option<ImageTexture> {
             }
         } else { return .None }
     } else { return .None }
-    if srgb { return ImageTexture.from_srgb(width, height, pixels) }
-    ImageTexture.new(width, height, pixels)
+    if srgb {
+        if ImageTexture.from_srgb(width, height, pixels) is .Some(image) {
+            return .Some((image, tile))
+        }
+        return .None
+    }
+    if ImageTexture.new(width, height, pixels) is .Some(image) {
+        return .Some((image, tile))
+    }
+    .None
 }
 
 fn execute_set_material_graph(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
-    if check_known_fields(params, ["expected_revision", "material", "nodes", "outputs", "images", "clear"]) is .Some(e) { return (.None, .Some(e)) }
+    if check_known_fields(params, ["expected_revision", "material", "nodes", "outputs", "images", "clear", "displacement_bound"]) is .Some(e) { return (.None, .Some(e)) }
     if revision_guard(s, params, true) is .Some(e) { return (.None, .Some(e)) }
     let material = material_id_param(s, params) ?? return (.None, .Some(invalid_params("material must name an existing material")))
     let clear = false
@@ -6949,20 +6968,26 @@ fn execute_set_material_graph(mut s: Scene, params: Json) -> (Option<Json>, Opti
         } else { return (.None, .Some(invalid_params("nodes must be an array"))) }
     } else { return (.None, .Some(invalid_params("nodes is required"))) }
     let images: Vec<ImageTexture> = []
+    let udim_tiles: Vec<u64> = []
     if params.clone().field("images") is .Some(v) {
         if v.as_array() is .Some(items) {
             if items.len() > shade_max_images() { return (.None, .Some(invalid_params("images exceeds the 64-image graph limit"))) }
             for item in items {
-                let image = decode_shade_image(item) ?? return (.None, .Some(invalid_params("invalid graph image (width/height/pixels/srgb)")))
-                images.push(image.clone())
+                let decoded = decode_shade_image(item) ?? return (.None, .Some(invalid_params("invalid graph image (width/height/pixels/srgb/tile)")))
+                images.push(decoded.0.clone())
+                udim_tiles.push(decoded.1)
             }
         } else { return (.None, .Some(invalid_params("images must be an array"))) }
     }
     let outputs = ShadeOutputs.none()
     if params.clone().field("outputs") is .Some(v) {
-        if check_known_fields(v, ["base", "roughness", "metallic", "emission", "normal"]) is .Some(e) { return (.None, .Some(e)) }
-        for slot in 0..5 {
-            let key = if slot == 0 { "base" } else if slot == 1 { "roughness" } else if slot == 2 { "metallic" } else if slot == 3 { "emission" } else { "normal" }
+        let output_names: Vec<str> = ["base", "roughness", "metallic", "emission", "normal",
+            "clearcoat", "clearcoat_roughness", "sheen", "sheen_roughness", "transmission",
+            "ior", "transmission_tint", "subsurface", "subsurface_color", "subsurface_radius",
+            "anisotropy", "anisotropy_rotation", "displacement"]
+        if check_known_fields(v, output_names.clone()) is .Some(e) { return (.None, .Some(e)) }
+        for slot in 0..output_names.len() {
+            let key = output_names[slot]
             if v.clone().field(key) is .Some(entry) {
                 if entry.clone().is_null() { continue }
                 let index = entry.as_u64() ?? return (.None, .Some(invalid_params("outputs.${key} must be a node index or null")))
@@ -6970,12 +6995,31 @@ fn execute_set_material_graph(mut s: Scene, params: Json) -> (Option<Json>, Opti
                 else if slot == 1 { outputs.roughness = .Some(index) }
                 else if slot == 2 { outputs.metallic = .Some(index) }
                 else if slot == 3 { outputs.emission = .Some(index) }
-                else { outputs.normal = .Some(index) }
+                else if slot == 4 { outputs.normal = .Some(index) }
+                else if slot == 5 { outputs.clearcoat = .Some(index) }
+                else if slot == 6 { outputs.clearcoat_roughness = .Some(index) }
+                else if slot == 7 { outputs.sheen = .Some(index) }
+                else if slot == 8 { outputs.sheen_roughness = .Some(index) }
+                else if slot == 9 { outputs.transmission = .Some(index) }
+                else if slot == 10 { outputs.ior = .Some(index) }
+                else if slot == 11 { outputs.transmission_tint = .Some(index) }
+                else if slot == 12 { outputs.subsurface = .Some(index) }
+                else if slot == 13 { outputs.subsurface_color = .Some(index) }
+                else if slot == 14 { outputs.subsurface_radius = .Some(index) }
+                else if slot == 15 { outputs.anisotropy = .Some(index) }
+                else if slot == 16 { outputs.anisotropy_rotation = .Some(index) }
+                else { outputs.displacement = .Some(index) }
             }
         }
     }
+    let displacement_bound = shade_default_displacement_bound()
+    if params.clone().field("displacement_bound") is .Some(v) {
+        if v.as_f64() is .Some(parsed) {
+            displacement_bound = parsed
+        } else { return (.None, .Some(invalid_params("displacement_bound must be a number"))) }
+    }
     let fallback = s.material(material) ?? return (.None, .Some(rejected("material vanished")))
-    let graph = ShadeGraph { nodes: nodes.clone(), images: images.clone(), outputs: outputs, fallback: fallback }
+    let graph = ShadeGraph { nodes: nodes.clone(), images: images.clone(), outputs: outputs, fallback: fallback, udim_tiles: udim_tiles.clone(), displacement_bound: displacement_bound }
     let report = graph.validate()
     if !report.valid {
         return (.None, .Some(rejected("invalid shade graph: error ${report.error} at node ${report.node}; scene unchanged")))
@@ -6992,7 +7036,7 @@ fn execute_set_material_graph(mut s: Scene, params: Json) -> (Option<Json>, Opti
 }
 
 fn execute_import_material_texture(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
-    if check_known_fields(params, ["expected_revision", "material", "data", "data_base64", "srgb"]) is .Some(e) { return (.None, .Some(e)) }
+    if check_known_fields(params, ["expected_revision", "material", "data", "data_base64", "srgb", "tile"]) is .Some(e) { return (.None, .Some(e)) }
     if revision_guard(s, params, true) is .Some(e) { return (.None, .Some(e)) }
     let material = material_id_param(s, params) ?? return (.None, .Some(invalid_params("material must name an existing material")))
     let srgb = true
@@ -7015,16 +7059,36 @@ fn execute_import_material_texture(mut s: Scene, params: Json) -> (Option<Json>,
         } else { return (.None, .Some(invalid_params("data_base64 must be a string"))) }
     }
     if !have { return (.None, .Some(invalid_params("data or data_base64 is required"))) }
-    if bytes.len() > ppm_max_input_bytes() {
+    if bytes.len() > texture_max_input_bytes() {
         return (.None, .Some(invalid_params("texture exceeds the 64 MiB import bound")))
     }
-    if s.import_material_texture(s.revision(), material, bytes, srgb) is .Some(index) {
+    let tile: u64 = 0
+    if params.clone().field("tile") is .Some(v) {
+        if v.as_u64() is .Some(n) { tile = n } else { return (.None, .Some(invalid_params("tile must be a UDIM tile number"))) }
+    }
+    if s.import_material_texture_tile(s.revision(), material, bytes, srgb, tile) is .Some(index) {
         return (.Some(result_with_revision(s, [
             JsonField { key: "material", value: json_number(material) }
             JsonField { key: "image", value: json_number(index) }
         ])), .None)
     }
-    (.None, .Some(rejected("PPM import rejected: malformed or unsupported texture; scene unchanged")))
+    (.None, .Some(rejected("texture import rejected: malformed or unsupported PNG/JPEG/EXR/PPM; scene unchanged")))
+}
+
+fn execute_displace_material(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "object", "material"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let object: u64 = 0
+    if required_object(s, params.clone(), "object") is .Some(id) { object = id } else { return (.None, .Some(invalid_params("object must be an existing object ID"))) }
+    let material = material_id_param(s, params) ?? return (.None, .Some(invalid_params("material must name an existing material")))
+    if s.apply_graph_displacement(s.revision(), object, material) is .Some(index) {
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "object", value: json_number(object) }
+            JsonField { key: "material", value: json_number(material) }
+            JsonField { key: "modifier", value: json_number(index) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("displacement rejected: needs geometry-owner object with assigned UVs and a graph displacement output within bound; scene unchanged")))
 }
 
 fn execute_evaluate_material(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
@@ -7050,6 +7114,22 @@ fn execute_evaluate_material(s: Scene, params: Json) -> (Option<Json>, Option<Pr
         let normal_json = Json.Null
         if evaluated.normal is .Some(n) { normal_json = json_vec3(n) }
         fields.push(JsonField { key: "normal", value: normal_json })
+        let layers = evaluated.layers
+        fields.push(JsonField { key: "layers", value: Json.Object([
+            JsonField { key: "clearcoat", value: Json.Number(layers.clearcoat) }
+            JsonField { key: "clearcoat_roughness", value: Json.Number(layers.clearcoat_roughness) }
+            JsonField { key: "sheen", value: json_vec3(layers.sheen) }
+            JsonField { key: "sheen_roughness", value: Json.Number(layers.sheen_roughness) }
+            JsonField { key: "transmission", value: Json.Number(layers.transmission) }
+            JsonField { key: "ior", value: Json.Number(layers.ior) }
+            JsonField { key: "transmission_tint", value: json_vec3(layers.transmission_tint) }
+            JsonField { key: "subsurface", value: Json.Number(layers.subsurface) }
+            JsonField { key: "subsurface_color", value: json_vec3(layers.subsurface_color) }
+            JsonField { key: "subsurface_radius", value: Json.Number(layers.subsurface_radius) }
+            JsonField { key: "anisotropy", value: Json.Number(layers.anisotropy) }
+            JsonField { key: "anisotropy_rotation", value: Json.Number(layers.anisotropy_rotation) }
+            JsonField { key: "displacement", value: Json.Number(layers.displacement) }
+        ]) })
         fields.push(JsonField { key: "evaluated_nodes", value: json_number(evaluated.evaluated_nodes) })
         return (.Some(result_with_revision(s, move fields)), .None)
     }
@@ -7073,6 +7153,24 @@ fn execute_inspect_material(s: Scene, params: Json) -> (Option<Json>, Option<Pro
     }
     fields.push(JsonField { key: "nodes", value: json_number(node_count) })
     fields.push(JsonField { key: "images", value: json_number(image_count) })
+    if s.material_graph(material) is .Some(graph) {
+        let output_names: Vec<str> = ["base", "roughness", "metallic", "emission", "normal",
+            "clearcoat", "clearcoat_roughness", "sheen", "sheen_roughness", "transmission",
+            "ior", "transmission_tint", "subsurface", "subsurface_color", "subsurface_radius",
+            "anisotropy", "anisotropy_rotation", "displacement"]
+        let slots = graph.outputs.slots()
+        let driven: Vec<Json> = []
+        for i in 0..output_names.len() {
+            if slots[i].is_some() { driven.push(Json.Text(output_names[i].clone())) }
+        }
+        fields.push(JsonField { key: "outputs", value: Json.Array(driven) })
+        let tiles: Vec<Json> = []
+        for i in 0..graph.udim_tiles.len() {
+            tiles.push(json_number(graph.udim_tiles[i]))
+        }
+        fields.push(JsonField { key: "udim_tiles", value: Json.Array(tiles) })
+        fields.push(JsonField { key: "displacement_bound", value: Json.Number(graph.displacement_bound) })
+    }
     (.Some(result_with_revision(s, move fields)), .None)
 }
 
@@ -7900,6 +7998,7 @@ fn execute_mutation(mut s: Scene, method: str, params: Json) -> (Option<Json>, O
     else if method == "material.preset" { outcome = execute_material_preset(mut s, params) }
     else if method == "material.set_graph" { outcome = execute_set_material_graph(mut s, params) }
     else if method == "material.import_texture" { outcome = execute_import_material_texture(mut s, params) }
+    else if method == "material.displace" { outcome = execute_displace_material(mut s, params) }
     else if method == "camera.add" { outcome = execute_camera_add(mut s, params) }
     else if method == "camera.set_active" { outcome = execute_camera_set_active(mut s, params) }
     else if method == "deform.add" { outcome = execute_deform_add(mut s, params) }
