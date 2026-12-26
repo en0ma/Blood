@@ -209,3 +209,77 @@ before any threshold is enforced.
    JSON/protocol overhead not yet isolated).
 5. Dedicated-hardware raw trials (30+ warm repetitions, median /
    p95 / RSS) before any regression threshold is enforced.
+
+## Slice 2 measurements (26 Dec 2026, main 32d02b4 base)
+
+Shared VM, Blood v0.0.22 `-O3`, `--samples 3`, medians. Same
+caveats as above: order-of-magnitude, not dedicated-hardware p95.
+
+### Dispatch cost isolation
+
+`operation_lookup` rebuilt the full 157-spec registry (every param
+and summary string) on every dispatch. Measured before: cheap
+read dispatch (`object.inspect`) ~25.1 µs, unknown method
+~22.9 µs — almost all registry construction. Dispatch now
+binary-searches a name-only table (`operation_mutates`, pinned
+against the registry by `scale2_tests.blood`); discovery still
+serializes the full registry. After: inspect ~2.7 µs (9x),
+unknown ~0.65 µs (35x). Remaining inspect cost is handler +
+result JSON + the read/mutation if-chains.
+
+### Compact authored encoding
+
+Exact tiers only (bit-identical decode, including zero signs):
+identity basis = origin only, diagonal = 3 numbers, pure
+rotation = x/y columns, else full basis; object fields at decode
+defaults are omitted. Per linked instance ~322 B -> ~81 B;
+10k-instance document ~3.2 MiB -> 814,854 B (under the 1 MiB
+protocol-text bound); 100k-instance save ~232 ms. Authored
+object cap raised 65,536 -> 262,144 (64 MiB / 4M-node bounds
+unchanged). Save 10k ~19.8 ms.
+
+### Query index caching
+
+Protocol queries rebuilt the evaluated-face BVH per call: build
+at 10k instances ~86 ms. `Scene.query_index_cached` caches by
+scene revision (every mutation bumps it; checkpoint snapshots
+drop the cache): cached call ~1.8 ms (index clone), ~49x.
+Build/hit counters are exposed for tests and agents.
+
+### Larger fixtures
+
+- 100k linked instances: fixture + report counters pinned;
+  checkpoint clone ~84.6 ms median, peak RSS ~317 MiB — linear
+  extrapolation of the 10k checkpoint, still the transaction
+  cost ceiling at this scale.
+- 10M evaluated triangles (501 objects, one 20k-face grid owner,
+  10,020,000 evaluated faces): 64x64 TLAS preview ~320 ms
+  median including hierarchy build, peak RSS ~21 MiB.
+- Temporal frame (96x54, animated box, 4 temporal samples):
+  ~30.2 ms. Spatial offsets and the static-camera vignette grid
+  are precomputed once per frame with identical values (output
+  bytes unchanged; equivalence pinned by render_depth_tests).
+- Particle neighbors (10k alive, radius 0.25, cap 16): step
+  ~74 ms vs ~102 ms reported for the same bench in the M21
+  slice. Result-preserving fixes: capped particles skip the
+  27-cell scan, candidate buffer reuse, squared-distance
+  prefilter. Shared-VM variance applies; treat as ~25% class.
+
+### Updated budgets vs targets
+
+| Gate C target | Measured | Status |
+| --- | --- | --- |
+| Warm transform + evaluation p95 < 100 ms @ 10k | Edit + refit median ~10 ms (slice 1) | Plausible, unverified p95 |
+| First useful 512px preview < 1 s @ 10k | ~0.89 s median incl. build (slice 1) | Plausible, unverified p95 |
+| 10k instances / 10M evaluated triangles | 10M-tri 64px preview ~320 ms; 100k instances fixtured | Measured shared-VM, unverified p95 |
+| Project save/open at gate scale | 10k doc 0.81 MiB; 100k save ~232 ms | Open at 100k is the bottleneck (see below) |
+| 2x faster median accepted revision vs C4D | No matched comparison run | Unverified |
+
+Remaining gaps: staged project open at 100k objects measured
+~6.8-9.7 s across runs (JSON parse + decode + evaluate; needless
+deep clones of the payload/record trees were removed without a
+measurable change beyond shared-VM variance, so the cost is in
+parse/decode/evaluate proper), checkpoint clone cost/RSS at 100k
+(shared immutable payloads), dedicated-hardware p95 trials,
+LOD/proxy streaming, parallel evaluation/render tasks, C4D
+comparison. No acceptance checkbox closes on this slice.

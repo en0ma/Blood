@@ -41,8 +41,15 @@ The document is canonical JSON: a manifest (`project_id`, FNV-1a
 `type`/`schema`/`id`). IDs must be sequential per record kind;
 duplicate/gap IDs, missing references, parent/source cycles by
 construction, invalid graphs and non-finite numbers reject. Documents
-are bounded at 64 MiB (4M JSON nodes, 65,536 objects) in this
-version, which covers the Gate C 10k-instance fixture (~3.2 MiB).
+are bounded at 64 MiB (4M JSON nodes, 262,144 objects) in this
+version. Compact transform/record encoding (M26 slice 2, #169)
+stores identity-basis transforms as origin only, diagonal bases
+as 3 numbers, pure rotations as x/y columns (z = cross(x, y)
+exactly), and omits object fields at their decode defaults;
+tiers are emitted only when decoding is bit-exact. The Gate C
+10k-instance fixture is now ~0.81 MiB (was ~3.2 MiB), and a
+100k-instance document fits the format bound. Older documents
+with full bases and every field still decode.
 Documents carried as protocol text remain limited by the 1 MiB
 request line; larger documents travel through the file transport
 below.
@@ -134,9 +141,9 @@ documents that fit the request line.
 
 ## Limitations
 
-- 64 MiB document bound; larger scenes need asset packaging (M27)
-  or compact transform encoding (~322 B per authored instance
-  record today).
+- 64 MiB document bound; larger scenes need asset packaging
+  (M27). Compact encoding brings a linked instance record to
+  ~81 B; unique-geometry scenes still pay full mesh payloads.
 - No `project.*_file` JSON-RPC operations yet (see above); MCP
   tools are generated from protocol discovery, so file transport
   is CLI/native only for now.

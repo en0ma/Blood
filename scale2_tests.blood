@@ -1,0 +1,165 @@
+namespace spatial
+
+// M26 slice 2 matrix (issue #169): dispatch-table pinning, exact
+// compact transform encoding, query-index caching, particle
+// neighbor equivalence, and the 100k-instance / 10M-triangle
+// fixtures. Deterministic counters only; wall-clock evidence lives
+// in performance_benchmarks.blood and docs/performance.md.
+
+fn s2_vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+
+test "dispatch table matches the operation registry exactly" {
+    let registry = operation_registry()
+    assert registry.len() > 100
+    for entry in registry {
+        if operation_mutates(entry.name.clone()) is .Some(found) {
+            assert found == entry.mutates
+        } else { assert false }
+    }
+    assert operation_mutates("nope.not_an_operation").is_none()
+    assert operation_mutates("").is_none()
+    assert operation_mutates("scene.describe") == .Some(false)
+    assert operation_mutates("object.create_box") == .Some(true)
+    assert operation_mutates("transaction.batch") == .Some(true)
+    // Prefix/suffix near-misses must not match.
+    assert operation_mutates("scene.describ").is_none()
+    assert operation_mutates("scene.describe2").is_none()
+}
+
+test "compact transform tiers are exact and lossless" {
+    let identity = Transform.translation(s2_vec(3.0, -2.0, 5.0))
+    assert transform_encoding_tier(identity) == 0
+    let diagonal = Transform {
+        x: s2_vec(2.0, 0.0, 0.0), y: s2_vec(0.0, 0.5, 0.0),
+        z: s2_vec(0.0, 0.0, -3.0), origin: s2_vec(1.0, 1.0, 1.0)
+    }
+    assert transform_encoding_tier(diagonal) == 1
+    let angle: f64 = 0.7
+    let rx = s2_vec(angle.cos(), angle.sin(), 0.0)
+    let ry = s2_vec(-angle.sin(), angle.cos(), 0.0)
+    let rotation = Transform { x: rx, y: ry, z: rx.cross(ry), origin: s2_vec(0.0, 2.0, 0.0) }
+    assert transform_encoding_tier(rotation) == 2
+    let shear = Transform {
+        x: s2_vec(1.0, 0.0, 0.0), y: s2_vec(0.5, 1.0, 0.0),
+        z: s2_vec(0.25, 0.0, 1.0), origin: s2_vec(0.0, 0.0, 0.0)
+    }
+    assert transform_encoding_tier(shear) == 3
+    // Negative zero in a basis component must not take a tier that
+    // would rewrite it as positive zero.
+    let neg_zero = Transform {
+        x: s2_vec(1.0, -0.0, 0.0), y: s2_vec(0.0, 1.0, 0.0),
+        z: s2_vec(0.0, 0.0, 1.0), origin: s2_vec(0.0, 0.0, 0.0)
+    }
+    assert transform_encoding_tier(neg_zero) == 3
+    // Round-trip every tier through authored save/open bit-exactly.
+    let poses: Vec<Transform> = [identity, diagonal, rotation, shear, neg_zero]
+    let s = Scene.new()
+    for pose in poses {
+        if Mesh.box(1.0, 1.0, 1.0) is .Some(m) {
+            assert s.add(move m, pose, .None).is_some()
+        } else { assert false }
+    }
+    let saved = s.project_save(.None, 1, 24)
+    assert saved.ok
+    let fresh = Scene.new()
+    assert fresh.project_open(fresh.revision(), saved.text.clone()).ok
+    for i in 0..poses.len() {
+        if fresh.local(i) is .Some(local) {
+            assert local.x.x == poses[i].x.x && local.x.y == poses[i].x.y && local.x.z == poses[i].x.z
+            assert local.y.x == poses[i].y.x && local.y.y == poses[i].y.y && local.y.z == poses[i].y.z
+            assert local.z.x == poses[i].z.x && local.z.y == poses[i].z.y && local.z.z == poses[i].z.z
+            assert local.origin.x == poses[i].origin.x
+            assert local.origin.y == poses[i].origin.y
+            assert local.origin.z == poses[i].origin.z
+        } else { assert false }
+    }
+    // Re-save of the reopened scene: same size and records (only
+    // source_revision/digest move with the fresh revision).
+    let resaved = fresh.project_save(.None, 1, 24)
+    assert resaved.ok && resaved.text.len() == saved.text.len()
+}
+
+test "compact encoding cuts per-instance authored bytes" {
+    if scale_instance_fixture(1000) is .Some(s) {
+        let bytes = scale_project_bytes(s)
+        assert bytes > 0
+        // Was ~322 B/instance with full-basis transforms; identity
+        // tier must land materially below that.
+        assert bytes / 1000 < 200
+    } else { assert false }
+}
+
+test "query index caches by revision and rebuilds after edits" {
+    if scale_instance_fixture(100) is .Some(s) {
+        assert s.query_cache_builds() == 0 && s.query_cache_hits() == 0
+        if s.query_index_cached() is .Some(index) {
+            assert index.face_count() == 1200
+        } else { assert false }
+        assert s.query_cache_builds() == 1 && s.query_cache_hits() == 0
+        if s.query_index_cached() is .Some(index) {
+            assert index.face_count() == 1200
+            assert index.current(s)
+        } else { assert false }
+        assert s.query_cache_builds() == 1 && s.query_cache_hits() == 1
+        // A placement edit bumps the revision: next query rebuilds
+        // and sees the moved instance, never the stale index.
+        assert s.set_local_checked(s.revision(), 1, Transform.translation(s2_vec(500.0, 0.0, 0.0)))
+        if s.query_index_cached() is .Some(index) {
+            assert index.current(s)
+            let report = index.raycast_all(
+                Ray { origin: s2_vec(500.0, 0.0, -5.0), direction: s2_vec(0.0, 0.0, 1.0) },
+                0.0, 100.0)
+            if report is .Some(found) {
+                assert found.hits.len() > 0
+                assert found.hits[0].object == 1
+            } else { assert false }
+        } else { assert false }
+        assert s.query_cache_builds() == 2
+        // Checkpoint snapshots drop the cache; rollback rebuilds.
+        let checkpoint = s.checkpoint()
+        assert s.set_visible(s.revision(), 1, false)
+        assert s.rollback(s.revision(), checkpoint).is_some()
+        if s.query_index_cached() is .Some(index) {
+            assert index.face_count() == 1200
+        } else { assert false }
+    } else { assert false }
+}
+
+test "protocol queries reuse the cached index" {
+    if scale_instance_fixture(100) is .Some(s) {
+        let params = Json.Object([
+            JsonField { key: "origin", value: Json.Array([Json.Number(0.0), Json.Number(0.0), Json.Number(-5.0)]) }
+            JsonField { key: "direction", value: Json.Array([Json.Number(0.0), Json.Number(0.0), Json.Number(1.0)]) }
+        ])
+        let first = operation_execute(mut s, "query.raycast_all", params.clone())
+        assert first.0.is_some() && first.1.is_none()
+        assert s.query_cache_builds() == 1
+        let second = operation_execute(mut s, "query.raycast_all", params.clone())
+        assert second.0.is_some()
+        assert s.query_cache_builds() == 1 && s.query_cache_hits() == 1
+        if first.0 is .Some(a) {
+            if second.0 is .Some(b) { assert a.encode() == b.encode() } else { assert false }
+        } else { assert false }
+    } else { assert false }
+}
+
+test "large fixtures reach 100k instances and 10M triangles" {
+    if scale_instance_fixture_large(100000) is .Some(s) {
+        let report = s.scale_report()
+        assert report.objects == 100000
+        assert report.linked_instances == 99999
+        assert report.geometry_owners == 1
+        assert report.evaluated_faces == 1200000
+        let checkpoint = s.checkpoint()
+        assert checkpoint.revision() == s.revision()
+    } else { assert false }
+    assert scale_instance_fixture_large(0).is_none()
+    assert scale_instance_fixture_large(scale_large_max_objects() + 1).is_none()
+    if scale_triangle_fixture(500) is .Some(s) {
+        let report = s.scale_report()
+        assert report.objects == 501
+        assert report.geometry_owners == 1
+        assert report.evaluated_faces == 10020000
+    } else { assert false }
+    assert scale_triangle_fixture(1001).is_none()
+}
