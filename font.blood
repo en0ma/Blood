@@ -1,0 +1,1263 @@
+namespace spatial
+
+// M18 text depth (#161): user-supplied TrueType/OpenType glyf outline
+// fonts. No font is bundled; bytes arrive through the protocol
+// (font.import, base64) or the native API and persist as authored
+// font assets in blood-project/1. The built-in stroke font in
+// typography.blood stays as an explicit separate mode.
+//
+// Supported: sfnt 1.0 / 'true' flavour with glyf outlines, cmap
+// format 4 and 12, hmtx advances, kern format 0 pairs, simple and
+// composite glyphs (xy offsets, uniform/xy/2x2 scales, bounded
+// recursion, cycle rejection). Not supported: CFF/CFF2 ('OTTO'),
+// TrueType Collections, GPOS kerning, ligatures/complex shaping,
+// hinting (ignored), colour/variable fonts. Every table, directory
+// entry, offset and count is bounds-checked; malformed fonts reject
+// atomically before any scene mutation.
+//
+// Geometry: quadratic contours flatten within a declared chord
+// tolerance, rings classify by nesting depth (even = exterior,
+// odd = counter hole), caps triangulate with the certified planar
+// triangulator, side walls and miter-offset bevel rings close the
+// solid. A filled glyph is one watertight solid per exterior ring,
+// so signed volume equals filled area times depth (unbeveled) and
+// inspect_defects stays clean — unlike stroke prisms, joints do
+// not overlap or double-count.
+
+fn font_max_bytes() -> u64 { 4194304 }
+fn font_max_glyphs() -> u64 { 16384 }
+fn font_max_mapped() -> u64 { 65536 }
+fn font_max_kern_pairs() -> u64 { 65536 }
+fn font_max_points() -> u64 { 8192 }
+fn font_max_flat_points() -> u64 { 16384 }
+
+pub struct FontFace {
+    priv data: Vec<u8>
+    priv digest: str
+    priv units_per_em: u64
+    priv num_glyphs: u64
+    priv ascender: f64
+    priv descender: f64
+    priv advances: Vec<f64>
+    priv cmap_codepoints: Vec<u64>
+    priv cmap_glyphs: Vec<u64>
+    priv kern_left: Vec<u64>
+    priv kern_right: Vec<u64>
+    priv kern_values: Vec<f64>
+    priv loca: Vec<u64>
+    priv glyf_offset: u64
+    priv glyf_length: u64
+}
+
+fn font_u16(data: Vec<u8>, at: u64) -> Option<u64> {
+    if at + 2 > data.len() { return .None }
+    .Some(data[at].to_u64() * 256 + data[at + 1].to_u64())
+}
+
+fn font_i16(data: Vec<u8>, at: u64) -> Option<f64> {
+    if font_u16(data, at) is .Some(v) {
+        if v >= 32768 { return .Some(v.to_f64() - 65536.0) }
+        return .Some(v.to_f64())
+    }
+    .None
+}
+
+fn font_u32(data: Vec<u8>, at: u64) -> Option<u64> {
+    if at + 4 > data.len() { return .None }
+    .Some(data[at].to_u64() * 16777216 + data[at + 1].to_u64() * 65536 + data[at + 2].to_u64() * 256 + data[at + 3].to_u64())
+}
+
+fn font_tag(data: Vec<u8>, at: u64, tag: str) -> bool {
+    if at + 4 > data.len() || tag.len() != 4 { return false }
+    for i in 0..4 {
+        if data[at + i] != tag.byte(i) { return false }
+    }
+    true
+}
+
+fn font_digest(data: Vec<u8>) -> str {
+    let hash: u64 = 14695981039346656037u64
+    for i in 0..data.len() {
+        hash = (hash ^ data[i].to_u64()).wrapping_mul(1099511628211u64)
+    }
+    let digits = "0123456789abcdef"
+    let out = "fnv1a64:"
+    let shift: u64 = 60
+    while true {
+        let nibble = (hash / (1u64 << shift)) % 16
+        out.push(digits[nibble..nibble + 1].clone())
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}
+
+/// FNV-1a64 digest of raw font bytes, as stored in project records.
+pub fn font_data_digest(data: Vec<u8>) -> str { font_digest(data) }
+
+fn font_table(data: Vec<u8>, wanted: str) -> Option<(u64, u64)> {
+    let count = font_u16(data, 4) ?? return .None
+    for i in 0..count {
+        let at = 12 + i * 16
+        if font_tag(data, at, wanted) {
+            let offset = font_u32(data, at + 8) ?? return .None
+            let length = font_u32(data, at + 12) ?? return .None
+            return .Some((offset, length))
+        }
+    }
+    .None
+}
+
+fn font_parse_cmap4(data: Vec<u8>, base: u64, length: u64, mut codepoints: Vec<u64>, mut glyphs: Vec<u64>) -> bool {
+    let seg_count_x2 = font_u16(data, base + 6) ?? return false
+    if seg_count_x2 == 0 || seg_count_x2 % 2 != 0 { return false }
+    let seg_count = seg_count_x2 / 2
+    if seg_count > 8192 { return false }
+    let need = 16 + seg_count * 8
+    if need > length { return false }
+    let end_base = base + 14
+    let start_base = end_base + seg_count * 2 + 2
+    let delta_base = start_base + seg_count * 2
+    let range_base = delta_base + seg_count * 2
+    let prev_end: u64 = 0
+    let have_prev = false
+    for seg in 0..seg_count {
+        let end_code = font_u16(data, end_base + seg * 2) ?? return false
+        let start_code = font_u16(data, start_base + seg * 2) ?? return false
+        let delta = font_i16(data, delta_base + seg * 2) ?? return false
+        let range_offset = font_u16(data, range_base + seg * 2) ?? return false
+        if start_code > end_code { return false }
+        if have_prev && start_code <= prev_end { return false }
+        prev_end = end_code
+        have_prev = true
+        if end_code - start_code > 65535 { return false }
+        let cp = start_code
+        while cp <= end_code {
+            if cp != 65535 {
+                let glyph: u64 = 0
+                if range_offset == 0 {
+                    let raw = (cp.to_f64() + delta) % 65536.0
+                    glyph = (if raw < 0.0 { raw + 65536.0 } else { raw }).to_u64()
+                } else {
+                    let at = range_base + seg * 2 + range_offset + (cp - start_code) * 2
+                    if at + 2 > base + length { return false }
+                    let raw = font_u16(data, at) ?? return false
+                    if raw != 0 {
+                        let shifted = (raw.to_f64() + delta) % 65536.0
+                        glyph = (if shifted < 0.0 { shifted + 65536.0 } else { shifted }).to_u64()
+                    }
+                }
+                if glyph != 0 {
+                    if codepoints.len() >= font_max_mapped() { return false }
+                    codepoints.push(cp)
+                    glyphs.push(glyph)
+                }
+            }
+            cp += 1
+        }
+    }
+    true
+}
+
+fn font_parse_cmap12(data: Vec<u8>, base: u64, length: u64, mut codepoints: Vec<u64>, mut glyphs: Vec<u64>) -> bool {
+    if length < 16 { return false }
+    let groups = font_u32(data, base + 12) ?? return false
+    if groups > 16384 || 16 + groups * 12 > length { return false }
+    let prev_end: u64 = 0
+    let have_prev = false
+    for g in 0..groups {
+        let at = base + 16 + g * 12
+        let start_code = font_u32(data, at) ?? return false
+        let end_code = font_u32(data, at + 4) ?? return false
+        let start_glyph = font_u32(data, at + 8) ?? return false
+        if start_code > end_code || end_code > 1114111 { return false }
+        if have_prev && start_code <= prev_end { return false }
+        if end_code - start_code >= font_max_mapped() { return false }
+        prev_end = end_code
+        have_prev = true
+        let cp = start_code
+        while cp <= end_code {
+            let glyph = start_glyph + (cp - start_code)
+            if glyph != 0 {
+                if codepoints.len() >= font_max_mapped() { return false }
+                codepoints.push(cp)
+                glyphs.push(glyph)
+            }
+            cp += 1
+        }
+    }
+    true
+}
+
+/// Parse and validate a user-supplied glyf font. .None on any
+/// structural defect; nothing is partially accepted.
+pub fn font_parse(data: Vec<u8>) -> Option<FontFace> {
+    if data.len() < 12 || data.len() > font_max_bytes() { return .None }
+    let flavour = font_u32(data, 0) ?? return .None
+    if flavour != 65536 && !font_tag(data, 0, "true") { return .None }
+    let table_count = font_u16(data, 4) ?? return .None
+    if table_count == 0 || table_count > 64 { return .None }
+    if 12 + table_count * 16 > data.len() { return .None }
+    // Directory bounds and duplicate tags.
+    for i in 0..table_count {
+        let at = 12 + i * 16
+        let offset = font_u32(data, at + 8) ?? return .None
+        let length = font_u32(data, at + 12) ?? return .None
+        if offset > data.len() || length > data.len() - offset { return .None }
+        for j in i + 1..table_count {
+            let other = 12 + j * 16
+            let same = true
+            for k in 0..4 {
+                if data[at + k] != data[other + k] { same = false }
+            }
+            if same { return .None }
+        }
+    }
+    let head = font_table(data, "head") ?? return .None
+    let maxp = font_table(data, "maxp") ?? return .None
+    let hhea = font_table(data, "hhea") ?? return .None
+    let hmtx = font_table(data, "hmtx") ?? return .None
+    let cmap = font_table(data, "cmap") ?? return .None
+    let loca_table = font_table(data, "loca") ?? return .None
+    let glyf = font_table(data, "glyf") ?? return .None
+    if head.1 < 54 || maxp.1 < 6 || hhea.1 < 36 { return .None }
+    if font_u32(data, head.0 + 12) is .Some(magic) {
+        if magic != 1594834165 { return .None }
+    } else { return .None }
+    let units_per_em = font_u16(data, head.0 + 18) ?? return .None
+    if units_per_em < 16 || units_per_em > 16384 { return .None }
+    let loca_format = font_i16(data, head.0 + 50) ?? return .None
+    if loca_format != 0.0 && loca_format != 1.0 { return .None }
+    let num_glyphs = font_u16(data, maxp.0 + 4) ?? return .None
+    if num_glyphs == 0 || num_glyphs > font_max_glyphs() { return .None }
+    let ascender = font_i16(data, hhea.0 + 4) ?? return .None
+    let descender = font_i16(data, hhea.0 + 6) ?? return .None
+    let h_metrics = font_u16(data, hhea.0 + 34) ?? return .None
+    if h_metrics == 0 || h_metrics > num_glyphs { return .None }
+    if hmtx.1 < h_metrics * 4 + (num_glyphs - h_metrics) * 2 { return .None }
+    let advances: Vec<f64> = []
+    for g in 0..num_glyphs {
+        let metric = if g < h_metrics { g } else { h_metrics - 1 }
+        let advance = font_u16(data, hmtx.0 + metric * 4) ?? return .None
+        advances.push(advance.to_f64())
+    }
+    // loca offsets must be monotonic and inside glyf.
+    let loca_entry = if loca_format == 0.0 { 2 } else { 4 }
+    if loca_table.1 < (num_glyphs + 1) * loca_entry { return .None }
+    let loca: Vec<u64> = []
+    for g in 0..num_glyphs + 1 {
+        let raw = if loca_format == 0.0 {
+            (font_u16(data, loca_table.0 + g * 2) ?? return .None) * 2
+        } else {
+            font_u32(data, loca_table.0 + g * 4) ?? return .None
+        }
+        if raw > glyf.1 { return .None }
+        if g > 0 && raw < loca[g - 1] { return .None }
+        loca.push(raw)
+    }
+    // cmap: pick a Unicode subtable (platform 0, or 3/1, 3/10)
+    // with format 12 preferred over format 4.
+    if cmap.1 < 4 { return .None }
+    let cmap_count = font_u16(data, cmap.0 + 2) ?? return .None
+    if cmap_count == 0 || cmap_count > 64 || 4 + cmap_count * 8 > cmap.1 { return .None }
+    let chosen_offset: u64 = 0
+    let chosen_format: u64 = 0
+    let chosen_length: u64 = 0
+    for i in 0..cmap_count {
+        let at = cmap.0 + 4 + i * 8
+        let platform = font_u16(data, at) ?? return .None
+        let encoding = font_u16(data, at + 2) ?? return .None
+        let sub_offset = font_u32(data, at + 4) ?? return .None
+        let unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10))
+        if !unicode { continue }
+        if sub_offset + 2 > cmap.1 { return .None }
+        let format = font_u16(data, cmap.0 + sub_offset) ?? return .None
+        if format != 4 && format != 12 { continue }
+        let sub_length = if format == 4 {
+            font_u16(data, cmap.0 + sub_offset + 2) ?? return .None
+        } else {
+            font_u32(data, cmap.0 + sub_offset + 4) ?? return .None
+        }
+        if sub_length < 16 || sub_offset + sub_length > cmap.1 { return .None }
+        if chosen_format == 0 || (format == 12 && chosen_format == 4) {
+            chosen_offset = sub_offset
+            chosen_format = format
+            chosen_length = sub_length
+        }
+    }
+    if chosen_format == 0 { return .None }
+    let cmap_codepoints: Vec<u64> = []
+    let cmap_glyphs: Vec<u64> = []
+    let cmap_ok = if chosen_format == 4 {
+        font_parse_cmap4(data, cmap.0 + chosen_offset, chosen_length, mut cmap_codepoints, mut cmap_glyphs)
+    } else {
+        font_parse_cmap12(data, cmap.0 + chosen_offset, chosen_length, mut cmap_codepoints, mut cmap_glyphs)
+    }
+    if !cmap_ok || cmap_codepoints.len() == 0 { return .None }
+    for i in 0..cmap_glyphs.len() {
+        if cmap_glyphs[i] >= num_glyphs { return .None }
+    }
+    // kern format 0 (optional table; unsupported subtables skipped,
+    // malformed bounds reject).
+    let kern_left: Vec<u64> = []
+    let kern_right: Vec<u64> = []
+    let kern_values: Vec<f64> = []
+    if font_table(data, "kern") is .Some(kern) {
+        if kern.1 < 4 { return .None }
+        let subtables = font_u16(data, kern.0 + 2) ?? return .None
+        if subtables > 64 { return .None }
+        let at = kern.0 + 4
+        for _s in 0..subtables {
+            if at + 6 > kern.0 + kern.1 { return .None }
+            let sub_length = font_u16(data, at + 2) ?? return .None
+            let coverage = font_u16(data, at + 4) ?? return .None
+            if sub_length < 6 || at + sub_length > kern.0 + kern.1 { return .None }
+            let format = coverage / 256
+            let horizontal = coverage % 2 == 1
+            if format == 0 && horizontal {
+                if sub_length < 14 { return .None }
+                let pairs = font_u16(data, at + 6) ?? return .None
+                if 14 + pairs * 6 > sub_length { return .None }
+                for p in 0..pairs {
+                    let pair_at = at + 14 + p * 6
+                    let left = font_u16(data, pair_at) ?? return .None
+                    let right = font_u16(data, pair_at + 2) ?? return .None
+                    let value = font_i16(data, pair_at + 4) ?? return .None
+                    if left >= num_glyphs || right >= num_glyphs { return .None }
+                    if kern_left.len() >= font_max_kern_pairs() { return .None }
+                    kern_left.push(left)
+                    kern_right.push(right)
+                    kern_values.push(value)
+                }
+            }
+            at += sub_length
+        }
+    }
+    .Some(FontFace {
+        data: data.clone()
+        digest: font_digest(data)
+        units_per_em: units_per_em
+        num_glyphs: num_glyphs
+        ascender: ascender
+        descender: descender
+        advances: move advances
+        cmap_codepoints: move cmap_codepoints
+        cmap_glyphs: move cmap_glyphs
+        kern_left: move kern_left
+        kern_right: move kern_right
+        kern_values: move kern_values
+        loca: move loca
+        glyf_offset: glyf.0
+        glyf_length: glyf.1
+    })
+}
+
+pub fn FontFace.digest(f: FontFace) -> str { f.digest.clone() }
+pub fn FontFace.units_per_em(f: FontFace) -> u64 { f.units_per_em }
+pub fn FontFace.glyph_count(f: FontFace) -> u64 { f.num_glyphs }
+pub fn FontFace.mapped_count(f: FontFace) -> u64 { f.cmap_codepoints.len() }
+pub fn FontFace.kern_pair_count(f: FontFace) -> u64 { f.kern_left.len() }
+pub fn FontFace.data(f: FontFace) -> Vec<u8> { f.data.clone() }
+
+/// Glyph ID for a Unicode codepoint; .None when unmapped (missing
+/// glyphs reject upstream, never substituted).
+pub fn FontFace.glyph_for(f: FontFace, codepoint: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = f.cmap_codepoints.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if f.cmap_codepoints[mid] < codepoint { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < f.cmap_codepoints.len() && f.cmap_codepoints[lo] == codepoint {
+        return .Some(f.cmap_glyphs[lo])
+    }
+    .None
+}
+
+/// Advance width in meters at em size `size`.
+pub fn FontFace.advance(f: FontFace, glyph: u64, size: f64) -> Option<f64> {
+    if glyph >= f.num_glyphs || !(size > 0.0 && size.is_finite()) { return .None }
+    .Some(f.advances[glyph] * size / f.units_per_em.to_f64())
+}
+
+/// Kern adjustment in meters for an adjacent glyph pair (0 if none).
+pub fn FontFace.kern(f: FontFace, left: u64, right: u64, size: f64) -> f64 {
+    if !(size > 0.0 && size.is_finite()) { return 0.0 }
+    for i in 0..f.kern_left.len() {
+        if f.kern_left[i] == left && f.kern_right[i] == right {
+            return f.kern_values[i] * size / f.units_per_em.to_f64()
+        }
+    }
+    0.0
+}
+
+// --- Glyph outlines -------------------------------------------------------
+
+// One contour point in font units: (x, y, on_curve).
+fn font_glyph_contours(f: FontFace, glyph: u64, depth: u64, visiting: Vec<u64>) -> Option<Vec<Vec<(f64, f64, bool)>>> {
+    if glyph >= f.num_glyphs || depth > 4 { return .None }
+    for i in 0..visiting.len() {
+        if visiting[i] == glyph { return .None }
+    }
+    let start = f.loca[glyph]
+    let end = f.loca[glyph + 1]
+    if start == end { return .Some([]) }
+    let base = f.glyf_offset + start
+    let length = end - start
+    if length < 10 { return .None }
+    let contours_count = font_i16(f.data, base) ?? return .None
+    if contours_count >= 0.0 {
+        let count = contours_count.to_u64()
+        if count == 0 || count > 256 { return .None }
+        if 10 + count * 2 + 2 > length { return .None }
+        let end_points: Vec<u64> = []
+        for i in 0..count {
+            let end_point = font_u16(f.data, base + 10 + i * 2) ?? return .None
+            if i > 0 && end_point <= end_points[i - 1] { return .None }
+            end_points.push(end_point)
+        }
+        let point_count = end_points[count - 1] + 1
+        if point_count > font_max_points() { return .None }
+        let at = base + 10 + count * 2
+        let instructions = font_u16(f.data, at) ?? return .None
+        at += 2 + instructions
+        if at > base + length { return .None }
+        let flags: Vec<u64> = []
+        while flags.len() < point_count {
+            if at >= base + length { return .None }
+            let flag = f.data[at].to_u64()
+            at += 1
+            flags.push(flag)
+            if flag % 16 >= 8 {
+                if at >= base + length { return .None }
+                let repeat = f.data[at].to_u64()
+                at += 1
+                for _r in 0..repeat {
+                    if flags.len() >= point_count { return .None }
+                    flags.push(flag)
+                }
+            }
+        }
+        let xs: Vec<f64> = []
+        let x = 0.0
+        for i in 0..point_count {
+            let flag = flags[i]
+            if flag % 4 >= 2 {
+                if at >= base + length { return .None }
+                let delta = f.data[at].to_f64()
+                at += 1
+                x += if flag % 32 >= 16 { delta } else { -delta }
+            } else if flag % 32 < 16 {
+                let delta = font_i16(f.data, at) ?? return .None
+                if at + 2 > base + length { return .None }
+                at += 2
+                x += delta
+            }
+            xs.push(x)
+        }
+        let ys: Vec<f64> = []
+        let y = 0.0
+        for i in 0..point_count {
+            let flag = flags[i]
+            if flag % 8 >= 4 {
+                if at >= base + length { return .None }
+                let delta = f.data[at].to_f64()
+                at += 1
+                y += if flag % 64 >= 32 { delta } else { -delta }
+            } else if flag % 64 < 32 {
+                let delta = font_i16(f.data, at) ?? return .None
+                if at + 2 > base + length { return .None }
+                at += 2
+                y += delta
+            }
+            ys.push(y)
+        }
+        let contours: Vec<Vec<(f64, f64, bool)>> = []
+        let first: u64 = 0
+        for c in 0..count {
+            let contour: Vec<(f64, f64, bool)> = []
+            for i in first..end_points[c] + 1 {
+                contour.push((xs[i], ys[i], flags[i] % 2 == 1))
+            }
+            if contour.len() < 2 { return .None }
+            contours.push(move contour)
+            first = end_points[c] + 1
+        }
+        return .Some(move contours)
+    }
+    // Composite glyph: bounded components with xy offsets and scales.
+    let at = base + 10
+    let more = true
+    let components: u64 = 0
+    let contours: Vec<Vec<(f64, f64, bool)>> = []
+    let total_points: u64 = 0
+    while more {
+        components += 1
+        if components > 64 || at + 4 > base + length { return .None }
+        let flags = font_u16(f.data, at) ?? return .None
+        let component = font_u16(f.data, at + 2) ?? return .None
+        at += 4
+        if component >= f.num_glyphs { return .None }
+        // Point-matching composites are unsupported and reject.
+        if flags % 4 < 2 { return .None }
+        let dx = 0.0
+        let dy = 0.0
+        if flags % 2 == 1 {
+            dx = font_i16(f.data, at) ?? return .None
+            dy = font_i16(f.data, at + 2) ?? return .None
+            at += 4
+        } else {
+            if at + 2 > base + length { return .None }
+            dx = font_i16(f.data, at) ?? return .None
+            if dx >= 128.0 { dx -= 256.0 }
+            dy = font_i16(f.data, at + 1) ?? return .None
+            if dy >= 128.0 { dy -= 256.0 }
+            at += 2
+        }
+        let m00 = 1.0
+        let m01 = 0.0
+        let m10 = 0.0
+        let m11 = 1.0
+        if flags % 16 >= 8 {
+            let scale = (font_i16(f.data, at) ?? return .None) / 16384.0
+            at += 2
+            m00 = scale
+            m11 = scale
+        } else if flags % 128 >= 64 {
+            m00 = (font_i16(f.data, at) ?? return .None) / 16384.0
+            m11 = (font_i16(f.data, at + 2) ?? return .None) / 16384.0
+            at += 4
+        } else if flags % 256 >= 128 {
+            m00 = (font_i16(f.data, at) ?? return .None) / 16384.0
+            m01 = (font_i16(f.data, at + 2) ?? return .None) / 16384.0
+            m10 = (font_i16(f.data, at + 4) ?? return .None) / 16384.0
+            m11 = (font_i16(f.data, at + 6) ?? return .None) / 16384.0
+            at += 8
+        }
+        if at > base + length { return .None }
+        if !m00.is_finite() || !m01.is_finite() || !m10.is_finite() || !m11.is_finite() { return .None }
+        let nested_visiting = visiting.clone()
+        nested_visiting.push(glyph)
+        if font_glyph_contours(f, component, depth + 1, nested_visiting) is .Some(parts) {
+            for part in parts {
+                let contour: Vec<(f64, f64, bool)> = []
+                for point in part {
+                    contour.push((m00 * point.0 + m01 * point.1 + dx, m10 * point.0 + m11 * point.1 + dy, point.2))
+                    total_points += 1
+                    if total_points > font_max_points() { return .None }
+                }
+                contours.push(move contour)
+            }
+        } else { return .None }
+        more = flags % 64 >= 32
+    }
+    .Some(move contours)
+}
+
+fn font_flatten_quad(mut out: Vec<Uv>, a: Uv, control: Uv, b: Uv, tolerance: f64, depth: u64) -> bool {
+    let mid_x = (a.u + 2.0 * control.u + b.u) / 4.0
+    let mid_y = (a.v + 2.0 * control.v + b.v) / 4.0
+    let chord_x = (a.u + b.u) / 2.0
+    let chord_y = (a.v + b.v) / 2.0
+    let error = ((mid_x - chord_x) * (mid_x - chord_x) + (mid_y - chord_y) * (mid_y - chord_y)).sqrt()
+    if error <= tolerance || depth >= 12 {
+        out.push(b)
+        return out.len() <= font_max_flat_points()
+    }
+    let ab = Uv { u: (a.u + control.u) / 2.0, v: (a.v + control.v) / 2.0 }
+    let bc = Uv { u: (control.u + b.u) / 2.0, v: (control.v + b.v) / 2.0 }
+    let mid = Uv { u: (ab.u + bc.u) / 2.0, v: (ab.v + bc.v) / 2.0 }
+    if !font_flatten_quad(mut out, a, ab, mid, tolerance, depth + 1) { return false }
+    font_flatten_quad(mut out, mid, bc, b, tolerance, depth + 1)
+}
+
+// Flatten one contour (font units) to a ring in meters.
+fn font_flatten_contour(contour: Vec<(f64, f64, bool)>, scale: f64, tolerance: f64) -> Option<Vec<Uv>> {
+    let n = contour.len()
+    if n < 2 { return .None }
+    // Expand implied on-curve points between consecutive off-curve
+    // points, then walk segments from an on-curve start.
+    let points: Vec<(f64, f64, bool)> = []
+    for i in 0..n {
+        let point = contour[i]
+        let next = contour[(i + 1) % n]
+        points.push(point)
+        if !point.2 && !next.2 {
+            points.push(((point.0 + next.0) / 2.0, (point.1 + next.1) / 2.0, true))
+        }
+    }
+    let total = points.len()
+    let start: u64 = 0
+    let found = false
+    for i in 0..total {
+        if points[i].2 { start = i; found = true; break }
+    }
+    if !found { return .None }
+    let ring: Vec<Uv> = []
+    let first = points[start]
+    ring.push(Uv { u: first.0 * scale, v: first.1 * scale })
+    let i: u64 = 1
+    while i <= total {
+        let point = points[(start + i) % total]
+        if point.2 {
+            ring.push(Uv { u: point.0 * scale, v: point.1 * scale })
+            i += 1
+        } else {
+            let next = points[(start + i + 1) % total]
+            if !next.2 { return .None }
+            let a = ring[ring.len() - 1]
+            let control = Uv { u: point.0 * scale, v: point.1 * scale }
+            let b = Uv { u: next.0 * scale, v: next.1 * scale }
+            if !font_flatten_quad(mut ring, a, control, b, tolerance, 0) { return .None }
+            i += 2
+        }
+    }
+    // Drop closing duplicate and consecutive duplicates.
+    let clean: Vec<Uv> = []
+    for j in 0..ring.len() {
+        let point = ring[j]
+        if clean.len() > 0 {
+            let last = clean[clean.len() - 1]
+            if (point.u - last.u).abs() < 0.000000000001 && (point.v - last.v).abs() < 0.000000000001 { continue }
+        }
+        clean.push(point)
+    }
+    if clean.len() > 1 {
+        let first_point = clean[0]
+        let last = clean[clean.len() - 1]
+        if (first_point.u - last.u).abs() < 0.000000000001 && (first_point.v - last.v).abs() < 0.000000000001 {
+            clean = clean.slice(0, clean.len() - 1)
+        }
+    }
+    if clean.len() < 3 { return .None }
+    .Some(move clean)
+}
+
+fn font_ring_area(ring: Vec<Uv>) -> f64 {
+    let area = 0.0
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        area += a.u * b.v - b.u * a.v
+    }
+    area / 2.0
+}
+
+fn font_point_in_ring(ring: Vec<Uv>, point: Uv) -> bool {
+    let inside = false
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        if (a.v > point.v) != (b.v > point.v) {
+            let x = a.u + (point.v - a.v) * (b.u - a.u) / (b.v - a.v)
+            if point.u < x { inside = !inside }
+        }
+    }
+    inside
+}
+
+fn font_turn(p: Uv, q: Uv, r: Uv) -> f64 {
+    (q.u - p.u) * (r.v - p.v) - (q.v - p.v) * (r.u - p.u)
+}
+
+fn font_ring_reversed(ring: Vec<Uv>) -> Vec<Uv> {
+    let out: Vec<Uv> = []
+    let i = ring.len()
+    while i > 0 {
+        i -= 1
+        out.push(ring[i])
+    }
+    move out
+}
+
+fn font_segments_cross(a: Uv, b: Uv, c: Uv, d: Uv) -> bool {
+    let d1 = font_turn(c, d, a)
+    let d2 = font_turn(c, d, b)
+    let d3 = font_turn(a, b, c)
+    let d4 = font_turn(a, b, d)
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+fn font_ring_simple(ring: Vec<Uv>) -> bool {
+    let n = ring.len()
+    if n < 3 { return false }
+    for i in 0..n {
+        for j in i + 1..n {
+            if j == i + 1 { continue }
+            if i == 0 && j == n - 1 { continue }
+            if font_segments_cross(ring[i], ring[(i + 1) % n], ring[j], ring[(j + 1) % n]) { return false }
+        }
+    }
+    true
+}
+
+// Flattened rings for a glyph in meters at em size, grouped as
+// (exterior ring CCW, its counter holes CW). Empty glyph -> no groups.
+fn font_glyph_groups(f: FontFace, glyph: u64, size: f64) -> Option<Vec<(Vec<Uv>, Vec<Vec<Uv>>)>> {
+    if !(size > 0.0 && size.is_finite()) { return .None }
+    let scale = size / f.units_per_em.to_f64()
+    let tolerance = size * 0.0005
+    let contours = font_glyph_contours(f, glyph, 0, []) ?? return .None
+    let rings: Vec<Vec<Uv>> = []
+    let flat_total: u64 = 0
+    for contour in contours {
+        if font_flatten_contour(contour, scale, tolerance) is .Some(ring) {
+            if font_ring_area(ring.clone()).abs() < 0.000000000001 { return .None }
+            if !font_ring_simple(ring.clone()) { return .None }
+            flat_total += ring.len()
+            if flat_total > font_max_flat_points() { return .None }
+            rings.push(move ring)
+        } else { return .None }
+    }
+    // Nesting depth classifies exterior (even) vs hole (odd).
+    let depths: Vec<u64> = []
+    for i in 0..rings.len() {
+        let depth: u64 = 0
+        for j in 0..rings.len() {
+            if i != j && font_point_in_ring(rings[j].clone(), rings[i][0]) { depth += 1 }
+        }
+        depths.push(depth)
+    }
+    let groups: Vec<(Vec<Uv>, Vec<Vec<Uv>>)> = []
+    let group_of: Vec<u64> = []
+    for i in 0..rings.len() { group_of.push(18446744073709551615u64) }
+    for i in 0..rings.len() {
+        if depths[i] % 2 == 0 {
+            let ring = rings[i].clone()
+            if font_ring_area(ring.clone()) < 0.0 { ring = font_ring_reversed(ring) }
+            group_of[i] = groups.len()
+            groups.push((move ring, []))
+        }
+    }
+    for i in 0..rings.len() {
+        if depths[i] % 2 == 1 {
+            // Parent is the smallest-area exterior containing the hole.
+            let parent: u64 = 18446744073709551615u64
+            let parent_area = 0.0
+            for j in 0..rings.len() {
+                if depths[j] % 2 == 0 && font_point_in_ring(rings[j].clone(), rings[i][0]) {
+                    let area = font_ring_area(rings[j].clone()).abs()
+                    if parent == 18446744073709551615u64 || area < parent_area {
+                        parent = j
+                        parent_area = area
+                    }
+                }
+            }
+            if parent == 18446744073709551615u64 { return .None }
+            let ring = rings[i].clone()
+            if font_ring_area(ring.clone()) > 0.0 { ring = font_ring_reversed(ring) }
+            let group = group_of[parent]
+            let holes = groups[group].1.clone()
+            holes.push(move ring)
+            groups[group] = (groups[group].0.clone(), move holes)
+        }
+    }
+    .Some(move groups)
+}
+
+/// Filled outline area in square meters at em size (exteriors minus
+/// counters). Empty glyphs (space) report 0.
+pub fn FontFace.glyph_area(f: FontFace, glyph: u64, size: f64) -> Option<f64> {
+    if font_glyph_groups(f, glyph, size) is .Some(groups) {
+        let area = 0.0
+        for group in groups {
+            area += font_ring_area(group.0.clone()).abs()
+            for hole in group.1 {
+                area -= font_ring_area(hole).abs()
+            }
+        }
+        if area < -0.000000000001 { return .None }
+        return .Some(if area < 0.0 { 0.0 } else { area })
+    }
+    .None
+}
+
+// Miter-offset a ring by distance along the left normal of each edge
+// (exterior CCW shrinks, hole CW expands). Rejects self-crossing or
+// orientation-flipping results (bevel too large for the glyph).
+fn font_offset_ring(ring: Vec<Uv>, distance: f64) -> Option<Vec<Uv>> {
+    let n = ring.len()
+    if n < 3 || !(distance > 0.0 && distance.is_finite()) { return .None }
+    let normals: Vec<Uv> = []
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        let dx = b.u - a.u
+        let dy = b.v - a.v
+        let length = (dx * dx + dy * dy).sqrt()
+        if length < 0.000000000001 { return .None }
+        normals.push(Uv { u: -dy / length, v: dx / length })
+    }
+    let out: Vec<Uv> = []
+    for i in 0..n {
+        let prev = (i + n - 1) % n
+        let n1 = normals[prev]
+        let n2 = normals[i]
+        let denom = 1.0 + n1.u * n2.u + n1.v * n2.v
+        let mx = 0.0
+        let my = 0.0
+        if denom > 0.01 {
+            mx = (n1.u + n2.u) / denom
+            my = (n1.v + n2.v) / denom
+        } else {
+            mx = n2.u
+            my = n2.v
+        }
+        // Miter limit: sharp reflex corners clamp to twice the
+        // offset distance instead of spiking or rejecting.
+        let miter = (mx * mx + my * my).sqrt()
+        if miter > 2.0 {
+            mx = mx * 2.0 / miter
+            my = my * 2.0 / miter
+        }
+        out.push(Uv { u: ring[i].u + mx * distance, v: ring[i].v + my * distance })
+    }
+    let before = font_ring_area(ring)
+    let after = font_ring_area(out.clone())
+    if before == 0.0 || after == 0.0 { return .None }
+    if (before > 0.0) != (after > 0.0) { return .None }
+    if !font_ring_simple(out.clone()) { return .None }
+    .Some(move out)
+}
+
+fn font_style_valid(style: TextStyle, need_depth: bool) -> bool {
+    if !(style.size > 0.0 && style.size.is_finite()) { return false }
+    if need_depth && !(style.depth > 0.0 && style.depth.is_finite()) { return false }
+    if !style.tracking.is_finite() || style.tracking < -style.size { return false }
+    if !(style.leading > 0.0 && style.leading.is_finite()) { return false }
+    if !(style.max_width >= 0.0 && style.max_width.is_finite()) { return false }
+    if style.align > 2 { return false }
+    if !(style.bevel >= 0.0 && style.bevel.is_finite()) { return false }
+    if style.bevel > 0.0 && style.bevel >= style.depth { return false }
+    true
+}
+
+// Decimate dense flattened rings before bevel offsetting: points
+// closer than the bevel distance collapse under miter offset and
+// self-cross at tight curves. Sharp turns are always kept. The
+// same simplified ring feeds every layer, so wall vertex counts
+// stay matched.
+fn font_simplify_ring(ring: Vec<Uv>, min_spacing: f64) -> Vec<Uv> {
+    let n = ring.len()
+    if n <= 4 { return ring.clone() }
+    let out: Vec<Uv> = [ring[0]]
+    for i in 1..n {
+        let point = ring[i]
+        let last = out[out.len() - 1]
+        let dx = point.u - last.u
+        let dy = point.v - last.v
+        if dx * dx + dy * dy >= min_spacing * min_spacing {
+            out.push(point)
+            continue
+        }
+        // Keep sharp corners even when close to the last kept point.
+        let next = ring[(i + 1) % n]
+        let turn = font_turn(last, point, next).abs()
+        let edge_a = ((point.u - last.u) * (point.u - last.u) + (point.v - last.v) * (point.v - last.v)).sqrt()
+        let edge_b = ((next.u - point.u) * (next.u - point.u) + (next.v - point.v) * (next.v - point.v)).sqrt()
+        if edge_a > 0.0 && edge_b > 0.0 && turn / (edge_a * edge_b) > 0.5 {
+            out.push(point)
+        }
+    }
+    if out.len() > 3 {
+        let first = out[0]
+        let last = out[out.len() - 1]
+        let dx = first.u - last.u
+        let dy = first.v - last.v
+        if dx * dx + dy * dy < min_spacing * min_spacing {
+            out = out.slice(0, out.len() - 1)
+        }
+    }
+    if out.len() < 3 { return ring.clone() }
+    move out
+}
+
+fn font_extrude_group(mut mesh: Mesh, exterior: Vec<Uv>, holes: Vec<Vec<Uv>>, style: TextStyle, origin: Vec3) -> bool {
+    let rings: Vec<Vec<Uv>> = [exterior.clone()]
+    for i in 0..holes.len() { rings.push(holes[i].clone()) }
+    if style.bevel > 0.0 {
+        for i in 0..rings.len() {
+            rings[i] = font_simplify_ring(rings[i].clone(), style.bevel * 0.75)
+            if font_ring_area(rings[i].clone()).abs() < 0.000000000001 { return false }
+            if !font_ring_simple(rings[i].clone()) { return false }
+        }
+    }
+    // Layers: (z, offset distance). Bevel caps are offset rings.
+    let layers: Vec<(f64, f64)> = []
+    if style.bevel > 0.0 {
+        layers.push((-style.bevel, style.bevel))
+        layers.push((0.0, 0.0))
+        layers.push((style.depth, 0.0))
+        layers.push((style.depth + style.bevel, style.bevel))
+    } else {
+        layers.push((0.0, 0.0))
+        layers.push((style.depth, 0.0))
+    }
+    let layer_rings: Vec<Vec<Vec<Uv>>> = []
+    for layer in layers {
+        let offset_rings: Vec<Vec<Uv>> = []
+        for ring in rings.clone() {
+            if layer.1 > 0.0 {
+                if font_offset_ring(ring, layer.1) is .Some(offset) {
+                    offset_rings.push(move offset)
+                } else { return false }
+            } else {
+                offset_rings.push(ring.clone())
+            }
+        }
+        layer_rings.push(move offset_rings)
+    }
+    // Cap triangulation on the outermost (offset when beveled) rings;
+    // vertex counts match every layer, so indices serve all caps.
+    let cap_faces = planar_constrained_triangles(layer_rings[0].clone(), [], [], 0.000000001) ?? return false
+    let ring_starts: Vec<u64> = []
+    let total: u64 = 0
+    for ring in rings.clone() {
+        ring_starts.push(total)
+        total += ring.len()
+    }
+    let layer_bases: Vec<u64> = []
+    for layer_index in 0..layers.len() {
+        layer_bases.push(mesh.vertex_count())
+        for ring in layer_rings[layer_index].clone() {
+            for point in ring {
+                mesh.add_vertex(Vec3 { x: origin.x + point.u, y: origin.y + point.v, z: origin.z + layers[layer_index].0 })
+            }
+        }
+    }
+    // Bottom cap faces down, top cap faces up.
+    let bottom = layer_bases[0]
+    let top = layer_bases[layers.len() - 1]
+    for face in cap_faces.clone() {
+        if mesh.add_face(Face { a: bottom + face.a, b: bottom + face.c, c: bottom + face.b }).is_none() { return false }
+        if mesh.add_face(Face { a: top + face.a, b: top + face.b, c: top + face.c }).is_none() { return false }
+    }
+    // Side walls between consecutive layers.
+    for layer_index in 0..layers.len() - 1 {
+        let lower = layer_bases[layer_index]
+        let upper = layer_bases[layer_index + 1]
+        for ring_index in 0..rings.len() {
+            let count = rings[ring_index].len()
+            let start = ring_starts[ring_index]
+            for i in 0..count {
+                let a = start + i
+                let b = start + (i + 1) % count
+                // Exterior CCW and hole CW rings share the wall
+                // formula: normals point out of the material (into
+                // the counter void for holes).
+                if mesh.add_face(Face { a: lower + a, b: lower + b, c: upper + b }).is_none() { return false }
+                if mesh.add_face(Face { a: lower + a, b: upper + b, c: upper + a }).is_none() { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Extruded filled-outline glyph mesh at a baseline origin. Empty
+/// glyphs (space) return an empty mesh. Bevel too large for the
+/// glyph rejects rather than self-intersecting.
+pub fn FontFace.glyph_mesh(f: FontFace, glyph: u64, style: TextStyle, origin: Vec3) -> Option<Mesh> {
+    if !font_style_valid(style, true) { return .None }
+    if font_glyph_groups(f, glyph, style.size) is .Some(groups) {
+        let mesh = Mesh.new()
+        for group in groups {
+            if !font_extrude_group(mut mesh, group.0, group.1, style, origin) { return .None }
+        }
+        if mesh.face_count() > 0 && mesh.signed_volume() <= 0.0 { return .None }
+        return .Some(move mesh)
+    }
+    .None
+}
+
+// --- Layout ----------------------------------------------------------------
+
+fn font_decode_utf8(text: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i).to_u64()
+        if b < 128 {
+            out.push(b)
+            i += 1
+            continue
+        }
+        let extra: u64 = 0
+        let codepoint: u64 = 0
+        let minimum: u64 = 0
+        if b >= 194 && b <= 223 { extra = 1; codepoint = b - 192; minimum = 128 }
+        else if b >= 224 && b <= 239 { extra = 2; codepoint = b - 224; minimum = 2048 }
+        else if b >= 240 && b <= 244 { extra = 3; codepoint = b - 240; minimum = 65536 }
+        else { return .None }
+        if i + extra >= text.len() { return .None }
+        for k in 1..extra + 1 {
+            let cont = text.byte(i + k).to_u64()
+            if cont < 128 || cont > 191 { return .None }
+            codepoint = codepoint * 64 + (cont - 128)
+        }
+        if codepoint < minimum || codepoint > 1114111 { return .None }
+        if codepoint >= 55296 && codepoint <= 57343 { return .None }
+        out.push(codepoint)
+        i += extra + 1
+    }
+    .Some(move out)
+}
+
+@derive(Copy)
+pub struct FontPlacedGlyph {
+    pub codepoint: u64
+    pub glyph: u64
+    pub origin: Vec3
+    pub advance: f64
+    pub line: u64
+}
+
+pub struct FontTextLayout {
+    pub glyphs: Vec<FontPlacedGlyph>
+    pub width: f64
+    pub height: f64
+    pub lines: u64
+}
+
+fn font_word_width(f: FontFace, codepoints: Vec<u64>, start: u64, end: u64, style: TextStyle) -> Option<f64> {
+    let width = 0.0
+    let prev_glyph: u64 = 0
+    let have_prev = false
+    for i in start..end {
+        let glyph = f.glyph_for(codepoints[i]) ?? return .None
+        let advance = f.advance(glyph, style.size) ?? return .None
+        if have_prev { width += style.tracking + f.kern(prev_glyph, glyph, style.size) }
+        width += advance
+        prev_glyph = glyph
+        have_prev = true
+    }
+    .Some(width)
+}
+
+/// Lay out filled-outline text: Unicode codepoints through cmap,
+/// kern pairs and tracking between glyphs, word wrap at max_width,
+/// explicit newlines, alignment within the widest line. Origins are
+/// baselines; size is the em size. Missing glyphs reject.
+pub fn FontFace.layout(f: FontFace, text: str, style: TextStyle) -> Option<FontTextLayout> {
+    if !font_style_valid(style, false) { return .None }
+    if text.len() == 0 || text.len() > 4096 { return .None }
+    let codepoints = font_decode_utf8(text) ?? return .None
+    if codepoints.len() > 4096 { return .None }
+    for i in 0..codepoints.len() {
+        if codepoints[i] != 10 && f.glyph_for(codepoints[i]).is_none() { return .None }
+    }
+    let space_glyph = f.glyph_for(32)
+    let space_advance = if space_glyph is .Some(g) { f.advance(g, style.size) ?? 0.0 } else { style.size * 0.25 }
+    let line_starts: Vec<u64> = []
+    let line_ends: Vec<u64> = []
+    let line_widths: Vec<f64> = []
+    let cursor: u64 = 0
+    let line_start: u64 = 0
+    let line_width = 0.0
+    let line_has_word = false
+    while cursor <= codepoints.len() {
+        let word_start = cursor
+        while word_start < codepoints.len() && codepoints[word_start] == 32 { word_start += 1 }
+        if word_start >= codepoints.len() || codepoints[word_start] == 10 {
+            line_starts.push(line_start)
+            line_ends.push(word_start)
+            line_widths.push(line_width)
+            if word_start >= codepoints.len() { break }
+            cursor = word_start + 1
+            line_start = cursor
+            line_width = 0.0
+            line_has_word = false
+            continue
+        }
+        let word_end = word_start
+        while word_end < codepoints.len() && codepoints[word_end] != 32 && codepoints[word_end] != 10 { word_end += 1 }
+        if font_word_width(f, codepoints, word_start, word_end, style) is .Some(word_width) {
+            let extra = if line_has_word { space_advance + style.tracking + word_width } else { word_width }
+            if style.max_width > 0.0 && line_has_word && line_width + extra > style.max_width {
+                line_starts.push(line_start)
+                line_ends.push(word_start)
+                line_widths.push(line_width)
+                line_start = word_start
+                line_width = word_width
+            } else {
+                if !line_has_word { line_start = word_start }
+                line_width += extra
+            }
+            line_has_word = true
+            cursor = word_end
+        } else { return .None }
+    }
+    let lines = line_widths.len()
+    if lines == 0 { return .None }
+    let widest = 0.0
+    for i in 0..lines { if line_widths[i] > widest { widest = line_widths[i] } }
+    let frame = if style.max_width > widest { style.max_width } else { widest }
+    let glyphs: Vec<FontPlacedGlyph> = []
+    for line in 0..lines {
+        let offset = 0.0
+        if style.align == 1 { offset = (frame - line_widths[line]) / 2.0 }
+        if style.align == 2 { offset = frame - line_widths[line] }
+        let x = offset
+        let prev_glyph: u64 = 0
+        let have_prev = false
+        let pending_space = false
+        for i in line_starts[line]..line_ends[line] {
+            let codepoint = codepoints[i]
+            if codepoint == 32 {
+                if have_prev { pending_space = true }
+                continue
+            }
+            if pending_space {
+                x += space_advance + style.tracking
+                pending_space = false
+                have_prev = false
+            }
+            let glyph = f.glyph_for(codepoint) ?? return .None
+            let advance = f.advance(glyph, style.size) ?? return .None
+            if have_prev { x += style.tracking + f.kern(prev_glyph, glyph, style.size) }
+            glyphs.push(FontPlacedGlyph {
+                codepoint: codepoint
+                glyph: glyph
+                origin: Vec3 { x: x, y: -line.to_f64() * style.leading, z: 0.0 }
+                advance: advance
+                line: line
+            })
+            x += advance
+            prev_glyph = glyph
+            have_prev = true
+        }
+    }
+    if glyphs.len() == 0 { return .None }
+    let em_height = (f.ascender - f.descender) * style.size / f.units_per_em.to_f64()
+    .Some(FontTextLayout {
+        glyphs: move glyphs
+        width: widest
+        height: (lines - 1).to_f64() * style.leading + em_height
+        lines: lines
+    })
+}
+
+/// (width, height, lines, glyph count) without building geometry.
+pub fn FontFace.measure(f: FontFace, text: str, style: TextStyle) -> Option<(f64, f64, u64, u64)> {
+    if f.layout(text, style) is .Some(layout) {
+        return .Some((layout.width, layout.height, layout.lines, layout.glyphs.len()))
+    }
+    .None
+}
+
+/// One extruded filled-outline mesh per glyph (per-glyph animation).
+pub fn FontFace.glyph_meshes(f: FontFace, text: str, style: TextStyle) -> Option<Vec<Mesh>> {
+    if !font_style_valid(style, true) { return .None }
+    if f.layout(text, style) is .Some(layout) {
+        let out: Vec<Mesh> = []
+        for placed in layout.glyphs {
+            if f.glyph_mesh(placed.glyph, style, placed.origin) is .Some(mesh) {
+                out.push(move mesh)
+            } else { return .None }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Whole text as one extruded filled-outline mesh.
+pub fn FontFace.text_mesh(f: FontFace, text: str, style: TextStyle) -> Option<Mesh> {
+    if f.glyph_meshes(text, style) is .Some(parts) {
+        let mesh = Mesh.new()
+        for part in move parts {
+            if part.face_count() == 0 { continue }
+            if !mesh.append_transformed(part, Transform.translation(Vec3 { x: 0.0, y: 0.0, z: 0.0 })) { return .None }
+        }
+        if mesh.face_count() == 0 { return .None }
+        return .Some(move mesh)
+    }
+    .None
+}
+
+/// Filled-outline text wrapped along a spline.
+pub fn FontFace.text_on_spline(f: FontFace, text: str, style: TextStyle, spline: Spline, segments: u64, up: Vec3, twist: f64, start: f64) -> Option<Mesh> {
+    if f.text_mesh(text, style) is .Some(mesh) {
+        return spline.wrap_mesh(mesh, segments, up, twist, start)
+    }
+    .None
+}
+
+/// Per-glyph filled-outline meshes wrapped along a spline.
+pub fn FontFace.glyphs_on_spline(f: FontFace, text: str, style: TextStyle, spline: Spline, segments: u64, up: Vec3, twist: f64, start: f64) -> Option<Vec<Mesh>> {
+    if f.glyph_meshes(text, style) is .Some(parts) {
+        let table = spline.arc_length_table(segments) ?? return .None
+        let frames = spline.frames_twisted(segments, up, twist) ?? return .None
+        let out: Vec<Mesh> = []
+        for part in move parts {
+            if part.face_count() == 0 {
+                out.push(move part)
+                continue
+            }
+            if table.wrap_prepared(part, frames, start) is .Some(wrapped) {
+                out.push(move wrapped)
+            } else { return .None }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+// --- Scene integration -----------------------------------------------------
+
+/// Import a user-supplied font as an authored scene asset. Invalid
+/// bytes reject with the scene unchanged; returns the font ID.
+pub fn Scene.add_font(mut s: Scene, expected: u64, data: Vec<u8>) -> Option<u64> {
+    if expected != s.revision() { return .None }
+    if s.fonts.len() >= 64 { return .None }
+    if font_parse(data) is .Some(face) {
+        s.fonts.push(move face)
+        s.revision += 1
+        return .Some(s.fonts.len() - 1)
+    }
+    .None
+}
+
+pub fn Scene.font_count(s: Scene) -> u64 { s.fonts.len() }
+
+pub fn Scene.font_face(s: Scene, font: u64) -> Option<FontFace> {
+    if font >= s.fonts.len() { return .None }
+    .Some(s.fonts[font].clone())
+}
+
+pub fn Scene.add_font_text(mut s: Scene, expected: u64, font: u64, text: str, style: TextStyle, pose: Transform, parent: Option<u64>) -> Option<u64> {
+    if expected != s.revision() || font >= s.fonts.len() { return .None }
+    if s.fonts[font].clone().text_mesh(text, style) is .Some(mesh) {
+        if s.add(move mesh, pose, parent) is .Some(id) {
+            s.texts.push(TextAsset { object: id, text: text.clone(), style: style, spline: .None, segments: 0, twist: 0.0, start: 0.0, up: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, font: .Some(font) })
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Add one scene object per glyph; returns their IDs in layout order.
+/// Empty glyphs (space) still get an object so IDs stay aligned with
+/// the layout for per-glyph animation.
+pub fn Scene.add_font_text_glyphs(mut s: Scene, expected: u64, font: u64, text: str, style: TextStyle, pose: Transform, parent: Option<u64>) -> Option<Vec<u64>> {
+    if expected != s.revision() || font >= s.fonts.len() { return .None }
+    if s.fonts[font].clone().glyph_meshes(text, style) is .Some(parts) {
+        let ids: Vec<u64> = []
+        for part in move parts {
+            if s.add(move part, pose, parent) is .Some(id) { ids.push(id) } else { return .None }
+        }
+        return .Some(move ids)
+    }
+    .None
+}
+
+pub fn Scene.add_font_text_on_spline(mut s: Scene, expected: u64, font: u64, text: str, style: TextStyle, spline_id: u64, segments: u64, up: Vec3, twist: f64, start: f64, pose: Transform, parent: Option<u64>) -> Option<u64> {
+    if expected != s.revision() || font >= s.fonts.len() { return .None }
+    if s.spline(spline_id) is .Some(asset) {
+        if s.fonts[font].clone().text_on_spline(text, style, asset.curve, segments, up, twist, start) is .Some(mesh) {
+            if s.add(move mesh, pose, parent) is .Some(id) {
+                s.texts.push(TextAsset { object: id, text: text.clone(), style: style, spline: .Some(spline_id), segments: segments, twist: twist, start: start, up: up, font: .Some(font) })
+                return .Some(id)
+            }
+        }
+    }
+    .None
+}
