@@ -15,3 +15,57 @@ External agent creates road network and buildings through typed operations, quer
 
 ## Build sequence
 Spatial kernel -> scene IDs and transactions -> operation registry and typed batch execution -> query engine -> CPU renderer and observation manifests -> JSON-RPC/CLI -> MCP/Python -> expand authoring parity. Keep transport independent of renderer and agent provider.
+
+## Implemented: thin slice (protocol.blood, M12)
+
+`protocol_dispatch(scene, request_text) -> response_text` is a pure,
+transport-independent JSON-RPC 2.0 endpoint over a typed operation
+registry (`operation_registry()`), so CLI, socket, Python and MCP
+adapters can wrap it without re-implementing semantics.
+
+- Discovery: `protocol.discover` returns protocol version, units
+  (meters), coordinates (right-handed, Y up), limits and every
+  operation with typed parameter schemas, paginated by offset/limit.
+  Discovery serializes the same table dispatch validates against.
+- Operations: `scene.describe`, `object.create_box`,
+  `object.create_plane`, `object.duplicate`, `object.set_transform`,
+  `object.set_visible`, `object.reparent`, `object.inspect`,
+  `boolean.create` (union/intersection/difference), `query.raycast`,
+  `transaction.batch`. Each wraps the real Scene API; results carry the
+  new scene revision and stable object IDs.
+- Optimistic concurrency: mutations require `expected_revision` equal
+  to the current revision; reads accept an optional guard. Stale
+  requests reject with code -32001 and the current revision in
+  `error.data`, without mutating.
+- Atomicity: every mutation runs inside a scene checkpoint. A failed
+  operation or `transaction.batch` (entries guard on the revision the
+  previous entry produced; nested batches reject; 256-entry limit)
+  restores the exact prior state, revision counters included, because
+  the intermediate state was never exposed. Checkpoint generation still
+  advances, invalidating earlier receipts/checkpoints.
+- JSON-RPC framing: single requests, batches (independent entries,
+  order preserved) and notifications (execute, no response; empty
+  return text). Named params only; unknown request fields, unknown
+  parameters, duplicate JSON keys and wrong types reject explicitly.
+  Error codes: -32700 parse, -32600 invalid request, -32601 unknown
+  method, -32602 invalid params, -32001 stale revision, -32002 engine
+  rejection.
+- JSON layer: strict RFC 8259 parser (no leading zeros, no
+  NaN/Infinity, finite numbers only, full string escapes with surrogate
+  pairs) bounded to 1 MiB input, depth 64, 65536 nodes; canonical
+  encoder (insertion key order, integer form for integral numbers,
+  shortest round-trip floats), so identical request streams produce
+  byte-identical responses.
+
+### Limitations of this slice
+
+- No transport, authentication, persistent sessions or multi-scene
+  routing yet; one scene per dispatch call, caller owns the scene.
+- No object delete in the engine: `object.set_visible(false)` is the
+  removal mechanism and discovery says so.
+- No local references inside batches (entries use real IDs and the
+  evolving revision), no idempotency keys, jobs, preview/branch
+  sessions, render/observation operations, or CLI/Python/MCP adapters.
+- IDs and revisions are JSON numbers, exact up to 2^53-1.
+- Checkpoint-per-mutation is a full scene clone; fine for correctness,
+  not yet a performance story for large scenes.
