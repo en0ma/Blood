@@ -1,0 +1,1688 @@
+namespace spatial
+
+// Asset interchange and scene persistence (M13, issue #116).
+//
+// Formats: Wavefront OBJ+MTL, glTF 2.0 (JSON with embedded base64 buffer),
+// STL (ASCII and binary), PLY (ASCII), and the native versioned
+// "blood-scene/1" JSON document. Export reads evaluated geometry
+// (modifiers, subdivision and instances are baked; the authored stack is
+// not serialized by interchange formats). Import appends to the scene:
+// new materials/objects get fresh stable IDs, hierarchy parents are
+// remapped by the append offset, and every input is fully parsed and
+// validated before any mutation, so a malformed file changes nothing
+// (failure isolation). Output ordering is deterministic: object, material
+// and face order follow scene IDs, floats use the shortest round-trip
+// form, and re-exporting an imported scene is byte-stable for OBJ, PLY,
+// STL ASCII and scene JSON (glTF/STL binary quantize to f32 by spec).
+
+pub fn io_max_input_bytes() -> u64 { 8388608 }
+pub fn io_max_objects() -> u64 { 4096 }
+pub fn io_max_vertices() -> u64 { 2000000 }
+pub fn io_max_faces() -> u64 { 2000000 }
+
+@derive(Copy)
+pub struct IoReport {
+    pub objects: u64
+    pub vertices: u64
+    pub faces: u64
+    pub materials: u64
+    pub first_object: u64
+    pub first_material: u64
+}
+
+pub struct IoObjectData {
+    pub name: str
+    pub vertices: Vec<Vec3>
+    pub faces: Vec<Face>
+    pub face_uvs: Vec<FaceUv>
+    pub face_materials: Vec<Option<u64>>
+    pub material: Option<u64>
+    pub local: Transform
+    pub parent: Option<u64>
+    pub visible: bool
+}
+
+pub struct IoSceneData {
+    pub materials: Vec<Material>
+    pub material_names: Vec<str>
+    pub lights: Vec<Light>
+    pub objects: Vec<IoObjectData>
+}
+
+fn io_identity() -> Transform {
+    Transform {
+        x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        y: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        z: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+}
+
+fn io_finite3(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+
+fn io_num(v: f64) -> str { std.json.encode(v) }
+
+fn io_parse_num(text: str) -> Option<f64> {
+    let value = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return .None }
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+fn io_parse_i64(text: str) -> Option<i64> {
+    let value = try { std.num.parse_i64(text)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(value)
+}
+
+// Split a line on runs of space/tab; empty tokens drop.
+fn io_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let inside = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 32 || b == 9 || b == 13 {
+            if inside {
+                out.push(line[start..i].clone())
+                inside = false
+            }
+        } else if !inside {
+            start = i
+            inside = true
+        }
+    }
+    if inside { out.push(line[start..line.len()].clone()) }
+    move out
+}
+
+// --- base64 (RFC 4648, padded) -------------------------------------------
+
+fn io_b64_char(v: u64) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    alphabet[v..v + 1].clone()
+}
+
+pub fn base64_encode(bytes: Vec<u8>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let a = bytes[i].to_u64()
+        let b: u64 = if i + 1 < bytes.len() { bytes[i + 1].to_u64() } else { 0 }
+        let c: u64 = if i + 2 < bytes.len() { bytes[i + 2].to_u64() } else { 0 }
+        out.push(io_b64_char(a / 4))
+        out.push(io_b64_char((a % 4) * 16 + b / 16))
+        if i + 1 < bytes.len() { out.push(io_b64_char((b % 16) * 4 + c / 64)) } else { out.push("=") }
+        if i + 2 < bytes.len() { out.push(io_b64_char(c % 64)) } else { out.push("=") }
+        i += 3
+    }
+    out
+}
+
+fn io_b64_value(b: u8) -> Option<u64> {
+    if b >= 65 && b <= 90 { return .Some((b - 65).to_u64()) }
+    if b >= 97 && b <= 122 { return .Some((b - 71).to_u64()) }
+    if b >= 48 && b <= 57 { return .Some((b + 4).to_u64()) }
+    if b == 43 { return .Some(62) }
+    if b == 47 { return .Some(63) }
+    .None
+}
+
+pub fn base64_decode(text: str) -> Option<Vec<u8>> {
+    if text.len() > io_max_input_bytes() { return .None }
+    let clean = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 { continue }
+        clean.push(text[i..i + 1].clone())
+    }
+    if clean.len() % 4 != 0 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < clean.len() {
+        let last = i + 4 == clean.len()
+        let pad: u64 = 0
+        if clean.byte(i + 3) == 61 { pad += 1 }
+        if clean.byte(i + 2) == 61 { pad += 1 }
+        if pad > 0 && !last { return .None }
+        if pad == 1 && clean.byte(i + 3) != 61 { return .None }
+        let v0 = io_b64_value(clean.byte(i)) ?? return .None
+        let v1 = io_b64_value(clean.byte(i + 1)) ?? return .None
+        let v2: u64 = if pad >= 2 { 0 } else { io_b64_value(clean.byte(i + 2)) ?? return .None }
+        let v3: u64 = if pad >= 1 { 0 } else { io_b64_value(clean.byte(i + 3)) ?? return .None }
+        out.push((v0 * 4 + v1 / 16).to_u8())
+        if pad < 2 { out.push(((v1 % 16) * 16 + v2 / 4).to_u8()) }
+        if pad < 1 { out.push(((v2 % 4) * 64 + v3).to_u8()) }
+        i += 4
+    }
+    .Some(move out)
+}
+
+// --- IEEE-754 binary32 codec (glTF / STL binary) --------------------------
+
+fn io_f32_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        return if 1.0 / value < 0.0 { 2147483648 } else { 0 }
+    }
+    let sign: u64 = if value < 0.0 { 2147483648 } else { 0 }
+    let m = value.abs()
+    if !m.is_finite() { return sign + 2139095040 }
+    let exp: i64 = 0
+    while m >= 2.0 { m = m / 2.0; exp += 1 }
+    while m < 1.0 { m = m * 2.0; exp -= 1 }
+    // m in [1,2); biased exponent exp+127. Overflow -> infinity,
+    // underflow -> flush to zero (documented; geometry scale is meters).
+    if exp > 127 { return sign + 2139095040 }
+    if exp < -126 { return sign }
+    let scaled = (m - 1.0) * 8388608.0
+    let mantissa = (scaled + 0.5).floor().to_u64()
+    if mantissa >= 8388608 {
+        if exp >= 127 { return sign + 2139095040 }
+        return sign + (exp + 128).to_u64() * 8388608
+    }
+    sign + (exp + 127).to_u64() * 8388608 + mantissa
+}
+
+fn io_f32_value(bits: u64) -> Option<f64> {
+    let sign = if bits >= 2147483648 { -1.0 } else { 1.0 }
+    let rest = bits % 2147483648
+    let exp = rest / 8388608
+    let frac = rest % 8388608
+    if exp == 255 { return .None }
+    if exp == 0 {
+        if frac == 0 { return .Some(sign * 0.0) }
+        // Subnormal: frac / 2^23 * 2^-126.
+        let v = frac.to_f64() / 8388608.0
+        for _ in 0..126 { v = v / 2.0 }
+        return .Some(sign * v)
+    }
+    let v = 1.0 + frac.to_f64() / 8388608.0
+    let e = exp.to_i64() - 127
+    if e > 0 {
+        for _ in 0..e.to_u64() { v = v * 2.0 }
+    } else if e < 0 {
+        for _ in 0..(0 - e).to_u64() { v = v / 2.0 }
+    }
+    if v.is_finite() { .Some(sign * v) } else { .None }
+}
+
+fn io_push_u32le(mut bytes: Vec<u8>, v: u64) {
+    bytes.push((v % 256).to_u8())
+    bytes.push(((v / 256) % 256).to_u8())
+    bytes.push(((v / 65536) % 256).to_u8())
+    bytes.push(((v / 16777216) % 256).to_u8())
+}
+
+fn io_push_f32le(mut bytes: Vec<u8>, v: f64) { io_push_u32le(mut bytes, io_f32_bits(v)) }
+
+fn io_read_u32le(bytes: Vec<u8>, at: u64) -> u64 {
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256 + bytes[at + 2].to_u64() * 65536 + bytes[at + 3].to_u64() * 16777216
+}
+
+fn io_read_f32le(bytes: Vec<u8>, at: u64) -> Option<f64> { io_f32_value(io_read_u32le(bytes, at)) }
+
+// --- Snapshot / apply ------------------------------------------------------
+
+fn io_empty_uv() -> FaceUv {
+    FaceUv { a: Uv { u: 0.0, v: 0.0 }, b: Uv { u: 0.0, v: 0.0 }, c: Uv { u: 0.0, v: 0.0 }, assigned: false }
+}
+
+pub fn Scene.io_snapshot(s: Scene) -> IoSceneData {
+    let materials: Vec<Material> = []
+    let names: Vec<str> = []
+    for i in 0..s.material_count() {
+        if s.material(i) is .Some(m) { materials.push(m) }
+        names.push("material_${i}")
+    }
+    let lights: Vec<Light> = []
+    for i in 0..s.light_count() {
+        if s.light(i) is .Some(l) { lights.push(l) }
+    }
+    let objects: Vec<IoObjectData> = []
+    for id in 0..s.object_count() {
+        let vertices: Vec<Vec3> = []
+        for v in 0..s.evaluated_vertex_count(id) {
+            if s.evaluated_vertex(id, v) is .Some(p) { vertices.push(p) }
+        }
+        let faces: Vec<Face> = []
+        let uvs: Vec<FaceUv> = []
+        for f in 0..s.evaluated_face_count(id) {
+            if s.evaluated_face(id, f) is .Some(face) { faces.push(face) }
+            if s.face_uv(id, f) is .Some(uv) { uvs.push(uv) } else { uvs.push(io_empty_uv()) }
+        }
+        let local = s.local(id) ?? io_identity()
+        objects.push(IoObjectData {
+            name: "object_${id}"
+            vertices: move vertices
+            faces: move faces
+            face_uvs: move uvs
+            face_materials: s.face_materials(id)
+            material: s.material_id(id)
+            local: local
+            parent: s.parent(id)
+            visible: s.visible(id)
+        })
+    }
+    IoSceneData { materials: move materials, material_names: move names, lights: move lights, objects: move objects }
+}
+
+fn io_validate(data: IoSceneData) -> bool {
+    if data.objects.len() > io_max_objects() { return false }
+    if data.material_names.len() != data.materials.len() { return false }
+    for i in 0..data.materials.len() {
+        if !data.materials[i].valid() { return false }
+    }
+    for i in 0..data.lights.len() {
+        if !data.lights[i].valid() { return false }
+    }
+    let total_vertices: u64 = 0
+    let total_faces: u64 = 0
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        total_vertices += obj.vertices.len()
+        total_faces += obj.faces.len()
+        if total_vertices > io_max_vertices() || total_faces > io_max_faces() { return false }
+        if obj.face_uvs.len() != 0 && obj.face_uvs.len() != obj.faces.len() { return false }
+        if obj.face_materials.len() != 0 && obj.face_materials.len() != obj.faces.len() { return false }
+        if obj.parent is .Some(p) { if p >= i { return false } }
+        if obj.material is .Some(m) { if m >= data.materials.len() { return false } }
+        if !io_finite3(obj.local.x) || !io_finite3(obj.local.y) || !io_finite3(obj.local.z) || !io_finite3(obj.local.origin) { return false }
+        for v in 0..obj.vertices.len() {
+            if !io_finite3(obj.vertices[v]) { return false }
+        }
+        for f in 0..obj.faces.len() {
+            let face = obj.faces[f]
+            if face.a == face.b || face.b == face.c || face.a == face.c { return false }
+            if face.a >= obj.vertices.len() || face.b >= obj.vertices.len() || face.c >= obj.vertices.len() { return false }
+            if obj.face_materials.len() == obj.faces.len() {
+                if obj.face_materials[f] is .Some(m) { if m >= data.materials.len() { return false } }
+            }
+            if obj.face_uvs.len() == obj.faces.len() {
+                if obj.face_uvs[f].assigned && !obj.face_uvs[f].valid() { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Append validated interchange data. Validation completes before the
+/// first mutation, so rejection leaves the scene untouched.
+pub fn Scene.io_apply(mut s: Scene, data: IoSceneData) -> Option<IoReport> {
+    if !io_validate(data) { return .None }
+    let first_material = s.material_count()
+    let first_object = s.object_count()
+    for i in 0..data.materials.len() {
+        if s.add_material(data.materials[i]).is_none() { return .None }
+    }
+    for i in 0..data.lights.len() {
+        if s.add_light(data.lights[i]).is_none() { return .None }
+    }
+    let vertices: u64 = 0
+    let faces: u64 = 0
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        vertices += obj.vertices.len()
+        faces += obj.faces.len()
+        let mesh = Mesh.new()
+        for v in 0..obj.vertices.len() { mesh.add_vertex(obj.vertices[v]) }
+        for f in 0..obj.faces.len() {
+            if mesh.add_face(obj.faces[f]).is_none() { return .None }
+        }
+        let parent: Option<u64> = .None
+        if obj.parent is .Some(p) { parent = .Some(first_object + p) }
+        let id = s.add(move mesh, obj.local, parent) ?? return .None
+        if obj.material is .Some(m) {
+            if !s.assign_material(id, first_material + m) { return .None }
+        }
+        if obj.face_materials.len() == obj.faces.len() {
+            for f in 0..obj.faces.len() {
+                let want = obj.face_materials[f]
+                let current = s.face_material_id(id, f)
+                let same = (want.is_none() && current.is_none()) || (want is .Some(w) && current is .Some(c) && first_material + w == c)
+                if !same {
+                    let mapped: Option<u64> = .None
+                    if want is .Some(w) { mapped = .Some(first_material + w) }
+                    if !s.assign_face_material(s.revision(), id, f, mapped) { return .None }
+                }
+            }
+        }
+        if obj.face_uvs.len() == obj.faces.len() {
+            for f in 0..obj.faces.len() {
+                if obj.face_uvs[f].assigned {
+                    if !s.set_uv(s.revision(), id, f, obj.face_uvs[f]) { return .None }
+                }
+            }
+        }
+        if !obj.visible {
+            if !s.set_visible(s.revision(), id, false) { return .None }
+        }
+    }
+    .Some(IoReport {
+        objects: data.objects.len()
+        vertices: vertices
+        faces: faces
+        materials: data.materials.len()
+        first_object: first_object
+        first_material: first_material
+    })
+}
+
+fn io_vertex_normal(obj: IoObjectData, vertex: u64) -> Vec3 {
+    let n = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for f in 0..obj.faces.len() {
+        let face = obj.faces[f]
+        if face.a == vertex || face.b == vertex || face.c == vertex {
+            let t = Triangle { a: obj.vertices[face.a], b: obj.vertices[face.b], c: obj.vertices[face.c] }
+            n = n.add(t.normal())
+        }
+    }
+    n.unit() ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+}
+
+fn io_face_normal(obj: IoObjectData, face: Face) -> Vec3 {
+    let t = Triangle { a: obj.vertices[face.a], b: obj.vertices[face.b], c: obj.vertices[face.c] }
+    t.normal().unit() ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+// --- OBJ + MTL -------------------------------------------------------------
+// OBJ has no hierarchy or transforms: world transforms bake into vertex
+// positions (normals via the cofactor normal matrix). Groups preserve
+// object boundaries and names; usemtl preserves per-face materials.
+
+fn io_world_normal(t: Transform, n: Vec3) -> Vec3 {
+    let a = t.y.cross(t.z)
+    let b = t.z.cross(t.x)
+    let c = t.x.cross(t.y)
+    a.scale(n.x).add(b.scale(n.y)).add(c.scale(n.z)).unit() ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+}
+
+pub fn Scene.export_mtl(s: Scene) -> str {
+    let data = s.io_snapshot()
+    let out = "# Blood materials (M13)\n"
+    for i in 0..data.materials.len() {
+        let m = data.materials[i]
+        out.push("newmtl ${data.material_names[i]}\n")
+        out.push("Kd ${io_num(m.base.x)} ${io_num(m.base.y)} ${io_num(m.base.z)}\n")
+        out.push("Ke ${io_num(m.emission.x)} ${io_num(m.emission.y)} ${io_num(m.emission.z)}\n")
+        out.push("Pr ${io_num(m.roughness)}\n")
+        out.push("Pm ${io_num(m.metallic)}\n")
+        let ns = if m.roughness > 0.0 { 2.0 / (m.roughness * m.roughness) - 2.0 } else { 1000.0 }
+        out.push("Ns ${io_num(ns.max(0.0).min(1000.0))}\n")
+    }
+    out
+}
+
+pub fn Scene.export_obj(s: Scene) -> Option<str> {
+    let data = s.io_snapshot()
+    if !io_validate(data) { return .None }
+    let out = "# Blood OBJ export (M13); world transforms baked\nmtllib blood.mtl\n"
+    let vertex_base: u64 = 1
+    let uv_base: u64 = 1
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        let world = s.world(i) ?? io_identity()
+        out.push("o ${obj.name}\n")
+        for v in 0..obj.vertices.len() {
+            let p = world.point(obj.vertices[v])
+            out.push("v ${io_num(p.x)} ${io_num(p.y)} ${io_num(p.z)}\n")
+        }
+        for v in 0..obj.vertices.len() {
+            let n = io_world_normal(world, io_vertex_normal(obj, v))
+            out.push("vn ${io_num(n.x)} ${io_num(n.y)} ${io_num(n.z)}\n")
+        }
+        let face_uv_index: Vec<Option<u64>> = []
+        for f in 0..obj.faces.len() {
+            if obj.face_uvs[f].assigned {
+                let uv = obj.face_uvs[f]
+                out.push("vt ${io_num(uv.a.u)} ${io_num(uv.a.v)}\n")
+                out.push("vt ${io_num(uv.b.u)} ${io_num(uv.b.v)}\n")
+                out.push("vt ${io_num(uv.c.u)} ${io_num(uv.c.v)}\n")
+                face_uv_index.push(.Some(uv_base))
+                uv_base += 3
+            } else {
+                face_uv_index.push(.None)
+            }
+        }
+        let current_material: Option<u64> = .None
+        let material_named = false
+        for f in 0..obj.faces.len() {
+            let want = obj.face_materials[f]
+            let same = (want.is_none() && current_material.is_none()) || (want is .Some(w) && current_material is .Some(c) && w == c)
+            if !same || !material_named {
+                if want is .Some(w) {
+                    out.push("usemtl ${data.material_names[w]}\n")
+                } else {
+                    out.push("usemtl none\n")
+                }
+                current_material = want
+                material_named = true
+            }
+            let face = obj.faces[f]
+            if face_uv_index[f] is .Some(base) {
+                out.push("f ${vertex_base + face.a}/${base}/${vertex_base + face.a} ${vertex_base + face.b}/${base + 1}/${vertex_base + face.b} ${vertex_base + face.c}/${base + 2}/${vertex_base + face.c}\n")
+            } else {
+                out.push("f ${vertex_base + face.a}//${vertex_base + face.a} ${vertex_base + face.b}//${vertex_base + face.b} ${vertex_base + face.c}//${vertex_base + face.c}\n")
+            }
+        }
+        vertex_base += obj.vertices.len()
+    }
+    .Some(out)
+}
+
+fn io_default_material() -> Material {
+    Material { base: Vec3 { x: 0.8, y: 0.8, z: 0.8 }, roughness: 0.5, metallic: 0.0, emission: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+}
+
+fn io_parse_mtl(text: str, mut materials: Vec<Material>, mut names: Vec<str>) -> bool {
+    let current: Option<u64> = .None
+    for line in move text.lines() {
+        let tokens = io_tokens(line.trim())
+        if tokens.len() == 0 { continue }
+        let key = tokens[0]
+        if key == "#" { continue }
+        if key == "newmtl" {
+            if tokens.len() < 2 { return false }
+            names.push(tokens[1].clone())
+            materials.push(io_default_material())
+            current = .Some(materials.len() - 1)
+            continue
+        }
+        if current is .None { continue }
+        let idx = current ?? 0
+        if key == "Kd" || key == "Ke" {
+            if tokens.len() < 4 { return false }
+            let r = io_parse_num(tokens[1]) ?? return false
+            let g = io_parse_num(tokens[2]) ?? return false
+            let b = io_parse_num(tokens[3]) ?? return false
+            if key == "Kd" { materials[idx].base = Vec3 { x: r, y: g, z: b } } else { materials[idx].emission = Vec3 { x: r, y: g, z: b } }
+        } else if key == "Pr" {
+            if tokens.len() < 2 { return false }
+            materials[idx].roughness = io_parse_num(tokens[1]) ?? return false
+        } else if key == "Pm" {
+            if tokens.len() < 2 { return false }
+            materials[idx].metallic = io_parse_num(tokens[1]) ?? return false
+        } else if key == "Ns" {
+            if tokens.len() < 2 { return false }
+            let ns = io_parse_num(tokens[1]) ?? return false
+            if ns < 0.0 { return false }
+            materials[idx].roughness = (2.0 / (ns + 2.0)).sqrt().min(1.0)
+        }
+        // Other MTL keys (maps, illum, d, Tf...) are ignored by design.
+    }
+    true
+}
+
+fn io_material_index(mut materials: Vec<Material>, mut names: Vec<str>, name: str) -> u64 {
+    for i in 0..names.len() {
+        if names[i] == name { return i }
+    }
+    names.push(name.clone())
+    materials.push(io_default_material())
+    materials.len() - 1
+}
+
+// Resolve a 1-based (or negative relative) OBJ index against a count.
+fn io_obj_index(token: str, count: u64) -> Option<u64> {
+    let raw = io_parse_i64(token) ?? return .None
+    if raw > 0 {
+        if raw.to_u64() <= count { return .Some(raw.to_u64() - 1) }
+        return .None
+    }
+    if raw < 0 {
+        let back = (0 - raw).to_u64()
+        if back <= count { return .Some(count - back) }
+    }
+    .None
+}
+
+pub fn Scene.import_obj(mut s: Scene, text: str, mtl: Option<str>) -> Option<IoReport> {
+    if text.len() > io_max_input_bytes() { return .None }
+    let materials: Vec<Material> = []
+    let names: Vec<str> = []
+    if mtl is .Some(mtl_text) {
+        if mtl_text.len() > io_max_input_bytes() { return .None }
+        if !io_parse_mtl(mtl_text, mut materials, mut names) { return .None }
+    }
+    let pool: Vec<Vec3> = []
+    let uv_pool: Vec<Uv> = []
+    let objects: Vec<IoObjectData> = []
+    // Current group accumulation.
+    let cur_name = "object_0"
+    let cur_vertices: Vec<Vec3> = []
+    let cur_faces: Vec<Face> = []
+    let cur_uvs: Vec<FaceUv> = []
+    let cur_face_materials: Vec<Option<u64>> = []
+    let remap: Vec<Option<u64>> = []
+    let cur_global: Vec<u64> = []
+    let globals: Vec<Vec<u64>> = []
+    let cur_material: Option<u64> = .None
+    let started = false
+    let normal_count: u64 = 0
+    for line in move text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let tokens = io_tokens(trimmed)
+        if tokens.len() == 0 { continue }
+        let key = tokens[0]
+        if key == "v" {
+            if tokens.len() < 4 { return .None }
+            let x = io_parse_num(tokens[1]) ?? return .None
+            let y = io_parse_num(tokens[2]) ?? return .None
+            let z = io_parse_num(tokens[3]) ?? return .None
+            pool.push(Vec3 { x: x, y: y, z: z })
+            if pool.len() > io_max_vertices() { return .None }
+        } else if key == "vt" {
+            if tokens.len() < 3 { return .None }
+            let u = io_parse_num(tokens[1]) ?? return .None
+            let v = io_parse_num(tokens[2]) ?? return .None
+            uv_pool.push(Uv { u: u, v: v })
+            if uv_pool.len() > io_max_vertices() * 3 { return .None }
+        } else if key == "vn" {
+            if tokens.len() < 4 { return .None }
+            for t in 1..4 { if io_parse_num(tokens[t]).is_none() { return .None } }
+            normal_count += 1
+        } else if key == "mtllib" || key == "s" {
+            continue
+        } else if key == "o" || key == "g" {
+            if started || cur_faces.len() > 0 {
+                objects.push(IoObjectData {
+                    name: cur_name.clone()
+                    vertices: move cur_vertices
+                    faces: move cur_faces
+                    face_uvs: move cur_uvs
+                    face_materials: move cur_face_materials
+                    material: cur_material
+                    local: io_identity()
+                    parent: .None
+                    visible: true
+                })
+                globals.push(move cur_global)
+                cur_global = []
+                cur_vertices = []
+                cur_faces = []
+                cur_uvs = []
+                cur_face_materials = []
+                remap = []
+            }
+            started = true
+            cur_name = if tokens.len() > 1 { tokens[1].clone() } else { "object_${objects.len()}" }
+        } else if key == "usemtl" {
+            if tokens.len() < 2 { return .None }
+            if tokens[1] == "none" {
+                cur_material = .None
+            } else {
+                cur_material = .Some(io_material_index(mut materials, mut names, tokens[1].clone()))
+            }
+        } else if key == "f" {
+            if tokens.len() < 4 { return .None }
+            started = true
+            let corner_vertex: Vec<u64> = []
+            let corner_uv: Vec<Option<Uv>> = []
+            for t in 1..tokens.len() {
+                let parts = tokens[t].split("/")
+                if parts.len() > 3 { return .None }
+                let global = io_obj_index(parts[0], pool.len()) ?? return .None
+                while remap.len() <= global { remap.push(.None) }
+                let local: u64 = 0
+                if remap[global] is .Some(existing) {
+                    local = existing
+                } else {
+                    local = cur_vertices.len()
+                    cur_vertices.push(pool[global])
+                    cur_global.push(global)
+                    remap[global] = .Some(local)
+                }
+                corner_vertex.push(local)
+                if parts.len() >= 2 && !parts[1].is_empty() {
+                    let uv_index = io_obj_index(parts[1], uv_pool.len()) ?? return .None
+                    corner_uv.push(.Some(uv_pool[uv_index]))
+                } else {
+                    corner_uv.push(.None)
+                }
+                if parts.len() == 3 && !parts[2].is_empty() {
+                    // Normal index validated, shading recomputed.
+                    if io_obj_index(parts[2], normal_count).is_none() { return .None }
+                }
+            }
+            // Fan triangulation for polygons.
+            for k in 1..corner_vertex.len() - 1 {
+                let face = Face { a: corner_vertex[0], b: corner_vertex[k], c: corner_vertex[k + 1] }
+                if face.a == face.b || face.b == face.c || face.a == face.c { return .None }
+                cur_faces.push(face)
+                if corner_uv[0] is .Some(a) {
+                    if corner_uv[k] is .Some(b) {
+                        if corner_uv[k + 1] is .Some(c) {
+                            cur_uvs.push(FaceUv { a: a, b: b, c: c, assigned: true })
+                        } else { cur_uvs.push(io_empty_uv()) }
+                    } else { cur_uvs.push(io_empty_uv()) }
+                } else { cur_uvs.push(io_empty_uv()) }
+                cur_face_materials.push(cur_material)
+                if cur_faces.len() > io_max_faces() { return .None }
+            }
+        } else {
+            return .None
+        }
+    }
+    if started || cur_faces.len() > 0 {
+        objects.push(IoObjectData {
+            name: cur_name.clone()
+            vertices: move cur_vertices
+            faces: move cur_faces
+            face_uvs: move cur_uvs
+            face_materials: move cur_face_materials
+            material: cur_material
+            local: io_identity()
+            parent: .None
+            visible: true
+        })
+    }
+    globals.push(move cur_global)
+    if objects.len() == 0 { return .None }
+    // Emit each group's vertices in pool order (not first-use order) so
+    // export -> import -> export is byte-stable.
+    for i in 0..objects.len() {
+        let sorted = globals[i].clone()
+        sorted.sort()
+        let vertices: Vec<Vec3> = []
+        let new_index: Vec<u64> = []
+        for k in 0..objects[i].vertices.len() { new_index.push(0) }
+        for k in 0..sorted.len() {
+            vertices.push(pool[sorted[k]])
+            for j in 0..globals[i].len() {
+                if globals[i][j] == sorted[k] { new_index[j] = k }
+            }
+        }
+        let faces: Vec<Face> = []
+        for f in 0..objects[i].faces.len() {
+            let face = objects[i].faces[f]
+            faces.push(Face { a: new_index[face.a], b: new_index[face.b], c: new_index[face.c] })
+        }
+        objects[i].vertices = move vertices
+        objects[i].faces = move faces
+    }
+    s.io_apply(IoSceneData { materials: move materials, material_names: move names, lights: [], objects: move objects })
+}
+
+// --- STL -------------------------------------------------------------------
+// One solid, world transforms baked, triangle soup (no materials/UVs in
+// the format). Binary is little-endian f32 per spec.
+
+fn io_world_triangles(s: Scene) -> Vec<Triangle> {
+    let data = s.io_snapshot()
+    let out: Vec<Triangle> = []
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        let world = s.world(i) ?? io_identity()
+        for f in 0..obj.faces.len() {
+            let face = obj.faces[f]
+            out.push(Triangle {
+                a: world.point(obj.vertices[face.a])
+                b: world.point(obj.vertices[face.b])
+                c: world.point(obj.vertices[face.c])
+            })
+        }
+    }
+    move out
+}
+
+pub fn Scene.export_stl_ascii(s: Scene) -> Option<str> {
+    let triangles = io_world_triangles(s)
+    if triangles.len() > io_max_faces() { return .None }
+    let out = "solid blood\n"
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        let n = t.normal().unit() ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        out.push("  facet normal ${io_num(n.x)} ${io_num(n.y)} ${io_num(n.z)}\n")
+        out.push("    outer loop\n")
+        out.push("      vertex ${io_num(t.a.x)} ${io_num(t.a.y)} ${io_num(t.a.z)}\n")
+        out.push("      vertex ${io_num(t.b.x)} ${io_num(t.b.y)} ${io_num(t.b.z)}\n")
+        out.push("      vertex ${io_num(t.c.x)} ${io_num(t.c.y)} ${io_num(t.c.z)}\n")
+        out.push("    endloop\n")
+        out.push("  endfacet\n")
+    }
+    out.push("endsolid blood\n")
+    .Some(out)
+}
+
+pub fn Scene.export_stl_binary(s: Scene) -> Option<Vec<u8>> {
+    let triangles = io_world_triangles(s)
+    if triangles.len() > io_max_faces() { return .None }
+    let bytes: Vec<u8> = []
+    for _ in 0..80 { bytes.push(0) }
+    io_push_u32le(mut bytes, triangles.len())
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        let n = t.normal().unit() ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        io_push_f32le(mut bytes, n.x)
+        io_push_f32le(mut bytes, n.y)
+        io_push_f32le(mut bytes, n.z)
+        io_push_f32le(mut bytes, t.a.x)
+        io_push_f32le(mut bytes, t.a.y)
+        io_push_f32le(mut bytes, t.a.z)
+        io_push_f32le(mut bytes, t.b.x)
+        io_push_f32le(mut bytes, t.b.y)
+        io_push_f32le(mut bytes, t.b.z)
+        io_push_f32le(mut bytes, t.c.x)
+        io_push_f32le(mut bytes, t.c.y)
+        io_push_f32le(mut bytes, t.c.z)
+        bytes.push(0)
+        bytes.push(0)
+    }
+    .Some(move bytes)
+}
+
+fn io_soup_object(triangles: Vec<Triangle>) -> IoObjectData {
+    let vertices: Vec<Vec3> = []
+    let faces: Vec<Face> = []
+    for i in 0..triangles.len() {
+        let base = vertices.len()
+        vertices.push(triangles[i].a)
+        vertices.push(triangles[i].b)
+        vertices.push(triangles[i].c)
+        faces.push(Face { a: base, b: base + 1, c: base + 2 })
+    }
+    IoObjectData {
+        name: "object_0"
+        vertices: move vertices
+        faces: move faces
+        face_uvs: []
+        face_materials: []
+        material: .None
+        local: io_identity()
+        parent: .None
+        visible: true
+    }
+}
+
+pub fn Scene.import_stl(mut s: Scene, bytes: Vec<u8>) -> Option<IoReport> {
+    if bytes.len() > io_max_input_bytes() || bytes.len() == 0 { return .None }
+    // Binary layout check first: exact size match is decisive unless the
+    // payload is plainly ASCII (solid + facet keywords).
+    let binary = false
+    if bytes.len() >= 84 {
+        let count = io_read_u32le(bytes, 80)
+        if count <= io_max_faces() && 84 + count * 50 == bytes.len() { binary = true }
+    }
+    let triangles: Vec<Triangle> = []
+    if binary {
+        let count = io_read_u32le(bytes, 80)
+        for i in 0..count {
+            let at = 84 + i * 50
+            let ax = io_read_f32le(bytes, at + 12) ?? return .None
+            let ay = io_read_f32le(bytes, at + 16) ?? return .None
+            let az = io_read_f32le(bytes, at + 20) ?? return .None
+            let bx = io_read_f32le(bytes, at + 24) ?? return .None
+            let by = io_read_f32le(bytes, at + 28) ?? return .None
+            let bz = io_read_f32le(bytes, at + 32) ?? return .None
+            let cx = io_read_f32le(bytes, at + 36) ?? return .None
+            let cy = io_read_f32le(bytes, at + 40) ?? return .None
+            let cz = io_read_f32le(bytes, at + 44) ?? return .None
+            triangles.push(Triangle {
+                a: Vec3 { x: ax, y: ay, z: az }
+                b: Vec3 { x: bx, y: by, z: bz }
+                c: Vec3 { x: cx, y: cy, z: cz }
+            })
+        }
+    } else {
+        let text = try { std.text.from_utf8(bytes.clone())? } catch { std.Malformed { .. } => return .None }
+        let corners: Vec<Vec3> = []
+        let saw_solid = false
+        let saw_end = false
+        for line in move text.lines() {
+            let tokens = io_tokens(line.trim())
+            if tokens.len() == 0 { continue }
+            if tokens[0] == "solid" { saw_solid = true; continue }
+            if tokens[0] == "endsolid" { saw_end = true; continue }
+            if tokens[0] == "facet" || tokens[0] == "outer" || tokens[0] == "endloop" || tokens[0] == "endfacet" { continue }
+            if tokens[0] == "vertex" {
+                if tokens.len() < 4 { return .None }
+                let x = io_parse_num(tokens[1]) ?? return .None
+                let y = io_parse_num(tokens[2]) ?? return .None
+                let z = io_parse_num(tokens[3]) ?? return .None
+                corners.push(Vec3 { x: x, y: y, z: z })
+                if corners.len() % 3 == 0 {
+                    let n = corners.len()
+                    triangles.push(Triangle { a: corners[n - 3], b: corners[n - 2], c: corners[n - 1] })
+                    if triangles.len() > io_max_faces() { return .None }
+                }
+                continue
+            }
+            return .None
+        }
+        if !saw_solid || !saw_end || corners.len() % 3 != 0 { return .None }
+    }
+    if triangles.len() == 0 { return .None }
+    s.io_apply(IoSceneData { materials: [], material_names: [], lights: [], objects: [io_soup_object(triangles)] })
+}
+
+// --- PLY (ASCII) -------------------------------------------------------------
+// Single merged object, world transforms baked, vertex normals exported.
+// Binary PLY is rejected explicitly rather than misparsed.
+
+pub fn Scene.export_ply(s: Scene) -> Option<str> {
+    let data = s.io_snapshot()
+    if !io_validate(data) { return .None }
+    let total_vertices: u64 = 0
+    let total_faces: u64 = 0
+    for i in 0..data.objects.len() {
+        total_vertices += data.objects[i].vertices.len()
+        total_faces += data.objects[i].faces.len()
+    }
+    let out = "ply\nformat ascii 1.0\ncomment Blood PLY export (M13)\n"
+    out.push("element vertex ${total_vertices}\n")
+    out.push("property float x\nproperty float y\nproperty float z\n")
+    out.push("property float nx\nproperty float ny\nproperty float nz\n")
+    out.push("element face ${total_faces}\n")
+    out.push("property list uchar int vertex_indices\nend_header\n")
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        let world = s.world(i) ?? io_identity()
+        for v in 0..obj.vertices.len() {
+            let p = world.point(obj.vertices[v])
+            let n = io_world_normal(world, io_vertex_normal(obj, v))
+            out.push("${io_num(p.x)} ${io_num(p.y)} ${io_num(p.z)} ${io_num(n.x)} ${io_num(n.y)} ${io_num(n.z)}\n")
+        }
+    }
+    let base: u64 = 0
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        for f in 0..obj.faces.len() {
+            let face = obj.faces[f]
+            out.push("3 ${base + face.a} ${base + face.b} ${base + face.c}\n")
+        }
+        base += obj.vertices.len()
+    }
+    .Some(out)
+}
+
+pub fn Scene.import_ply(mut s: Scene, text: str) -> Option<IoReport> {
+    if text.len() > io_max_input_bytes() { return .None }
+    let lines = text.lines()
+    if lines.len() < 3 || lines[0].trim() != "ply" { return .None }
+    let vertex_count: Option<u64> = .None
+    let face_count: Option<u64> = .None
+    let vertex_props: Vec<str> = []
+    let section = ""
+    let header_end: Option<u64> = .None
+    for i in 1..lines.len() {
+        let tokens = io_tokens(lines[i].trim())
+        if tokens.len() == 0 { continue }
+        if tokens[0] == "end_header" { header_end = .Some(i); break }
+        if tokens[0] == "format" {
+            if tokens.len() < 2 || tokens[1] != "ascii" { return .None }
+        } else if tokens[0] == "element" {
+            if tokens.len() < 3 { return .None }
+            let count_raw = io_parse_i64(tokens[2]) ?? return .None
+            if count_raw < 0 { return .None }
+            section = tokens[1].clone()
+            if section == "vertex" { vertex_count = .Some(count_raw.to_u64()) }
+            if section == "face" { face_count = .Some(count_raw.to_u64()) }
+        } else if tokens[0] == "property" {
+            if section == "vertex" {
+                if tokens.len() < 3 || tokens[1] == "list" { return .None }
+                vertex_props.push(tokens[2].clone())
+            }
+        } else if tokens[0] == "comment" || tokens[0] == "obj_info" {
+            continue
+        } else {
+            return .None
+        }
+    }
+    let start = (header_end ?? return .None) + 1
+    let nv = vertex_count ?? return .None
+    let nf = face_count ?? return .None
+    if nv > io_max_vertices() || nf > io_max_faces() || nv == 0 { return .None }
+    let xi: Option<u64> = .None
+    let yi: Option<u64> = .None
+    let zi: Option<u64> = .None
+    for i in 0..vertex_props.len() {
+        if vertex_props[i] == "x" { xi = .Some(i) }
+        if vertex_props[i] == "y" { yi = .Some(i) }
+        if vertex_props[i] == "z" { zi = .Some(i) }
+    }
+    let x_at = xi ?? return .None
+    let y_at = yi ?? return .None
+    let z_at = zi ?? return .None
+    if start + nv + nf > lines.len() { return .None }
+    let vertices: Vec<Vec3> = []
+    for i in 0..nv {
+        let tokens = io_tokens(lines[start + i].trim())
+        if tokens.len() < vertex_props.len() { return .None }
+        let x = io_parse_num(tokens[x_at]) ?? return .None
+        let y = io_parse_num(tokens[y_at]) ?? return .None
+        let z = io_parse_num(tokens[z_at]) ?? return .None
+        vertices.push(Vec3 { x: x, y: y, z: z })
+    }
+    let faces: Vec<Face> = []
+    for i in 0..nf {
+        let tokens = io_tokens(lines[start + nv + i].trim())
+        if tokens.len() < 4 { return .None }
+        let n_raw = io_parse_i64(tokens[0]) ?? return .None
+        if n_raw < 3 || n_raw.to_u64() + 1 > tokens.len() { return .None }
+        let corners: Vec<u64> = []
+        for k in 0..n_raw.to_u64() {
+            let idx = io_parse_i64(tokens[k + 1]) ?? return .None
+            if idx < 0 || idx.to_u64() >= nv { return .None }
+            corners.push(idx.to_u64())
+        }
+        for k in 1..corners.len() - 1 {
+            let face = Face { a: corners[0], b: corners[k], c: corners[k + 1] }
+            if face.a == face.b || face.b == face.c || face.a == face.c { return .None }
+            faces.push(face)
+        }
+    }
+    let object = IoObjectData {
+        name: "object_0"
+        vertices: move vertices
+        faces: move faces
+        face_uvs: []
+        face_materials: []
+        material: .None
+        local: io_identity()
+        parent: .None
+        visible: true
+    }
+    s.io_apply(IoSceneData { materials: [], material_names: [], lights: [], objects: [move object] })
+}
+
+// --- glTF 2.0 ----------------------------------------------------------------
+// JSON with one embedded base64 buffer. Node hierarchy and local matrices
+// are preserved; primitives group faces by material with per-corner
+// POSITION/NORMAL/TEXCOORD_0. No skins, animation, cameras or textures yet
+// (M24/M25/M27); import rejects external buffers and sparse accessors.
+
+fn io_json_field(key: str, value: Json) -> JsonField { JsonField { key: key.clone(), value: value.clone() } }
+
+fn io_json_nums(values: Vec<f64>) -> Json {
+    let items: Vec<Json> = []
+    for i in 0..values.len() { items.push(Json.Number(values[i])) }
+    Json.Array(move items)
+}
+
+pub fn Scene.export_gltf(s: Scene) -> Option<str> {
+    let data = s.io_snapshot()
+    if !io_validate(data) { return .None }
+    let buffer: Vec<u8> = []
+    let views: Vec<Json> = []
+    let accessors: Vec<Json> = []
+    let meshes: Vec<Json> = []
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        // Distinct face materials in first-use order (None = -1 sentinel).
+        let groups: Vec<i64> = []
+        for f in 0..obj.faces.len() {
+            let key: i64 = if obj.face_materials[f] is .Some(m) { m.to_i64() } else { -1 }
+            let seen = false
+            for g in 0..groups.len() { if groups[g] == key { seen = true } }
+            if !seen { groups.push(key) }
+        }
+        if groups.len() == 0 { groups.push(-1) }
+        let primitives: Vec<Json> = []
+        for g in 0..groups.len() {
+            let positions: Vec<u8> = []
+            let normals: Vec<u8> = []
+            let uvs: Vec<u8> = []
+            let indices: Vec<u8> = []
+            let corner: u64 = 0
+            let lo = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            let hi = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            let any_uv = false
+            for f in 0..obj.faces.len() {
+                let key: i64 = if obj.face_materials[f] is .Some(m) { m.to_i64() } else { -1 }
+                if key != groups[g] { continue }
+                let face = obj.faces[f]
+                let corners = [face.a, face.b, face.c]
+                let face_uv = obj.face_uvs[f]
+                if face_uv.assigned { any_uv = true }
+                let corner_uvs = [face_uv.a, face_uv.b, face_uv.c]
+                for k in 0..3 {
+                    let p = obj.vertices[corners[k]]
+                    if corner == 0 { lo = p; hi = p }
+                    lo = Vec3 { x: lo.x.min(p.x), y: lo.y.min(p.y), z: lo.z.min(p.z) }
+                    hi = Vec3 { x: hi.x.max(p.x), y: hi.y.max(p.y), z: hi.z.max(p.z) }
+                    io_push_f32le(mut positions, p.x)
+                    io_push_f32le(mut positions, p.y)
+                    io_push_f32le(mut positions, p.z)
+                    let n = io_vertex_normal(obj, corners[k])
+                    io_push_f32le(mut normals, n.x)
+                    io_push_f32le(mut normals, n.y)
+                    io_push_f32le(mut normals, n.z)
+                    io_push_f32le(mut uvs, corner_uvs[k].u)
+                    io_push_f32le(mut uvs, corner_uvs[k].v)
+                    io_push_u32le(mut indices, corner)
+                    corner += 1
+                }
+            }
+            let attributes: Vec<JsonField> = []
+            // POSITION
+            let offset = buffer.len()
+            for b in 0..positions.len() { buffer.push(positions[b]) }
+            views.push(Json.Object([io_json_field("buffer", json_number(0)), io_json_field("byteOffset", json_number(offset)), io_json_field("byteLength", json_number(positions.len()))]))
+            accessors.push(Json.Object([
+                io_json_field("bufferView", json_number(views.len() - 1))
+                io_json_field("componentType", json_number(5126))
+                io_json_field("count", json_number(corner))
+                io_json_field("type", Json.Text("VEC3"))
+                io_json_field("min", io_json_nums([lo.x, lo.y, lo.z]))
+                io_json_field("max", io_json_nums([hi.x, hi.y, hi.z]))
+            ]))
+            attributes.push(io_json_field("POSITION", json_number(accessors.len() - 1)))
+            // NORMAL
+            let offset = buffer.len()
+            for b in 0..normals.len() { buffer.push(normals[b]) }
+            views.push(Json.Object([io_json_field("buffer", json_number(0)), io_json_field("byteOffset", json_number(offset)), io_json_field("byteLength", json_number(normals.len()))]))
+            accessors.push(Json.Object([
+                io_json_field("bufferView", json_number(views.len() - 1))
+                io_json_field("componentType", json_number(5126))
+                io_json_field("count", json_number(corner))
+                io_json_field("type", Json.Text("VEC3"))
+            ]))
+            attributes.push(io_json_field("NORMAL", json_number(accessors.len() - 1)))
+            if any_uv {
+                let offset = buffer.len()
+                for b in 0..uvs.len() { buffer.push(uvs[b]) }
+                views.push(Json.Object([io_json_field("buffer", json_number(0)), io_json_field("byteOffset", json_number(offset)), io_json_field("byteLength", json_number(uvs.len()))]))
+                accessors.push(Json.Object([
+                    io_json_field("bufferView", json_number(views.len() - 1))
+                    io_json_field("componentType", json_number(5126))
+                    io_json_field("count", json_number(corner))
+                    io_json_field("type", Json.Text("VEC2"))
+                ]))
+                attributes.push(io_json_field("TEXCOORD_0", json_number(accessors.len() - 1)))
+            }
+            let offset = buffer.len()
+            for b in 0..indices.len() { buffer.push(indices[b]) }
+            views.push(Json.Object([io_json_field("buffer", json_number(0)), io_json_field("byteOffset", json_number(offset)), io_json_field("byteLength", json_number(indices.len()))]))
+            accessors.push(Json.Object([
+                io_json_field("bufferView", json_number(views.len() - 1))
+                io_json_field("componentType", json_number(5125))
+                io_json_field("count", json_number(corner))
+                io_json_field("type", Json.Text("SCALAR"))
+            ]))
+            let primitive: Vec<JsonField> = [
+                io_json_field("attributes", Json.Object(move attributes))
+                io_json_field("indices", json_number(accessors.len() - 1))
+                io_json_field("mode", json_number(4))
+            ]
+            if groups[g] >= 0 {
+                primitive.push(io_json_field("material", json_number(groups[g].to_u64())))
+            }
+            primitives.push(Json.Object(move primitive))
+        }
+        meshes.push(Json.Object([
+            io_json_field("name", Json.Text(obj.name.clone()))
+            io_json_field("primitives", Json.Array(move primitives))
+        ]))
+    }
+    let materials: Vec<Json> = []
+    for i in 0..data.materials.len() {
+        let m = data.materials[i]
+        materials.push(Json.Object([
+            io_json_field("name", Json.Text(data.material_names[i].clone()))
+            io_json_field("pbrMetallicRoughness", Json.Object([
+                io_json_field("baseColorFactor", io_json_nums([m.base.x, m.base.y, m.base.z, 1.0]))
+                io_json_field("metallicFactor", Json.Number(m.metallic))
+                io_json_field("roughnessFactor", Json.Number(m.roughness))
+            ]))
+            io_json_field("emissiveFactor", io_json_nums([m.emission.x, m.emission.y, m.emission.z]))
+        ]))
+    }
+    let nodes: Vec<Json> = []
+    let roots: Vec<Json> = []
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        let t = obj.local
+        let children: Vec<Json> = []
+        for j in 0..data.objects.len() {
+            if data.objects[j].parent is .Some(p) {
+                if p == i { children.push(json_number(j)) }
+            }
+        }
+        let node: Vec<JsonField> = [
+            io_json_field("name", Json.Text(obj.name.clone()))
+            io_json_field("mesh", json_number(i))
+            io_json_field("matrix", io_json_nums([
+                t.x.x, t.x.y, t.x.z, 0.0,
+                t.y.x, t.y.y, t.y.z, 0.0,
+                t.z.x, t.z.y, t.z.z, 0.0,
+                t.origin.x, t.origin.y, t.origin.z, 1.0
+            ]))
+        ]
+        if children.len() > 0 { node.push(io_json_field("children", Json.Array(move children))) }
+        nodes.push(Json.Object(move node))
+        if obj.parent.is_none() { roots.push(json_number(i)) }
+    }
+    let root = Json.Object([
+        io_json_field("asset", Json.Object([
+            io_json_field("version", Json.Text("2.0"))
+            io_json_field("generator", Json.Text("Blood (M13)"))
+        ]))
+        io_json_field("scene", json_number(0))
+        io_json_field("scenes", Json.Array([Json.Object([io_json_field("nodes", Json.Array(move roots))])]))
+        io_json_field("nodes", Json.Array(move nodes))
+        io_json_field("meshes", Json.Array(move meshes))
+        io_json_field("materials", Json.Array(move materials))
+        io_json_field("buffers", Json.Array([Json.Object([
+            io_json_field("byteLength", json_number(buffer.len()))
+            io_json_field("uri", Json.Text("data:application/octet-stream;base64,${base64_encode(buffer)}"))
+        ])]))
+        io_json_field("bufferViews", Json.Array(move views))
+        io_json_field("accessors", Json.Array(move accessors))
+    ])
+    .Some(root.encode())
+}
+
+fn io_json_array(value: Json) -> Option<Vec<Json>> { value.clone().as_array() }
+
+fn io_accessor_floats(root: Json, buffer: Vec<u8>, accessor_index: u64, components: u64) -> Option<Vec<f64>> {
+    let accessors = io_json_array(root.clone().field("accessors") ?? return .None) ?? return .None
+    if accessor_index >= accessors.len() { return .None }
+    let accessor = accessors[accessor_index].clone()
+    if accessor.clone().has_field("sparse") { return .None }
+    let component_type = (accessor.clone().field("componentType") ?? return .None).as_u64() ?? return .None
+    if component_type != 5126 { return .None }
+    let count = (accessor.clone().field("count") ?? return .None).as_u64() ?? return .None
+    if count > io_max_vertices() * 3 { return .None }
+    let view_index = (accessor.clone().field("bufferView") ?? return .None).as_u64() ?? return .None
+    let views = io_json_array(root.clone().field("bufferViews") ?? return .None) ?? return .None
+    if view_index >= views.len() { return .None }
+    let view = views[view_index].clone()
+    let offset: u64 = 0
+    if view.clone().field("byteOffset") is .Some(v) { offset = v.as_u64() ?? return .None }
+    let length = (view.clone().field("byteLength") ?? return .None).as_u64() ?? return .None
+    let stride: u64 = components * 4
+    if view.clone().field("byteStride") is .Some(v) { stride = v.as_u64() ?? return .None }
+    if stride < components * 4 { return .None }
+    let accessor_offset: u64 = 0
+    if accessor.clone().field("byteOffset") is .Some(v) { accessor_offset = v.as_u64() ?? return .None }
+    if offset + length > buffer.len() { return .None }
+    if count > 0 && accessor_offset + (count - 1) * stride + components * 4 > length { return .None }
+    let out: Vec<f64> = []
+    for i in 0..count {
+        for k in 0..components {
+            out.push(io_read_f32le(buffer, offset + accessor_offset + i * stride + k * 4) ?? return .None)
+        }
+    }
+    .Some(move out)
+}
+
+fn io_accessor_indices(root: Json, buffer: Vec<u8>, accessor_index: u64) -> Option<Vec<u64>> {
+    let accessors = io_json_array(root.clone().field("accessors") ?? return .None) ?? return .None
+    if accessor_index >= accessors.len() { return .None }
+    let accessor = accessors[accessor_index].clone()
+    if accessor.clone().has_field("sparse") { return .None }
+    let component_type = (accessor.clone().field("componentType") ?? return .None).as_u64() ?? return .None
+    let size: u64 = if component_type == 5125 { 4 } else if component_type == 5123 { 2 } else if component_type == 5121 { 1 } else { return .None }
+    let count = (accessor.clone().field("count") ?? return .None).as_u64() ?? return .None
+    if count > io_max_faces() * 3 { return .None }
+    let view_index = (accessor.clone().field("bufferView") ?? return .None).as_u64() ?? return .None
+    let views = io_json_array(root.clone().field("bufferViews") ?? return .None) ?? return .None
+    if view_index >= views.len() { return .None }
+    let view = views[view_index].clone()
+    let offset: u64 = 0
+    if view.clone().field("byteOffset") is .Some(v) { offset = v.as_u64() ?? return .None }
+    let length = (view.clone().field("byteLength") ?? return .None).as_u64() ?? return .None
+    let accessor_offset: u64 = 0
+    if accessor.clone().field("byteOffset") is .Some(v) { accessor_offset = v.as_u64() ?? return .None }
+    if offset + length > buffer.len() || accessor_offset + count * size > length { return .None }
+    let out: Vec<u64> = []
+    for i in 0..count {
+        let at = offset + accessor_offset + i * size
+        if size == 4 { out.push(io_read_u32le(buffer, at)) }
+        else if size == 2 { out.push(buffer[at].to_u64() + buffer[at + 1].to_u64() * 256) }
+        else { out.push(buffer[at].to_u64()) }
+    }
+    .Some(move out)
+}
+
+fn io_gltf_materials(root: Json) -> Option<(Vec<Material>, Vec<str>)> {
+    let materials: Vec<Material> = []
+    let names: Vec<str> = []
+    if root.clone().field("materials") is .Some(value) {
+        let items = io_json_array(value) ?? return .None
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            let material = io_default_material()
+            let name = "material_${i}"
+            if item.clone().field("name") is .Some(v) {
+                if v.as_text() is .Some(text) { name = text }
+            }
+            if item.clone().field("pbrMetallicRoughness") is .Some(pbr) {
+                if pbr.clone().field("baseColorFactor") is .Some(v) {
+                    let rgba = io_json_array(v) ?? return .None
+                    if rgba.len() < 3 { return .None }
+                    let r = rgba[0].clone().as_f64() ?? return .None
+                    let g = rgba[1].clone().as_f64() ?? return .None
+                    let b = rgba[2].clone().as_f64() ?? return .None
+                    material.base = Vec3 { x: r, y: g, z: b }
+                }
+                if pbr.clone().field("metallicFactor") is .Some(v) {
+                    material.metallic = v.as_f64() ?? return .None
+                }
+                if pbr.clone().field("roughnessFactor") is .Some(v) {
+                    material.roughness = v.as_f64() ?? return .None
+                }
+            }
+            if item.clone().field("emissiveFactor") is .Some(v) {
+                let rgb = io_json_array(v) ?? return .None
+                if rgb.len() < 3 { return .None }
+                let r = rgb[0].clone().as_f64() ?? return .None
+                let g = rgb[1].clone().as_f64() ?? return .None
+                let b = rgb[2].clone().as_f64() ?? return .None
+                material.emission = Vec3 { x: r, y: g, z: b }
+            }
+            materials.push(material)
+            names.push(name)
+        }
+    }
+    .Some((move materials, move names))
+}
+
+fn io_gltf_node_transform(node: Json) -> Option<Transform> {
+    if node.clone().field("matrix") is .Some(v) {
+        let m = io_json_array(v) ?? return .None
+        if m.len() != 16 { return .None }
+        let values: Vec<f64> = []
+        for i in 0..16 {
+            let n = m[i].clone().as_f64() ?? return .None
+            if !n.is_finite() { return .None }
+            values.push(n)
+        }
+        if values[3] != 0.0 || values[7] != 0.0 || values[11] != 0.0 || values[15] != 1.0 { return .None }
+        return .Some(Transform {
+            x: Vec3 { x: values[0], y: values[1], z: values[2] }
+            y: Vec3 { x: values[4], y: values[5], z: values[6] }
+            z: Vec3 { x: values[8], y: values[9], z: values[10] }
+            origin: Vec3 { x: values[12], y: values[13], z: values[14] }
+        })
+    }
+    let translation = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let scale = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let qx = 0.0
+    let qy = 0.0
+    let qz = 0.0
+    let qw = 1.0
+    if node.clone().field("translation") is .Some(v) {
+        let a = io_json_array(v) ?? return .None
+        if a.len() != 3 { return .None }
+        translation = Vec3 { x: a[0].clone().as_f64() ?? return .None, y: a[1].clone().as_f64() ?? return .None, z: a[2].clone().as_f64() ?? return .None }
+    }
+    if node.clone().field("scale") is .Some(v) {
+        let a = io_json_array(v) ?? return .None
+        if a.len() != 3 { return .None }
+        scale = Vec3 { x: a[0].clone().as_f64() ?? return .None, y: a[1].clone().as_f64() ?? return .None, z: a[2].clone().as_f64() ?? return .None }
+    }
+    if node.clone().field("rotation") is .Some(v) {
+        let a = io_json_array(v) ?? return .None
+        if a.len() != 4 { return .None }
+        qx = a[0].clone().as_f64() ?? return .None
+        qy = a[1].clone().as_f64() ?? return .None
+        qz = a[2].clone().as_f64() ?? return .None
+        qw = a[3].clone().as_f64() ?? return .None
+    }
+    let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt()
+    if !(norm > 0.0) || !norm.is_finite() { return .None }
+    let x = qx / norm
+    let y = qy / norm
+    let z = qz / norm
+    let w = qw / norm
+    // Rotation matrix columns, scaled per axis.
+    .Some(Transform {
+        x: Vec3 { x: 1.0 - 2.0 * (y * y + z * z), y: 2.0 * (x * y + z * w), z: 2.0 * (x * z - y * w) }.scale(scale.x)
+        y: Vec3 { x: 2.0 * (x * y - z * w), y: 1.0 - 2.0 * (x * x + z * z), z: 2.0 * (y * z + x * w) }.scale(scale.y)
+        z: Vec3 { x: 2.0 * (x * z + y * w), y: 2.0 * (y * z - x * w), z: 1.0 - 2.0 * (x * x + y * y) }.scale(scale.z)
+        origin: translation
+    })
+}
+
+pub fn Scene.import_gltf(mut s: Scene, text: str) -> Option<IoReport> {
+    if text.len() > io_max_input_bytes() { return .None }
+    let root = json_parse(text) ?? return .None
+    let asset = root.clone().field("asset") ?? return .None
+    let version = (asset.field("version") ?? return .None).as_text() ?? return .None
+    if version != "2.0" { return .None }
+    let buffers = io_json_array(root.clone().field("buffers") ?? return .None) ?? return .None
+    if buffers.len() != 1 { return .None }
+    let uri = (buffers[0].clone().field("uri") ?? return .None).as_text() ?? return .None
+    let marker = ";base64,"
+    let at = try { uri.find(marker)? } catch { std.NotFound { .. } => return .None }
+    if !uri.starts_with("data:") { return .None }
+    let buffer = base64_decode(uri[at + marker.len()..uri.len()].clone()) ?? return .None
+    let declared = (buffers[0].clone().field("byteLength") ?? return .None).as_u64() ?? return .None
+    if declared != buffer.len() { return .None }
+    let parsed_materials = io_gltf_materials(root.clone()) ?? return .None
+    let materials = parsed_materials.0
+    let names = parsed_materials.1
+    let meshes = io_json_array(root.clone().field("meshes") ?? return .None) ?? return .None
+    let nodes = io_json_array(root.clone().field("nodes") ?? return .None) ?? return .None
+    if nodes.len() == 0 || nodes.len() > io_max_objects() { return .None }
+    // Parent map + DFS order from scene roots (parents before children).
+    let parent_of: Vec<Option<u64>> = []
+    for _ in 0..nodes.len() { parent_of.push(.None) }
+    for i in 0..nodes.len() {
+        if nodes[i].clone().field("children") is .Some(v) {
+            let children = io_json_array(v) ?? return .None
+            for k in 0..children.len() {
+                let child = children[k].clone().as_u64() ?? return .None
+                if child >= nodes.len() || child == i { return .None }
+                if parent_of[child].is_some() { return .None }
+                parent_of[child] = .Some(i)
+            }
+        }
+    }
+    let scenes = io_json_array(root.clone().field("scenes") ?? return .None) ?? return .None
+    if scenes.len() == 0 { return .None }
+    let roots = io_json_array(scenes[0].clone().field("nodes") ?? return .None) ?? return .None
+    let order: Vec<u64> = []
+    let stack: Vec<u64> = []
+    for i in 0..roots.len() {
+        let root_node = roots[roots.len() - 1 - i].clone().as_u64() ?? return .None
+        if root_node >= nodes.len() { return .None }
+        stack.push(root_node)
+    }
+    while stack.len() > 0 {
+        let node_index = try { stack.pop()? } catch { std.NotFound { .. } => return .None }
+        let seen = false
+        for i in 0..order.len() { if order[i] == node_index { seen = true } }
+        if seen { return .None }
+        order.push(node_index)
+        if nodes[node_index].clone().field("children") is .Some(v) {
+            let children = io_json_array(v) ?? return .None
+            for k in 0..children.len() {
+                stack.push(children[children.len() - 1 - k].clone().as_u64() ?? return .None)
+            }
+        }
+    }
+    if order.len() != nodes.len() { return .None }
+    let new_index: Vec<u64> = []
+    for _ in 0..nodes.len() { new_index.push(0) }
+    for i in 0..order.len() { new_index[order[i]] = i }
+    let objects: Vec<IoObjectData> = []
+    for position in 0..order.len() {
+        let node_index = order[position]
+        let node = nodes[node_index].clone()
+        let name = "object_${position}"
+        if node.clone().field("name") is .Some(v) {
+            if v.as_text() is .Some(text) { name = text }
+        }
+        let local = io_gltf_node_transform(node.clone()) ?? return .None
+        let parent: Option<u64> = .None
+        if parent_of[node_index] is .Some(p) { parent = .Some(new_index[p]) }
+        let vertices: Vec<Vec3> = []
+        let faces: Vec<Face> = []
+        let face_uvs: Vec<FaceUv> = []
+        let face_materials: Vec<Option<u64>> = []
+        if node.clone().field("mesh") is .Some(mesh_value) {
+            let mesh_index = mesh_value.as_u64() ?? return .None
+            if mesh_index >= meshes.len() { return .None }
+            let primitives = io_json_array(meshes[mesh_index].clone().field("primitives") ?? return .None) ?? return .None
+            for pi in 0..primitives.len() {
+                let primitive = primitives[pi].clone()
+                if primitive.clone().field("mode") is .Some(v) {
+                    if (v.as_u64() ?? return .None) != 4 { return .None }
+                }
+                let attributes = primitive.clone().field("attributes") ?? return .None
+                let position_accessor = (attributes.clone().field("POSITION") ?? return .None).as_u64() ?? return .None
+                let positions = io_accessor_floats(root, buffer, position_accessor, 3) ?? return .None
+                let vertex_base = vertices.len()
+                for v in 0..positions.len() / 3 {
+                    vertices.push(Vec3 { x: positions[v * 3], y: positions[v * 3 + 1], z: positions[v * 3 + 2] })
+                }
+                let uv_values: Vec<f64> = []
+                let has_uv = false
+                if attributes.clone().field("TEXCOORD_0") is .Some(v) {
+                    let accessor = v.as_u64() ?? return .None
+                    uv_values = io_accessor_floats(root, buffer, accessor, 2) ?? return .None
+                    if uv_values.len() != positions.len() / 3 * 2 { return .None }
+                    has_uv = true
+                }
+                let material: Option<u64> = .None
+                if primitive.clone().field("material") is .Some(v) {
+                    let m = v.as_u64() ?? return .None
+                    if m >= materials.len() { return .None }
+                    material = .Some(m)
+                }
+                let indices: Vec<u64> = []
+                if primitive.clone().field("indices") is .Some(v) {
+                    let accessor = v.as_u64() ?? return .None
+                    indices = io_accessor_indices(root, buffer, accessor) ?? return .None
+                } else {
+                    for v in 0..positions.len() / 3 { indices.push(v) }
+                }
+                if indices.len() % 3 != 0 { return .None }
+                for t in 0..indices.len() / 3 {
+                    let a = indices[t * 3]
+                    let b = indices[t * 3 + 1]
+                    let c = indices[t * 3 + 2]
+                    if a >= positions.len() / 3 || b >= positions.len() / 3 || c >= positions.len() / 3 { return .None }
+                    faces.push(Face { a: vertex_base + a, b: vertex_base + b, c: vertex_base + c })
+                    face_materials.push(material)
+                    if has_uv {
+                        face_uvs.push(FaceUv {
+                            a: Uv { u: uv_values[a * 2], v: uv_values[a * 2 + 1] }
+                            b: Uv { u: uv_values[b * 2], v: uv_values[b * 2 + 1] }
+                            c: Uv { u: uv_values[c * 2], v: uv_values[c * 2 + 1] }
+                            assigned: true
+                        })
+                    } else {
+                        face_uvs.push(io_empty_uv())
+                    }
+                }
+            }
+        }
+        objects.push(IoObjectData {
+            name: name
+            vertices: move vertices
+            faces: move faces
+            face_uvs: move face_uvs
+            face_materials: move face_materials
+            material: .None
+            local: local
+            parent: parent
+            visible: true
+        })
+    }
+    s.io_apply(IoSceneData { materials: move materials, material_names: move names, lights: [], objects: move objects })
+}
+
+// --- Native scene JSON ("blood-scene/1") -------------------------------------
+// Full-fidelity persistence for evaluated scene state: materials, lights,
+// hierarchy, local transforms, visibility, per-face materials and UVs.
+// Import appends with ID remapping like every other format; loading into
+// an empty scene reproduces the original IDs exactly.
+
+pub fn io_scene_format() -> str { "blood-scene/1" }
+
+pub fn Scene.export_scene_json(s: Scene) -> Option<str> {
+    let data = s.io_snapshot()
+    if !io_validate(data) { return .None }
+    let materials: Vec<Json> = []
+    for i in 0..data.materials.len() {
+        let m = data.materials[i]
+        materials.push(Json.Object([
+            io_json_field("name", Json.Text(data.material_names[i].clone()))
+            io_json_field("base", json_vec3(m.base))
+            io_json_field("roughness", Json.Number(m.roughness))
+            io_json_field("metallic", Json.Number(m.metallic))
+            io_json_field("emission", json_vec3(m.emission))
+        ]))
+    }
+    let lights: Vec<Json> = []
+    for i in 0..data.lights.len() {
+        let l = data.lights[i]
+        lights.push(Json.Object([
+            io_json_field("point", Json.Bool(l.point))
+            io_json_field("vector", json_vec3(l.vector))
+            io_json_field("color", json_vec3(l.color))
+            io_json_field("intensity", Json.Number(l.intensity))
+        ]))
+    }
+    let objects: Vec<Json> = []
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        let vertices: Vec<Json> = []
+        for v in 0..obj.vertices.len() { vertices.push(json_vec3(obj.vertices[v])) }
+        let faces: Vec<Json> = []
+        for f in 0..obj.faces.len() {
+            let face = obj.faces[f]
+            faces.push(Json.Array([json_number(face.a), json_number(face.b), json_number(face.c)]))
+        }
+        let face_materials: Vec<Json> = []
+        for f in 0..obj.faces.len() {
+            if obj.face_materials[f] is .Some(m) { face_materials.push(json_number(m)) } else { face_materials.push(Json.Null) }
+        }
+        let face_uvs: Vec<Json> = []
+        for f in 0..obj.faces.len() {
+            let uv = obj.face_uvs[f]
+            if uv.assigned {
+                face_uvs.push(io_json_nums([uv.a.u, uv.a.v, uv.b.u, uv.b.v, uv.c.u, uv.c.v]))
+            } else {
+                face_uvs.push(Json.Null)
+            }
+        }
+        let parent: Json = if obj.parent is .Some(p) { json_number(p) } else { Json.Null }
+        let material: Json = if obj.material is .Some(m) { json_number(m) } else { Json.Null }
+        objects.push(Json.Object([
+            io_json_field("name", Json.Text(obj.name.clone()))
+            io_json_field("parent", parent)
+            io_json_field("visible", Json.Bool(obj.visible))
+            io_json_field("material", material)
+            io_json_field("local", json_transform(obj.local))
+            io_json_field("vertices", Json.Array(move vertices))
+            io_json_field("faces", Json.Array(move faces))
+            io_json_field("face_materials", Json.Array(move face_materials))
+            io_json_field("face_uvs", Json.Array(move face_uvs))
+        ]))
+    }
+    let root = Json.Object([
+        io_json_field("format", Json.Text(io_scene_format()))
+        io_json_field("materials", Json.Array(move materials))
+        io_json_field("lights", Json.Array(move lights))
+        io_json_field("objects", Json.Array(move objects))
+    ])
+    .Some(root.encode())
+}
+
+fn io_json_vec3(value: Json) -> Option<Vec3> {
+    let items = io_json_array(value) ?? return .None
+    if items.len() != 3 { return .None }
+    let x = items[0].clone().as_f64() ?? return .None
+    let y = items[1].clone().as_f64() ?? return .None
+    let z = items[2].clone().as_f64() ?? return .None
+    let v = Vec3 { x: x, y: y, z: z }
+    if io_finite3(v) { .Some(v) } else { .None }
+}
+
+fn io_json_optional_u64(value: Json) -> Option<Option<u64>> {
+    if value.clone().is_null() { return .Some(.None) }
+    if value.clone().as_u64() is .Some(n) { return .Some(.Some(n)) }
+    .None
+}
+
+pub fn Scene.import_scene_json(mut s: Scene, text: str) -> Option<IoReport> {
+    if text.len() > io_max_input_bytes() { return .None }
+    let root = json_parse(text) ?? return .None
+    let format = (root.clone().field("format") ?? return .None).as_text() ?? return .None
+    if format != io_scene_format() { return .None }
+    let materials: Vec<Material> = []
+    let names: Vec<str> = []
+    let material_items = io_json_array(root.clone().field("materials") ?? return .None) ?? return .None
+    for i in 0..material_items.len() {
+        let item = material_items[i].clone()
+        let name = (item.clone().field("name") ?? return .None).as_text() ?? return .None
+        let base = io_json_vec3(item.clone().field("base") ?? return .None) ?? return .None
+        let emission = io_json_vec3(item.clone().field("emission") ?? return .None) ?? return .None
+        let roughness = (item.clone().field("roughness") ?? return .None).as_f64() ?? return .None
+        let metallic = (item.clone().field("metallic") ?? return .None).as_f64() ?? return .None
+        names.push(name)
+        materials.push(Material { base: base, roughness: roughness, metallic: metallic, emission: emission })
+    }
+    let lights: Vec<Light> = []
+    if root.clone().field("lights") is .Some(value) {
+        let items = io_json_array(value) ?? return .None
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            let point = (item.clone().field("point") ?? return .None).as_bool() ?? return .None
+            let vector = io_json_vec3(item.clone().field("vector") ?? return .None) ?? return .None
+            let color = io_json_vec3(item.clone().field("color") ?? return .None) ?? return .None
+            let intensity = (item.clone().field("intensity") ?? return .None).as_f64() ?? return .None
+            lights.push(Light { point: point, vector: vector, color: color, intensity: intensity })
+        }
+    }
+    let object_items = io_json_array(root.clone().field("objects") ?? return .None) ?? return .None
+    if object_items.len() > io_max_objects() { return .None }
+    let objects: Vec<IoObjectData> = []
+    for i in 0..object_items.len() {
+        let item = object_items[i].clone()
+        let name = (item.clone().field("name") ?? return .None).as_text() ?? return .None
+        let parent = io_json_optional_u64(item.clone().field("parent") ?? return .None) ?? return .None
+        let material = io_json_optional_u64(item.clone().field("material") ?? return .None) ?? return .None
+        let visible = (item.clone().field("visible") ?? return .None).as_bool() ?? return .None
+        let local_json = item.clone().field("local") ?? return .None
+        let local = Transform {
+            x: io_json_vec3(local_json.clone().field("x") ?? return .None) ?? return .None
+            y: io_json_vec3(local_json.clone().field("y") ?? return .None) ?? return .None
+            z: io_json_vec3(local_json.clone().field("z") ?? return .None) ?? return .None
+            origin: io_json_vec3(local_json.clone().field("origin") ?? return .None) ?? return .None
+        }
+        let vertex_items = io_json_array(item.clone().field("vertices") ?? return .None) ?? return .None
+        if vertex_items.len() > io_max_vertices() { return .None }
+        let vertices: Vec<Vec3> = []
+        for v in 0..vertex_items.len() {
+            vertices.push(io_json_vec3(vertex_items[v].clone()) ?? return .None)
+        }
+        let face_items = io_json_array(item.clone().field("faces") ?? return .None) ?? return .None
+        if face_items.len() > io_max_faces() { return .None }
+        let faces: Vec<Face> = []
+        for f in 0..face_items.len() {
+            let corners = io_json_array(face_items[f].clone()) ?? return .None
+            if corners.len() != 3 { return .None }
+            let a = corners[0].clone().as_u64() ?? return .None
+            let b = corners[1].clone().as_u64() ?? return .None
+            let c = corners[2].clone().as_u64() ?? return .None
+            faces.push(Face { a: a, b: b, c: c })
+        }
+        let face_materials: Vec<Option<u64>> = []
+        if item.clone().field("face_materials") is .Some(value) {
+            let items = io_json_array(value) ?? return .None
+            if items.len() != faces.len() { return .None }
+            for f in 0..items.len() {
+                face_materials.push(io_json_optional_u64(items[f].clone()) ?? return .None)
+            }
+        }
+        let face_uvs: Vec<FaceUv> = []
+        if item.clone().field("face_uvs") is .Some(value) {
+            let items = io_json_array(value) ?? return .None
+            if items.len() != faces.len() { return .None }
+            for f in 0..items.len() {
+                if items[f].clone().is_null() {
+                    face_uvs.push(io_empty_uv())
+                } else {
+                    let nums = io_json_array(items[f].clone()) ?? return .None
+                    if nums.len() != 6 { return .None }
+                    let values: Vec<f64> = []
+                    for k in 0..6 {
+                        let n = nums[k].clone().as_f64() ?? return .None
+                        if !n.is_finite() { return .None }
+                        values.push(n)
+                    }
+                    face_uvs.push(FaceUv {
+                        a: Uv { u: values[0], v: values[1] }
+                        b: Uv { u: values[2], v: values[3] }
+                        c: Uv { u: values[4], v: values[5] }
+                        assigned: true
+                    })
+                }
+            }
+        }
+        objects.push(IoObjectData {
+            name: name
+            vertices: move vertices
+            faces: move faces
+            face_uvs: move face_uvs
+            face_materials: move face_materials
+            material: material
+            local: local
+            parent: parent
+            visible: visible
+        })
+    }
+    s.io_apply(IoSceneData { materials: move materials, material_names: move names, lights: move lights, objects: move objects })
+}
