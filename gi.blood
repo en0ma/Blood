@@ -1,0 +1,1321 @@
+namespace spatial
+
+// M16 rendering depth, slice 2 (issue #159): global illumination
+// and HDR/color delivery.
+//
+// Integrator: deterministic seeded path tracing over the evaluated
+// scene, traced through the same TLAS/BLAS hierarchy as
+// render_image (brute-force fallback when no hierarchy builds).
+// - Next-event estimation: every path vertex (primary included)
+//   evaluates all RenderLights with shadow rays, exactly the
+//   direct-light model of render_image (directional irradiance,
+//   point/spot inverse-square with cone falloff, stratified area
+//   lights), split into diffuse/specular BRDF components.
+// - Continuation lobes sampled by weight: cosine-weighted diffuse,
+//   GGX half-vector specular, and dielectric transmission
+//   (Fresnel reflect/refract roulette through the authored
+//   Transmission record, tint applied on refraction). This wires
+//   transmission into the render_image path; previously it only
+//   existed in the diagnostic render_tlas path.
+// - Emission is gathered on hit (no emissive-geometry light
+//   sampling, so no double counting with next-event estimation);
+//   environment radiance is gathered on path miss when enabled.
+//   The deterministic environment-diffuse / mirror terms of the
+//   still path are replaced, not added, so nothing double counts.
+// - Russian roulette after the second bounce with throughput
+//   compensation; hard bounce cap from GiSettings.
+// - Random numbers are a splitmix64 hash of (seed, pixel, path,
+//   bounce, dimension): a fixed seed reproduces identical bytes,
+//   paths are independent of render order and row chunking, and
+//   increasing path_samples converges to the same image (error
+//   reported per pixel as luminance variance / standard error).
+//
+// Exact equivalence: GiSettings with bounces == 0 and
+// path_samples == 1 is "GI off" only through
+// Scene.render_image_gi delegating to Scene.render_image when
+// gi.enabled is false; that path is byte-identical to the current
+// renderer. With GI enabled and bounces == 0 the image is
+// direct light + emission only (no environment/mirror terms).
+//
+// Component AOVs partition the beauty exactly (up to float sum
+// order): diffuse + specular + emission == rgb. Background and
+// primary-miss environment land in emission; indirect environment
+// is attributed to the lobe that generated the segment;
+// transmission continuation is attributed to specular. The
+// indirect AOV is the bounce >= 1 subset (not part of the sum).
+//
+// HDR delivery: linear radiance exported as Radiance RGBE (.hdr,
+// RLE scanlines) and OpenEXR scanline float (uncompressed B/G/R
+// channels), each with an in-repo decoder pinning round-trip
+// error. Display color management: linear workflow throughout,
+// exposure + ACES fitted tone mapping (DisplayTransform curve 3,
+// Stephen Hill fit with ACES input/output matrices) or the
+// existing linear/Reinhard/filmic curves, then sRGB encoding.
+// Tone mapping never touches linear AOVs or HDR exports.
+//
+// Limitations (docs/rendering.md): no volumetric scattering (later
+// M16 slice), no denoiser, no light-path guiding / portals /
+// emissive-mesh sampling, area-light next-event estimation uses
+// stratified points (no LTC), transmission is thin-dielectric
+// roulette without absorption volume or rough refraction blur,
+// CPU only.
+
+@derive(Copy)
+pub struct GiSettings {
+    pub enabled: bool
+    /// Continuation bounces beyond the primary hit, 0..8.
+    pub bounces: u64
+    /// Independent paths per spatial sample, 1..1024.
+    pub path_samples: u64
+    /// Russian roulette from this bounce onward (0 = never,
+    /// otherwise 1..bounces; default 2).
+    pub roulette_start: u64
+}
+
+pub fn GiSettings.off() -> GiSettings {
+    GiSettings { enabled: false, bounces: 0, path_samples: 1, roulette_start: 0 }
+}
+
+pub fn GiSettings.new(bounces: u64, path_samples: u64) -> GiSettings {
+    GiSettings { enabled: true, bounces: bounces, path_samples: path_samples, roulette_start: 2 }
+}
+
+pub fn GiSettings.valid(gi: GiSettings) -> bool {
+    if gi.bounces > 8 || gi.path_samples == 0 || gi.path_samples > 1024 {
+        return false
+    }
+    gi.roulette_start <= 8
+}
+
+/// Total path budget for one GI render call (pixels x spatial
+/// samples x paths), keeping one call bounded for agents while
+/// allowing convergence fixtures at small resolutions.
+pub fn gi_max_paths() -> u64 { 16777216 }
+
+pub struct GiImage {
+    pub image: RenderImage
+    /// Component AOVs, row-major, aligned with image.pixels.
+    /// diffuse + specular + emission == image rgb.
+    pub diffuse: Vec<Vec3>
+    pub specular: Vec<Vec3>
+    pub emission: Vec<Vec3>
+    /// Bounce >= 1 subset of the beauty.
+    pub indirect: Vec<Vec3>
+    /// Per-pixel luminance variance over paths (0 for one path).
+    pub variance: Vec<f64>
+    pub bounces: u64
+    pub path_samples: u64
+    /// Paths averaged per pixel (spatial samples x path_samples).
+    pub paths_per_pixel: u64
+    /// Secondary rays traced (continuation + shadow), all pixels.
+    pub rays_traced: u64
+}
+
+@derive(Copy)
+pub struct GiStats {
+    pub mean_rgb: Vec3
+    pub mean_diffuse: Vec3
+    pub mean_specular: Vec3
+    pub mean_emission: Vec3
+    pub mean_indirect: Vec3
+    pub mean_variance: f64
+    /// Mean per-pixel standard error of luminance.
+    pub mean_standard_error: f64
+    pub max_luminance: f64
+    pub reconstruction_error: f64
+}
+
+fn gi_luminance(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+pub fn GiImage.stats(gi: GiImage) -> GiStats {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let rgb = zero
+    let diffuse = zero
+    let specular = zero
+    let emission = zero
+    let indirect = zero
+    let variance_sum = 0.0
+    let error_sum = 0.0
+    let recon: f64 = 0.0
+    let max_lum: f64 = 0.0
+    let count = gi.image.pixels.len()
+    for i in 0..count {
+        let beauty = gi.image.pixels[i].rgb
+        rgb = rgb.add(beauty)
+        diffuse = diffuse.add(gi.diffuse[i])
+        specular = specular.add(gi.specular[i])
+        emission = emission.add(gi.emission[i])
+        indirect = indirect.add(gi.indirect[i])
+        variance_sum += gi.variance[i]
+        if gi.paths_per_pixel > 0 {
+            error_sum += (gi.variance[i] / gi.paths_per_pixel.to_f64()).sqrt()
+        }
+        let sum = gi.diffuse[i].add(gi.specular[i]).add(gi.emission[i])
+        recon = recon.max((sum.x - beauty.x).abs()).max((sum.y - beauty.y).abs()).max((sum.z - beauty.z).abs())
+        max_lum = max_lum.max(gi_luminance(beauty))
+    }
+    let n = if count == 0 { 1.0 } else { count.to_f64() }
+    GiStats {
+        mean_rgb: rgb.scale(1.0 / n)
+        mean_diffuse: diffuse.scale(1.0 / n)
+        mean_specular: specular.scale(1.0 / n)
+        mean_emission: emission.scale(1.0 / n)
+        mean_indirect: indirect.scale(1.0 / n)
+        mean_variance: variance_sum / n
+        mean_standard_error: error_sum / n
+        max_luminance: max_lum
+        reconstruction_error: recon
+    }
+}
+
+// --- Deterministic sampling -------------------------------------------------
+
+fn gi_mix(acc: u64, value: u64) -> u64 {
+    let z = acc.wrapping_add(value.wrapping_mul(11400714819323198485u64))
+    z = (z ^ (z / 1073741824)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z / 134217728)).wrapping_mul(10723151780598845931u64)
+    z ^ (z / 2147483648)
+}
+
+/// Uniform [0, 1) from the splitmix64 hash of the sample address.
+/// Independent of evaluation order: row chunks, job resumes and
+/// scrubbed re-renders draw identical numbers.
+pub fn gi_random(seed: u64, pixel: u64, path: u64, bounce: u64, dimension: u64) -> f64 {
+    let h = gi_mix(seed, pixel)
+    h = gi_mix(h, path)
+    h = gi_mix(h, bounce)
+    h = gi_mix(h, dimension)
+    (h / 2048).to_f64() / 9007199254740992.0
+}
+
+fn gi_halton(index: u64, base: u64) -> f64 {
+    let result = 0.0
+    let fraction = 1.0
+    let i = index
+    for step in 0..32 {
+        if i == 0 { break }
+        fraction = fraction / base.to_f64()
+        result += fraction * (i % base).to_f64()
+        i = i / base
+    }
+    result
+}
+
+fn gi_sample_offset(seed: u64, sample: u64, samples: u64) -> (f64, f64) {
+    if samples <= 1 { return (0.5, 0.5) }
+    let index = sample + 1 + (seed % 251) * 64
+    let u = gi_halton(index, 2) + (seed % 97).to_f64() / 97.0
+    let v = gi_halton(index, 3) + (seed % 89).to_f64() / 89.0
+    (u - u.floor(), v - v.floor())
+}
+
+fn gi_mul(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+fn gi_max_component(c: Vec3) -> f64 {
+    c.x.max(c.y).max(c.z)
+}
+
+fn gi_tangent_frame(normal: Vec3) -> Option<(Vec3, Vec3)> {
+    let axis = if normal.y.abs() < 0.9 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    if axis.cross(normal).unit() is .Some(t) {
+        return .Some((t, normal.cross(t)))
+    }
+    .None
+}
+
+/// Cosine-weighted hemisphere direction; pdf = cos(theta) / pi.
+pub fn gi_cosine_direction(normal: Vec3, u1: f64, u2: f64) -> Option<Vec3> {
+    if normal.unit() is .Some(n) {
+        if gi_tangent_frame(n) is .Some(frame) {
+            let radius = u1.max(0.0).min(1.0).sqrt()
+            let phi = std.f64.TAU * u2
+            let z = (1.0 - u1.max(0.0).min(1.0)).sqrt()
+            return frame.0.scale(radius * phi.cos()).add(frame.1.scale(radius * phi.sin())).add(n.scale(z)).unit()
+        }
+    }
+    .None
+}
+
+/// GGX half-vector sample for roughness (alpha = roughness^2,
+/// floored like Material.brdf). Returns the half vector.
+pub fn gi_ggx_half(normal: Vec3, roughness: f64, u1: f64, u2: f64) -> Option<Vec3> {
+    if !roughness.is_finite() || roughness < 0.0 || roughness > 1.0 { return .None }
+    if normal.unit() is .Some(n) {
+        if gi_tangent_frame(n) is .Some(frame) {
+            let rough = roughness.max(0.045)
+            let alpha = rough * rough
+            let a2 = alpha * alpha
+            let u = u1.max(0.0).min(0.999999)
+            let cos_theta = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt()
+            let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt()
+            let phi = std.f64.TAU * u2
+            return frame.0.scale(sin_theta * phi.cos()).add(frame.1.scale(sin_theta * phi.sin())).add(n.scale(cos_theta)).unit()
+        }
+    }
+    .None
+}
+
+/// Diffuse/specular split of Material.brdf; the components sum to
+/// Material.brdf exactly (same GGX/Smith/Schlick terms).
+pub fn Material.brdf_components(m: Material, normal: Vec3, view: Vec3, light: Vec3) -> Option<(Vec3, Vec3)> {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if !m.valid() { return .None }
+    if normal.unit() is .Some(n) {
+        if view.unit() is .Some(v) {
+            if light.unit() is .Some(l) {
+                let nv = n.dot(v).max(0.0).min(1.0)
+                let nl = n.dot(l).max(0.0).min(1.0)
+                if nv <= 0.0 || nl <= 0.0 { return .Some((zero, zero)) }
+                if v.add(l).unit() is .Some(h) {
+                    let nh = n.dot(h).max(0.0).min(1.0)
+                    let vh = v.dot(h).max(0.0).min(1.0)
+                    let rough = m.roughness.max(0.045)
+                    let alpha = rough * rough
+                    let a2 = alpha * alpha
+                    let denom = nh * nh * (a2 - 1.0) + 1.0
+                    let distribution = a2 / (std.f64.PI * denom * denom)
+                    let gv = 2.0 * nv / (nv + (a2 + (1.0 - a2) * nv * nv).sqrt())
+                    let gl = 2.0 * nl / (nl + (a2 + (1.0 - a2) * nl * nl).sqrt())
+                    let one = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+                    let f0 = one.scale(0.04 * (1.0 - m.metallic)).add(m.base.scale(m.metallic))
+                    let x = 1.0 - vh
+                    let fresnel = f0.add(one.sub(f0).scale(x * x * x * x * x))
+                    let diffuse = gi_mul(one.sub(fresnel), m.base).scale((1.0 - m.metallic) / std.f64.PI)
+                    let specular = fresnel.scale(distribution * gv * gl / (4.0 * nv * nl))
+                    return .Some((diffuse, specular))
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn gi_fresnel(m: Material, cos_theta: f64) -> Vec3 {
+    let one = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let f0 = one.scale(0.04 * (1.0 - m.metallic)).add(m.base.scale(m.metallic))
+    let x = 1.0 - cos_theta.max(0.0).min(1.0)
+    f0.add(one.sub(f0).scale(x * x * x * x * x))
+}
+
+// --- Surface resolution -----------------------------------------------------
+
+struct GiSurface {
+    priv material: Material
+    priv transmission: Option<Transmission>
+    priv normal: Vec3
+    priv geometric: Vec3
+    priv point: Vec3
+    priv object: u64
+}
+
+// Resolve shading inputs for a hit exactly as shade_hit does in
+// render_image.blood (surface/mapped/graph normals, face material,
+// per-clone tint), plus the authored transmission record.
+fn gi_surface(s: Scene, hit: SceneHit, view: Vec3) -> Option<GiSurface> {
+    if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(unit) {
+        if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
+            let normal = unit
+            if s.mapped_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(mapped) {
+                normal = mapped
+            }
+            let material = Material { base: Vec3 { x: 0.7, y: 0.7, z: 0.7 }, roughness: 0.5, metallic: 0.0, emission: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+            let transmission: Option<Transmission> = .None
+            if s.face_material_id(hit.object, hit.face) is .Some(id) {
+                if s.material(id) is .Some(found) {
+                    material = found
+                }
+                if s.transmission(id) is .Some(record) {
+                    if record.valid() { transmission = .Some(record) }
+                }
+            }
+            if s.surface_shaded_material(hit.object, hit.face, hit.hit.u, hit.hit.v, normal, view, material) is .Some(shaded) {
+                material = shaded.material
+                if shaded.normal is .Some(perturbed) { normal = perturbed }
+            }
+            if s.cloner_instance_attribute(hit.object) is .Some(attribute) {
+                material.base = gi_mul(material.base, attribute.1)
+            }
+            if normal.unit() is .Some(n) {
+                if geometric.unit() is .Some(g) {
+                    return .Some(GiSurface { material: material, transmission: transmission, normal: n, geometric: g, point: hit.hit.point, object: hit.object })
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn gi_trace(s: Scene, tree: Option<SceneAcceleration>, ray: Ray, near: f64, far: f64) -> Option<SceneHit> {
+    s.trace_ray_tree(tree, ray, near, far)
+}
+
+fn gi_occluded(s: Scene, tree: Option<SceneAcceleration>, ray: Ray, near: f64, far: f64) -> bool {
+    if tree is .Some(accel) {
+        return accel.occluded(ray, near, far)
+    }
+    s.blocked(ray, near, far)
+}
+
+fn gi_smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if edge1 <= edge0 {
+        return if x >= edge1 { 1.0 } else { 0.0 }
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+struct GiLightSample {
+    priv direction: Vec3
+    priv distance: f64
+    priv irradiance: Vec3
+}
+
+// Next-event estimation at one path vertex, split into diffuse and
+// specular components. Mirrors direct_light in render_image.blood
+// (same light model, same area strata) so bounces == 0 direct
+// light matches the still path term for term. Returns
+// (diffuse, specular, lit, shadowed, shadow_rays).
+fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view: Vec3, lights: Vec<RenderLight>, strata: u64) -> (Vec3, Vec3, u64, u64, u64) {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let diffuse = zero
+    let specular = zero
+    let lit: u64 = 0
+    let shadowed: u64 = 0
+    let rays: u64 = 0
+    // Opaque direct light is scaled by the non-transmitted share;
+    // the transmitted/reflected share is path-traced.
+    let opaque_share = 1.0
+    if surface.transmission is .Some(record) {
+        opaque_share = 1.0 - record.amount
+    }
+    if opaque_share <= 0.0 {
+        return (zero, zero, 0, 0, 0)
+    }
+    for li in 0..lights.len() {
+        let light = lights[li]
+        if !light.valid() || light.intensity == 0.0 {
+            continue
+        }
+        let evaluations: Vec<GiLightSample> = []
+        if light.kind == 0 {
+            if light.direction.unit() is .Some(direction) {
+                evaluations.push(GiLightSample { direction: direction, distance: std.f64.MAX, irradiance: light.color.scale(light.intensity) })
+            }
+        } else if light.kind == 3 {
+            let grid = if strata < 1 { 1 } else if strata > 4 { 4 } else { strata }
+            let area = light.area_size()
+            if light.direction.unit() is .Some(emission) {
+                for gy in 0..grid {
+                    for gx in 0..grid {
+                        let fu = ((gx.to_f64() + 0.5) / grid.to_f64()) * 2.0 - 1.0
+                        let fv = ((gy.to_f64() + 0.5) / grid.to_f64()) * 2.0 - 1.0
+                        let target = light.position.add(light.half_u.scale(fu)).add(light.half_v.scale(fv))
+                        let delta = target.sub(surface.point)
+                        let distance = delta.dot(delta).sqrt()
+                        if distance > 0.0 {
+                            if delta.unit() is .Some(direction) {
+                                let cos_light = emission.dot(direction.scale(-1.0))
+                                if cos_light > 0.0 {
+                                    let share = light.intensity * area * cos_light / (distance * distance) / (grid * grid).to_f64()
+                                    evaluations.push(GiLightSample { direction: direction, distance: distance, irradiance: light.color.scale(share) })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let delta = light.position.sub(surface.point)
+            let distance = delta.dot(delta).sqrt()
+            if distance > 0.0 {
+                if delta.unit() is .Some(direction) {
+                    let falloff = 1.0
+                    if light.kind == 2 {
+                        if light.direction.unit() is .Some(axis) {
+                            let cos_angle = axis.dot(direction.scale(-1.0))
+                            falloff = gi_smoothstep(light.outer_angle.cos(), light.inner_angle.cos(), cos_angle)
+                        } else {
+                            falloff = 0.0
+                        }
+                    }
+                    if falloff > 0.0 {
+                        evaluations.push(GiLightSample { direction: direction, distance: distance, irradiance: light.color.scale(light.intensity * falloff / (distance * distance)) })
+                    }
+                }
+            }
+        }
+        for i in 0..evaluations.len() {
+            let evaluation = evaluations[i]
+            let cosine = surface.normal.dot(evaluation.direction)
+            if cosine <= 0.0 || surface.geometric.dot(evaluation.direction) <= 0.0 {
+                continue
+            }
+            let origin = surface.point.add(surface.geometric.scale(0.000001))
+            let shadow_ray = Ray { origin: origin, direction: evaluation.direction }
+            rays += 1
+            if gi_occluded(s, tree, shadow_ray, 0.000001, evaluation.distance) {
+                shadowed += 1
+            } else if surface.material.brdf_components(surface.normal, view, evaluation.direction) is .Some(components) {
+                let incident = evaluation.irradiance.scale(cosine * opaque_share)
+                diffuse = diffuse.add(gi_mul(components.0, incident))
+                specular = specular.add(gi_mul(components.1, incident))
+                lit += 1
+            }
+        }
+    }
+    (diffuse, specular, lit, shadowed, rays)
+}
+
+// --- Path tracing -----------------------------------------------------------
+
+struct GiPathResult {
+    priv diffuse: Vec3
+    priv specular: Vec3
+    priv emission: Vec3
+    priv indirect: Vec3
+    priv hit: bool
+    priv lit: u64
+    priv shadowed: u64
+    priv rays: u64
+}
+
+// Trace one path from a primary ray. Bounce 0 is the primary
+// vertex; continuation segments are attributed to their lobe.
+fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: f64, far: f64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, pixel: u64, path: u64, strata: u64) -> GiPathResult {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let result = GiPathResult { diffuse: zero, specular: zero, emission: zero, indirect: zero, hit: false, lit: 0, shadowed: 0, rays: 0 }
+    let ray = primary
+    let throughput = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    // Lobe that generated the current segment: 0 primary,
+    // 1 diffuse, 2 specular/transmission.
+    let segment_lobe: u64 = 0
+    for bounce in 0..gi.bounces + 1 {
+        let hit = gi_trace(s, tree, ray, if bounce == 0 { near } else { 0.000001 }, if bounce == 0 { far } else { std.f64.MAX })
+        if hit.is_none() {
+            // Miss: environment (or background at the primary).
+            let incoming = zero
+            if settings.environment {
+                if s.environment() is .Some(environment) {
+                    if environment.sample(ray.direction) is .Some(sampled) {
+                        incoming = sampled
+                    }
+                }
+            }
+            if bounce == 0 && incoming.x == 0.0 && incoming.y == 0.0 && incoming.z == 0.0 {
+                incoming = settings.background
+            }
+            let contribution = gi_mul(throughput, incoming)
+            if segment_lobe == 1 {
+                result.diffuse = result.diffuse.add(contribution)
+            } else if segment_lobe == 2 {
+                result.specular = result.specular.add(contribution)
+            } else {
+                result.emission = result.emission.add(contribution)
+            }
+            if bounce > 0 {
+                result.indirect = result.indirect.add(contribution)
+            }
+            return result
+        }
+        let found = hit ?? return result
+        if bounce == 0 { result.hit = true }
+        let view = ray.direction.scale(-1.0)
+        let surface = gi_surface(s, found, view) ?? return result
+        // Emission on hit, weighted by path throughput.
+        let emitted = gi_mul(throughput, surface.material.emission)
+        result.emission = result.emission.add(emitted)
+        if bounce > 0 {
+            result.indirect = result.indirect.add(emitted)
+        }
+        // Next-event direct light at this vertex. Back-facing
+        // vertices (inside a transmissive solid, enclosure seen
+        // from inside) shade with the flipped normal so interior
+        // fixtures gather light instead of going black.
+        let facing = surface.geometric.dot(view) > 0.0
+        let shade_surface = surface
+        if !facing {
+            shade_surface.normal = surface.normal.scale(-1.0)
+            shade_surface.geometric = surface.geometric.scale(-1.0)
+        }
+        let direct = gi_direct(s, tree, shade_surface, view, lights, strata)
+        result.rays += direct.4
+        if bounce == 0 {
+            result.lit += direct.2
+            result.shadowed += direct.3
+        }
+        let direct_diffuse = gi_mul(throughput, direct.0)
+        let direct_specular = gi_mul(throughput, direct.1)
+        result.diffuse = result.diffuse.add(direct_diffuse)
+        result.specular = result.specular.add(direct_specular)
+        if bounce > 0 {
+            result.indirect = result.indirect.add(direct_diffuse).add(direct_specular)
+        }
+        if bounce >= gi.bounces {
+            return result
+        }
+        // Russian roulette on throughput magnitude.
+        if gi.roulette_start > 0 && bounce + 1 >= gi.roulette_start {
+            let survival = gi_max_component(throughput).max(0.05).min(0.95)
+            if gi_random(settings.seed, pixel, path, bounce, 90) >= survival {
+                return result
+            }
+            throughput = throughput.scale(1.0 / survival)
+        }
+        let material = surface.material
+        let normal = shade_surface.normal
+        let geometric = shade_surface.geometric
+        let nv = normal.dot(view).max(0.0).min(1.0)
+        // Lobe selection weights.
+        let transmission_amount = 0.0
+        if surface.transmission is .Some(record) {
+            transmission_amount = record.amount
+        }
+        let diffuse_weight = (1.0 - transmission_amount) * (1.0 - material.metallic) * gi_max_component(material.base)
+        let f0 = gi_fresnel(material, 1.0)
+        let specular_weight = (1.0 - transmission_amount) * gi_max_component(f0)
+        let total_weight = diffuse_weight + specular_weight + transmission_amount
+        if total_weight <= 0.0 {
+            return result
+        }
+        let pick = gi_random(settings.seed, pixel, path, bounce, 0) * total_weight
+        result.rays += 1
+        if pick < transmission_amount {
+            // Dielectric continuation: Fresnel roulette between
+            // reflection and refraction through the authored
+            // record; tint applies to the refracted share.
+            if surface.transmission is .Some(record) {
+                if dielectric_scatter(ray.direction, surface.geometric, 1.0, record.ior) is .Some(scatter) {
+                    let choose_reflect = scatter.total_internal || gi_random(settings.seed, pixel, path, bounce, 1) < scatter.reflectance
+                    if choose_reflect {
+                        if scatter.reflected.unit() is .Some(direction) {
+                            throughput = throughput.scale(total_weight)
+                            segment_lobe = 2
+                            ray = Ray { origin: surface.point.add(direction.scale(0.000001)), direction: direction }
+                            continue
+                        }
+                    } else if scatter.refracted is .Some(direction) {
+                        throughput = gi_mul(throughput, record.tint).scale(total_weight)
+                        segment_lobe = 2
+                        ray = Ray { origin: surface.point.add(direction.scale(0.000001)), direction: direction }
+                        continue
+                    }
+                }
+            }
+            return result
+        }
+        if pick < transmission_amount + diffuse_weight {
+            // Cosine diffuse: estimator (1-F) * base * (1-metallic)
+            // (f * cos / pdf with pdf = cos / pi), divided by the
+            // lobe selection probability.
+            let u1 = gi_random(settings.seed, pixel, path, bounce, 2)
+            let u2 = gi_random(settings.seed, pixel, path, bounce, 3)
+            if gi_cosine_direction(normal, u1, u2) is .Some(direction) {
+                if geometric.dot(direction) > 0.0 {
+                    let fresnel = gi_fresnel(material, nv)
+                    let one = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+                    let factor = gi_mul(one.sub(fresnel), material.base).scale((1.0 - transmission_amount) * (1.0 - material.metallic) * total_weight / diffuse_weight)
+                    throughput = gi_mul(throughput, factor)
+                    segment_lobe = 1
+                    ray = Ray { origin: surface.point.add(geometric.scale(0.000001)), direction: direction }
+                    continue
+                }
+            }
+            return result
+        }
+        // GGX specular: sample the half vector, reflect the view.
+        // Estimator weight F * G * vh / (nv * nh) (the D and pdf
+        // terms cancel), divided by lobe selection probability.
+        let u1 = gi_random(settings.seed, pixel, path, bounce, 4)
+        let u2 = gi_random(settings.seed, pixel, path, bounce, 5)
+        if gi_ggx_half(normal, material.roughness, u1, u2) is .Some(half) {
+            let vh = view.dot(half)
+            if vh > 0.0 {
+                if half.scale(2.0 * vh).sub(view).unit() is .Some(direction) {
+                    let nl = normal.dot(direction)
+                    let nh = normal.dot(half).max(0.0).min(1.0)
+                    if nl > 0.0 && nh > 0.0 && geometric.dot(direction) > 0.0 {
+                        let rough = material.roughness.max(0.045)
+                        let alpha = rough * rough
+                        let a2 = alpha * alpha
+                        let gv = 2.0 * nv / (nv + (a2 + (1.0 - a2) * nv * nv).sqrt())
+                        let gl = 2.0 * nl / (nl + (a2 + (1.0 - a2) * nl * nl).sqrt())
+                        let fresnel = gi_fresnel(material, vh.max(0.0).min(1.0))
+                        let weight = gv * gl * vh / (nv.max(0.000001) * nh) * (1.0 - transmission_amount) * total_weight / specular_weight
+                        throughput = gi_mul(throughput, fresnel).scale(weight)
+                        segment_lobe = 2
+                        ray = Ray { origin: surface.point.add(geometric.scale(0.000001)), direction: direction }
+                        continue
+                    }
+                }
+            }
+        }
+        return result
+    }
+    result
+}
+
+// --- GI render entry --------------------------------------------------------
+
+/// Path-traced render with component AOVs. When gi.enabled is
+/// false this delegates to Scene.render_image and the beauty is
+/// byte-identical to the current renderer (components then hold
+/// the still image in emission, variance 0). Row range [y0, y1)
+/// assembles identically to the one-shot render because sample
+/// addresses use full-frame coordinates.
+pub fn Scene.render_image_gi_rows(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, y0: u64, y1: u64) -> Option<GiImage> {
+    if y0 > y1 || y1 > settings.height {
+        return .None
+    }
+    if !gi.valid() || !camera.valid() || !settings.valid() || !s.visible_evaluation_valid() {
+        return .None
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() {
+            return .None
+        }
+    }
+    if !gi.enabled {
+        if s.render_image_rows(camera, lights, settings, y0, y1) is .Some(image) {
+            let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            let diffuse: Vec<Vec3> = []
+            let specular: Vec<Vec3> = []
+            let emission: Vec<Vec3> = []
+            let indirect: Vec<Vec3> = []
+            let variance: Vec<f64> = []
+            for i in 0..image.pixels.len() {
+                diffuse.push(zero)
+                specular.push(zero)
+                emission.push(image.pixels[i].rgb)
+                indirect.push(zero)
+                variance.push(0.0)
+            }
+            return .Some(GiImage {
+                image: image
+                diffuse: diffuse
+                specular: specular
+                emission: emission
+                indirect: indirect
+                variance: variance
+                bounces: 0
+                path_samples: 1
+                paths_per_pixel: settings.samples
+                rays_traced: 0
+            })
+        }
+        return .None
+    }
+    if settings.width * (y1 - y0) * settings.samples * gi.path_samples > gi_max_paths() {
+        return .None
+    }
+    let active = render_active_lights(s, lights)
+    let tree = s.object_hierarchy()
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    let diffuse_out: Vec<Vec3> = []
+    let specular_out: Vec<Vec3> = []
+    let emission_out: Vec<Vec3> = []
+    let indirect_out: Vec<Vec3> = []
+    let variance_out: Vec<f64> = []
+    let rays_total: u64 = 0
+    let strata = if settings.samples * gi.path_samples >= 16 { 4 } else if settings.samples * gi.path_samples >= 4 { 2 } else { 1 }
+    let paths = settings.samples * gi.path_samples
+    for y in y0..y1 {
+        for x in 0..settings.width {
+            let pixel_index = y * settings.width + x
+            let diffuse_sum = zero
+            let specular_sum = zero
+            let emission_sum = zero
+            let indirect_sum = zero
+            let hits: u64 = 0
+            let lit_total: u64 = 0
+            let shadowed_total: u64 = 0
+            // Welford luminance variance over paths.
+            let mean_lum = 0.0
+            let m2 = 0.0
+            let seen: u64 = 0
+            for sample in 0..settings.samples {
+                let offset = gi_sample_offset(settings.seed, sample, settings.samples)
+                if camera.ray(settings.width, settings.height, x.to_f64() + offset.0, y.to_f64() + offset.1) is .Some(ray) {
+                    for path in 0..gi.path_samples {
+                        let traced = gi_trace_path(s, tree, ray, camera.near, camera.far, active, settings, gi, pixel_index, sample * gi.path_samples + path, strata)
+                        diffuse_sum = diffuse_sum.add(traced.diffuse)
+                        specular_sum = specular_sum.add(traced.specular)
+                        emission_sum = emission_sum.add(traced.emission)
+                        indirect_sum = indirect_sum.add(traced.indirect)
+                        rays_total += traced.rays
+                        if traced.hit { hits += 1 }
+                        lit_total += traced.lit
+                        shadowed_total += traced.shadowed
+                        seen += 1
+                        let lum = gi_luminance(traced.diffuse.add(traced.specular).add(traced.emission))
+                        let delta = lum - mean_lum
+                        mean_lum += delta / seen.to_f64()
+                        m2 += delta * (lum - mean_lum)
+                    }
+                }
+            }
+            let scale = 1.0 / paths.to_f64()
+            let diffuse = diffuse_sum.scale(scale)
+            let specular = specular_sum.scale(scale)
+            let emission = emission_sum.scale(scale)
+            // Synchronized AOVs from the pixel-center ray, as in
+            // render_image.
+            let center = Pixel { valid: false, object: 0, face: 0, depth: 0.0, normal: zero, geometric_normal: zero, rgb: zero, material: .None, direct: zero, shadowed: 0, lit: 0 }
+            if camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                if gi_trace(s, tree, ray, camera.near, camera.far) is .Some(hit) {
+                    if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(unit) {
+                        if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
+                            let normal = unit
+                            if s.mapped_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(mapped) {
+                                normal = mapped
+                            }
+                            if s.face_material_id(hit.object, hit.face) is .Some(id) {
+                                if s.has_material_graph(id) {
+                                    if s.material(id) is .Some(base) {
+                                        if s.surface_shaded_material(hit.object, hit.face, hit.hit.u, hit.hit.v, normal, ray.direction.scale(-1.0), base) is .Some(shaded) {
+                                            if shaded.normal is .Some(perturbed) { normal = perturbed }
+                                        }
+                                    }
+                                }
+                            }
+                            center = Pixel { valid: true, object: hit.object, face: hit.face, depth: hit.hit.t, normal: normal, geometric_normal: geometric, rgb: zero, material: s.face_material_id(hit.object, hit.face), direct: zero, shadowed: 0, lit: 0 }
+                        }
+                    }
+                }
+            }
+            center.rgb = diffuse.add(specular).add(emission)
+            center.lit = lit_total
+            center.shadowed = shadowed_total
+            pixels.push(center)
+            coverage.push(hits.to_f64() / paths.to_f64())
+            diffuse_out.push(diffuse)
+            specular_out.push(specular)
+            emission_out.push(emission)
+            indirect_out.push(indirect_sum.scale(scale))
+            variance_out.push(if seen > 1 { m2 / (seen - 1).to_f64() } else { 0.0 })
+        }
+    }
+    .Some(GiImage {
+        image: RenderImage {
+            revision: s.revision()
+            width: settings.width
+            height: y1 - y0
+            samples: settings.samples
+            seed: settings.seed
+            pixels: pixels
+            coverage: coverage
+            display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+        }
+        diffuse: diffuse_out
+        specular: specular_out
+        emission: emission_out
+        indirect: indirect_out
+        variance: variance_out
+        bounces: gi.bounces
+        path_samples: gi.path_samples
+        paths_per_pixel: paths
+        rays_traced: rays_total
+    })
+}
+
+pub fn Scene.render_image_gi(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings) -> Option<GiImage> {
+    s.render_image_gi_rows(camera, lights, settings, gi, 0, settings.height)
+}
+
+// --- Color management: ACES fitted ------------------------------------------
+
+fn gi_aces_fit_channel(x: f64) -> f64 {
+    // Stephen Hill fitted ACES approximation (rational fit).
+    let a = 2.51
+    let b = 0.03
+    let c = 2.43
+    let d = 0.59
+    let e = 0.14
+    ((x * (a * x + b)) / (x * (c * x + d) + e)).max(0.0).min(1.0)
+}
+
+/// ACES filmic tone mapping with the ACES input/output matrices
+/// (linear sRGB primaries in, display linear out, clamped 0..1).
+/// Exposure is applied by the caller / DisplayTransform.
+pub fn aces_tonemap(rgb: Vec3) -> Option<Vec3> {
+    if !rgb.x.is_finite() || !rgb.y.is_finite() || !rgb.z.is_finite() {
+        return .None
+    }
+    let r = rgb.x.max(0.0)
+    let g = rgb.y.max(0.0)
+    let b = rgb.z.max(0.0)
+    // ACES input matrix (sRGB -> AP1-ish working space).
+    let x = 0.59719 * r + 0.35458 * g + 0.04823 * b
+    let y = 0.07600 * r + 0.90834 * g + 0.01566 * b
+    let z = 0.02840 * r + 0.13383 * g + 0.83777 * b
+    let fx = gi_aces_fit_channel(x)
+    let fy = gi_aces_fit_channel(y)
+    let fz = gi_aces_fit_channel(z)
+    // ACES output matrix back to display primaries.
+    let out_r = 1.60475 * fx - 0.53108 * fy - 0.07367 * fz
+    let out_g = -0.10208 * fx + 1.10813 * fy - 0.00605 * fz
+    let out_b = -0.00327 * fx - 0.07276 * fy + 1.07602 * fz
+    .Some(Vec3 {
+        x: out_r.max(0.0).min(1.0)
+        y: out_g.max(0.0).min(1.0)
+        z: out_b.max(0.0).min(1.0)
+    })
+}
+
+// --- HDR export: Radiance RGBE ----------------------------------------------
+
+fn gi_push_text(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() {
+        out.push(text.byte(i))
+    }
+}
+
+fn gi_rgbe(rgb: Vec3) -> (u64, u64, u64, u64) {
+    let m = gi_max_component(rgb)
+    if !(m > 1e-32) || !m.is_finite() {
+        return (0, 0, 0, 0)
+    }
+    // frexp: m = f * 2^e with f in [0.5, 1).
+    let f = m
+    let e: i64 = 0
+    while f >= 1.0 { f = f / 2.0; e += 1 }
+    while f < 0.5 { f = f * 2.0; e -= 1 }
+    let scale = f * 256.0 / m
+    let r = (rgb.x.max(0.0) * scale).min(255.0).to_u64()
+    let g = (rgb.y.max(0.0) * scale).min(255.0).to_u64()
+    let b = (rgb.z.max(0.0) * scale).min(255.0).to_u64()
+    (r, g, b, (e + 128).to_u64())
+}
+
+fn gi_rgbe_value(component: u64, exponent: u64) -> f64 {
+    if exponent == 0 { return 0.0 }
+    let v = (component.to_f64() + 0.5) / 256.0
+    let e = exponent.to_i64() - 128
+    if e > 0 {
+        for _ in 0..e.to_u64() { v = v * 2.0 }
+    } else if e < 0 {
+        for _ in 0..(0 - e).to_u64() { v = v / 2.0 }
+    }
+    v
+}
+
+fn gi_push_rle_channel(mut out: Vec<u8>, channel: Vec<u64>) {
+    let i: u64 = 0
+    while i < channel.len() {
+        // Count the run at i (capped at 127).
+        let run: u64 = 1
+        while i + run < channel.len() && channel[i + run] == channel[i] && run < 127 {
+            run += 1
+        }
+        if run >= 4 {
+            out.push((128 + run).to_u8())
+            out.push(channel[i].to_u8())
+            i += run
+        } else {
+            // Literal packet: extend until a run of 4 or 128 bytes.
+            let start = i
+            i += run
+            while i < channel.len() && i - start < 128 {
+                let ahead: u64 = 1
+                while i + ahead < channel.len() && channel[i + ahead] == channel[i] && ahead < 4 {
+                    ahead += 1
+                }
+                if ahead >= 4 { break }
+                i += 1
+            }
+            out.push((i - start).to_u8())
+            for j in start..i {
+                out.push(channel[j].to_u8())
+            }
+        }
+    }
+}
+
+/// Radiance .hdr (RGBE) linear HDR image, RLE scanlines for
+/// width 8..32767, flat otherwise. No tone mapping or exposure:
+/// values are scene-linear radiance.
+pub fn RenderImage.hdr_bytes(image: RenderImage) -> Option<Vec<u8>> {
+    if image.width == 0 || image.height == 0 || image.pixels.len() != image.width * image.height {
+        return .None
+    }
+    let out: Vec<u8> = []
+    gi_push_text(mut out, "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=1.0\n\n-Y ${image.height} +X ${image.width}\n")
+    for y in 0..image.height {
+        if image.width >= 8 && image.width <= 32767 {
+            out.push(2)
+            out.push(2)
+            out.push((image.width / 256).to_u8())
+            out.push((image.width % 256).to_u8())
+            for channel in 0..4 {
+                let values: Vec<u64> = []
+                for x in 0..image.width {
+                    let encoded = gi_rgbe(image.pixels[y * image.width + x].rgb)
+                    values.push(if channel == 0 { encoded.0 } else if channel == 1 { encoded.1 } else if channel == 2 { encoded.2 } else { encoded.3 })
+                }
+                gi_push_rle_channel(mut out, values)
+            }
+        } else {
+            for x in 0..image.width {
+                let encoded = gi_rgbe(image.pixels[y * image.width + x].rgb)
+                out.push(encoded.0.to_u8())
+                out.push(encoded.1.to_u8())
+                out.push(encoded.2.to_u8())
+                out.push(encoded.3.to_u8())
+            }
+        }
+    }
+    .Some(out)
+}
+
+pub struct HdrImage {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<Vec3>
+}
+
+/// Decoder for the Radiance subset hdr_bytes writes (flat and
+/// RLE scanlines, -Y +X orientation). Malformed input rejects.
+pub fn hdr_decode(bytes: Vec<u8>) -> Option<HdrImage> {
+    // Find the blank line ending the header, then the resolution
+    // line "-Y <h> +X <w>".
+    let pos: u64 = 0
+    let header_end: u64 = 0
+    while pos + 1 < bytes.len() {
+        if bytes[pos] == 10 && bytes[pos + 1] == 10 {
+            header_end = pos + 2
+            break
+        }
+        pos += 1
+    }
+    if header_end == 0 || header_end >= bytes.len() { return .None }
+    // Parse "-Y h +X w\n" manually.
+    let i = header_end
+    if i + 3 >= bytes.len() || bytes[i] != 45 || bytes[i + 1] != 89 || bytes[i + 2] != 32 { return .None }
+    i += 3
+    let height: u64 = 0
+    let digits: u64 = 0
+    while i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57 {
+        height = height * 10 + (bytes[i] - 48).to_u64()
+        i += 1
+        digits += 1
+    }
+    if digits == 0 || height == 0 || height > 8192 { return .None }
+    if i + 4 >= bytes.len() || bytes[i] != 32 || bytes[i + 1] != 43 || bytes[i + 2] != 88 || bytes[i + 3] != 32 { return .None }
+    i += 4
+    let width: u64 = 0
+    digits = 0
+    while i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57 {
+        width = width * 10 + (bytes[i] - 48).to_u64()
+        i += 1
+        digits += 1
+    }
+    if digits == 0 || width == 0 || width > 8192 { return .None }
+    if i >= bytes.len() || bytes[i] != 10 { return .None }
+    i += 1
+    let pixels: Vec<Vec3> = []
+    for _y in 0..height {
+        if width >= 8 && width <= 32767 {
+            if i + 3 >= bytes.len() || bytes[i] != 2 || bytes[i + 1] != 2 { return .None }
+            let scan_width = bytes[i + 2].to_u64() * 256 + bytes[i + 3].to_u64()
+            if scan_width != width { return .None }
+            i += 4
+            let channels: Vec<Vec<u64>> = []
+            for _channel in 0..4 {
+                let values: Vec<u64> = []
+                while values.len() < width {
+                    if i >= bytes.len() { return .None }
+                    let count = bytes[i].to_u64()
+                    i += 1
+                    if count > 128 {
+                        if i >= bytes.len() { return .None }
+                        let value = bytes[i].to_u64()
+                        i += 1
+                        for _ in 0..count - 128 {
+                            values.push(value)
+                        }
+                    } else {
+                        if count == 0 || i + count > bytes.len() { return .None }
+                        for _ in 0..count {
+                            values.push(bytes[i].to_u64())
+                            i += 1
+                        }
+                    }
+                }
+                if values.len() != width { return .None }
+                channels.push(values)
+            }
+            for x in 0..width {
+                let exponent = channels[3][x]
+                pixels.push(Vec3 {
+                    x: gi_rgbe_value(channels[0][x], exponent)
+                    y: gi_rgbe_value(channels[1][x], exponent)
+                    z: gi_rgbe_value(channels[2][x], exponent)
+                })
+            }
+        } else {
+            for _x in 0..width {
+                if i + 3 >= bytes.len() { return .None }
+                let exponent = bytes[i + 3].to_u64()
+                pixels.push(Vec3 {
+                    x: gi_rgbe_value(bytes[i].to_u64(), exponent)
+                    y: gi_rgbe_value(bytes[i + 1].to_u64(), exponent)
+                    z: gi_rgbe_value(bytes[i + 2].to_u64(), exponent)
+                })
+                i += 4
+            }
+        }
+    }
+    .Some(HdrImage { width: width, height: height, pixels: pixels })
+}
+
+// --- HDR export: OpenEXR scanline float -------------------------------------
+
+fn gi_f32_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        return if 1.0 / value < 0.0 { 2147483648 } else { 0 }
+    }
+    let sign: u64 = if value < 0.0 { 2147483648 } else { 0 }
+    let m = value.abs()
+    if !m.is_finite() { return sign + 2139095040 }
+    let exp: i64 = 0
+    while m >= 2.0 { m = m / 2.0; exp += 1 }
+    while m < 1.0 { m = m * 2.0; exp -= 1 }
+    if exp > 127 { return sign + 2139095040 }
+    if exp < -126 { return sign }
+    let scaled = (m - 1.0) * 8388608.0
+    let mantissa = (scaled + 0.5).floor().to_u64()
+    if mantissa >= 8388608 {
+        if exp >= 127 { return sign + 2139095040 }
+        return sign + (exp + 128).to_u64() * 8388608
+    }
+    sign + (exp + 127).to_u64() * 8388608 + mantissa
+}
+
+fn gi_f32_value(bits: u64) -> Option<f64> {
+    let sign = if bits >= 2147483648 { -1.0 } else { 1.0 }
+    let rest = bits % 2147483648
+    let exp = rest / 8388608
+    let frac = rest % 8388608
+    if exp == 255 { return .None }
+    if exp == 0 {
+        if frac == 0 { return .Some(sign * 0.0) }
+        let v = frac.to_f64() / 8388608.0
+        for _ in 0..126 { v = v / 2.0 }
+        return .Some(sign * v)
+    }
+    let v = 1.0 + frac.to_f64() / 8388608.0
+    let e = exp.to_i64() - 127
+    if e > 0 {
+        for _ in 0..e.to_u64() { v = v * 2.0 }
+    } else if e < 0 {
+        for _ in 0..(0 - e).to_u64() { v = v / 2.0 }
+    }
+    if v.is_finite() { .Some(sign * v) } else { .None }
+}
+
+fn gi_push_u32le(mut out: Vec<u8>, v: u64) {
+    out.push((v % 256).to_u8())
+    out.push(((v / 256) % 256).to_u8())
+    out.push(((v / 65536) % 256).to_u8())
+    out.push(((v / 16777216) % 256).to_u8())
+}
+
+fn gi_push_u64le(mut out: Vec<u8>, v: u64) {
+    gi_push_u32le(mut out, v % 4294967296)
+    gi_push_u32le(mut out, v / 4294967296)
+}
+
+fn gi_push_cstr(mut out: Vec<u8>, text: str) {
+    gi_push_text(mut out, text)
+    out.push(0)
+}
+
+fn gi_exr_attr(mut out: Vec<u8>, name: str, kind: str, value: Vec<u8>) {
+    gi_push_cstr(mut out, name)
+    gi_push_cstr(mut out, kind)
+    gi_push_u32le(mut out, value.len())
+    for i in 0..value.len() {
+        out.push(value[i])
+    }
+}
+
+/// OpenEXR scanline image: uncompressed 32-bit float B/G/R
+/// channels, increasing-y line order, data/display windows at the
+/// origin. Linear radiance, no tone mapping or exposure.
+pub fn RenderImage.exr_bytes(image: RenderImage) -> Option<Vec<u8>> {
+    if image.width == 0 || image.height == 0 || image.width > 8192 || image.height > 8192 || image.pixels.len() != image.width * image.height {
+        return .None
+    }
+    let out: Vec<u8> = []
+    gi_push_u32le(mut out, 20000630)
+    gi_push_u32le(mut out, 2)
+    // channels: B, G, R float (pixel type 2), sampling 1x1.
+    let channels: Vec<u8> = []
+    for name in ["B", "G", "R"] {
+        gi_push_cstr(mut channels, name)
+        gi_push_u32le(mut channels, 2)
+        channels.push(0)
+        channels.push(0)
+        channels.push(0)
+        channels.push(0)
+        gi_push_u32le(mut channels, 1)
+        gi_push_u32le(mut channels, 1)
+    }
+    channels.push(0)
+    gi_exr_attr(mut out, "channels", "chlist", channels)
+    gi_exr_attr(mut out, "compression", "compression", [0])
+    let window: Vec<u8> = []
+    gi_push_u32le(mut window, 0)
+    gi_push_u32le(mut window, 0)
+    gi_push_u32le(mut window, image.width - 1)
+    gi_push_u32le(mut window, image.height - 1)
+    gi_exr_attr(mut out, "dataWindow", "box2i", window.clone())
+    gi_exr_attr(mut out, "displayWindow", "box2i", window)
+    gi_exr_attr(mut out, "lineOrder", "lineOrder", [0])
+    let aspect: Vec<u8> = []
+    gi_push_u32le(mut aspect, gi_f32_bits(1.0))
+    gi_exr_attr(mut out, "pixelAspectRatio", "float", aspect)
+    let center: Vec<u8> = []
+    gi_push_u32le(mut center, gi_f32_bits(0.0))
+    gi_push_u32le(mut center, gi_f32_bits(0.0))
+    gi_exr_attr(mut out, "screenWindowCenter", "v2f", center)
+    let screen_width: Vec<u8> = []
+    gi_push_u32le(mut screen_width, gi_f32_bits(1.0))
+    gi_exr_attr(mut out, "screenWindowWidth", "float", screen_width)
+    out.push(0)
+    // Chunk offset table, then one chunk per scanline:
+    // y (i32), data size (u32), B row, G row, R row float LE.
+    let table_start = out.len()
+    for _ in 0..image.height {
+        gi_push_u64le(mut out, 0)
+    }
+    for y in 0..image.height {
+        let offset = out.len()
+        // Patch the offset table entry in place.
+        let entry = table_start + y * 8
+        let rest = offset
+        for i in 0..8 {
+            out[entry + i] = (rest % 256).to_u8()
+            rest = rest / 256
+        }
+        gi_push_u32le(mut out, y)
+        gi_push_u32le(mut out, image.width * 12)
+        for channel in 0..3 {
+            for x in 0..image.width {
+                let rgb = image.pixels[y * image.width + x].rgb
+                let value = if channel == 0 { rgb.z } else if channel == 1 { rgb.y } else { rgb.x }
+                gi_push_u32le(mut out, gi_f32_bits(value))
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn gi_read_u32le(bytes: Vec<u8>, at: u64) -> Option<u64> {
+    if at + 3 >= bytes.len() { return .None }
+    .Some(bytes[at].to_u64() + bytes[at + 1].to_u64() * 256 + bytes[at + 2].to_u64() * 65536 + bytes[at + 3].to_u64() * 16777216)
+}
+
+// Returns (start, length, next) of a NUL-terminated ASCII string.
+fn gi_read_cstr(bytes: Vec<u8>, start: u64) -> Option<(u64, u64, u64)> {
+    let i = start
+    while i < bytes.len() && bytes[i] != 0 {
+        if bytes[i] < 32 || bytes[i] > 126 { return .None }
+        i += 1
+        if i - start > 256 { return .None }
+    }
+    if i >= bytes.len() { return .None }
+    .Some((start, i - start, i + 1))
+}
+
+fn gi_cstr_eq(bytes: Vec<u8>, start: u64, length: u64, expected: str) -> bool {
+    if length != expected.len() { return false }
+    for i in 0..length {
+        if bytes[start + i] != expected.byte(i) { return false }
+    }
+    true
+}
+
+/// Decoder for the OpenEXR subset exr_bytes writes (uncompressed
+/// float B/G/R scanlines). Validates magic, header attributes,
+/// chunk offsets and sizes; malformed input rejects.
+pub fn exr_decode(bytes: Vec<u8>) -> Option<HdrImage> {
+    if gi_read_u32le(bytes, 0) is .Some(magic) {
+        if magic != 20000630 { return .None }
+    } else { return .None }
+    if gi_read_u32le(bytes, 4) is .Some(version) {
+        if version % 256 != 2 { return .None }
+    } else { return .None }
+    let pos: u64 = 8
+    let width: u64 = 0
+    let height: u64 = 0
+    let saw_channels = false
+    loop {
+        if pos >= bytes.len() { return .None }
+        if bytes[pos] == 0 {
+            pos += 1
+            break
+        }
+        let name = gi_read_cstr(bytes, pos) ?? return .None
+        let kind = gi_read_cstr(bytes, name.2) ?? return .None
+        let size = gi_read_u32le(bytes, kind.2) ?? return .None
+        let value_start = kind.2 + 4
+        if value_start + size > bytes.len() { return .None }
+        if gi_cstr_eq(bytes, name.0, name.1, "channels") {
+            // Expect B/G/R float entries in order.
+            let expected = ["B", "G", "R"]
+            let cursor = value_start
+            for channel in 0..3 {
+                let entry = gi_read_cstr(bytes, cursor) ?? return .None
+                if !gi_cstr_eq(bytes, entry.0, entry.1, expected[channel]) { return .None }
+                let pixel_type = gi_read_u32le(bytes, entry.2) ?? return .None
+                if pixel_type != 2 { return .None }
+                cursor = entry.2 + 16
+            }
+            if cursor >= bytes.len() || bytes[cursor] != 0 { return .None }
+            saw_channels = true
+        } else if gi_cstr_eq(bytes, name.0, name.1, "compression") {
+            if size != 1 || bytes[value_start] != 0 { return .None }
+        } else if gi_cstr_eq(bytes, name.0, name.1, "dataWindow") {
+            if size != 16 { return .None }
+            let x_min = gi_read_u32le(bytes, value_start) ?? return .None
+            let y_min = gi_read_u32le(bytes, value_start + 4) ?? return .None
+            let x_max = gi_read_u32le(bytes, value_start + 8) ?? return .None
+            let y_max = gi_read_u32le(bytes, value_start + 12) ?? return .None
+            if x_min != 0 || y_min != 0 || x_max >= 8192 || y_max >= 8192 { return .None }
+            width = x_max + 1
+            height = y_max + 1
+        }
+        pos = value_start + size
+    }
+    if !saw_channels || width == 0 || height == 0 { return .None }
+    let pixels: Vec<Vec3> = []
+    for _ in 0..width * height {
+        pixels.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+    for chunk in 0..height {
+        let offset_low = gi_read_u32le(bytes, pos + chunk * 8) ?? return .None
+        let offset_high = gi_read_u32le(bytes, pos + chunk * 8 + 4) ?? return .None
+        if offset_high != 0 { return .None }
+        let at = offset_low
+        let y = gi_read_u32le(bytes, at) ?? return .None
+        let data_size = gi_read_u32le(bytes, at + 4) ?? return .None
+        if y != chunk || data_size != width * 12 { return .None }
+        if at + 8 + data_size > bytes.len() { return .None }
+        for channel in 0..3 {
+            for x in 0..width {
+                let bits = gi_read_u32le(bytes, at + 8 + (channel * width + x) * 4) ?? return .None
+                let value = gi_f32_value(bits) ?? return .None
+                let pixel = pixels[y * width + x]
+                if channel == 0 { pixel.z = value } else if channel == 1 { pixel.y = value } else { pixel.x = value }
+                pixels[y * width + x] = pixel
+            }
+        }
+    }
+    .Some(HdrImage { width: width, height: height, pixels: pixels })
+}

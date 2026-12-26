@@ -1,11 +1,12 @@
-# Rendering (M10 + M16 slice 1)
+# Rendering (M10 + M16 slices 1-2)
 
 Status: sampled PBR direct-light renderer with synchronized observation
 buffers and agent protocol operations, plus M16 slice 1 temporal
 motion blur, aperture depth of field and the motion-vector AOV on
-sequence frames (issue #159). Neither #113 nor #159 closes any
-acceptance checkbox on this slice alone; GI, volumetrics, denoising
-and HDR delivery are later M16 slices.
+sequence frames (M16 slice 1), plus path-traced global illumination,
+component AOVs, ACES color management and HDR delivery (M16 slice 2,
+issue #159). Neither #113 nor #159 closes any acceptance checkbox on
+these slices alone; volumetrics and denoising are later M16 slices.
 
 ## What exists
 
@@ -36,10 +37,32 @@ and HDR delivery are later M16 slices.
   geometric normals, direct-light lit/shadowed counts, plus per-pixel
   coverage fraction from the sample set and `RenderStats`
   (valid pixels, mean coverage/RGB, depth range).
-- Display: exposure with linear/Reinhard/filmic tone curves and sRGB
-  encoding (`DisplayTransform`), exported as PNG (in-repo encoder,
-  8-bit RGB, stored zlib blocks) or binary PPM (P6). `base64_encode`
-  provides RFC 4648 transport encoding.
+- Display: exposure with linear/Reinhard/filmic/ACES-fitted tone
+  curves and sRGB encoding (`DisplayTransform`; curve 3 is ACES with
+  input/output matrices, `aces_tonemap` in `gi.blood`), exported as
+  PNG (in-repo encoder, 8-bit RGB, stored zlib blocks), binary PPM
+  (P6), Radiance RGBE `.hdr` or OpenEXR scanline float (both linear,
+  no tone mapping or exposure). `base64_encode` provides RFC 4648
+  transport encoding.
+- Global illumination (M16 slice 2, `gi.blood`): seeded path tracing
+  with cosine diffuse, GGX specular and dielectric transmission
+  lobes, next-event direct light at every vertex (same light model
+  as the still path), Russian roulette, and per-pixel luminance
+  variance. `Scene.render_image_gi` with `GiSettings` (bounces 0..8,
+  paths 1..1024 per spatial sample, total-path budget); GI off
+  delegates to `render_image` byte-identically, bounces 0 is direct
+  light plus emission. Component AOVs diffuse/specular/emission sum
+  to the beauty (reconstruction error reported in `GiStats`), plus
+  an indirect subset and variance/standard-error. Evidence in
+  `gi_tests.blood`: closed emissive enclosure rises monotonically
+  toward the analytical `E / (1 - rho)` bound, a white sphere in a
+  uniform environment returns the environment radiance (furnace
+  energy conservation), and error/standard-error fall with path
+  samples against a 512-path reference. Protocol: `gi_bounces` /
+  `gi_samples` on `render.image`/`observe.buffers` (total paths
+  <= 1048576), component buffers, `format: hdr|exr`, `curve: aces`;
+  GI does not combine with temporal options or physical cameras yet
+  and GI jobs reject at submit (bounded one-shot work).
 - Protocol: `render.image` returns a base64 PNG/PPM plus stats;
   `observe.buffers` returns selected AOV arrays (`object_ids`,
   `material_ids`, `depths`, `normals`, `coverage`, linear `rgb`).
@@ -102,10 +125,10 @@ and HDR delivery are later M16 slices.
 
 ## Limitations
 
-- No global illumination beyond environment terms and one mirror
-  bounce; GI, volumetrics, render passes beyond the AOV set above
-  (diffuse/specular/cryptomatte-style mattes), denoising and HDR
-  (EXR-style) delivery remain M16. Motion blur is uniform shutter
+- Volumetrics, cryptomatte-style mattes, denoising/guiding,
+  emissive-mesh and portal light sampling, rough-refraction blur and
+  absorption volumes remain M16; the GI path is a plain seeded path
+  tracer (no adaptive sampling). Motion blur is uniform shutter
   sampling (no rolling shutter); deforming topology tracks the
   barycentric point on the evaluated triangle until per-vertex
   velocity lands. Camera rigs are native-only in temporal renders
@@ -113,8 +136,9 @@ and HDR delivery are later M16 slices.
 - Area lights use stratified point sampling, not LTC; spot/area
   contribution to the one-bounce reflection term is not included
   (direct term only).
-- Transmission/dielectric transport exists in the TLAS path
-  (`render_tlas`) but is not wired into `render_image` yet.
+- Transmission/dielectric transport is wired into the GI path
+  (authored `Transmission` records refract/reflect by Fresnel
+  roulette); the still `render_image` path remains opaque.
 - Uniform sampling only: no adaptive sampling, no denoiser, CPU only.
   Primary, shadow, environment-occlusion and reflection rays trace
   through the TLAS/BLAS hierarchy (built once per render call);
