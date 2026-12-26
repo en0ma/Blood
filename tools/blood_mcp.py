@@ -21,7 +21,7 @@ import shutil
 import subprocess
 import sys
 
-VERSION = "0.1.0-alpha"
+VERSION = "0.2.0-alpha"
 DEFAULT_PROTOCOL = "2024-11-05"
 
 
