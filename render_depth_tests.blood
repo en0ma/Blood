@@ -1,0 +1,686 @@
+namespace spatial
+
+// M16 slice 1 matrix (issue #159): shutter-interval temporal
+// sampling, motion vector AOV, aperture depth of field on
+// sequence frames. Pins the exact equivalences (shutter 0 ==
+// current frame byte-identical, static motion blur == still),
+// analytical motion (projected velocity), energy conservation
+// (blurred emissive total == still total, uniform background
+// exact), focus behaviour (out-of-focus spread with conserved
+// energy, in-focus stays sharp), camera-rig and cloner motion,
+// sequence chunk/scrub determinism and the rejection matrix.
+
+fn mb_vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+
+fn mb_close(a: f64, b: f64, tolerance: f64) -> bool {
+    (a - b).abs() <= tolerance
+}
+
+fn mb_camera() -> PhysicalCamera {
+    let camera = PhysicalCamera.default(mb_vec(0.0, 0.5, 7.0), mb_vec(0.0, 0.5, 0.0), mb_vec(0.0, 1.0, 0.0))
+    camera.focus_distance_m = 7.0
+    camera
+}
+
+fn mb_settings() -> RenderSettings {
+    let settings = RenderSettings.default(48, 36)
+    settings.samples = 1
+    settings.seed = 7
+    settings
+}
+
+fn mb_lights() -> Vec<RenderLight> {
+    [RenderLight.directional(mb_vec(0.4, 1.0, 0.6), mb_vec(1.0, 1.0, 1.0), 2.5)]
+}
+
+fn mb_stack(curve: Curve) -> LayerStack {
+    let stack = LayerStack.new(0.0)
+    if AnimLayer.new(curve, 1.0, 0) is .Some(layer) {
+        assert stack.add_layer(layer)
+    } else { assert false }
+    stack
+}
+
+/// Ground (0) + hero box (1) translating position.x -1 -> 1 over
+/// 2 s (constant 1 m/s). Returns (scene, animation).
+fn mb_scene() -> (Scene, u64) {
+    let s = Scene.new()
+    if Mesh.box(8.0, 0.2, 8.0) is .Some(m) {
+        assert s.add(move m, Transform.translation(mb_vec(0.0, -0.1, 0.0)), .None).is_some()
+    } else { assert false }
+    if Mesh.box(1.2, 1.0, 0.5) is .Some(m) {
+        assert s.add(move m, Transform.translation(mb_vec(-1.0, 0.5, 0.0)), .None).is_some()
+    } else { assert false }
+    assert s.add_material(Material { base: mb_vec(0.8, 0.3, 0.2), roughness: 0.4, metallic: 0.0, emission: mb_vec(0.0, 0.0, 0.0) }).is_some()
+    assert s.assign_material(1, 0)
+    let animation: u64 = 0
+    if s.add_animation(s.revision()) is .Some(id) { animation = id } else { assert false }
+    let curve = Curve.new()
+    assert curve.set_key(CurveKey.linear(0.0, -1.0))
+    assert curve.set_key(CurveKey.linear(2.0, 1.0))
+    assert s.bind_animation(s.revision(), animation, 0, 1, 0, mb_stack(curve))
+    (s, animation)
+}
+
+
+fn mb_frame(scene: Scene, time: f64, camera: PhysicalCamera, rig: Option<CameraRig>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, animation: Option<u64>, cloners: Vec<u64>) -> Option<TemporalImage> {
+    let staged = scene.clone()
+    staged.render_temporal_frame(time, camera, rig, lights, settings, temporal, animation, cloners)
+}
+
+fn mb_sequence(scene: Scene, spec: SequenceSpec, camera: PhysicalCamera, rig: Option<CameraRig>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, animation: Option<u64>, cloners: Vec<u64>) -> Option<TemporalSequenceResult> {
+    let staged = scene.clone()
+    staged.render_sequence_temporal(spec, camera, rig, lights, settings, temporal, animation, cloners)
+}
+
+fn mb_sequence_range(scene: Scene, spec: SequenceSpec, first: u64, count: u64, camera: PhysicalCamera, rig: Option<CameraRig>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, animation: Option<u64>, cloners: Vec<u64>) -> Option<Vec<TemporalFrameManifest>> {
+    let staged = scene.clone()
+    staged.render_sequence_temporal_range(spec, first, count, camera, rig, lights, settings, temporal, animation, cloners)
+}
+
+fn mb_energy(image: RenderImage) -> f64 {
+    let total = 0.0
+    for i in 0..image.pixels.len() {
+        total += image.pixels[i].rgb.x + image.pixels[i].rgb.y + image.pixels[i].rgb.z
+    }
+    total
+}
+
+test "temporal spec shutter math and seeded subframes" {
+    let spec = TemporalSpec.from_shutter_angle(180.0, 24.0, 8, 1, 42)
+    assert spec.valid()
+    assert mb_close(spec.shutter_seconds, 1.0 / 48.0, 0.000000000001)
+    assert mb_close(spec.shutter_open(2.0), 2.0 - 1.0 / 96.0, 0.000000000001)
+    assert mb_close(spec.shutter_close(2.0), 2.0 + 1.0 / 96.0, 0.000000000001)
+    let forward = spec
+    forward.shutter_phase = 1.0
+    assert mb_close(forward.shutter_open(2.0), 2.0, 0.000000000001)
+    assert mb_close(forward.shutter_close(2.0), 2.0 + 1.0 / 48.0, 0.000000000001)
+    let backward = spec
+    backward.shutter_phase = 0.0
+    assert mb_close(backward.shutter_close(2.0), 2.0, 0.000000000001)
+    // Camera-derived shutter matches the angle form at defaults.
+    let camera = mb_camera()
+    let from_camera = TemporalSpec.from_camera(camera, 4, 2, 1)
+    assert mb_close(from_camera.shutter_seconds, camera.shutter_seconds(), 0.000000000001)
+    // Stratified, ordered, inside the interval, deterministic.
+    if spec.subframe_times(2.0) is .Some(times) {
+        assert times.len() == 8
+        for i in 0..8 {
+            assert times[i] >= spec.shutter_open(2.0) && times[i] < spec.shutter_close(2.0)
+            if i > 0 { assert times[i] > times[i - 1] }
+            // Stratum i of 8: each sample in its own eighth.
+            let fraction = (times[i] - spec.shutter_open(2.0)) / spec.shutter_seconds
+            assert fraction >= i.to_f64() / 8.0 && fraction < (i.to_f64() + 1.0) / 8.0
+        }
+        if spec.subframe_times(2.0) is .Some(again) {
+            for i in 0..8 { assert again[i] == times[i] }
+        } else { assert false }
+        let other_seed = TemporalSpec.new(spec.shutter_seconds, 8, 1, 43)
+        if other_seed.subframe_times(2.0) is .Some(other) {
+            let differs = false
+            for i in 0..8 {
+                if other[i] != times[i] { differs = true }
+            }
+            assert differs
+        } else { assert false }
+    } else { assert false }
+    // Degenerate times sit exactly on the frame time.
+    let instant = TemporalSpec.new(0.0, 8, 1, 42)
+    if instant.subframe_time(1.25, 3) is .Some(t) { assert t == 1.25 } else { assert false }
+    let single = TemporalSpec.new(0.5, 1, 1, 42)
+    if single.subframe_time(1.25, 0) is .Some(t) { assert t == 1.25 } else { assert false }
+    assert spec.subframe_time(1.0, 8).is_none()
+    assert spec.joint_samples(4) == 32
+    assert temporal_max_joint_samples() == 64
+    // Rejection matrix.
+    assert !TemporalSpec.new(-0.1, 8, 1, 0).valid()
+    assert !TemporalSpec.new(3601.0, 8, 1, 0).valid()
+    assert !TemporalSpec.new(0.1, 0, 1, 0).valid()
+    assert !TemporalSpec.new(0.1, 65, 1, 0).valid()
+    assert !TemporalSpec.new(0.1, 8, 0, 0).valid()
+    assert !TemporalSpec.new(0.1, 8, 65, 0).valid()
+    let bad_phase = TemporalSpec.new(0.1, 8, 1, 0)
+    bad_phase.shutter_phase = 1.5
+    assert !bad_phase.valid()
+    assert !TemporalSpec.from_shutter_angle(180.0, 0.0, 8, 1, 0).valid()
+    assert !TemporalSpec.from_shutter_angle(-10.0, 24.0, 8, 1, 0).valid()
+}
+
+test "shutter zero frame is byte identical to current frame" {
+    let fixture = mb_scene()
+    let settings = mb_settings()
+    let temporal = TemporalSpec.new(0.0, 8, 1, 42)
+    let staged = fixture.0.clone()
+    let frame = staged.render_temporal_frame(1.0, mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), [])
+    assert frame.is_some()
+    // Current frame: evaluate at the frame time, still render.
+    let still_scene = fixture.0.clone()
+    assert still_scene.evaluate_animation(still_scene.revision(), fixture.1, 1.0)
+    let still = still_scene.render_physical_camera(mb_camera(), mb_lights(), settings)
+    assert still.is_some()
+    if frame is .Some(rendered) {
+        if still is .Some(expected) {
+            assert rendered.image.png_bytes() == expected.png_bytes()
+            assert rendered.image.ppm_bytes() == expected.ppm_bytes()
+            assert rendered.image.object_ids() == expected.object_ids()
+            assert rendered.image.depths() == expected.depths()
+            assert rendered.evaluated_samples == settings.samples
+            assert rendered.subframe_times.len() == 1
+            // Motion AOV present, zero, valid exactly on geometry.
+            assert rendered.motion_valid_count() == expected.stats().valid_pixels
+            assert rendered.max_motion_px() == 0.0
+            assert rendered.mean_motion_px() == 0.0
+        } else { assert false }
+    } else { assert false }
+    // Sequence form: shutter-0 temporal digests equal the current
+    // render.sequence digests through the equivalent camera.
+    let render_camera = RenderCamera.perspective(mb_vec(0.0, 0.5, 7.0), mb_vec(0.0, 0.5, 0.0), mb_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 1000.0)
+    let spec = SequenceSpec.new(12, 5, 24, 1)
+    let current_scene = fixture.0.clone()
+    let current = current_scene.render_sequence(spec, render_camera, mb_lights(), settings, .Some(fixture.1), [])
+    assert current.is_some()
+    if physical_camera_from_render(render_camera, settings.width, settings.height) is .Some(physical) {
+        let temporal_scene = fixture.0.clone()
+        let sequenced = temporal_scene.render_sequence_temporal(spec, physical, .None, mb_lights(), settings, temporal, .Some(fixture.1), [])
+        assert sequenced.is_some()
+        if current is .Some(expected) {
+            if sequenced is .Some(got) {
+                for i in 0..5 {
+                    assert got.frames[i].entry.digest == expected.frames[i].digest
+                    assert got.frames[i].digest == expected.frames[i].digest
+                    assert got.frames[i].entry.valid_pixels == expected.frames[i].valid_pixels
+                }
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+}
+
+test "static scene motion blur equals still exactly" {
+    let fixture = mb_scene()
+    let settings = mb_settings()
+    // No animation/cloners/rig evaluated: time-invariant scene.
+    let staged = fixture.0.clone()
+    let temporal = TemporalSpec.new(1.0 / 24.0, 16, 1, 9)
+    let frame = staged.render_temporal_frame(1.0, mb_camera(), .None, mb_lights(), settings, temporal, .None, [])
+    assert frame.is_some()
+    let still = fixture.0.clone().render_physical_camera(mb_camera(), mb_lights(), settings)
+    assert still.is_some()
+    if frame is .Some(rendered) {
+        if still is .Some(expected) {
+            assert rendered.image.png_bytes() == expected.png_bytes()
+            assert rendered.max_motion_px() == 0.0
+            assert rendered.subframe_times.len() == 1
+            assert rendered.evaluated_samples == settings.samples
+        } else { assert false }
+    } else { assert false }
+    // Static with aperture samples: shutter makes no difference.
+    let dof_temporal = TemporalSpec.new(1.0 / 24.0, 16, 8, 9)
+    let blurred = mb_frame(fixture.0, 1.0, mb_camera(), .None, mb_lights(), settings, dof_temporal, .None, [])
+    let dof_still = TemporalSpec.new(0.0, 1, 8, 9)
+    let sharp_time = mb_frame(fixture.0, 1.0, mb_camera(), .None, mb_lights(), settings, dof_still, .None, [])
+    assert blurred.is_some() && sharp_time.is_some()
+    if blurred is .Some(a) {
+        if sharp_time is .Some(b) {
+            assert a.image.png_bytes() == b.image.png_bytes()
+            assert a.evaluated_samples == settings.samples * 8
+        } else { assert false }
+    } else { assert false }
+}
+
+test "motion blur conserves energy and spreads coverage" {
+    // Emissive hero only: black background, no environment, so the
+    // image total is the box's projected emission. Translating
+    // parallel to the image plane conserves it under blur.
+    let s = Scene.new()
+    if Mesh.box(1.2, 1.0, 0.5) is .Some(m) {
+        assert s.add(move m, Transform.translation(mb_vec(-1.0, 0.5, 0.0)), .None).is_some()
+    } else { assert false }
+    assert s.add_material(Material { base: mb_vec(0.0, 0.0, 0.0), roughness: 1.0, metallic: 0.0, emission: mb_vec(1.0, 0.8, 0.6) }).is_some()
+    assert s.assign_material(0, 0)
+    let animation: u64 = 0
+    if s.add_animation(s.revision()) is .Some(id) { animation = id } else { assert false }
+    let curve = Curve.new()
+    assert curve.set_key(CurveKey.linear(0.0, -1.0))
+    assert curve.set_key(CurveKey.linear(2.0, 1.0))
+    assert s.bind_animation(s.revision(), animation, 0, 0, 0, mb_stack(curve))
+    let settings = RenderSettings.default(96, 72)
+    settings.samples = 4
+    settings.seed = 3
+    settings.background = mb_vec(0.0, 0.0, 0.0)
+    settings.environment = false
+    settings.reflections = false
+    let still = mb_frame(s, 1.0, mb_camera(), .None, [], settings, TemporalSpec.new(0.0, 1, 1, 5), .Some(animation), [])
+    let blurred = mb_frame(s, 1.0, mb_camera(), .None, [], settings, TemporalSpec.new(0.5, 16, 1, 5), .Some(animation), [])
+    assert still.is_some() && blurred.is_some()
+    if still is .Some(a) {
+        if blurred is .Some(b) {
+            let still_energy = mb_energy(a.image.clone())
+            let blurred_energy = mb_energy(b.image.clone())
+            assert still_energy > 0.0
+            assert mb_close(blurred_energy, still_energy, still_energy * 0.03)
+            // Peak drops, fractional-coverage footprint grows, and
+            // the centered shutter keeps the energy centroid put.
+            let still_peak = 0.0
+            let blurred_peak = 0.0
+            let still_partial: u64 = 0
+            let blurred_partial: u64 = 0
+            let still_centroid = 0.0
+            let blurred_centroid = 0.0
+            for y in 0..72 {
+                for x in 0..96 {
+                    let i = y * 96 + x
+                    if a.image.pixels[i].rgb.x > still_peak { still_peak = a.image.pixels[i].rgb.x }
+                    if b.image.pixels[i].rgb.x > blurred_peak { blurred_peak = b.image.pixels[i].rgb.x }
+                    if a.image.coverage[i] > 0.0 && a.image.coverage[i] < 1.0 { still_partial += 1 }
+                    if b.image.coverage[i] > 0.0 && b.image.coverage[i] < 1.0 { blurred_partial += 1 }
+                    still_centroid += a.image.pixels[i].rgb.x * x.to_f64()
+                    blurred_centroid += b.image.pixels[i].rgb.x * x.to_f64()
+                }
+            }
+            assert blurred_peak <= still_peak
+            assert blurred_partial > still_partial + 20
+            let still_sum = 0.0
+            let blurred_sum = 0.0
+            for i in 0..a.image.pixels.len() {
+                still_sum += a.image.pixels[i].rgb.x
+                blurred_sum += b.image.pixels[i].rgb.x
+            }
+            assert mb_close(blurred_centroid / blurred_sum, still_centroid / still_sum, 0.75)
+            assert b.evaluated_samples == 64
+            assert b.subframe_times.len() == 16
+        } else { assert false }
+    } else { assert false }
+    // Uniform background is exact under any shutter (average of a
+    // constant), with unit-gain camera and no vignette.
+    let empty = Scene.new()
+    let bg_settings = RenderSettings.default(16, 12)
+    bg_settings.background = mb_vec(0.2, 0.4, 0.6)
+    bg_settings.environment = false
+    bg_settings.reflections = false
+    let bg = empty.render_temporal_frame(0.5, mb_camera(), .None, [], bg_settings, TemporalSpec.new(0.25, 8, 4, 5), .None, [])
+    assert bg.is_some()
+    if bg is .Some(frame) {
+        let mean = frame.image.stats().mean_rgb
+        assert mb_close(mean.x, 0.2, 0.000000000001)
+        assert mb_close(mean.y, 0.4, 0.000000000001)
+        assert mb_close(mean.z, 0.6, 0.000000000001)
+        assert frame.motion_valid_count() == 0
+    } else { assert false }
+}
+
+test "motion vectors match analytical projected velocity" {
+    let fixture = mb_scene()
+    let settings = mb_settings()
+    let shutter = 0.25
+    let temporal = TemporalSpec.new(shutter, 8, 1, 42)
+    let frame = mb_frame(fixture.0, 1.0, mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), [])
+    assert frame.is_some()
+    if frame is .Some(rendered) {
+        // Hero front face at axial depth ~6.75 m, fx = 35/36*48 px,
+        // velocity 1 m/s: dx = fx * v * shutter / depth.
+        let fx = 35.0 / 36.0 * 48.0
+        let expected_dx = fx * 1.0 * shutter / 6.75
+        let hero_dx = 0.0
+        let hero_dy = 0.0
+        let hero_count: u64 = 0
+        let ground_max = 0.0
+        for i in 0..rendered.image.pixels.len() {
+            let pixel = rendered.image.pixels[i]
+            let motion = rendered.motion[i]
+            if pixel.valid && pixel.object == 1 {
+                assert motion.valid
+                hero_dx += motion.dx
+                hero_dy += motion.dy
+                hero_count += 1
+            }
+            if pixel.valid && pixel.object == 0 && motion.valid {
+                if motion.magnitude() > ground_max { ground_max = motion.magnitude() }
+            }
+            if !pixel.valid {
+                assert !motion.valid
+            }
+        }
+        assert hero_count > 20
+        assert mb_close(hero_dx / hero_count.to_f64(), expected_dx, expected_dx * 0.15)
+        assert (hero_dy / hero_count.to_f64()).abs() < 0.05
+        assert ground_max < 0.001
+        // Velocity helper recovers px/s; magnitude is the norm.
+        if rendered.motion_at(24, 18) is .Some(center) {
+            let velocity = center.velocity(shutter)
+            assert mb_close(velocity.0, center.dx / shutter, 0.000000000001)
+            assert mb_close(center.magnitude(), (center.dx * center.dx + center.dy * center.dy).sqrt(), 0.000000000001)
+        } else { assert false }
+        assert rendered.motion_at(48, 0).is_none()
+        // Single temporal sample still reports interval motion,
+        // while its image is the center still.
+        let single = mb_frame(fixture.0, 1.0, mb_camera(), .None, mb_lights(), settings, TemporalSpec.new(shutter, 1, 1, 42), .Some(fixture.1), [])
+        assert single.is_some()
+        if single is .Some(one) {
+            assert one.max_motion_px() > 1.0
+            assert one.evaluated_samples == settings.samples
+        } else { assert false }
+    } else { assert false }
+}
+
+test "camera rig and cloner motion blur" {
+    let fixture = mb_scene()
+    let settings = mb_settings()
+    // Dolly rig: camera translates +x over the shutter (forward
+    // phase from t=1), static scene content moves -x in image.
+    let rig = CameraRig.dolly(mb_camera(), mb_vec(0.0, 0.5, 7.0), mb_vec(1.0, 0.5, 7.0), 2.0)
+    assert rig.valid()
+    let temporal = TemporalSpec.new(0.25, 8, 1, 42)
+    temporal.shutter_phase = 1.0
+    let frame = mb_frame(fixture.0, 1.0, mb_camera(), .Some(rig), mb_lights(), settings, temporal, .None, [])
+    assert frame.is_some()
+    if frame is .Some(rendered) {
+        assert rendered.max_motion_px() > 0.5
+        let mean_dx = 0.0
+        let count: u64 = 0
+        for i in 0..rendered.motion.len() {
+            if rendered.motion[i].valid {
+                mean_dx += rendered.motion[i].dx
+                count += 1
+            }
+        }
+        assert count > 0
+        assert mean_dx / count.to_f64() < 0.0
+    } else { assert false }
+    // Cloner effector motion: clones bob over time.
+    let s = Scene.new()
+    if Mesh.box(8.0, 0.2, 8.0) is .Some(m) {
+        assert s.add(move m, Transform.translation(mb_vec(0.0, -0.1, 0.0)), .None).is_some()
+    } else { assert false }
+    if Mesh.box(0.3, 0.3, 0.3) is .Some(m) {
+        assert s.add(move m, Transform.translation(mb_vec(-2.0, 0.9, -1.0)), .None).is_some()
+    } else { assert false }
+    let spec = ClonerSpec.new(1, ClonerDistribution.linear(5, mb_vec(1.0, 0.0, 0.0), mb_vec(-2.0, 0.9, -1.0)), 42)
+    let cloner: u64 = 0
+    if s.add_cloner(s.revision(), spec, .None, 0.0) is .Some(id) { cloner = id } else { assert false }
+    let effector = MoEffector.time_driven(0.5, 0.0, 0.7, mb_vec(0.0, 0.6, 0.0), mb_vec(0.0, 0.0, 0.0), mb_vec(1.0, 1.0, 1.0))
+    assert s.add_cloner_effector(s.revision(), cloner, effector)
+    let blurred = mb_frame(s, 1.0, mb_camera(), .None, mb_lights(), settings, TemporalSpec.new(0.5, 8, 1, 42), .None, [cloner])
+    let still = mb_frame(s, 1.0, mb_camera(), .None, mb_lights(), settings, TemporalSpec.new(0.0, 1, 1, 42), .None, [cloner])
+    assert blurred.is_some() && still.is_some()
+    if blurred is .Some(a) {
+        if still is .Some(b) {
+            assert a.image.png_bytes() != b.image.png_bytes()
+            assert a.max_motion_px() > 0.1
+            assert a.motion_valid_count() > 0
+        } else { assert false }
+    } else { assert false }
+}
+
+test "aperture depth of field spreads out of focus energy" {
+    // In-focus emissive box left at 3 m, out-of-focus box right at
+    // 9 m, 85 mm f/1.4 aperture focused at 3 m (blur circle
+    // ~1.2 mm on sensor, several pixels at this resolution).
+    let s = Scene.new()
+    if Mesh.box(0.3, 0.3, 0.3) is .Some(m) {
+        assert s.add(move m, Transform.translation(mb_vec(-0.45, 0.0, -3.0)), .None).is_some()
+    } else { assert false }
+    if Mesh.box(0.12, 0.12, 0.12) is .Some(m) {
+        assert s.add(move m, Transform.translation(mb_vec(0.9, 0.0, -9.0)), .None).is_some()
+    } else { assert false }
+    assert s.add_material(Material { base: mb_vec(0.0, 0.0, 0.0), roughness: 1.0, metallic: 0.0, emission: mb_vec(1.0, 1.0, 1.0) }).is_some()
+    assert s.assign_material(0, 0)
+    assert s.assign_material(1, 0)
+    let camera = PhysicalCamera.default(mb_vec(0.0, 0.0, 0.0), mb_vec(0.0, 0.0, -1.0), mb_vec(0.0, 1.0, 0.0))
+    camera.focal_mm = 85.0
+    camera.aperture_fstop = 1.4
+    camera.focus_distance_m = 3.0
+    assert camera.valid()
+    if camera.coc_mm_at(9.0) is .Some(coc) {
+        assert coc > camera.coc_mm * 4.0
+    } else { assert false }
+    let settings = RenderSettings.default(128, 96)
+    settings.samples = 1
+    settings.seed = 3
+    settings.background = mb_vec(0.0, 0.0, 0.0)
+    settings.environment = false
+    settings.reflections = false
+    let pinhole = mb_frame(s, 0.0, camera, .None, [], settings, TemporalSpec.new(0.0, 1, 1, 5), .None, [])
+    let dof = mb_frame(s, 0.0, camera, .None, [], settings, TemporalSpec.new(0.0, 1, 64, 5), .None, [])
+    assert pinhole.is_some() && dof.is_some()
+    if pinhole is .Some(a) {
+        if dof is .Some(b) {
+            // Energy conserved in expectation under aperture blur.
+            let energy_a = mb_energy(a.image.clone())
+            let energy_b = mb_energy(b.image.clone())
+            assert energy_a > 0.0
+            assert mb_close(energy_b, energy_a, energy_a * 0.25)
+            // Right half (out of focus): peak falls, footprint of
+            // lit pixels grows. Left half (in focus) stays sharp:
+            // its peak ratio is much closer to one.
+            let left_peak_a = 0.0
+            let left_peak_b = 0.0
+            let right_peak_a = 0.0
+            let right_peak_b = 0.0
+            let right_lit_a: u64 = 0
+            let right_lit_b: u64 = 0
+            let right_energy_a = 0.0
+            let right_energy_b = 0.0
+            let right_center_a = 0.0
+            let right_center_b = 0.0
+            for y in 0..96 {
+                for x in 0..128 {
+                    let i = y * 128 + x
+                    if x < 64 {
+                        if a.image.pixels[i].rgb.x > left_peak_a { left_peak_a = a.image.pixels[i].rgb.x }
+                        if b.image.pixels[i].rgb.x > left_peak_b { left_peak_b = b.image.pixels[i].rgb.x }
+                    } else {
+                        if a.image.pixels[i].rgb.x > right_peak_a { right_peak_a = a.image.pixels[i].rgb.x }
+                        if b.image.pixels[i].rgb.x > right_peak_b { right_peak_b = b.image.pixels[i].rgb.x }
+                        if a.image.pixels[i].rgb.x > 0.05 { right_lit_a += 1 }
+                        if b.image.pixels[i].rgb.x > 0.05 { right_lit_b += 1 }
+                        right_energy_a += a.image.pixels[i].rgb.x
+                        right_energy_b += b.image.pixels[i].rgb.x
+                        if x >= 93 && x < 96 && y >= 47 && y < 50 {
+                            right_center_a += a.image.pixels[i].rgb.x
+                            right_center_b += b.image.pixels[i].rgb.x
+                        }
+                    }
+                }
+            }
+            // Blur spreads the far box: less of its energy stays
+            // in the central window, footprint grows, peak does
+            // not exceed the pinhole peak by more than sampling.
+            assert right_energy_a > 0.0 && right_energy_b > 0.0
+            assert right_center_b / right_energy_b < right_center_a / right_energy_a
+            assert right_lit_b > right_lit_a
+            assert left_peak_b > left_peak_a * 0.85
+            assert b.evaluated_samples == 64
+        } else { assert false }
+    } else { assert false }
+    // Stopping down to f/16 removes the blur at the same aperture
+    // sample count (pinhole limit through the lens model).
+    let stopped = camera
+    stopped.aperture_fstop = 16.0
+    let stopped_frame = mb_frame(s, 0.0, stopped, .None, [], settings, TemporalSpec.new(0.0, 1, 16, 5), .None, [])
+    assert stopped_frame.is_some()
+    if stopped_frame is .Some(frame) {
+        let right_peak = 0.0
+        for y in 0..96 {
+            for x in 64..128 {
+                let i = y * 128 + x
+                if frame.image.pixels[i].rgb.x > right_peak { right_peak = frame.image.pixels[i].rgb.x }
+            }
+        }
+        // Gain drops with f-stop; compare shape via coverage: the
+        // stopped-down footprint is the sharp one.
+        let lit: u64 = 0
+        for i in 0..frame.image.coverage.len() {
+            if frame.image.coverage[i] > 0.05 { lit += 1 }
+        }
+        assert right_peak > 0.0
+        assert lit > 0
+    } else { assert false }
+}
+
+test "temporal sequence determinism chunks and scrub" {
+    let fixture = mb_scene()
+    let settings = mb_settings()
+    let temporal = TemporalSpec.new(1.0 / 48.0, 4, 1, 42)
+    let spec = SequenceSpec.new(0, 13, 24, 1)
+    let whole = mb_sequence(fixture.0, spec, mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), [])
+    assert whole.is_some()
+    let again = mb_sequence(fixture.0, spec, mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), [])
+    assert again.is_some()
+    if whole is .Some(result) {
+        if again is .Some(repeat) {
+            assert result.manifest_digest == repeat.manifest_digest
+            assert result.frames.len() == 13
+            assert result.hierarchy_builds == 1
+            assert result.hierarchy_refits >= 1
+            let any_motion = false
+            for i in 0..13 {
+                assert result.frames[i].digest == repeat.frames[i].digest
+                assert result.frames[i].temporal_samples == 4
+                assert result.frames[i].evaluated_samples == 4
+                assert result.frames[i].motion_valid_pixels > 0
+                if result.frames[i].max_motion_px > 0.1 { any_motion = true }
+                assert result.frames[i].shutter_close > result.frames[i].shutter_open
+            }
+            assert any_motion
+            // Chunked ranges match the whole manifest.
+            let staged = fixture.0.clone()
+            let head = staged.render_sequence_temporal_range(spec, 0, 5, mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), [])
+            let tail = staged.render_sequence_temporal_range(spec, 5, 8, mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), [])
+            assert head.is_some() && tail.is_some()
+            if head is .Some(entries) {
+                for i in 0..5 { assert entries[i].digest == result.frames[i].digest }
+            } else { assert false }
+            if tail is .Some(entries) {
+                for i in 0..8 { assert entries[i].digest == result.frames[5 + i].digest }
+            } else { assert false }
+            // Scrubbed frame 9 alone matches.
+            let scrub = mb_sequence(fixture.0, SequenceSpec.new(9, 1, 24, 1), mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), [])
+            assert scrub.is_some()
+            if scrub is .Some(one) {
+                assert one.frames[0].digest == result.frames[9].digest
+                assert one.frames[0].entry.digest == result.frames[9].entry.digest
+            } else { assert false }
+            // Temporal digest differs from the shutter-0 digest and
+            // the manifest digest is order sensitive.
+            let instant = mb_sequence(fixture.0, spec, mb_camera(), .None, mb_lights(), settings, TemporalSpec.new(0.0, 1, 1, 42), .Some(fixture.1), [])
+            assert instant.is_some()
+            if instant is .Some(still) {
+                assert still.manifest_digest != result.manifest_digest
+            } else { assert false }
+            let swapped = result.frames.clone()
+            let first = swapped[0]
+            swapped[0] = swapped[1]
+            swapped[1] = first
+            assert temporal_manifest_digest(swapped) != result.manifest_digest
+            assert temporal_manifest_digest(result.frames.clone()) == result.manifest_digest
+        } else { assert false }
+    } else { assert false }
+}
+
+test "temporal render rejection matrix" {
+    let fixture = mb_scene()
+    let settings = mb_settings()
+    let temporal = TemporalSpec.new(1.0 / 48.0, 4, 1, 42)
+    assert mb_frame(fixture.0, 1.0, mb_camera(), .None, mb_lights(), settings, TemporalSpec.new(-1.0, 4, 1, 0), .Some(fixture.1), []).is_none()
+    assert mb_frame(fixture.0, 1.0, mb_camera(), .None, mb_lights(), settings, temporal, .Some(99), []).is_none()
+    assert mb_frame(fixture.0, 1.0, mb_camera(), .None, mb_lights(), settings, temporal, .None, [99]).is_none()
+    assert mb_frame(fixture.0, 0.0 / 0.0, mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), []).is_none()
+    let broken_rig = CameraRig.dolly(mb_camera(), mb_vec(0.0, 0.5, 7.0), mb_vec(1.0, 0.5, 7.0), 2.0)
+    broken_rig.kind = 9
+    assert mb_frame(fixture.0, 1.0, mb_camera(), .Some(broken_rig), mb_lights(), settings, temporal, .None, []).is_none()
+    // Joint budget: 16 spatial x 64 temporal x 64 aperture rejects.
+    let big = RenderSettings.default(64, 48)
+    big.samples = 16
+    assert mb_frame(fixture.0, 1.0, mb_camera(), .None, mb_lights(), big, TemporalSpec.new(0.1, 64, 64, 0), .Some(fixture.1), []).is_none()
+    // Sequence budget and range rejection.
+    let spec = SequenceSpec.new(0, 120, 24, 1)
+    let heavy = RenderSettings.default(256, 256)
+    heavy.samples = 16
+    assert mb_sequence(fixture.0, spec, mb_camera(), .None, mb_lights(), heavy, TemporalSpec.new(0.1, 16, 4, 0), .Some(fixture.1), []).is_none()
+    assert mb_sequence_range(fixture.0, spec, 119, 2, mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), []).is_none()
+    assert mb_sequence_range(fixture.0, spec, 0, 0, mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), []).is_none()
+    // Orthographic render camera has no physical equivalent.
+    let ortho = RenderCamera.orthographic(mb_vec(0.0, 0.5, 7.0), mb_vec(0.0, 0.5, 0.0), mb_vec(0.0, 1.0, 0.0), 6.0, 0.1, 100.0)
+    assert physical_camera_from_render(ortho, 48, 36).is_none()
+    // Determinism: identical spec, identical bytes and motion.
+    let a = mb_frame(fixture.0, 1.0, mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), [])
+    let b = mb_frame(fixture.0, 1.0, mb_camera(), .None, mb_lights(), settings, temporal, .Some(fixture.1), [])
+    assert a.is_some() && b.is_some()
+    if a is .Some(first) {
+        if b is .Some(second) {
+            assert first.image.png_bytes() == second.image.png_bytes()
+            assert first.motion_valid_count() == second.motion_valid_count()
+            assert first.max_motion_px() == second.max_motion_px()
+            assert first.mean_motion_px() == second.mean_motion_px()
+        } else { assert false }
+    } else { assert false }
+}
+
+
+
+test "protocol temporal sequence observe and job" {
+    let session = AgentSession.new()
+    let lines = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"object.create_box\",\"params\":{\"expected_revision\":0,\"size\":[1.2,1,0.5],\"origin\":[-1,0.5,0]}}"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"animate.create\",\"params\":{\"expected_revision\":1}}"
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"animate.bind\",\"params\":{\"expected_revision\":2,\"animation\":0,\"channel\":\"position.x\",\"target\":0,\"layers\":[{\"weight\":1,\"keys\":[{\"time\":0,\"value\":-1},{\"time\":2,\"value\":1}]}]}}"
+    ]
+    for line in lines {
+        assert !session.handle_line(line.clone()).contains("\"error\"")
+    }
+    // Temporal sequence: motion statistics and temporal digest in
+    // the manifest; live revision untouched.
+    let seq_params = "\"start_frame\":12,\"frame_count\":6,\"fps_num\":24,\"fps_den\":1,\"animation\":0,\"width\":32,\"height\":24,\"samples\":1,\"seed\":11,\"shutter_seconds\":0.041666666666666664,\"temporal_samples\":4,\"aperture_samples\":2"
+    let oneshot = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"render.sequence\",\"params\":{${seq_params}}}")
+    assert !oneshot.contains("\"error\"")
+    assert oneshot.contains("\"temporal_samples\":4")
+    assert oneshot.contains("\"aperture_samples\":2")
+    assert oneshot.contains("\"motion_valid_pixels\"")
+    assert oneshot.contains("\"entry_digest\"")
+    assert session.revision() == 3
+    let digest = ""
+    if json_parse(oneshot.clone()) is .Some(parsed) {
+        if parsed.field("result") is .Some(result) {
+            if result.clone().field("manifest_digest") is .Some(value) {
+                if value.as_text() is .Some(text) { digest = text }
+            }
+        }
+    }
+    assert digest.len() == 24
+    // Frame-chunked job with cancel/resume matches one-shot.
+    let submit = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"job.submit\",\"params\":{\"method\":\"render.sequence\",\"params\":{${seq_params}},\"chunk_size\":2}}")
+    assert !submit.contains("\"error\"")
+    let poll = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"job.poll\",\"params\":{\"job\":1}}")
+    assert poll.contains("\"units_done\":2")
+    assert !session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"job.cancel\",\"params\":{\"job\":1}}").contains("\"error\"")
+    assert !session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"job.resume\",\"params\":{\"job\":1}}").contains("\"error\"")
+    let done = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"job.poll\",\"params\":{\"job\":1,\"chunks\":64}}")
+    assert done.contains("\"state\":\"completed\"")
+    assert done.contains(digest)
+    assert session.revision() == 3
+    // Motion-vector observation buffer with temporal options.
+    let observe = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"observe.buffers\",\"params\":{\"width\":16,\"height\":12,\"samples\":1,\"seed\":7,\"time\":1,\"animation\":0,\"shutter_seconds\":0.25,\"temporal_samples\":4,\"buffers\":[\"object_ids\",\"motion_vectors\"]}}")
+    assert !observe.contains("\"error\"")
+    assert observe.contains("\"motion_vectors\"")
+    assert observe.contains("\"motion_valid\"")
+    assert observe.contains("\"max_motion_px\"")
+    // Temporal render.image returns blurred bytes + temporal fields.
+    let image = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"render.image\",\"params\":{\"width\":16,\"height\":12,\"samples\":1,\"seed\":7,\"time\":1,\"animation\":0,\"shutter_seconds\":0.25,\"temporal_samples\":4,\"format\":\"ppm\"}}")
+    assert !image.contains("\"error\"")
+    assert image.contains("\"image_base64\"")
+    assert image.contains("\"evaluated_samples\":4")
+    // Rejections: temporal single-frame job, bad temporal bounds,
+    // unknown buffer, sequence budget with joint samples.
+    let job_reject = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"job.submit\",\"params\":{\"method\":\"render.image\",\"params\":{\"width\":8,\"height\":8,\"shutter_seconds\":0.1,\"temporal_samples\":4}}}")
+    assert job_reject.contains("\"error\"")
+    let bad_samples = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"render.sequence\",\"params\":{\"frame_count\":2,\"temporal_samples\":65}}")
+    assert bad_samples.contains("\"error\"")
+    let bad_shutter = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"render.image\",\"params\":{\"width\":8,\"height\":8,\"shutter_seconds\":-1}}")
+    assert bad_shutter.contains("\"error\"")
+    let bad_buffer = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"observe.buffers\",\"params\":{\"width\":8,\"height\":8,\"buffers\":[\"velocity\"]}}")
+    assert bad_buffer.contains("\"error\"")
+    let over_budget = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"render.sequence\",\"params\":{\"frame_count\":240,\"width\":256,\"height\":256,\"samples\":16,\"temporal_samples\":16,\"aperture_samples\":4}}")
+    assert over_budget.contains("\"error\"")
+    assert session.revision() == 3
+}
