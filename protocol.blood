@@ -1066,6 +1066,8 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("coupling_strength", "number", false, "Two-way rigid coupling strength 0..4 (default 1)")
             param("shadow_steps", "integer", false, "Volume light-attenuation shadow march steps 0..64 (default 0)")
             param("multiple_scatter", "number", false, "Volume multiple-scattering fill 0..4 (default 0)")
+            param("pressure_solver", "string", false, "jacobi | cg | multigrid pressure solver (default jacobi)")
+            param("sparse_stepping", "boolean", false, "Sparse active-region stepping (default false)")
         ])
         spec("fluid.create_liquid", true, "Create a PIC/FLIP liquid bound to a surface-mesh object reconstructed by marching tetrahedra (M23)", [
             revision_param(true)
@@ -1088,6 +1090,8 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("coupling_strength", "number", false, "Two-way rigid coupling strength 0..4 (default 1)")
             param("liquid_density", "number", false, "Liquid density for coupling impulse > 0 (default 1)")
             param("level_band", "number", false, "Narrow-band level-set width in cells (0,8] (default 2)")
+            param("pressure_solver", "string", false, "jacobi | cg | multigrid pressure solver (default jacobi)")
+            param("advected_level_set", "boolean", false, "Carried advected narrow-band level set (default false)")
         ])
         spec("fluid.step", true, "Advance a smoke or liquid simulation by fixed steps (liquid surface mesh rewrites on its bound object)", [
             revision_param(true)
@@ -5421,6 +5425,11 @@ fn fluid_result_fields(s: Scene, kind: str, id: u64) -> Vec<JsonField> {
             fields.push(JsonField { key: "rejected_steps", value: json_number(d.rejected_steps) })
             fields.push(JsonField { key: "pressure_iterations_used", value: json_number(d.pressure_iterations) })
         }
+        if s.smoke_solver_stats(id) is .Some(solver_stats) {
+            fields.push(JsonField { key: "pressure_solver", value: Json.Text(fluid_pressure_solver_name(solver_stats.0)) })
+            fields.push(JsonField { key: "sparse_stepping", value: Json.Bool(solver_stats.1) })
+            fields.push(JsonField { key: "cells_stepped", value: json_number(solver_stats.3) })
+        }
         if s.smoke_sparse_stats(id) is .Some(stats) {
             fields.push(JsonField { key: "active_tiles", value: json_number(stats.0) })
             fields.push(JsonField { key: "total_tiles", value: json_number(stats.1) })
@@ -5444,6 +5453,12 @@ fn fluid_result_fields(s: Scene, kind: str, id: u64) -> Vec<JsonField> {
             fields.push(JsonField { key: "substeps", value: json_number(d.substeps) })
             fields.push(JsonField { key: "rejected_steps", value: json_number(d.rejected_steps) })
             fields.push(JsonField { key: "pressure_iterations_used", value: json_number(d.pressure_iterations) })
+        }
+        if s.liquid_solver_stats(id) is .Some(solver_stats) {
+            fields.push(JsonField { key: "pressure_solver", value: Json.Text(fluid_pressure_solver_name(solver_stats.0)) })
+            fields.push(JsonField { key: "advected_level_set", value: Json.Bool(solver_stats.1) })
+            fields.push(JsonField { key: "level_set_reinitializations", value: json_number(solver_stats.2) })
+            fields.push(JsonField { key: "level_set_gradient_error", value: Json.Number(solver_stats.3) })
         }
         if s.liquid_level_stats(id) is .Some(stats) {
             fields.push(JsonField { key: "level_band_nodes", value: json_number(stats.0) })
@@ -5478,8 +5493,28 @@ fn decode_fluid_source(value: Json) -> Option<FluidSource> {
     .Some(source)
 }
 
+fn fluid_solver_param(params: Json) -> (u64, bool) {
+    if params.clone().field("pressure_solver") is .Some(v) {
+        if v.as_text() is .Some(name) {
+            if name == "jacobi" { return (fluid_pressure_jacobi(), true) }
+            if name == "cg" { return (fluid_pressure_cg(), true) }
+            if name == "multigrid" { return (fluid_pressure_multigrid(), true) }
+        }
+        return (0, false)
+    }
+    (0, true)
+}
+
+fn fluid_bool_param(params: Json, key: str) -> (bool, bool) {
+    if params.clone().field(key.clone()) is .Some(v) {
+        if v.as_bool() is .Some(flag) { return (flag, true) }
+        return (false, false)
+    }
+    (false, true)
+}
+
 fn execute_create_smoke(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
-    if check_known_fields(params, ["expected_revision", "nx", "ny", "nz", "origin", "cell", "dt", "buoyancy", "smoke_weight", "vorticity", "dissipation", "cooling", "ambient", "ignition", "burn_rate", "heat_release", "smoke_yield", "wind", "drag", "pressure_iterations", "source", "absorption", "scatter", "emission_strength", "divergence_limit", "residual_limit", "adaptive_max_iterations", "coupling_strength", "shadow_steps", "multiple_scatter"]) is .Some(e) { return (.None, .Some(e)) }
+    if check_known_fields(params, ["expected_revision", "nx", "ny", "nz", "origin", "cell", "dt", "buoyancy", "smoke_weight", "vorticity", "dissipation", "cooling", "ambient", "ignition", "burn_rate", "heat_release", "smoke_yield", "wind", "drag", "pressure_iterations", "source", "absorption", "scatter", "emission_strength", "divergence_limit", "residual_limit", "adaptive_max_iterations", "coupling_strength", "shadow_steps", "multiple_scatter", "pressure_solver", "sparse_stepping"]) is .Some(e) { return (.None, .Some(e)) }
     if revision_guard(s, params, true) is .Some(e) { return (.None, .Some(e)) }
     let nx = sim_opt_u64(params, "nx", 16)
     let ny = sim_opt_u64(params, "ny", 24)
@@ -5509,7 +5544,9 @@ fn execute_create_smoke(mut s: Scene, params: Json) -> (Option<Json>, Option<Pro
     let coupling = sim_opt_number(params, "coupling_strength", 1.0)
     let shadow_steps = sim_opt_u64(params, "shadow_steps", 0)
     let multiple_scatter = sim_opt_number(params, "multiple_scatter", 0.0)
-    if !nx.1 || !ny.1 || !nz.1 || !origin.1 || !cell.1 || !dt.1 || !buoyancy.1 || !smoke_weight.1 || !vorticity.1 || !dissipation.1 || !cooling.1 || !ambient.1 || !ignition.1 || !burn_rate.1 || !heat_release.1 || !smoke_yield.1 || !wind.1 || !drag.1 || !iterations.1 || !absorption.1 || !scatter.1 || !emission.1 || !divergence_limit.1 || !residual_limit.1 || !adaptive_max.1 || !coupling.1 || !shadow_steps.1 || !multiple_scatter.1 {
+    let pressure_solver = fluid_solver_param(params)
+    let sparse_stepping = fluid_bool_param(params, "sparse_stepping")
+    if !nx.1 || !ny.1 || !nz.1 || !origin.1 || !cell.1 || !dt.1 || !buoyancy.1 || !smoke_weight.1 || !vorticity.1 || !dissipation.1 || !cooling.1 || !ambient.1 || !ignition.1 || !burn_rate.1 || !heat_release.1 || !smoke_yield.1 || !wind.1 || !drag.1 || !iterations.1 || !absorption.1 || !scatter.1 || !emission.1 || !divergence_limit.1 || !residual_limit.1 || !adaptive_max.1 || !coupling.1 || !shadow_steps.1 || !multiple_scatter.1 || !pressure_solver.1 || !sparse_stepping.1 {
         return (.None, .Some(invalid_params("smoke parameters must be finite numbers / vec3 / integers")))
     }
     if SmokeGrid.new(nx.0, ny.0, nz.0, origin.0, cell.0, dt.0) is .Some(grid) {
@@ -5525,6 +5562,10 @@ fn execute_create_smoke(mut s: Scene, params: Json) -> (Option<Json>, Option<Pro
         if !grid.set_solver_limits(divergence_limit.0, residual_limit.0, adaptive_max.0) || !grid.set_coupling(coupling.0) {
             return (.None, .Some(invalid_params("smoke solver limits rejected (limits >= 0, adaptive cap 0..1000, coupling 0..4)")))
         }
+        if !grid.set_pressure_solver(pressure_solver.0) {
+            return (.None, .Some(invalid_params("pressure_solver must be jacobi|cg|multigrid")))
+        }
+        grid.set_sparse_stepping(sparse_stepping.0)
         grid.reset()
         if params.clone().field("source") is .Some(value) {
             if decode_fluid_source(value) is .Some(source) {
@@ -5552,7 +5593,7 @@ fn execute_create_smoke(mut s: Scene, params: Json) -> (Option<Json>, Option<Pro
 }
 
 fn execute_create_liquid(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
-    if check_known_fields(params, ["expected_revision", "nx", "ny", "nz", "origin", "cell", "dt", "gravity", "flip_blend", "fill_min", "fill_max", "spacing", "velocity", "pressure_iterations", "divergence_limit", "residual_limit", "adaptive_max_iterations", "coupling_strength", "liquid_density", "level_band"]) is .Some(e) { return (.None, .Some(e)) }
+    if check_known_fields(params, ["expected_revision", "nx", "ny", "nz", "origin", "cell", "dt", "gravity", "flip_blend", "fill_min", "fill_max", "spacing", "velocity", "pressure_iterations", "divergence_limit", "residual_limit", "adaptive_max_iterations", "coupling_strength", "liquid_density", "level_band", "pressure_solver", "advected_level_set"]) is .Some(e) { return (.None, .Some(e)) }
     if revision_guard(s, params, true) is .Some(e) { return (.None, .Some(e)) }
     let nx = sim_opt_u64(params, "nx", 16)
     let ny = sim_opt_u64(params, "ny", 16)
@@ -5573,7 +5614,9 @@ fn execute_create_liquid(mut s: Scene, params: Json) -> (Option<Json>, Option<Pr
     let coupling = sim_opt_number(params, "coupling_strength", 1.0)
     let liquid_density = sim_opt_number(params, "liquid_density", 1.0)
     let level_band = sim_opt_number(params, "level_band", 2.0)
-    if !nx.1 || !ny.1 || !nz.1 || !origin.1 || !cell.1 || !dt.1 || !gravity.1 || !blend.1 || !fill_min.1 || !fill_max.1 || !spacing.1 || !velocity.1 || !iterations.1 || !divergence_limit.1 || !residual_limit.1 || !adaptive_max.1 || !coupling.1 || !liquid_density.1 || !level_band.1 {
+    let pressure_solver = fluid_solver_param(params)
+    let advected_level_set = fluid_bool_param(params, "advected_level_set")
+    if !nx.1 || !ny.1 || !nz.1 || !origin.1 || !cell.1 || !dt.1 || !gravity.1 || !blend.1 || !fill_min.1 || !fill_max.1 || !spacing.1 || !velocity.1 || !iterations.1 || !divergence_limit.1 || !residual_limit.1 || !adaptive_max.1 || !coupling.1 || !liquid_density.1 || !level_band.1 || !pressure_solver.1 || !advected_level_set.1 {
         return (.None, .Some(invalid_params("liquid parameters must be finite numbers / vec3 / integers")))
     }
     if LiquidSim.new(nx.0, ny.0, nz.0, origin.0, cell.0, dt.0) is .Some(sim) {
@@ -5587,9 +5630,13 @@ fn execute_create_liquid(mut s: Scene, params: Json) -> (Option<Json>, Option<Pr
             || !sim.set_level_band(level_band.0) {
             return (.None, .Some(invalid_params("liquid solver limits rejected (limits >= 0, adaptive cap 0..1000, coupling 0..4, density > 0, level_band (0,8])")))
         }
+        if !sim.set_pressure_solver(pressure_solver.0) {
+            return (.None, .Some(invalid_params("pressure_solver must be jacobi|cg|multigrid")))
+        }
         if sim.fill_box(fill_min.0, fill_max.0, spacing.0, velocity.0).is_none() {
             return (.None, .Some(invalid_params("liquid fill rejected (box inside domain, spacing > 0, particle budget)")))
         }
+        sim.set_advected_level_set(advected_level_set.0)
         if s.add_liquid(s.revision(), move sim) is .Some(id) {
             return (.Some(result_with_revision(s, fluid_result_fields(s, "liquid", id))), .None)
         }

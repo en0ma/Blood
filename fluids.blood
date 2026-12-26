@@ -268,6 +268,298 @@ fn fl_pressure_residual(q: Vec<f64>, div: Vec<f64>, solid: Vec<f64>, nx: u64, ny
     residual
 }
 
+
+// ------------------------------------------------- slice 3 solvers
+// Pressure equation lap(q) = div with Neumann walls/solids, solved
+// three ways (slice 3, #166): 0 = Jacobi (slice 1/2, default),
+// 1 = preconditioned conjugate gradient, 2 = geometric multigrid
+// V-cycles. CG/MG work on A q = -div with A = -lap (SPD up to the
+// constant Neumann nullspace, removed by mean projection). All
+// three report the same residual/divergence diagnostics and obey
+// the same limits/adaptive-cap contract: at least `iterations`
+// work units unless the residual target is already met, at most
+// max(iterations, adaptive_max) when limits are set. For CG/MG the
+// target without explicit limits is residual <= 1e-9 (absolute,
+// div units), so a converged solve stops early instead of burning
+// the full Jacobi sweep count.
+
+pub fn fluid_pressure_jacobi() -> u64 { 0 }
+pub fn fluid_pressure_cg() -> u64 { 1 }
+pub fn fluid_pressure_multigrid() -> u64 { 2 }
+
+fn fl_poisson_degree(solid: Vec<f64>, nx: u64, ny: u64, nz: u64, i: u64, j: u64, k: u64) -> f64 {
+    let deg = 0.0
+    if i > 0 && solid[fl_cell(nx, ny, i - 1, j, k)] >= 0.0 { deg += 1.0 }
+    if i + 1 < nx && solid[fl_cell(nx, ny, i + 1, j, k)] >= 0.0 { deg += 1.0 }
+    if j > 0 && solid[fl_cell(nx, ny, i, j - 1, k)] >= 0.0 { deg += 1.0 }
+    if j + 1 < ny && solid[fl_cell(nx, ny, i, j + 1, k)] >= 0.0 { deg += 1.0 }
+    if k > 0 && solid[fl_cell(nx, ny, i, j, k - 1)] >= 0.0 { deg += 1.0 }
+    if k + 1 < nz && solid[fl_cell(nx, ny, i, j, k + 1)] >= 0.0 { deg += 1.0 }
+    deg
+}
+
+/// A q = -lap(q) with Neumann conditions (missing/solid neighbours
+/// contribute nothing). Solid cells map to 0.
+fn fl_poisson_apply(q: Vec<f64>, solid: Vec<f64>, nx: u64, ny: u64, nz: u64, cell: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for _ in 0..nx * ny * nz { out.push(0.0) }
+    let inv = 1.0 / (cell * cell)
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = fl_cell(nx, ny, i, j, k)
+                if solid[c] < 0.0 { continue }
+                let sum: f64 = 0.0
+                let deg: f64 = 0.0
+                if i > 0 && solid[fl_cell(nx, ny, i - 1, j, k)] >= 0.0 { sum += q[fl_cell(nx, ny, i - 1, j, k)]; deg += 1.0 }
+                if i + 1 < nx && solid[fl_cell(nx, ny, i + 1, j, k)] >= 0.0 { sum += q[fl_cell(nx, ny, i + 1, j, k)]; deg += 1.0 }
+                if j > 0 && solid[fl_cell(nx, ny, i, j - 1, k)] >= 0.0 { sum += q[fl_cell(nx, ny, i, j - 1, k)]; deg += 1.0 }
+                if j + 1 < ny && solid[fl_cell(nx, ny, i, j + 1, k)] >= 0.0 { sum += q[fl_cell(nx, ny, i, j + 1, k)]; deg += 1.0 }
+                if k > 0 && solid[fl_cell(nx, ny, i, j, k - 1)] >= 0.0 { sum += q[fl_cell(nx, ny, i, j, k - 1)]; deg += 1.0 }
+                if k + 1 < nz && solid[fl_cell(nx, ny, i, j, k + 1)] >= 0.0 { sum += q[fl_cell(nx, ny, i, j, k + 1)]; deg += 1.0 }
+                out[c] = (deg * q[c] - sum) * inv
+            }
+        }
+    }
+    out
+}
+
+fn fl_fluid_mean(values: Vec<f64>, solid: Vec<f64>) -> f64 {
+    let total = 0.0
+    let count: u64 = 0
+    for c in 0..values.len() {
+        if solid[c] >= 0.0 { total += values[c]; count += 1 }
+    }
+    if count == 0 { 0.0 } else { total / count.to_f64() }
+}
+
+fn fl_remove_mean(mut values: Vec<f64>, solid: Vec<f64>) {
+    let mean = fl_fluid_mean(values, solid)
+    for c in 0..values.len() {
+        if solid[c] >= 0.0 { values[c] -= mean } else { values[c] = 0.0 }
+    }
+}
+
+fn fl_dot_fluid(a: Vec<f64>, b: Vec<f64>, solid: Vec<f64>) -> f64 {
+    let total = 0.0
+    for c in 0..a.len() {
+        if solid[c] >= 0.0 { total += a[c] * b[c] }
+    }
+    total
+}
+
+/// Preconditioned CG (Jacobi preconditioner) for A q = -div.
+/// Returns iterations used. q is warm-started and mean-projected.
+fn fl_solve_cg(mut q: Vec<f64>, div: Vec<f64>, solid: Vec<f64>, nx: u64, ny: u64, nz: u64, cell: f64, max_iterations: u64, target: f64) -> u64 {
+    let b: Vec<f64> = []
+    for c in 0..div.len() { b.push(if solid[c] >= 0.0 { -div[c] } else { 0.0 }) }
+    fl_remove_mean(mut b, solid)
+    fl_remove_mean(mut q, solid)
+    let aq = fl_poisson_apply(q, solid, nx, ny, nz, cell)
+    let r: Vec<f64> = []
+    for c in 0..b.len() { r.push(b[c] - aq[c]) }
+    fl_remove_mean(mut r, solid)
+    // Jacobi preconditioner z = M^-1 r, M = diag(A) = deg / cell^2.
+    let z: Vec<f64> = []
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = fl_cell(nx, ny, i, j, k)
+                let deg = fl_poisson_degree(solid, nx, ny, nz, i, j, k)
+                z.push(if solid[c] >= 0.0 && deg > 0.0 { r[c] * cell * cell / deg } else { 0.0 })
+            }
+        }
+    }
+    let p = z.clone()
+    let rz = fl_dot_fluid(r, z, solid)
+    if !(rz > 0.0) || !rz.is_finite() { return 0 }
+    let used: u64 = 0
+    for iteration in 0..max_iterations {
+        used = iteration + 1
+        let ap = fl_poisson_apply(p, solid, nx, ny, nz, cell)
+        let pap = fl_dot_fluid(p, ap, solid)
+        if !(pap > 0.0) || !pap.is_finite() { break }
+        let alpha = rz / pap
+        for c in 0..q.len() {
+            if solid[c] >= 0.0 {
+                q[c] += alpha * p[c]
+                r[c] -= alpha * ap[c]
+            }
+        }
+        if fl_pressure_residual(q, div, solid, nx, ny, nz, cell) <= target { break }
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let c = fl_cell(nx, ny, i, j, k)
+                    let deg = fl_poisson_degree(solid, nx, ny, nz, i, j, k)
+                    z[c] = if solid[c] >= 0.0 && deg > 0.0 { r[c] * cell * cell / deg } else { 0.0 }
+                }
+            }
+        }
+        let rz_next = fl_dot_fluid(r, z, solid)
+        if !(rz_next > 0.0) || !rz_next.is_finite() { break }
+        let beta = rz_next / rz
+        rz = rz_next
+        for c in 0..p.len() {
+            p[c] = if solid[c] >= 0.0 { z[c] + beta * p[c] } else { 0.0 }
+        }
+    }
+    fl_remove_mean(mut q, solid)
+    used
+}
+
+pub struct MgLevel {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub cell: f64
+    pub solid: Vec<f64>
+    pub q: Vec<f64>
+    pub rhs: Vec<f64>
+}
+
+fn fl_mg_smooth(mut level: MgLevel, sweeps: u64) {
+    // Weighted Jacobi on lap(q) = -rhs (rhs = -div convention).
+    let omega = 0.8
+    for _ in 0..sweeps {
+        let next = level.q.clone()
+        for k in 0..level.nz {
+            for j in 0..level.ny {
+                for i in 0..level.nx {
+                    let c = fl_cell(level.nx, level.ny, i, j, k)
+                    if level.solid[c] < 0.0 { next[c] = 0.0; continue }
+                    let sum: f64 = 0.0
+                    let deg: f64 = 0.0
+                    if i > 0 && level.solid[fl_cell(level.nx, level.ny, i - 1, j, k)] >= 0.0 { sum += level.q[fl_cell(level.nx, level.ny, i - 1, j, k)]; deg += 1.0 }
+                    if i + 1 < level.nx && level.solid[fl_cell(level.nx, level.ny, i + 1, j, k)] >= 0.0 { sum += level.q[fl_cell(level.nx, level.ny, i + 1, j, k)]; deg += 1.0 }
+                    if j > 0 && level.solid[fl_cell(level.nx, level.ny, i, j - 1, k)] >= 0.0 { sum += level.q[fl_cell(level.nx, level.ny, i, j - 1, k)]; deg += 1.0 }
+                    if j + 1 < level.ny && level.solid[fl_cell(level.nx, level.ny, i, j + 1, k)] >= 0.0 { sum += level.q[fl_cell(level.nx, level.ny, i, j + 1, k)]; deg += 1.0 }
+                    if k > 0 && level.solid[fl_cell(level.nx, level.ny, i, j, k - 1)] >= 0.0 { sum += level.q[fl_cell(level.nx, level.ny, i, j, k - 1)]; deg += 1.0 }
+                    if k + 1 < level.nz && level.solid[fl_cell(level.nx, level.ny, i, j, k + 1)] >= 0.0 { sum += level.q[fl_cell(level.nx, level.ny, i, j, k + 1)]; deg += 1.0 }
+                    if deg > 0.0 {
+                        let target_q = (sum + level.cell * level.cell * level.rhs[c]) / deg
+                        next[c] = level.q[c] + omega * (target_q - level.q[c])
+                    }
+                }
+            }
+        }
+        level.q = next
+    }
+}
+
+fn fl_mg_residual(level: MgLevel) -> Vec<f64> {
+    let aq = fl_poisson_apply(level.q, level.solid, level.nx, level.ny, level.nz, level.cell)
+    let out: Vec<f64> = []
+    for c in 0..aq.len() {
+        out.push(if level.solid[c] >= 0.0 { level.rhs[c] - aq[c] } else { 0.0 })
+    }
+    out
+}
+
+fn fl_mg_coarsen(level: MgLevel, residual: Vec<f64>) -> MgLevel {
+    let cnx = (level.nx + 1) / 2
+    let cny = (level.ny + 1) / 2
+    let cnz = (level.nz + 1) / 2
+    let solid: Vec<f64> = []
+    let rhs: Vec<f64> = []
+    let q: Vec<f64> = []
+    for ck in 0..cnz {
+        for cj in 0..cny {
+            for ci in 0..cnx {
+                let total = 0.0
+                let count: u64 = 0
+                let fluid: u64 = 0
+                for dk in 0..2 {
+                    for dj in 0..2 {
+                        for di in 0..2 {
+                            let i = ci * 2 + di
+                            let j = cj * 2 + dj
+                            let k = ck * 2 + dk
+                            if i < level.nx && j < level.ny && k < level.nz {
+                                let c = fl_cell(level.nx, level.ny, i, j, k)
+                                count += 1
+                                if level.solid[c] >= 0.0 {
+                                    fluid += 1
+                                    total += residual[c]
+                                }
+                            }
+                        }
+                    }
+                }
+                // Coarse cell is solid only when every child is solid.
+                solid.push(if fluid == 0 { -1.0 } else { 1.0 })
+                rhs.push(if fluid > 0 { total / fluid.to_f64() } else { 0.0 })
+                q.push(0.0)
+            }
+        }
+    }
+    MgLevel { nx: cnx, ny: cny, nz: cnz, cell: level.cell * 2.0, solid: solid, q: q, rhs: rhs }
+}
+
+fn fl_mg_prolong_add(mut fine: MgLevel, coarse: MgLevel) {
+    // Trilinear prolongation of the coarse correction.
+    for k in 0..fine.nz {
+        for j in 0..fine.ny {
+            for i in 0..fine.nx {
+                let c = fl_cell(fine.nx, fine.ny, i, j, k)
+                if fine.solid[c] < 0.0 { continue }
+                let gx = fl_clamp((i.to_f64() + 0.5) / 2.0 - 0.5, 0.0, (coarse.nx - 1).to_f64())
+                let gy = fl_clamp((j.to_f64() + 0.5) / 2.0 - 0.5, 0.0, (coarse.ny - 1).to_f64())
+                let gz = fl_clamp((k.to_f64() + 0.5) / 2.0 - 0.5, 0.0, (coarse.nz - 1).to_f64())
+                let x0 = gx.floor().to_u64()
+                let y0 = gy.floor().to_u64()
+                let z0 = gz.floor().to_u64()
+                let x1 = fl_umin(x0 + 1, coarse.nx - 1)
+                let y1 = fl_umin(y0 + 1, coarse.ny - 1)
+                let z1 = fl_umin(z0 + 1, coarse.nz - 1)
+                let tx = gx - x0.to_f64()
+                let ty = gy - y0.to_f64()
+                let tz = gz - z0.to_f64()
+                let correction = fl_lerp(
+                    fl_lerp(fl_lerp(coarse.q[fl_cell(coarse.nx, coarse.ny, x0, y0, z0)], coarse.q[fl_cell(coarse.nx, coarse.ny, x1, y0, z0)], tx),
+                            fl_lerp(coarse.q[fl_cell(coarse.nx, coarse.ny, x0, y1, z0)], coarse.q[fl_cell(coarse.nx, coarse.ny, x1, y1, z0)], tx), ty),
+                    fl_lerp(fl_lerp(coarse.q[fl_cell(coarse.nx, coarse.ny, x0, y0, z1)], coarse.q[fl_cell(coarse.nx, coarse.ny, x1, y0, z1)], tx),
+                            fl_lerp(coarse.q[fl_cell(coarse.nx, coarse.ny, x0, y1, z1)], coarse.q[fl_cell(coarse.nx, coarse.ny, x1, y1, z1)], tx), ty),
+                    tz)
+                fine.q[c] += correction
+            }
+        }
+    }
+}
+
+fn fl_mg_vcycle(mut level: MgLevel) {
+    if level.nx <= 4 && level.ny <= 4 && level.nz <= 4 {
+        fl_mg_smooth(mut level, 60)
+        fl_remove_mean(mut level.q, level.solid)
+        return
+    }
+    fl_mg_smooth(mut level, 2)
+    let residual = fl_mg_residual(level)
+    let coarse = fl_mg_coarsen(level, residual)
+    fl_remove_mean(mut coarse.rhs, coarse.solid)
+    fl_mg_vcycle(mut coarse)
+    fl_mg_prolong_add(mut level, coarse)
+    fl_mg_smooth(mut level, 2)
+    fl_remove_mean(mut level.q, level.solid)
+}
+
+/// Geometric multigrid V-cycles for A q = -div. Returns cycles used.
+fn fl_solve_multigrid(mut q: Vec<f64>, div: Vec<f64>, solid: Vec<f64>, nx: u64, ny: u64, nz: u64, cell: f64, max_cycles: u64, target: f64) -> u64 {
+    let rhs: Vec<f64> = []
+    for c in 0..div.len() { rhs.push(if solid[c] >= 0.0 { -div[c] } else { 0.0 }) }
+    fl_remove_mean(mut rhs, solid)
+    fl_remove_mean(mut q, solid)
+    let level = MgLevel { nx: nx, ny: ny, nz: nz, cell: cell, solid: solid.clone(), q: q.clone(), rhs: rhs }
+    let used: u64 = 0
+    for cycle in 0..max_cycles {
+        used = cycle + 1
+        fl_mg_vcycle(mut level)
+        if fl_pressure_residual(level.q, div, solid, nx, ny, nz, cell) <= target { break }
+    }
+    for c in 0..q.len() { q[c] = level.q[c] }
+    used
+}
+
 /// Pressure projection: Jacobi Poisson solve lap(q) = div with
 /// Neumann conditions at walls/solids, then u -= grad(q). Returns
 /// (max |divergence| after, max |lap(q) - div| residual, sweeps).
@@ -275,7 +567,7 @@ fn fl_pressure_residual(q: Vec<f64>, div: Vec<f64>, solid: Vec<f64>, nx: u64, ny
 /// set and `adaptive_max` above that, keep sweeping (true residual
 /// checked every 5 sweeps) until both limits are met or the cap is
 /// hit. No limits = exactly the slice-1 fixed solve.
-fn fl_project(mut u: Vec<f64>, mut v: Vec<f64>, mut w: Vec<f64>, mut q: Vec<f64>, solid: Vec<f64>, solids: Vec<FluidSolid>, nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, iterations: u64, divergence_limit: f64, residual_limit: f64, adaptive_max: u64) -> (f64, f64, u64) {
+fn fl_project(mut u: Vec<f64>, mut v: Vec<f64>, mut w: Vec<f64>, mut q: Vec<f64>, solid: Vec<f64>, solids: Vec<FluidSolid>, nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, iterations: u64, divergence_limit: f64, residual_limit: f64, adaptive_max: u64, solver: u64) -> (f64, f64, u64) {
     let div: Vec<f64> = []
     for k in 0..nz {
         for j in 0..ny {
@@ -288,7 +580,16 @@ fn fl_project(mut u: Vec<f64>, mut v: Vec<f64>, mut w: Vec<f64>, mut q: Vec<f64>
     }
     let max_iterations = fl_umax(iterations, adaptive_max)
     let sweeps: u64 = 0
-    for sweep in 0..max_iterations {
+    if solver == fluid_pressure_cg() || solver == fluid_pressure_multigrid() {
+        let target = if residual_limit > 0.0 { residual_limit } else { 0.000000001 }
+        let target = if divergence_limit > 0.0 && divergence_limit < target { divergence_limit } else { target }
+        sweeps = if solver == fluid_pressure_cg() {
+            fl_solve_cg(mut q, div, solid, nx, ny, nz, cell, max_iterations, target)
+        } else {
+            fl_solve_multigrid(mut q, div, solid, nx, ny, nz, cell, max_iterations, target)
+        }
+    }
+    for sweep in 0..if solver == fluid_pressure_jacobi() { max_iterations } else { 0 } {
         sweeps = sweep + 1
         let next = q.clone()
         for k in 0..nz {
@@ -443,6 +744,12 @@ pub struct SmokeGrid {
     pub coupling_strength: f64
     pub rejected_steps: u64
     pub last_pressure_iterations: u64
+    /// Slice 3: 0 Jacobi, 1 CG, 2 multigrid; sparse active-region
+    /// stepping with last-step work counters.
+    pub pressure_solver: u64
+    pub sparse_stepping: bool
+    pub last_active_tiles: u64
+    pub last_cells_stepped: u64
 }
 
 pub fn SmokeGrid.new(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, dt: f64) -> Option<SmokeGrid> {
@@ -472,7 +779,8 @@ pub fn SmokeGrid.new(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, dt: f64
         emitted_density: 0.0, burned_fuel: 0.0,
         last_divergence: 0.0, last_residual: 0.0, last_substeps: 0,
         divergence_limit: 0.0, residual_limit: 0.0, adaptive_max_iterations: 0,
-        coupling_strength: 1.0, rejected_steps: 0, last_pressure_iterations: 0
+        coupling_strength: 1.0, rejected_steps: 0, last_pressure_iterations: 0,
+        pressure_solver: 0, sparse_stepping: false, last_active_tiles: 0, last_cells_stepped: 0
     })
 }
 
@@ -487,6 +795,7 @@ pub fn SmokeGrid.valid(g: SmokeGrid) -> bool {
     if !(g.divergence_limit >= 0.0 && g.divergence_limit.is_finite()) { return false }
     if !(g.residual_limit >= 0.0 && g.residual_limit.is_finite()) { return false }
     if g.adaptive_max_iterations > 1000 { return false }
+    if g.pressure_solver > 2 { return false }
     if !(g.coupling_strength >= 0.0 && g.coupling_strength <= 4.0) { return false }
     let params = [g.buoyancy, g.smoke_weight, g.vorticity, g.dissipation, g.cooling, g.ambient, g.ignition, g.burn_rate, g.heat_release, g.smoke_yield, g.drag]
     for i in 0..params.len() {
@@ -611,6 +920,20 @@ pub fn SmokeGrid.set_coupling(mut g: SmokeGrid, strength: f64) -> bool {
     g.coupling_strength = strength
     g.cache = []
     true
+}
+
+/// Slice 3: pressure solver 0 Jacobi / 1 CG / 2 multigrid.
+pub fn SmokeGrid.set_pressure_solver(mut g: SmokeGrid, solver: u64) -> bool {
+    if solver > 2 { return false }
+    g.pressure_solver = solver
+    g.cache = []
+    true
+}
+
+/// Slice 3: sparse active-region stepping (see fluids3.blood).
+pub fn SmokeGrid.set_sparse_stepping(mut g: SmokeGrid, enabled: bool) {
+    g.sparse_stepping = enabled
+    g.cache = []
 }
 
 /// Directly seed a cell (fixtures / authored initial conditions).
@@ -1010,7 +1333,7 @@ fn fl_smoke_substep(mut g: SmokeGrid, h: f64) {
         g.temperature[c] = g.ambient + (g.temperature[c] - g.ambient) * cool_factor
     }
     fl_enforce_boundaries(mut g.u, mut g.v, mut g.w, g.solid.clone(), g.solids.clone(), nx, ny, nz, g.origin, g.cell)
-    let projected = fl_project(mut g.u, mut g.v, mut g.w, mut g.pressure, g.solid.clone(), g.solids.clone(), nx, ny, nz, g.origin, g.cell, g.pressure_iterations, g.divergence_limit, g.residual_limit, g.adaptive_max_iterations)
+    let projected = fl_project(mut g.u, mut g.v, mut g.w, mut g.pressure, g.solid.clone(), g.solids.clone(), nx, ny, nz, g.origin, g.cell, g.pressure_iterations, g.divergence_limit, g.residual_limit, g.adaptive_max_iterations, g.pressure_solver)
     g.last_divergence = projected.0
     g.last_residual = projected.1
     g.last_pressure_iterations = projected.2
@@ -1052,6 +1375,9 @@ fn fl_couple_smoke_solids(mut g: SmokeGrid) {
 
 pub fn SmokeGrid.step(mut g: SmokeGrid) -> bool {
     if !g.valid() { return false }
+    if g.sparse_stepping {
+        return g.step_sparse()
+    }
     // Rollback backup only when rejection thresholds are armed;
     // the default path keeps slice-1 step cost.
     let guarded = g.divergence_limit > 0.0 || g.residual_limit > 0.0
@@ -1491,6 +1817,7 @@ pub struct LiquidCacheFrame {
     pub last_substeps: u64
     pub last_pressure_iterations: u64
     pub solids: Vec<FluidSolid>
+    pub phi: Vec<f64>
 }
 
 /// PIC/FLIP liquid on a MAC grid sharing the smoke projection core.
@@ -1523,6 +1850,13 @@ pub struct LiquidSim {
     pub level_band: f64
     pub rejected_steps: u64
     pub last_pressure_iterations: u64
+    /// Slice 3: pressure solver choice plus advected narrow-band
+    /// level set (phi at grid nodes, semi-Lagrangian advection with
+    /// fast-sweeping reinitialization; empty phi = derived field).
+    pub pressure_solver: u64
+    pub advected_level_set: bool
+    pub phi: Vec<f64>
+    pub level_set_reinitializations: u64
 }
 
 pub fn LiquidSim.new(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, dt: f64) -> Option<LiquidSim> {
@@ -1538,7 +1872,9 @@ pub fn LiquidSim.new(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, dt: f64
         last_substeps: 0, initial_volume: 0.0,
         divergence_limit: 0.0, residual_limit: 0.0, adaptive_max_iterations: 0,
         coupling_strength: 1.0, liquid_density: 1.0, level_band: 2.0,
-        rejected_steps: 0, last_pressure_iterations: 0
+        rejected_steps: 0, last_pressure_iterations: 0,
+        pressure_solver: 0, advected_level_set: false, phi: [],
+        level_set_reinitializations: 0
     })
 }
 
@@ -1557,6 +1893,8 @@ pub fn LiquidSim.valid(s: LiquidSim) -> bool {
         && s.coupling_strength >= 0.0 && s.coupling_strength <= 4.0
         && s.liquid_density > 0.0 && s.liquid_density.is_finite()
         && s.level_band > 0.0 && s.level_band <= 8.0
+        && s.pressure_solver <= 2
+        && (!s.advected_level_set || s.phi.len() == (s.nx + 1) * (s.ny + 1) * (s.nz + 1))
 }
 
 pub fn LiquidSim.time(s: LiquidSim) -> f64 { s.tick.to_f64() * s.dt }
@@ -1611,6 +1949,29 @@ pub fn LiquidSim.set_level_band(mut s: LiquidSim, band: f64) -> bool {
     if !(band > 0.0 && band <= 8.0) { return false }
     s.level_band = band
     true
+}
+
+/// Slice 3: pressure solver 0 Jacobi / 1 CG / 2 multigrid.
+pub fn LiquidSim.set_pressure_solver(mut s: LiquidSim, solver: u64) -> bool {
+    if solver > 2 { return false }
+    s.pressure_solver = solver
+    s.cache = []
+    true
+}
+
+/// Slice 3: advected level set. Enabling seeds phi from the
+/// particle-derived narrow-band field; stepping then advects phi
+/// with the projected grid velocity and reinitializes it to a
+/// signed distance by fast sweeping, so the surface is a carried
+/// field instead of a per-query reconstruction.
+pub fn LiquidSim.set_advected_level_set(mut s: LiquidSim, enabled: bool) {
+    s.advected_level_set = enabled
+    if enabled {
+        s.phi = s.derived_level_set_field()
+    } else {
+        s.phi = []
+    }
+    s.cache = []
 }
 
 /// Deterministic lattice fill of an axis-aligned box (initial
@@ -1764,11 +2125,14 @@ pub fn LiquidSim.digest(s: LiquidSim) -> u64 {
         flat.push(s.particles[i].velocity.y)
         flat.push(s.particles[i].velocity.z)
     }
+    if s.advected_level_set {
+        return fl_digest_fields(s.tick, [flat, s.phi.clone()])
+    }
     fl_digest_fields(s.tick, [flat])
 }
 
 fn fl_liquid_frame(s: LiquidSim) -> LiquidCacheFrame {
-    LiquidCacheFrame { tick: s.tick, particles: s.particles.clone(), last_divergence: s.last_divergence, last_residual: s.last_residual, last_substeps: s.last_substeps, last_pressure_iterations: s.last_pressure_iterations, solids: s.solids.clone() }
+    LiquidCacheFrame { tick: s.tick, particles: s.particles.clone(), last_divergence: s.last_divergence, last_residual: s.last_residual, last_substeps: s.last_substeps, last_pressure_iterations: s.last_pressure_iterations, solids: s.solids.clone(), phi: s.phi.clone() }
 }
 
 pub fn LiquidSim.cache_bake(mut s: LiquidSim) -> bool {
@@ -1793,6 +2157,11 @@ pub fn LiquidSim.cache_restore(mut s: LiquidSim, tick: u64) -> bool {
             s.last_residual = frame.last_residual
             s.last_substeps = frame.last_substeps
             s.last_pressure_iterations = frame.last_pressure_iterations
+            if frame.phi.len() == (s.nx + 1) * (s.ny + 1) * (s.nz + 1) {
+                s.phi = frame.phi
+            } else if s.advected_level_set {
+                s.phi = s.derived_level_set_field()
+            }
             if frame.solids.len() == s.solids.len() {
                 s.solids = frame.solids
                 s.solid = fl_rasterize_solids(s.solids.clone(), s.nx, s.ny, s.nz, s.origin, s.cell)
@@ -1807,11 +2176,128 @@ pub fn LiquidSim.cache_frames(s: LiquidSim) -> u64 { s.cache.len() }
 
 pub fn LiquidSim.reset(mut s: LiquidSim) {
     s.particles = s.initial_particles.clone()
+    if s.advected_level_set {
+        s.phi = s.derived_level_set_field()
+    }
     s.tick = 0
     s.last_divergence = 0.0
     s.last_residual = 0.0
     s.last_substeps = 0
     s.last_pressure_iterations = 0
+}
+
+
+/// Slice 3 advected level set: semi-Lagrangian transport of phi
+/// with the projected MAC velocity, then fast-sweeping
+/// reinitialization toward |grad phi| = 1 inside the narrow band
+/// (sign preserved, band clamp preserved). Reinitialization runs
+/// every substep; the counter records how many sweeps sets ran.
+fn fl_advect_phi(mut s: LiquidSim, u: Vec<f64>, v: Vec<f64>, w: Vec<f64>, h: f64) {
+    if !s.advected_level_set { return }
+    let nx = s.nx + 1
+    let ny = s.ny + 1
+    let nz = s.nz + 1
+    if s.phi.len() != nx * ny * nz {
+        s.phi = s.derived_level_set_field()
+    }
+    let old = s.phi.clone()
+    let band = s.level_band * s.cell
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let p = Vec3 { x: s.origin.x + i.to_f64() * s.cell, y: s.origin.y + j.to_f64() * s.cell, z: s.origin.z + k.to_f64() * s.cell }
+                // Velocity extension: outside nodes take the
+                // velocity at their closest surface point
+                // (p - phi * grad/|grad|), not the air velocity
+                // the projection leaves in empty cells.
+                let c = fl_cell(nx, ny, i, j, k)
+                let sample_at = p
+                if old[c] > 0.0 {
+                    let gx = (old[fl_cell(nx, ny, fl_umin(i + 1, nx - 1), j, k)] - old[fl_cell(nx, ny, if i > 0 { i - 1 } else { i }, j, k)]) / (2.0 * s.cell)
+                    let gy = (old[fl_cell(nx, ny, i, fl_umin(j + 1, ny - 1), k)] - old[fl_cell(nx, ny, i, if j > 0 { j - 1 } else { j }, k)]) / (2.0 * s.cell)
+                    let gz = (old[fl_cell(nx, ny, i, j, fl_umin(k + 1, nz - 1))] - old[fl_cell(nx, ny, i, j, if k > 0 { k - 1 } else { k })]) / (2.0 * s.cell)
+                    let grad = Vec3 { x: gx, y: gy, z: gz }
+                    let magnitude = ss_len(grad)
+                    if magnitude > 0.000001 {
+                        sample_at = p.sub(grad.scale(old[c] / magnitude))
+                    }
+                }
+                let vel = fl_velocity_at(u, v, w, s.nx, s.ny, s.nz, s.origin, s.cell, sample_at)
+                let displacement = vel.scale(h)
+                let disp_len = ss_len(displacement)
+                let clamped = if disp_len > s.cell { displacement.scale(s.cell / disp_len) } else { displacement }
+                let back = p.sub(clamped)
+                let sampled = fl_sample(old, nx, ny, nz, s.origin, s.cell, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, back)
+                s.phi[fl_cell(nx, ny, i, j, k)] = fl_clamp(sampled, -band, band)
+            }
+        }
+    }
+    fl_reinitialize_phi(mut s)
+    // Particle correction (PLS-style): blend toward the
+    // particle-derived field so advection mass loss cannot
+    // erode the surface away from the particles it represents.
+    let derived = s.derived_level_set_field()
+    if derived.len() == s.phi.len() {
+        for c in 0..s.phi.len() {
+            s.phi[c] = fl_clamp(s.phi[c] * 0.75 + derived[c] * 0.25, -band, band)
+        }
+    }
+}
+
+fn fl_reinitialize_phi(mut s: LiquidSim) {
+    let nx = s.nx + 1
+    let ny = s.ny + 1
+    let nz = s.nz + 1
+    if s.phi.len() != nx * ny * nz { return }
+    let band = s.level_band * s.cell
+    // Four alternating fast sweeps (Godunov upwind eikonal update).
+    for sweep in 0..4 {
+        let i_forward = sweep % 2 == 0
+        let j_forward = (sweep / 2) % 2 == 0
+        for kk in 0..nz {
+            let k = if i_forward { kk } else { nz - 1 - kk }
+            for jj in 0..ny {
+                let j = if j_forward { jj } else { ny - 1 - jj }
+                for ii in 0..nx {
+                    let i = if i_forward { ii } else { nx - 1 - ii }
+                    let c = fl_cell(nx, ny, i, j, k)
+                    let current = s.phi[c]
+                    if current.abs() >= band || current.abs() < 0.5 * s.cell { continue }
+                    let sign = if current < 0.0 { -1.0 } else { 1.0 }
+                    let ax: f64 = 1.0e30
+                    if i > 0 { ax = ax.min(sign * s.phi[fl_cell(nx, ny, i - 1, j, k)]) }
+                    if i + 1 < nx { ax = ax.min(sign * s.phi[fl_cell(nx, ny, i + 1, j, k)]) }
+                    let ay: f64 = 1.0e30
+                    if j > 0 { ay = ay.min(sign * s.phi[fl_cell(nx, ny, i, j - 1, k)]) }
+                    if j + 1 < ny { ay = ay.min(sign * s.phi[fl_cell(nx, ny, i, j + 1, k)]) }
+                    let az: f64 = 1.0e30
+                    if k > 0 { az = az.min(sign * s.phi[fl_cell(nx, ny, i, j, k - 1)]) }
+                    if k + 1 < nz { az = az.min(sign * s.phi[fl_cell(nx, ny, i, j, k + 1)]) }
+                    // Solve sum max(d - a_axis, 0)^2 = cell^2 for d.
+                    let sorted = [ax, ay, az]
+                    // Simple insertion sort (3 elements).
+                    if sorted[0] > sorted[1] { let t = sorted[0]; sorted[0] = sorted[1]; sorted[1] = t }
+                    if sorted[1] > sorted[2] { let t = sorted[1]; sorted[1] = sorted[2]; sorted[2] = t }
+                    if sorted[0] > sorted[1] { let t = sorted[0]; sorted[0] = sorted[1]; sorted[1] = t }
+                    let d = sorted[0] + s.cell
+                    if d > sorted[1] {
+                        let disc = 2.0 * s.cell * s.cell - (sorted[0] - sorted[1]) * (sorted[0] - sorted[1])
+                        d = 0.5 * (sorted[0] + sorted[1] + disc.max(0.0).sqrt())
+                        if d > sorted[2] {
+                            let sum_a = sorted[0] + sorted[1] + sorted[2]
+                            let sum_sq = sorted[0] * sorted[0] + sorted[1] * sorted[1] + sorted[2] * sorted[2]
+                            let disc3 = sum_a * sum_a - 3.0 * (sum_sq - s.cell * s.cell)
+                            d = (sum_a + disc3.max(0.0).sqrt()) / 3.0
+                        }
+                    }
+                    // Move |phi| to the eikonal distance; sign and
+                    // band clamp are preserved.
+                    s.phi[c] = sign * d.max(0.0).min(band)
+                }
+            }
+        }
+    }
+    s.level_set_reinitializations += 1
 }
 
 fn fl_liquid_substep(mut s: LiquidSim, h: f64) {
@@ -1906,7 +2392,7 @@ fn fl_liquid_substep(mut s: LiquidSim, h: f64) {
     fl_enforce_boundaries(mut u, mut v, mut w, s.solid.clone(), s.solids.clone(), nx, ny, nz, s.origin, s.cell)
     let q: Vec<f64> = []
     for _ in 0..nx * ny * nz { q.push(0.0) }
-    let projected = fl_project(mut u, mut v, mut w, mut q, s.solid.clone(), s.solids.clone(), nx, ny, nz, s.origin, s.cell, s.pressure_iterations, s.divergence_limit, s.residual_limit, s.adaptive_max_iterations)
+    let projected = fl_project(mut u, mut v, mut w, mut q, s.solid.clone(), s.solids.clone(), nx, ny, nz, s.origin, s.cell, s.pressure_iterations, s.divergence_limit, s.residual_limit, s.adaptive_max_iterations, s.pressure_solver)
     s.last_divergence = projected.0
     s.last_residual = projected.1
     s.last_pressure_iterations = projected.2
@@ -1979,6 +2465,7 @@ fn fl_liquid_substep(mut s: LiquidSim, h: f64) {
     if moved {
         s.solid = fl_rasterize_solids(s.solids.clone(), nx, ny, nz, s.origin, s.cell)
     }
+    fl_advect_phi(mut s, u, v, w, h)
 }
 
 pub fn LiquidSim.step(mut s: LiquidSim) -> bool {
@@ -1988,7 +2475,7 @@ pub fn LiquidSim.step(mut s: LiquidSim) -> bool {
         LiquidCacheFrame {
             tick: s.tick, particles: [], last_divergence: 0.0,
             last_residual: 0.0, last_substeps: 0,
-            last_pressure_iterations: 0, solids: []
+            last_pressure_iterations: 0, solids: [], phi: []
         }
     }
     let max_speed = 0.0
@@ -2009,6 +2496,7 @@ pub fn LiquidSim.step(mut s: LiquidSim) -> bool {
             if guarded {
                 s.tick = backup.tick
                 s.particles = backup.particles.clone()
+                s.phi = backup.phi.clone()
             }
             if backup.solids.len() == s.solids.len() {
                 s.solids = backup.solids.clone()
@@ -2021,6 +2509,7 @@ pub fn LiquidSim.step(mut s: LiquidSim) -> bool {
         || (s.residual_limit > 0.0 && s.last_residual > s.residual_limit) {
         s.tick = backup.tick
         s.particles = backup.particles
+        s.phi = backup.phi.clone()
         s.last_divergence = backup.last_divergence
         s.last_residual = backup.last_residual
         if backup.solids.len() == s.solids.len() {

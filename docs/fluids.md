@@ -1,8 +1,10 @@
 # Fluids, volumetrics and pyro (M23, issue #166)
 
 Deterministic grid smoke/fire, PIC/FLIP liquid, SDF volumes and
-volume rendering. Implementation: `fluids.blood`; protocol surface
-in `protocol.blood`; coverage in `fluids_tests.blood`.
+volume rendering. Implementation: `fluids.blood` (+ `fluids2.blood` sparse/level-set
+representations, `fluids3.blood` sparse stepping); protocol surface
+in `protocol.blood`; coverage in `fluids_tests.blood`,
+`fluids2_tests.blood`, `fluids3_tests.blood`.
 
 ## Smoke/fire solver
 
@@ -141,6 +143,52 @@ in `protocol.blood`; coverage in `fluids_tests.blood`.
   `shadow_steps`/`multiple_scatter`), so slice-1 documents stay
   byte-identical.
 
+## Slice 3 depth (#166)
+
+- **CG pressure solver**: preconditioned (Jacobi) conjugate
+  gradient on `A q = -div`, `A = -lap` with Neumann walls/solids,
+  warm-started from the previous pressure, mean-projected for the
+  constant nullspace. Stops at residual <= 1e-9 (or the slice-2
+  limits when set), at most `max(pressure_iterations,
+  adaptive_max_iterations)` iterations; iterations used reported
+  like Jacobi sweeps.
+- **Geometric multigrid**: V-cycles with weighted-Jacobi smoothing
+  (omega 0.8, 2 pre / 2 post), full-weighting-style average
+  restriction of the residual, rediscretized coarse operators
+  (coarse cell solid only when every child is solid), trilinear
+  prolongation, 60-sweep coarse solve at <= 4 cells/axis. Same
+  stopping/reporting contract as CG. Solver choice is
+  `pressure_solver: jacobi|cg|multigrid` at creation (default
+  jacobi, slice-1/2 behaviour byte-identical); inspect reports it.
+- **Sparse active-region stepping** (`sparse_stepping: true`,
+  smoke): tiles holding scalars/velocity above 1e-2, source tiles
+  and moving/dynamic-solid tiles form the active set; the
+  unchanged dense solver steps their bounding box plus a one-tile
+  halo, and cells outside keep exact ambient state. The box edge
+  is a Neumann wall for projection, so this is an active-region
+  approximation of the global projection — `cells_stepped` and
+  active-tile counts are reported so the work is never hidden.
+  Wind drag toward a non-zero wind activates the whole domain;
+  a full-domain box steps bit-identically to dense; an empty
+  domain is a fixed point. Seek/cache replay stays deterministic.
+- **Advected level set** (`advected_level_set: true`, liquid):
+  phi is seeded from the particle-derived narrow-band field, then
+  carried: semi-Lagrangian advection with the projected MAC
+  velocity (velocity extension from the closest surface point for
+  outside nodes, displacement clamped to one cell), fast-sweeping
+  reinitialization toward `|grad phi| = 1` (interface nodes fixed,
+  sign/band preserved, count reported), and a PLS-style particle
+  correction blend (25% toward the derived field per substep) so
+  advection mass loss cannot erode the surface away from the
+  particles. `level_set_field/mesh/volume/sample/band_nodes` read
+  the carried phi when enabled; `level_set_gradient_error`
+  reports mean `||grad phi| - 1|` in the band. Phi persists in
+  authored projects and cache frames; digest includes it.
+- Authored `blood-project/1` records carry slice-3 state only
+  when non-default (`slice3` object), so earlier documents stay
+  byte-identical.
+
+
 ## Protocol
 
 `fluid.create_smoke`, `fluid.create_liquid`, `fluid.step`,
@@ -149,22 +197,28 @@ residual, substeps, digest), `fluid.seek`, `fluid.cache`
 (bake/restore), `fluid.add_source` (add or edit by `source_id`),
 `fluid.add_solid` (sphere/box, optional `mass` for two-way
 coupling). Creation accepts solver limits, adaptive cap, coupling,
-shadow march, multiple scattering, liquid density and level band;
-inspect reports rejected steps, pressure sweeps used, sparse tile
-stats and level-set stats. All mutations are revision-guarded
+shadow march, multiple scattering, liquid density, level band,
+`pressure_solver`, `sparse_stepping` (smoke) and
+`advected_level_set` (liquid); inspect reports rejected steps,
+pressure iterations used, sparse tile/work stats, solver choice
+and level-set stats including reinitializations and gradient error. All mutations are revision-guarded
 and atomic; rejections leave the scene unchanged.
 
 ## Limits and gaps
 
-- The solver steps dense fields; sparse tiles are storage/transport
-  and refinement indicators, not yet a sparse stepping solver.
-  Authored restart state remains dense fields.
-- Jacobi projection (adaptive sweeps + threshold rejection in
-  slice 2); no multigrid or conjugate-gradient solver.
-- Liquid is PIC/FLIP, not SPH; the level set is derived from
-  kernel density each query, not advected/reinitialized as its own
-  field. Two-way coupling is impulse-based against fluid solids,
-  not constraint-coupled to the rigid-body world.
+- Sparse stepping steps a bounding box, not per-tile sparse
+  fields: two distant plumes step the box between them too, and
+  the box edge is a Neumann wall for the projection. Authored
+  restart state remains dense fields.
+- CG/multigrid are CPU solvers on the dense grid; no GPU, no
+  algebraic multigrid, multigrid coarsening is rediscretization
+  (not Galerkin) and solid coarsening is majority-free (fluid if
+  any child is fluid).
+- Liquid is PIC/FLIP, not SPH; the advected level set needs its
+  particle-correction blend to hold volume (pure advection +
+  reinitialization erodes), and two-way coupling is impulse-based
+  against fluid solids, not constraint-coupled to the rigid-body
+  world.
 - Volume rendering adds a shadow march and multiple-scatter fill
   to single-scatter gradient shading; no spectral transport, no
   GPU, refinement indicators do not yet drive adaptive grids.

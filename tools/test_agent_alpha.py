@@ -663,6 +663,52 @@ class MographDepth2(unittest.TestCase):
         finally:
             proc.stdin.close()
             proc.wait(timeout=60)
+    def test_fluids_slice3_solvers_sparse_advected(self):
+        proc = subprocess.Popen([ENGINE, "serve"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        revision = 0
+        def call(method, params, mutating=True):
+            nonlocal revision
+            params = dict(params)
+            if mutating:
+                params["expected_revision"] = revision
+            proc.stdin.write(json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": method,
+                 "params": params}) + "\n")
+            proc.stdin.flush()
+            out = json.loads(proc.stdout.readline())
+            self.assertIn("result", out, out)
+            if mutating:
+                revision = out["result"]["revision"]
+            return out["result"]
+        try:
+            smoke = call("fluid.create_smoke", {
+                "nx": 32, "ny": 32, "nz": 32, "origin": [-2, 0, -2],
+                "pressure_solver": "multigrid", "sparse_stepping": True,
+                "source": {"center": [0, 0.3, 0], "density_rate": 2,
+                           "temperature_rate": 3,
+                           "velocity": [0, 0.8, 0]}})
+            self.assertEqual(smoke["pressure_solver"], "multigrid")
+            self.assertTrue(smoke["sparse_stepping"])
+            call("fluid.step", {"kind": "smoke", "id": 0, "steps": 20})
+            inspected = call("fluid.inspect", {"kind": "smoke", "id": 0},
+                             mutating=False)
+            self.assertGreater(inspected["cells_stepped"], 0)
+            self.assertLessEqual(inspected["cells_stepped"], 32768)
+            self.assertLess(inspected["residual"], 0.01)
+            liquid = call("fluid.create_liquid", {
+                "pressure_solver": "cg", "advected_level_set": True})
+            self.assertEqual(liquid["pressure_solver"], "cg")
+            self.assertTrue(liquid["advected_level_set"])
+            call("fluid.step", {"kind": "liquid", "id": 0, "steps": 10})
+            linspect = call("fluid.inspect", {"kind": "liquid", "id": 0},
+                            mutating=False)
+            self.assertGreater(linspect["level_set_reinitializations"], 0)
+            self.assertGreater(linspect["level_set_volume"], 0)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=60)
+
 class Character2(unittest.TestCase):
     """M24 slice 2 (#167) over the real serve transport."""
 
