@@ -117,15 +117,21 @@ def body_obj():
                     head_verts.append(len(verts) - 1)
                 if tag == "forearm_l":
                     forearm_l_verts.append(len(verts) - 1)
+        # Ring basis (others[0], others[1]) is left-handed about
+        # the Y axis, so Y segments need reversed winding for
+        # outward normals.
+        def quad(face):
+            faces.append(face[::-1] if axis == 1 else face)
+
         for ring in range(rings):
             a = base + ring * 4
             b = a + 4
             for side in range(4):
                 nxt = (side + 1) % 4
-                faces.append([a + side, a + nxt, b + nxt, b + side])
-        faces.append([base + 3, base + 2, base + 1, base])
+                quad([a + side, a + nxt, b + nxt, b + side])
+        quad([base + 3, base + 2, base + 1, base])
         top = base + rings * 4
-        faces.append([top, top + 1, top + 2, top + 3])
+        quad([top, top + 1, top + 2, top + 3])
 
     def rigid(joint):
         return lambda v: [[joint, 1.0]]
@@ -401,11 +407,21 @@ class Fixture:
         defect_kinds = sorted({d["kind"] for d in defects["defects"]})
         # The stylized body is overlapping segment shells, so shell
         # intersections on source/output are expected and recorded;
-        # stage geometry must be defect-clean.
+        # garment sheet and hair tubes are open meshes (boundary
+        # edges only); stage geometry must be defect-clean and no
+        # face may be flipped.
         self.check(not (defect_objects & {0, 1}),
                    f"stage defects {defect_objects}")
-        self.check(defect_objects <= {body, output},
-                   f"unexpected defect objects {defect_objects}")
+        self.check("flipped_face" not in defect_kinds,
+                   f"flipped faces {defect_kinds}")
+        for d in defects["defects"]:
+            if d["object"] in (body, output):
+                self.check(d["kind"] in ("self_intersection",
+                                         "disconnected_component"),
+                           f"body defect {d}")
+            else:
+                self.check(d["kind"] == "boundary_edge",
+                           f"unexpected defect {d}")
         self.evidence["defect_kinds"] = defect_kinds
         self.evidence["defect_count"] = len(defects["defects"])
         self.evidence["object_ids"] = ids

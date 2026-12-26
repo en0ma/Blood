@@ -12,7 +12,7 @@ stay open (gaps below).
 
 ## Fixture (`tools/character_short.py`)
 
-Two engine processes, generic ops only, 239 assertions / 1141 ops:
+Two engine processes, generic ops only, 751 assertions / 1141 ops:
 
 1. Build: ground/backdrop, segmented-box humanoid body generated
    in-tool and imported via `io.import` (OBJ, 180 vertices,
@@ -88,8 +88,10 @@ cost driver: posing is one revision-guarded op per joint.
   Foot slide is therefore unmeasured. Owning: M22 (#165)
   attachment binding.
 - **Stylized segmented body.** Overlapping box shells report
-  `inspect.defects` intersections/disconnected components on the
-  source/output (512 records); stage geometry is clean. A
+  `inspect.defects` self-intersections/disconnected components on
+  the source/output, and the open garment sheet / hair tubes report
+  boundary edges (512 records total, the reporting cap); no flipped
+  faces, stage geometry clean. A
   production character needs a single watertight skinned mesh with
   painted/geodesic weights and corrective sculpting. Owning:
   M24 (#167) character templates / weight painting.
