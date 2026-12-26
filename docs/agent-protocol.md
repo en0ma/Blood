@@ -27,7 +27,7 @@ adapters can wrap it without re-implementing semantics.
   (meters), coordinates (right-handed, Y up), limits and every
   operation with typed parameter schemas, paginated by offset/limit.
   Discovery serializes the same table dispatch validates against.
-- Operations: `scene.describe`, `object.create_box`,
+- Example operations include `scene.describe`, `object.create_box`,
   `object.create_plane`, `object.duplicate`, `object.set_transform`,
   `object.set_visible`, `object.reparent`, `object.inspect`,
   `boolean.create` (union/intersection/difference), `query.raycast`,
@@ -67,7 +67,8 @@ adapters can wrap it without re-implementing semantics.
   removal mechanism and discovery says so.
 - No local references inside batches (entries use real IDs and the
   evolving revision), no idempotency keys, jobs, preview/branch
-  sessions, or render/observation operations.
+  sessions, or durable project sessions. See [rendering](rendering.md) for the
+  implemented render and observation operations.
 - IDs and revisions are JSON numbers, exact up to 2^53-1.
 - Checkpoint-per-mutation is a full scene clone; fine for correctness,
   not yet a performance story for large scenes.

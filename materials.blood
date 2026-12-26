@@ -1,0 +1,1050 @@
+namespace spatial
+
+// Production materials, node shading and textures (M15, issue #158).
+//
+// A typed, data-driven shade graph over the existing PBR `Material`
+// (base / roughness / metallic / emission). Every node outputs a Vec3;
+// scalar channels read the x component, so one evaluation rule covers
+// color, scalar and normal data without a second type system. Graphs
+// are validated as a whole (known kinds, present inputs, finite
+// parameters, acyclic) before they can be stored on a scene material,
+// so an invalid graph rejects atomically and the previous material is
+// untouched. Evaluation is deterministic: procedural textures use a
+// seeded integer lattice hash, never wall-clock or global RNG state.
+//
+// Presets are data: each preset is an ordinary graph built from the
+// same node constructors agents use, not a special code path.
+
+pub fn shade_max_nodes() -> u64 { 512 }
+pub fn shade_max_images() -> u64 { 64 }
+
+// Node kinds. Stable codes; protocol names map onto these.
+pub fn shade_node_constant() -> u64 { 0 }
+pub fn shade_node_scalar() -> u64 { 1 }
+pub fn shade_node_uv() -> u64 { 2 }
+pub fn shade_node_uv_transform() -> u64 { 3 }
+pub fn shade_node_procedural() -> u64 { 4 }
+pub fn shade_node_image() -> u64 { 5 }
+pub fn shade_node_add() -> u64 { 6 }
+pub fn shade_node_multiply() -> u64 { 7 }
+pub fn shade_node_mix() -> u64 { 8 }
+pub fn shade_node_fresnel() -> u64 { 9 }
+pub fn shade_node_normal_perturb() -> u64 { 10 }
+pub fn shade_node_clamp() -> u64 { 11 }
+pub fn shade_node_power() -> u64 { 12 }
+pub fn shade_node_invert() -> u64 { 13 }
+pub fn shade_node_luminance() -> u64 { 14 }
+pub fn shade_node_ramp() -> u64 { 15 }
+pub fn shade_node_kind_count() -> u64 { 16 }
+
+// Procedural texture kinds.
+pub fn procedural_checker() -> u64 { 0 }
+pub fn procedural_noise() -> u64 { 1 }
+pub fn procedural_gradient() -> u64 { 2 }
+pub fn procedural_brick() -> u64 { 3 }
+pub fn procedural_kind_count() -> u64 { 4 }
+
+// Graph validation error codes (0 = valid).
+pub fn shade_error_none() -> u64 { 0 }
+pub fn shade_error_empty() -> u64 { 1 }
+pub fn shade_error_too_many_nodes() -> u64 { 2 }
+pub fn shade_error_unknown_kind() -> u64 { 3 }
+pub fn shade_error_missing_input() -> u64 { 4 }
+pub fn shade_error_bad_input() -> u64 { 5 }
+pub fn shade_error_cycle() -> u64 { 6 }
+pub fn shade_error_bad_parameter() -> u64 { 7 }
+pub fn shade_error_bad_image() -> u64 { 8 }
+pub fn shade_error_bad_output() -> u64 { 9 }
+
+fn shade_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn shade_clamp01(x: f64) -> f64 { x.max(0.0).min(1.0) }
+
+fn shade_clamp_color(v: Vec3) -> Vec3 {
+    Vec3 { x: shade_clamp01(v.x), y: shade_clamp01(v.y), z: shade_clamp01(v.z) }
+}
+
+fn shade_mix_color(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    a.scale(1.0 - t).add(b.scale(t))
+}
+
+/// Seeded procedural texture. `scale` is cells/rows across one UV unit,
+/// `detail` is noise octaves (1..8), `extra` is gradient angle radians
+/// or brick mortar fraction depending on kind.
+@derive(Copy)
+pub struct ProceduralTexture {
+    pub kind: u64
+    pub a: Vec3
+    pub b: Vec3
+    pub scale: f64
+    pub seed: u64
+    pub detail: u64
+    pub extra: f64
+}
+
+pub fn ProceduralTexture.new(kind: u64, a: Vec3, b: Vec3, scale: f64, seed: u64) -> ProceduralTexture {
+    ProceduralTexture { kind: kind, a: a, b: b, scale: scale, seed: seed, detail: 4, extra: 0.08 }
+}
+
+pub fn ProceduralTexture.valid(p: ProceduralTexture) -> bool {
+    if p.kind >= procedural_kind_count() { return false }
+    if !shade_finite(p.a) || !shade_finite(p.b) { return false }
+    if !(p.scale.is_finite() && p.scale > 0.0 && p.scale <= 4096.0) { return false }
+    if p.detail == 0 || p.detail > 8 { return false }
+    if !p.extra.is_finite() { return false }
+    if p.kind == procedural_brick() && (p.extra < 0.0 || p.extra >= 0.5) { return false }
+    true
+}
+
+fn shade_hash(seed: u64, x: u64, y: u64) -> f64 {
+    let z = seed.wrapping_add(x.wrapping_mul(11400714819323198485u64)).wrapping_add(y.wrapping_mul(14029467366897019727u64))
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931u64)
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+
+// Lattice coordinate biased into u64 range; .None outside the supported
+// UV magnitude so hashing never wraps silently.
+fn shade_lattice(x: f64) -> Option<u64> {
+    if !x.is_finite() || x < -1048576.0 || x >= 1048576.0 { return .None }
+    .Some((x.floor().to_i64() + 1048576).to_u64())
+}
+
+fn shade_value_noise(seed: u64, x: f64, y: f64) -> Option<f64> {
+    let ix = shade_lattice(x) ?? return .None
+    let iy = shade_lattice(y) ?? return .None
+    let fx = x - x.floor()
+    let fy = y - y.floor()
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let c00 = shade_hash(seed, ix, iy)
+    let c10 = shade_hash(seed, ix + 1, iy)
+    let c01 = shade_hash(seed, ix, iy + 1)
+    let c11 = shade_hash(seed, ix + 1, iy + 1)
+    let top = c00 + (c10 - c00) * sx
+    let bottom = c01 + (c11 - c01) * sx
+    .Some(top + (bottom - top) * sy)
+}
+
+fn shade_fbm(seed: u64, x: f64, y: f64, octaves: u64) -> Option<f64> {
+    let sum = 0.0
+    let amplitude = 0.5
+    let total = 0.0
+    let fx = x
+    let fy = y
+    for octave in 0..octaves {
+        let n = shade_value_noise(seed.wrapping_add(octave.wrapping_mul(2654435769u64)), fx, fy) ?? return .None
+        sum += amplitude * n
+        total += amplitude
+        amplitude *= 0.5
+        fx *= 2.0
+        fy *= 2.0
+    }
+    .Some(sum / total)
+}
+
+/// Deterministic procedural sample. Checker/brick cells are exact at
+/// cell interiors; noise is seeded value-noise fBm in [0,1] mapped
+/// a->b; gradient repeats `scale` times along the `extra` angle.
+pub fn ProceduralTexture.sample(p: ProceduralTexture, uv: Uv) -> Option<Vec3> {
+    if !p.valid() || !uv.u.is_finite() || !uv.v.is_finite() { return .None }
+    if uv.u.abs() > 100000.0 || uv.v.abs() > 100000.0 { return .None }
+    if p.kind == procedural_checker() {
+        let cx = shade_lattice(uv.u * p.scale) ?? return .None
+        let cy = shade_lattice(uv.v * p.scale) ?? return .None
+        return .Some(if (cx + cy) % 2 == 0 { p.a } else { p.b })
+    }
+    if p.kind == procedural_noise() {
+        let n = shade_fbm(p.seed, uv.u * p.scale, uv.v * p.scale, p.detail) ?? return .None
+        return .Some(shade_mix_color(p.a, p.b, n))
+    }
+    if p.kind == procedural_gradient() {
+        let along = (uv.u * p.extra.cos() + uv.v * p.extra.sin()) * p.scale
+        let t = along - along.floor()
+        return .Some(shade_mix_color(p.a, p.b, t))
+    }
+    // Brick: rows of height 1/scale, bricks twice as wide as tall,
+    // alternate rows offset by half a brick, mortar fraction `extra`.
+    let row_h = 1.0 / p.scale
+    let row = (uv.v / row_h).floor()
+    let row_index = shade_lattice(row) ?? return .None
+    let offset = if row_index % 2 == 0 { 0.0 } else { row_h }
+    let brick_w = row_h * 2.0
+    let local_u = (uv.u + offset) / brick_w
+    let local_v = uv.v / row_h
+    let fu = local_u - local_u.floor()
+    let fv = local_v - local_v.floor()
+    let mortar = p.extra
+    if fu < mortar || fu > 1.0 - mortar || fv < mortar || fv > 1.0 - mortar {
+        return .Some(p.b)
+    }
+    // Per-brick tint variation from the seeded hash, +-15%.
+    let bx = shade_lattice(local_u) ?? return .None
+    let tint = 0.85 + 0.3 * shade_hash(p.seed, bx, row_index)
+    .Some(p.a.scale(tint))
+}
+
+// --- PPM image import ---------------------------------------------------
+//
+// P3 (ASCII) and P6 (binary), maxval 1..65535 scaled to [0,1], `#`
+// comments in the header. `srgb` tags the color space: sRGB texels are
+// decoded to linear at import, matching ImageTexture.from_srgb, so
+// shading always works in linear space. Bounded: dimensions follow
+// ImageTexture (<=4096 per side) and total input <= 64 MiB.
+
+pub fn ppm_max_input_bytes() -> u64 { 67108864 }
+
+struct PpmScanner {
+    priv bytes: Vec<u8>
+    priv at: u64
+}
+
+fn PpmScanner.skip_space_and_comments(mut p: PpmScanner) {
+    loop {
+        if p.at >= p.bytes.len() { break }
+        let b = p.bytes[p.at]
+        if b == 35 {
+            while p.at < p.bytes.len() && p.bytes[p.at] != 10 { p.at += 1 }
+        } else if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.at += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn PpmScanner.token(mut p: PpmScanner) -> Option<str> {
+    p.skip_space_and_comments()
+    let start = p.at
+    while p.at < p.bytes.len() {
+        let b = p.bytes[p.at]
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 35 { break }
+        p.at += 1
+    }
+    if p.at == start { return .None }
+    let slice: Vec<u8> = []
+    for i in start..p.at { slice.push(p.bytes[i]) }
+    let text = try { std.text.from_utf8(slice)? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+fn PpmScanner.number(mut p: PpmScanner) -> Option<u64> {
+    let text = p.token() ?? return .None
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        value = value * 10 + (b - 48).to_u64()
+        if value > 100000000 { return .None }
+    }
+    .Some(value)
+}
+
+pub fn parse_ppm(bytes: Vec<u8>, srgb: bool) -> Option<ImageTexture> {
+    if bytes.len() == 0 || bytes.len() > ppm_max_input_bytes() { return .None }
+    let scanner = PpmScanner { bytes: bytes.clone(), at: 0 }
+    let magic = scanner.token() ?? return .None
+    if magic != "P3" && magic != "P6" { return .None }
+    let width = scanner.number() ?? return .None
+    let height = scanner.number() ?? return .None
+    let maxval = scanner.number() ?? return .None
+    if width == 0 || height == 0 || width > 4096 || height > 4096 { return .None }
+    if maxval == 0 || maxval > 65535 { return .None }
+    if width * height > 16777216 { return .None }
+    let texels: Vec<Vec3> = []
+    let scale = 1.0 / maxval.to_f64()
+    if magic == "P3" {
+        for i in 0..width * height {
+            let r = scanner.number() ?? return .None
+            let g = scanner.number() ?? return .None
+            let b = scanner.number() ?? return .None
+            if r > maxval || g > maxval || b > maxval { return .None }
+            texels.push(Vec3 { x: r.to_f64() * scale, y: g.to_f64() * scale, z: b.to_f64() * scale })
+        }
+        // Trailing non-comment content is malformed, not ignored.
+        if scanner.token().is_some() { return .None }
+    } else {
+        // Exactly one whitespace byte separates header from raster.
+        if scanner.at >= scanner.bytes.len() { return .None }
+        let sep = scanner.bytes[scanner.at]
+        if sep != 32 && sep != 9 && sep != 10 && sep != 13 { return .None }
+        scanner.at += 1
+        let bytes_per_sample = if maxval > 255 { 2 } else { 1 }
+        let needed = width * height * 3 * bytes_per_sample
+        if scanner.bytes.len() - scanner.at != needed { return .None }
+        for i in 0..width * height {
+            let channels: Vec<f64> = []
+            for c in 0..3 {
+                let at = scanner.at + (i * 3 + c) * bytes_per_sample
+                let raw = if bytes_per_sample == 1 {
+                    scanner.bytes[at].to_u64()
+                } else {
+                    scanner.bytes[at].to_u64() * 256 + scanner.bytes[at + 1].to_u64()
+                }
+                if raw > maxval { return .None }
+                channels.push(raw.to_f64() * scale)
+            }
+            texels.push(Vec3 { x: channels[0], y: channels[1], z: channels[2] })
+        }
+    }
+    if srgb {
+        return ImageTexture.from_srgb(width, height, texels)
+    }
+    ImageTexture.new(width, height, texels)
+}
+
+// --- Shade graph --------------------------------------------------------
+
+/// One graph node as data. Inputs `a`/`b`/`c` are node indices.
+/// Parameter meaning by kind:
+/// - constant: `value` color. scalar: `scalar` replicated.
+/// - uv: context UV as (u, v, 0). uv_transform: optional input a
+///   (default context UV), offset (value.x, value.y), scale
+///   (scalar, scalar2), rotation `extra` radians.
+/// - procedural: optional input a (default context UV), `procedural`.
+/// - image: optional input a, `image` index into graph images,
+///   wrap_u/wrap_v (0 clamp, 1 repeat, 2 mirror), `linear` filter.
+/// - add/multiply: a, b. mix: a, b, optional c factor (else `scalar`).
+/// - fresnel: scalar = power, scalar2 = F0; Schlick on context
+///   normal/view, replicated to RGB.
+/// - normal_perturb: a = tangent-space normal color, scalar = strength;
+///   output is the perturbed world normal (needs context tangent frame
+///   via normal + tangent; falls back to context normal).
+/// - clamp: a, scalar = low, scalar2 = high. power: a, scalar = exponent.
+/// - invert/luminance: a. ramp: a, value = low color, value2 = high
+///   color, mapped by input luminance.
+@derive(Copy)
+pub struct ShadeNode {
+    pub kind: u64
+    pub a: Option<u64>
+    pub b: Option<u64>
+    pub c: Option<u64>
+    pub value: Vec3
+    pub value2: Vec3
+    pub scalar: f64
+    pub scalar2: f64
+    pub extra: f64
+    pub procedural: Option<ProceduralTexture>
+    pub image: Option<u64>
+    pub wrap_u: u64
+    pub wrap_v: u64
+    pub linear: bool
+}
+
+fn shade_node_blank(kind: u64) -> ShadeNode {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    ShadeNode {
+        kind: kind, a: .None, b: .None, c: .None,
+        value: zero, value2: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+        scalar: 0.0, scalar2: 1.0, extra: 0.0,
+        procedural: .None, image: .None, wrap_u: 1, wrap_v: 1, linear: true
+    }
+}
+
+pub fn ShadeNode.constant(color: Vec3) -> ShadeNode {
+    let node = shade_node_blank(shade_node_constant())
+    node.value = color
+    node
+}
+
+pub fn ShadeNode.scalar(value: f64) -> ShadeNode {
+    let node = shade_node_blank(shade_node_scalar())
+    node.scalar = value
+    node
+}
+
+pub fn ShadeNode.uv() -> ShadeNode { shade_node_blank(shade_node_uv()) }
+
+pub fn ShadeNode.uv_transform(input: Option<u64>, offset: Uv, scale: Uv, angle: f64) -> ShadeNode {
+    let node = shade_node_blank(shade_node_uv_transform())
+    node.a = input
+    node.value = Vec3 { x: offset.u, y: offset.v, z: 0.0 }
+    node.scalar = scale.u
+    node.scalar2 = scale.v
+    node.extra = angle
+    node
+}
+
+pub fn ShadeNode.procedural(input: Option<u64>, texture: ProceduralTexture) -> ShadeNode {
+    let node = shade_node_blank(shade_node_procedural())
+    node.a = input
+    node.procedural = .Some(texture)
+    node
+}
+
+pub fn ShadeNode.image(input: Option<u64>, image: u64, wrap_u: u64, wrap_v: u64, linear: bool) -> ShadeNode {
+    let node = shade_node_blank(shade_node_image())
+    node.a = input
+    node.image = .Some(image)
+    node.wrap_u = wrap_u
+    node.wrap_v = wrap_v
+    node.linear = linear
+    node
+}
+
+pub fn ShadeNode.binary(kind: u64, a: u64, b: u64) -> ShadeNode {
+    let node = shade_node_blank(kind)
+    node.a = .Some(a)
+    node.b = .Some(b)
+    node
+}
+
+pub fn ShadeNode.mix(a: u64, b: u64, factor: Option<u64>, fallback: f64) -> ShadeNode {
+    let node = shade_node_blank(shade_node_mix())
+    node.a = .Some(a)
+    node.b = .Some(b)
+    node.c = factor
+    node.scalar = fallback
+    node
+}
+
+pub fn ShadeNode.fresnel(power: f64, f0: f64) -> ShadeNode {
+    let node = shade_node_blank(shade_node_fresnel())
+    node.scalar = power
+    node.scalar2 = f0
+    node
+}
+
+pub fn ShadeNode.unary(kind: u64, a: u64, scalar: f64, scalar2: f64) -> ShadeNode {
+    let node = shade_node_blank(kind)
+    node.a = .Some(a)
+    node.scalar = scalar
+    node.scalar2 = scalar2
+    node
+}
+
+pub fn ShadeNode.ramp(a: u64, low: Vec3, high: Vec3) -> ShadeNode {
+    let node = shade_node_blank(shade_node_ramp())
+    node.a = .Some(a)
+    node.value = low
+    node.value2 = high
+    node
+}
+
+@derive(Copy)
+pub struct ShadeOutputs {
+    pub base: Option<u64>
+    pub roughness: Option<u64>
+    pub metallic: Option<u64>
+    pub emission: Option<u64>
+    pub normal: Option<u64>
+}
+
+pub fn ShadeOutputs.none() -> ShadeOutputs {
+    ShadeOutputs { base: .None, roughness: .None, metallic: .None, emission: .None, normal: .None }
+}
+
+pub struct ShadeGraph {
+    pub nodes: Vec<ShadeNode>
+    pub images: Vec<ImageTexture>
+    pub outputs: ShadeOutputs
+    pub fallback: Material
+}
+
+pub fn ShadeGraph.new(fallback: Material) -> ShadeGraph {
+    ShadeGraph { nodes: [], images: [], outputs: ShadeOutputs.none(), fallback: fallback }
+}
+
+pub struct ShadeGraphReport {
+    pub valid: bool
+    pub error: u64
+    pub node: u64
+    pub order: Vec<u64>
+}
+
+fn shade_report(error: u64, node: u64) -> ShadeGraphReport {
+    ShadeGraphReport { valid: error == shade_error_none(), error: error, node: node, order: [] }
+}
+
+fn shade_node_inputs(node: ShadeNode) -> Vec<Option<u64>> {
+    [node.a, node.b, node.c]
+}
+
+fn shade_node_required_inputs(kind: u64) -> u64 {
+    // Bitmask over a/b/c slots that must be present.
+    if kind == shade_node_add() || kind == shade_node_multiply() || kind == shade_node_mix() { return 3 }
+    if kind == shade_node_normal_perturb() || kind == shade_node_clamp() || kind == shade_node_power() { return 1 }
+    if kind == shade_node_invert() || kind == shade_node_luminance() || kind == shade_node_ramp() { return 1 }
+    0
+}
+
+fn shade_node_params_valid(node: ShadeNode) -> bool {
+    if !shade_finite(node.value) || !shade_finite(node.value2) { return false }
+    if !node.scalar.is_finite() || !node.scalar2.is_finite() || !node.extra.is_finite() { return false }
+    if node.kind == shade_node_procedural() {
+        if node.procedural is .Some(p) { if !p.valid() { return false } } else { return false }
+    }
+    if node.kind == shade_node_image() {
+        if node.image.is_none() || node.wrap_u > 2 || node.wrap_v > 2 { return false }
+    }
+    if node.kind == shade_node_fresnel() {
+        if node.scalar < 0.0 || node.scalar > 64.0 || node.scalar2 < 0.0 || node.scalar2 > 1.0 { return false }
+    }
+    if node.kind == shade_node_clamp() && node.scalar > node.scalar2 { return false }
+    if node.kind == shade_node_power() && (node.scalar < 0.0 || node.scalar > 64.0) { return false }
+    if node.kind == shade_node_normal_perturb() && (node.scalar < 0.0 || node.scalar > 16.0) { return false }
+    true
+}
+
+/// Whole-graph validation with topological order. A cycle, dangling or
+/// missing input, unknown kind, bad parameter/image/output all reject
+/// with the offending node index; nothing is mutated.
+pub fn ShadeGraph.validate(g: ShadeGraph) -> ShadeGraphReport {
+    if g.nodes.len() == 0 { return shade_report(shade_error_empty(), 0) }
+    if g.nodes.len() > shade_max_nodes() { return shade_report(shade_error_too_many_nodes(), shade_max_nodes()) }
+    if g.images.len() > shade_max_images() { return shade_report(shade_error_bad_image(), shade_max_images()) }
+    if !g.fallback.valid() { return shade_report(shade_error_bad_parameter(), 0) }
+    for i in 0..g.nodes.len() {
+        let node = g.nodes[i]
+        if node.kind >= shade_node_kind_count() { return shade_report(shade_error_unknown_kind(), i) }
+        if !shade_node_params_valid(node) { return shade_report(shade_error_bad_parameter(), i) }
+        if node.kind == shade_node_image() {
+            if node.image is .Some(image) {
+                if image >= g.images.len() { return shade_report(shade_error_bad_image(), i) }
+            }
+        }
+        let required = shade_node_required_inputs(node.kind)
+        let inputs = shade_node_inputs(node)
+        for slot in 0..3 {
+            let bit = if slot == 0 { 1 } else if slot == 1 { 2 } else { 4 }
+            if inputs[slot] is .Some(input) {
+                if input >= g.nodes.len() { return shade_report(shade_error_bad_input(), i) }
+            } else if required & bit != 0 {
+                return shade_report(shade_error_missing_input(), i)
+            }
+        }
+    }
+    let outputs = [g.outputs.base, g.outputs.roughness, g.outputs.metallic, g.outputs.emission, g.outputs.normal]
+    for slot in 0..5 {
+        if outputs[slot] is .Some(output) {
+            if output >= g.nodes.len() { return shade_report(shade_error_bad_output(), output) }
+        }
+    }
+    // Kahn topological sort, deterministic: lowest ready index first.
+    let indegree: Vec<u64> = []
+    for i in 0..g.nodes.len() {
+        let count: u64 = 0
+        let inputs = shade_node_inputs(g.nodes[i])
+        for slot in 0..3 {
+            if inputs[slot].is_some() { count += 1 }
+        }
+        indegree.push(count)
+    }
+    let order: Vec<u64> = []
+    let done: Vec<bool> = []
+    for i in 0..g.nodes.len() { done.push(false) }
+    while order.len() < g.nodes.len() {
+        let progressed = false
+        for i in 0..g.nodes.len() {
+            if !done[i] && indegree[i] == 0 {
+                done[i] = true
+                order.push(i)
+                progressed = true
+                for j in 0..g.nodes.len() {
+                    if done[j] { continue }
+                    let inputs = shade_node_inputs(g.nodes[j])
+                    for slot in 0..3 {
+                        if inputs[slot] is .Some(input) {
+                            if input == i { indegree[j] -= 1 }
+                        }
+                    }
+                }
+            }
+        }
+        if !progressed {
+            // First unfinished node is on or downstream of a cycle.
+            for i in 0..g.nodes.len() {
+                if !done[i] { return shade_report(shade_error_cycle(), i) }
+            }
+        }
+    }
+    ShadeGraphReport { valid: true, error: shade_error_none(), node: 0, order: move order }
+}
+
+@derive(Copy)
+pub struct ShadeContext {
+    pub uv: Uv
+    pub normal: Vec3
+    pub tangent: Vec3
+    pub view: Vec3
+    pub position: Vec3
+}
+
+pub fn ShadeContext.new(uv: Uv, normal: Vec3, view: Vec3) -> ShadeContext {
+    ShadeContext {
+        uv: uv, normal: normal,
+        tangent: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        view: view,
+        position: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+}
+
+pub struct EvaluatedMaterial {
+    pub material: Material
+    pub normal: Option<Vec3>
+    pub values: Vec<Vec3>
+    pub evaluated_nodes: u64
+}
+
+fn shade_input_uv(values: Vec<Vec3>, node: ShadeNode, ctx: ShadeContext) -> Uv {
+    if node.a is .Some(a) {
+        return Uv { u: values[a].x, v: values[a].y }
+    }
+    ctx.uv
+}
+
+fn shade_eval_node(g: ShadeGraph, node: ShadeNode, values: Vec<Vec3>, ctx: ShadeContext) -> Option<Vec3> {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if node.kind == shade_node_constant() { return .Some(node.value) }
+    if node.kind == shade_node_scalar() {
+        return .Some(Vec3 { x: node.scalar, y: node.scalar, z: node.scalar })
+    }
+    if node.kind == shade_node_uv() {
+        return .Some(Vec3 { x: ctx.uv.u, y: ctx.uv.v, z: 0.0 })
+    }
+    if node.kind == shade_node_uv_transform() {
+        let source = shade_input_uv(values, node, ctx)
+        let moved = source.transformed(
+            Uv { u: node.value.x, v: node.value.y },
+            Uv { u: node.scalar, v: node.scalar2 },
+            node.extra
+        )
+        return .Some(Vec3 { x: moved.u, y: moved.v, z: 0.0 })
+    }
+    if node.kind == shade_node_procedural() {
+        if node.procedural is .Some(p) {
+            return p.sample(shade_input_uv(values, node, ctx))
+        }
+        return .None
+    }
+    if node.kind == shade_node_image() {
+        if node.image is .Some(image) {
+            if image < g.images.len() {
+                return g.images[image].sample(shade_input_uv(values, node, ctx), node.wrap_u, node.wrap_v, node.linear)
+            }
+        }
+        return .None
+    }
+    if node.kind == shade_node_fresnel() {
+        if ctx.normal.unit() is .Some(n) {
+            if ctx.view.unit() is .Some(v) {
+                let cos_theta = n.dot(v).max(0.0).min(1.0)
+                let f = node.scalar2 + (1.0 - node.scalar2) * (1.0 - cos_theta).pow(node.scalar)
+                return .Some(Vec3 { x: f, y: f, z: f })
+            }
+        }
+        return .None
+    }
+    // Remaining kinds consume input a (validated present).
+    let a = values[node.a ?? return .None]
+    if node.kind == shade_node_add() {
+        return .Some(a.add(values[node.b ?? return .None]))
+    }
+    if node.kind == shade_node_multiply() {
+        let b = values[node.b ?? return .None]
+        return .Some(Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z })
+    }
+    if node.kind == shade_node_mix() {
+        let b = values[node.b ?? return .None]
+        let t = node.scalar
+        if node.c is .Some(c) { t = values[c].x }
+        return .Some(shade_mix_color(a, b, shade_clamp01(t)))
+    }
+    if node.kind == shade_node_normal_perturb() {
+        if ctx.normal.unit() is .Some(n) {
+            if ctx.tangent.sub(n.scale(n.dot(ctx.tangent))).unit() is .Some(t) {
+                let bitangent = n.cross(t)
+                let x = (a.x * 2.0 - 1.0) * node.scalar
+                let y = (a.y * 2.0 - 1.0) * node.scalar
+                let z = (a.z * 2.0 - 1.0).max(0.000001)
+                if node.scalar == 0.0 { return .Some(n) }
+                return t.scale(x).add(bitangent.scale(y)).add(n.scale(z)).unit()
+            }
+            return .Some(n)
+        }
+        return .None
+    }
+    if node.kind == shade_node_clamp() {
+        return .Some(Vec3 {
+            x: a.x.max(node.scalar).min(node.scalar2),
+            y: a.y.max(node.scalar).min(node.scalar2),
+            z: a.z.max(node.scalar).min(node.scalar2)
+        })
+    }
+    if node.kind == shade_node_power() {
+        return .Some(Vec3 {
+            x: a.x.max(0.0).pow(node.scalar),
+            y: a.y.max(0.0).pow(node.scalar),
+            z: a.z.max(0.0).pow(node.scalar)
+        })
+    }
+    if node.kind == shade_node_invert() {
+        return .Some(Vec3 { x: 1.0 - a.x, y: 1.0 - a.y, z: 1.0 - a.z })
+    }
+    if node.kind == shade_node_luminance() {
+        let l = 0.2126 * a.x + 0.7152 * a.y + 0.0722 * a.z
+        return .Some(Vec3 { x: l, y: l, z: l })
+    }
+    if node.kind == shade_node_ramp() {
+        let l = shade_clamp01(0.2126 * a.x + 0.7152 * a.y + 0.0722 * a.z)
+        return .Some(shade_mix_color(node.value, node.value2, l))
+    }
+    let _ = zero
+    .None
+}
+
+fn shade_finish(g: ShadeGraph, values: Vec<Vec3>, evaluated: u64) -> Option<EvaluatedMaterial> {
+    let material = g.fallback
+    if g.outputs.base is .Some(i) { material.base = shade_clamp_color(values[i]) }
+    if g.outputs.roughness is .Some(i) { material.roughness = shade_clamp01(values[i].x) }
+    if g.outputs.metallic is .Some(i) { material.metallic = shade_clamp01(values[i].x) }
+    if g.outputs.emission is .Some(i) {
+        let e = values[i]
+        material.emission = Vec3 { x: e.x.max(0.0), y: e.y.max(0.0), z: e.z.max(0.0) }
+    }
+    if !material.valid() { return .None }
+    let normal: Option<Vec3> = .None
+    if g.outputs.normal is .Some(i) {
+        normal = values[i].unit()
+        if normal.is_none() { return .None }
+    }
+    .Some(EvaluatedMaterial { material: material, normal: normal, values: values.clone(), evaluated_nodes: evaluated })
+}
+
+/// Evaluate every node in topological order at one shading context.
+/// Invalid graphs and non-finite contexts return .None.
+pub fn ShadeGraph.evaluate(g: ShadeGraph, ctx: ShadeContext) -> Option<EvaluatedMaterial> {
+    if !ctx.uv.u.is_finite() || !ctx.uv.v.is_finite() { return .None }
+    if !shade_finite(ctx.normal) || !shade_finite(ctx.view) || !shade_finite(ctx.tangent) { return .None }
+    let report = g.validate()
+    if !report.valid { return .None }
+    let values: Vec<Vec3> = []
+    for i in 0..g.nodes.len() { values.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 }) }
+    for step in 0..report.order.len() {
+        let index = report.order[step]
+        let value = shade_eval_node(g, g.nodes[index], values, ctx) ?? return .None
+        if !shade_finite(value) { return .None }
+        values[index] = value
+    }
+    shade_finish(g, values, g.nodes.len())
+}
+
+/// A validated graph with its evaluation order fixed. Compiling once
+/// and evaluating many contexts is the production path; results are
+/// identical to ShadeGraph.evaluate.
+pub struct CompiledShadeGraph {
+    priv graph: ShadeGraph
+    priv order: Vec<u64>
+}
+
+pub fn ShadeGraph.compile(g: ShadeGraph) -> Option<CompiledShadeGraph> {
+    let report = g.validate()
+    if !report.valid { return .None }
+    .Some(CompiledShadeGraph { graph: g.clone(), order: report.order.clone() })
+}
+
+pub fn CompiledShadeGraph.node_count(c: CompiledShadeGraph) -> u64 { c.graph.nodes.len() }
+pub fn CompiledShadeGraph.order(c: CompiledShadeGraph) -> Vec<u64> { c.order.clone() }
+pub fn CompiledShadeGraph.graph(c: CompiledShadeGraph) -> ShadeGraph { c.graph.clone() }
+
+pub fn CompiledShadeGraph.evaluate(c: CompiledShadeGraph, ctx: ShadeContext) -> Option<EvaluatedMaterial> {
+    if !ctx.uv.u.is_finite() || !ctx.uv.v.is_finite() { return .None }
+    if !shade_finite(ctx.normal) || !shade_finite(ctx.view) || !shade_finite(ctx.tangent) { return .None }
+    let values: Vec<Vec3> = []
+    for i in 0..c.graph.nodes.len() { values.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 }) }
+    for step in 0..c.order.len() {
+        let index = c.order[step]
+        let value = shade_eval_node(c.graph, c.graph.nodes[index], values, ctx) ?? return .None
+        if !shade_finite(value) { return .None }
+        values[index] = value
+    }
+    shade_finish(c.graph, values, c.graph.nodes.len())
+}
+
+/// Incremental evaluation cache: node values from the last evaluation.
+/// Re-evaluating with a dirty set recomputes only dirty nodes and
+/// their dependents; `evaluated_nodes` proves the saving.
+pub struct ShadeCache {
+    priv values: Vec<Vec3>
+    priv ready: bool
+}
+
+pub fn ShadeCache.new() -> ShadeCache {
+    ShadeCache { values: [], ready: false }
+}
+
+pub fn CompiledShadeGraph.evaluate_cached(c: CompiledShadeGraph, mut cache: ShadeCache, ctx: ShadeContext, dirty: Vec<u64>) -> Option<EvaluatedMaterial> {
+    if !ctx.uv.u.is_finite() || !ctx.uv.v.is_finite() { return .None }
+    if !shade_finite(ctx.normal) || !shade_finite(ctx.view) || !shade_finite(ctx.tangent) { return .None }
+    let n = c.graph.nodes.len()
+    for d in 0..dirty.len() {
+        if dirty[d] >= n { return .None }
+    }
+    if !cache.ready || cache.values.len() != n {
+        let full = c.evaluate(ctx) ?? return .None
+        cache.values = full.values.clone()
+        cache.ready = true
+        return .Some(full)
+    }
+    let recompute: Vec<bool> = []
+    for i in 0..n { recompute.push(false) }
+    for d in 0..dirty.len() {
+        recompute[dirty[d]] = true
+    }
+    // Propagate dirtiness to dependents in topological order.
+    for step in 0..c.order.len() {
+        let index = c.order[step]
+        if recompute[index] { continue }
+        let inputs = shade_node_inputs(c.graph.nodes[index])
+        for slot in 0..3 {
+            if inputs[slot] is .Some(input) {
+                if recompute[input] { recompute[index] = true }
+            }
+        }
+    }
+    let values = cache.values.clone()
+    let evaluated: u64 = 0
+    for step in 0..c.order.len() {
+        let index = c.order[step]
+        if !recompute[index] { continue }
+        let value = shade_eval_node(c.graph, c.graph.nodes[index], values, ctx) ?? return .None
+        if !shade_finite(value) { return .None }
+        values[index] = value
+        evaluated += 1
+    }
+    cache.values = values.clone()
+    shade_finish(c.graph, values, evaluated)
+}
+
+// --- Material presets (data, not code paths) ----------------------------
+
+pub fn material_preset_count() -> u64 { 8 }
+
+pub fn material_preset_name(index: u64) -> Option<str> {
+    if index == 0 { return .Some("matte_plastic") }
+    if index == 1 { return .Some("brushed_metal") }
+    if index == 2 { return .Some("glass") }
+    if index == 3 { return .Some("fabric") }
+    if index == 4 { return .Some("emissive_panel") }
+    if index == 5 { return .Some("ceramic") }
+    if index == 6 { return .Some("rubber") }
+    if index == 7 { return .Some("wood") }
+    .None
+}
+
+pub fn material_preset_index(name: str) -> Option<u64> {
+    for i in 0..material_preset_count() {
+        if material_preset_name(i) is .Some(candidate) {
+            if candidate == name { return .Some(i) }
+        }
+    }
+    .None
+}
+
+fn shade_preset_graph(fallback: Material, nodes: Vec<ShadeNode>, outputs: ShadeOutputs) -> ShadeGraph {
+    ShadeGraph { nodes: nodes.clone(), images: [], outputs: outputs, fallback: fallback }
+}
+
+/// Preset shade graphs. Glass is an appearance approximation only:
+/// the current Material model has no transmission channel (see
+/// docs/materials.md), so it shades as a smooth dielectric with a
+/// fresnel-driven emission tint rather than refracting.
+pub fn material_preset(index: u64) -> Option<ShadeGraph> {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if index == 0 {
+        // Matte plastic: flat base, high roughness, no metal.
+        let fallback = Material { base: Vec3 { x: 0.55, y: 0.12, z: 0.10 }, roughness: 0.85, metallic: 0.0, emission: zero }
+        return .Some(shade_preset_graph(fallback, [
+            ShadeNode.constant(fallback.base)
+            ShadeNode.scalar(0.85)
+            ShadeNode.scalar(0.0)
+        ], ShadeOutputs { base: .Some(0), roughness: .Some(1), metallic: .Some(2), emission: .None, normal: .None }))
+    }
+    if index == 1 {
+        // Brushed metal: noise-driven roughness around 0.35, full metal.
+        let fallback = Material { base: Vec3 { x: 0.72, y: 0.74, z: 0.76 }, roughness: 0.35, metallic: 1.0, emission: zero }
+        let grain = ProceduralTexture.new(procedural_noise(), Vec3 { x: 0.22, y: 0.22, z: 0.22 }, Vec3 { x: 0.48, y: 0.48, z: 0.48 }, 96.0, 7)
+        return .Some(shade_preset_graph(fallback, [
+            ShadeNode.constant(fallback.base)
+            ShadeNode.uv_transform(.None, Uv { u: 0.0, v: 0.0 }, Uv { u: 0.05, v: 1.0 }, 0.0)
+            ShadeNode.procedural(.Some(1), grain)
+            ShadeNode.scalar(1.0)
+        ], ShadeOutputs { base: .Some(0), roughness: .Some(2), metallic: .Some(3), emission: .None, normal: .None }))
+    }
+    if index == 2 {
+        // Glass approximation: near-white base, mirror-smooth, fresnel tint.
+        let fallback = Material { base: Vec3 { x: 0.92, y: 0.96, z: 0.98 }, roughness: 0.05, metallic: 0.0, emission: zero }
+        return .Some(shade_preset_graph(fallback, [
+            ShadeNode.constant(fallback.base)
+            ShadeNode.scalar(0.05)
+            ShadeNode.scalar(0.0)
+            ShadeNode.fresnel(5.0, 0.04)
+            ShadeNode.constant(Vec3 { x: 0.35, y: 0.55, z: 0.65 })
+            ShadeNode.binary(shade_node_multiply(), 3, 4)
+        ], ShadeOutputs { base: .Some(0), roughness: .Some(1), metallic: .Some(2), emission: .Some(5), normal: .None }))
+    }
+    if index == 3 {
+        // Fabric: fine checker weave driving base tint and normal perturb.
+        let fallback = Material { base: Vec3 { x: 0.30, y: 0.36, z: 0.52 }, roughness: 0.95, metallic: 0.0, emission: zero }
+        let weave = ProceduralTexture.new(procedural_checker(), Vec3 { x: 0.26, y: 0.32, z: 0.48 }, Vec3 { x: 0.36, y: 0.42, z: 0.58 }, 64.0, 3)
+        let bump = ProceduralTexture.new(procedural_checker(), Vec3 { x: 0.35, y: 0.5, z: 1.0 }, Vec3 { x: 0.65, y: 0.5, z: 1.0 }, 64.0, 3)
+        return .Some(shade_preset_graph(fallback, [
+            ShadeNode.procedural(.None, weave)
+            ShadeNode.scalar(0.95)
+            ShadeNode.scalar(0.0)
+            ShadeNode.procedural(.None, bump)
+            ShadeNode.unary(shade_node_normal_perturb(), 3, 0.6, 1.0)
+        ], ShadeOutputs { base: .Some(0), roughness: .Some(1), metallic: .Some(2), emission: .None, normal: .Some(4) }))
+    }
+    if index == 4 {
+        // Emissive panel: dark base, strong warm emission with gradient falloff.
+        let fallback = Material { base: Vec3 { x: 0.05, y: 0.05, z: 0.05 }, roughness: 0.6, metallic: 0.0, emission: Vec3 { x: 2.4, y: 1.7, z: 0.9 } }
+        let glow = ProceduralTexture.new(procedural_gradient(), Vec3 { x: 0.4, y: 0.28, z: 0.15 }, Vec3 { x: 2.4, y: 1.7, z: 0.9 }, 1.0, 0)
+        return .Some(shade_preset_graph(fallback, [
+            ShadeNode.constant(fallback.base)
+            ShadeNode.scalar(0.6)
+            ShadeNode.scalar(0.0)
+            ShadeNode.procedural(.None, glow)
+        ], ShadeOutputs { base: .Some(0), roughness: .Some(1), metallic: .Some(2), emission: .Some(3), normal: .None }))
+    }
+    if index == 5 {
+        // Ceramic: glossy dielectric with subtle noise roughness.
+        let fallback = Material { base: Vec3 { x: 0.88, y: 0.86, z: 0.82 }, roughness: 0.18, metallic: 0.0, emission: zero }
+        let glaze = ProceduralTexture.new(procedural_noise(), Vec3 { x: 0.12, y: 0.12, z: 0.12 }, Vec3 { x: 0.26, y: 0.26, z: 0.26 }, 24.0, 11)
+        return .Some(shade_preset_graph(fallback, [
+            ShadeNode.constant(fallback.base)
+            ShadeNode.procedural(.None, glaze)
+            ShadeNode.scalar(0.0)
+        ], ShadeOutputs { base: .Some(0), roughness: .Some(1), metallic: .Some(2), emission: .None, normal: .None }))
+    }
+    if index == 6 {
+        // Rubber: near-black, very rough, noise breakup on base.
+        let fallback = Material { base: Vec3 { x: 0.04, y: 0.04, z: 0.045 }, roughness: 0.98, metallic: 0.0, emission: zero }
+        let grain = ProceduralTexture.new(procedural_noise(), Vec3 { x: 0.03, y: 0.03, z: 0.03 }, Vec3 { x: 0.07, y: 0.07, z: 0.075 }, 48.0, 5)
+        return .Some(shade_preset_graph(fallback, [
+            ShadeNode.procedural(.None, grain)
+            ShadeNode.scalar(0.98)
+            ShadeNode.scalar(0.0)
+        ], ShadeOutputs { base: .Some(0), roughness: .Some(1), metallic: .Some(2), emission: .None, normal: .None }))
+    }
+    if index == 7 {
+        // Wood: stretched noise through a brown ramp, mid roughness.
+        let fallback = Material { base: Vec3 { x: 0.45, y: 0.30, z: 0.17 }, roughness: 0.55, metallic: 0.0, emission: zero }
+        let grain = ProceduralTexture.new(procedural_noise(), Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 1.0, y: 1.0, z: 1.0 }, 6.0, 19)
+        return .Some(shade_preset_graph(fallback, [
+            ShadeNode.uv_transform(.None, Uv { u: 0.0, v: 0.0 }, Uv { u: 0.15, v: 1.0 }, 0.0)
+            ShadeNode.procedural(.Some(0), grain)
+            ShadeNode.ramp(1, Vec3 { x: 0.28, y: 0.17, z: 0.09 }, Vec3 { x: 0.62, y: 0.44, z: 0.26 })
+            ShadeNode.scalar(0.55)
+            ShadeNode.scalar(0.0)
+        ], ShadeOutputs { base: .Some(2), roughness: .Some(3), metallic: .Some(4), emission: .None, normal: .None }))
+    }
+    .None
+}
+
+/// Evaluated preset material at a context; convenience over
+/// material_preset + ShadeGraph.evaluate.
+pub fn material_preset_evaluate(index: u64, ctx: ShadeContext) -> Option<EvaluatedMaterial> {
+    let graph = material_preset(index) ?? return .None
+    graph.evaluate(ctx)
+}
+
+// --- Scene integration --------------------------------------------------
+//
+// Graphs live parallel to scene materials (material_graphs[i] shades
+// materials[i]); assignment is revision-guarded and validates the
+// whole graph first, so a bad graph leaves material and revision
+// untouched. Checkpoint/rollback covers graphs via scene cloning.
+
+pub fn Scene.set_material_graph(mut s: Scene, expected: u64, material: u64, graph: Option<ShadeGraph>) -> bool {
+    if expected != s.revision || material >= s.materials.len() { return false }
+    if graph is .Some(g) {
+        let compiled = g.compile() ?? return false
+        s.material_graphs[material] = .Some(move compiled)
+    } else {
+        s.material_graphs[material] = .None
+    }
+    s.revision += 1
+    true
+}
+
+pub fn Scene.material_graph(s: Scene, material: u64) -> Option<ShadeGraph> {
+    if material < s.material_graphs.len() {
+        if s.material_graphs[material] is .Some(g) { return .Some(g.graph()) }
+    }
+    .None
+}
+
+pub fn Scene.has_material_graph(s: Scene, material: u64) -> bool {
+    material < s.material_graphs.len() && s.material_graphs[material].is_some()
+}
+
+/// Create a material from a preset graph; the stored Material is the
+/// preset fallback and the graph shades it per-context.
+pub fn Scene.add_preset_material(mut s: Scene, expected: u64, preset: u64) -> Option<u64> {
+    if expected != s.revision { return .None }
+    let graph = material_preset(preset) ?? return .None
+    let compiled = graph.compile() ?? return .None
+    let id = s.add_material(graph.fallback) ?? return .None
+    s.material_graphs[id] = .Some(move compiled)
+    .Some(id)
+}
+
+/// Append a PPM image to a material's graph (creating an empty graph
+/// with the material as fallback when none exists) and return its
+/// image index for image nodes. Atomic on parse/validation failure.
+pub fn Scene.import_material_texture(mut s: Scene, expected: u64, material: u64, bytes: Vec<u8>, srgb: bool) -> Option<u64> {
+    if expected != s.revision || material >= s.materials.len() { return .None }
+    let image = parse_ppm(bytes, srgb) ?? return .None
+    let graph = ShadeGraph.new(s.materials[material])
+    if s.material_graphs[material] is .Some(existing) { graph = existing.graph() }
+    if graph.images.len() >= shade_max_images() { return .None }
+    let index = graph.images.len()
+    graph.images.push(image.clone())
+    // An image-only graph has no nodes yet; that state is stored but
+    // does not shade until nodes/outputs are set. Validate only when
+    // nodes exist so texture-first authoring works.
+    if graph.nodes.len() == 0 {
+        s.material_graphs[material] = .Some(CompiledShadeGraph { graph: move graph, order: [] })
+    } else {
+        let compiled = graph.compile() ?? return .None
+        s.material_graphs[material] = .Some(move compiled)
+    }
+    s.revision += 1
+    .Some(index)
+}
+
+/// Shade one scene material at a context. Materials without a graph
+/// (or with an image-only graph) evaluate to their stored parameters.
+pub fn Scene.shaded_material(s: Scene, material: u64, ctx: ShadeContext) -> Option<EvaluatedMaterial> {
+    if material >= s.materials.len() { return .None }
+    if s.material_graphs[material] is .Some(graph) {
+        if graph.node_count() > 0 {
+            return graph.evaluate(ctx)
+        }
+    }
+    .Some(EvaluatedMaterial { material: s.materials[material], normal: .None, values: [], evaluated_nodes: 0 })
+}
+
+/// Shade the effective material of one evaluated face at barycentric
+/// (u, v), using the face UV when assigned. Graph shading takes
+/// precedence; otherwise the existing map/pattern surface material
+/// path applies, so legacy materials shade exactly as before.
+pub fn Scene.surface_shaded_material(s: Scene, object: u64, face: u64, u: f64, v: f64, normal: Vec3, view: Vec3, fallback: Material) -> Option<EvaluatedMaterial> {
+    if s.face_material_id(object, face) is .Some(id) {
+        if s.has_material_graph(id) {
+            let coord = Uv { u: 0.0, v: 0.0 }
+            if s.face_uv(object, face) is .Some(uv) {
+                if uv.interpolate(u, v) is .Some(point) { coord = point }
+            }
+            return s.shaded_material(id, ShadeContext.new(coord, normal, view))
+        }
+    }
+    .Some(EvaluatedMaterial {
+        material: s.surface_material(object, face, u, v, fallback),
+        normal: .None, values: [], evaluated_nodes: 0
+    })
+}
