@@ -1,0 +1,705 @@
+namespace spatial
+
+// M10 rendering depth (issue #113) + agent render/observe surface.
+//
+// The pre-existing render paths are single-sample, center-of-pixel, and
+// only know directional/point lights through the legacy Light struct.
+// This module adds the production-shaped layer agents actually drive:
+// - RenderLight: directional, point, spot (inner/outer cone falloff) and
+//   rectangular area lights (stratified sampling, soft shadows), all
+//   ray-traced shadow tested against evaluated scene geometry.
+// - RenderCamera: perspective by focal length / sensor width, or
+//   orthographic by frame width; look-at pose.
+// - Scene.render_image: deterministic seeded stratified sampling
+//   (Halton offsets), PBR direct lighting (GGX/Schlick via Material.brdf),
+//   environment diffuse/reflection and one-bounce mirror reflection from
+//   the existing lighting module, synchronized AOVs from the pixel-center
+//   ray (object/material ID, face, depth, shading + geometric normal,
+//   coverage fraction from the sample set).
+// - Display output through DisplayTransform (exposure, Reinhard/filmic,
+//   sRGB) encoded as PNG (in-repo encoder, stored zlib blocks) or binary
+//   PPM, plus base64 for protocol transport.
+//
+// Limitations (documented in docs/rendering.md): no global illumination
+// beyond environment + one mirror bounce (M16), area lights are
+// single-sided rectangles without LTC, no transmission in this path,
+// sampling is uniform (no adaptive/denoise), CPU only.
+
+@derive(Copy)
+pub struct RenderLight {
+    /// 0 directional, 1 point, 2 spot, 3 rectangular area.
+    pub kind: u64
+    /// Position for point/spot/area; unused for directional.
+    pub position: Vec3
+    /// Directional: toward the source. Spot/area: emission direction /
+    /// emitting-face normal. Normalized by the engine.
+    pub direction: Vec3
+    pub color: Vec3
+    /// Directional: irradiance. Point/spot: radiant intensity (W/sr
+    /// shape, inverse-square). Area: radiance.
+    pub intensity: f64
+    /// Spot cone half-angles in radians, 0 <= inner <= outer <= pi/2.
+    pub inner_angle: f64
+    pub outer_angle: f64
+    /// Area half-extent vectors (perpendicular, non-zero for kind 3).
+    pub half_u: Vec3
+    pub half_v: Vec3
+}
+
+fn render_finite_vec(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn render_nonnegative(v: Vec3) -> bool {
+    render_finite_vec(v) && v.x >= 0.0 && v.y >= 0.0 && v.z >= 0.0
+}
+
+pub fn RenderLight.directional(direction_to_source: Vec3, color: Vec3, intensity: f64) -> RenderLight {
+    RenderLight { kind: 0, position: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, direction: direction_to_source, color: color, intensity: intensity, inner_angle: 0.0, outer_angle: 0.0, half_u: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, half_v: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+}
+
+pub fn RenderLight.point(position: Vec3, color: Vec3, intensity: f64) -> RenderLight {
+    RenderLight { kind: 1, position: position, direction: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, color: color, intensity: intensity, inner_angle: 0.0, outer_angle: 0.0, half_u: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, half_v: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+}
+
+pub fn RenderLight.spot(position: Vec3, direction: Vec3, color: Vec3, intensity: f64, inner_angle: f64, outer_angle: f64) -> RenderLight {
+    RenderLight { kind: 2, position: position, direction: direction, color: color, intensity: intensity, inner_angle: inner_angle, outer_angle: outer_angle, half_u: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, half_v: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+}
+
+pub fn RenderLight.area(position: Vec3, half_u: Vec3, half_v: Vec3, color: Vec3, intensity: f64) -> RenderLight {
+    // Emission normal follows the right-hand rule u x v.
+    RenderLight { kind: 3, position: position, direction: half_u.cross(half_v), color: color, intensity: intensity, inner_angle: 0.0, outer_angle: 0.0, half_u: half_u, half_v: half_v }
+}
+
+pub fn RenderLight.valid(l: RenderLight) -> bool {
+    if l.kind > 3 || !render_nonnegative(l.color) || !l.intensity.is_finite() || l.intensity < 0.0 {
+        return false
+    }
+    if l.kind == 0 {
+        return l.direction.unit().is_some()
+    }
+    if !render_finite_vec(l.position) {
+        return false
+    }
+    if l.kind == 1 {
+        return true
+    }
+    if l.kind == 2 {
+        return l.direction.unit().is_some() && l.inner_angle.is_finite() && l.outer_angle.is_finite() && l.inner_angle >= 0.0 && l.outer_angle >= l.inner_angle && l.outer_angle <= std.f64.PI / 2.0
+    }
+    // Area: half extents non-zero and near-perpendicular so the
+    // rectangle area and normal are well defined.
+    if l.half_u.unit().is_none() || l.half_v.unit().is_none() {
+        return false
+    }
+    let cross = l.half_u.cross(l.half_v)
+    cross.unit().is_some() && l.half_u.dot(l.half_v).abs() <= 0.001 * l.half_u.dot(l.half_u).sqrt() * l.half_v.dot(l.half_v).sqrt()
+}
+
+/// Rectangle area in square meters (0 for non-area lights).
+pub fn RenderLight.area_size(l: RenderLight) -> f64 {
+    if l.kind != 3 {
+        return 0.0
+    }
+    let cross = l.half_u.cross(l.half_v)
+    4.0 * cross.dot(cross).sqrt()
+}
+
+@derive(Copy)
+pub struct RenderCamera {
+    /// 0 perspective, 1 orthographic.
+    pub projection: u64
+    pub eye: Vec3
+    pub target: Vec3
+    pub up: Vec3
+    /// Perspective: focal length and sensor width in millimeters.
+    pub focal_mm: f64
+    pub sensor_width_mm: f64
+    /// Orthographic: frame width in meters (height follows aspect).
+    pub ortho_width: f64
+    pub near: f64
+    pub far: f64
+}
+
+pub fn RenderCamera.perspective(eye: Vec3, target: Vec3, up: Vec3, focal_mm: f64, sensor_width_mm: f64, near: f64, far: f64) -> RenderCamera {
+    RenderCamera { projection: 0, eye: eye, target: target, up: up, focal_mm: focal_mm, sensor_width_mm: sensor_width_mm, ortho_width: 0.0, near: near, far: far }
+}
+
+pub fn RenderCamera.orthographic(eye: Vec3, target: Vec3, up: Vec3, ortho_width: f64, near: f64, far: f64) -> RenderCamera {
+    RenderCamera { projection: 1, eye: eye, target: target, up: up, focal_mm: 0.0, sensor_width_mm: 0.0, ortho_width: ortho_width, near: near, far: far }
+}
+
+pub fn RenderCamera.valid(c: RenderCamera) -> bool {
+    if c.projection > 1 || !render_finite_vec(c.eye) || !render_finite_vec(c.target) || !render_finite_vec(c.up) {
+        return false
+    }
+    if !(c.near.is_finite() && c.far.is_finite() && c.near > 0.0 && c.far > c.near) {
+        return false
+    }
+    if Transform.look_at(c.eye, c.target, c.up).is_none() {
+        return false
+    }
+    if c.projection == 0 {
+        return c.focal_mm.is_finite() && c.sensor_width_mm.is_finite() && c.focal_mm > 0.0 && c.sensor_width_mm > 0.0
+    }
+    c.ortho_width.is_finite() && c.ortho_width > 0.0
+}
+
+/// World-space ray through image coordinates (u, v) in pixel units,
+/// origin at the top-left pixel corner. Depth along the view axis is
+/// measured from the eye plane, matching Camera/Sample conventions.
+pub fn RenderCamera.ray(c: RenderCamera, width: u64, height: u64, u: f64, v: f64) -> Option<Ray> {
+    if !c.valid() || width == 0 || height == 0 || !u.is_finite() || !v.is_finite() {
+        return .None
+    }
+    if Transform.look_at(c.eye, c.target, c.up) is .Some(pose) {
+        let aspect = width.to_f64() / height.to_f64()
+        if c.projection == 0 {
+            let fx = c.focal_mm / c.sensor_width_mm * width.to_f64()
+            let local = Vec3 { x: (u - width.to_f64() / 2.0) / fx, y: (height.to_f64() / 2.0 - v) / fx, z: -1.0 }
+            if pose.vector(local).unit() is .Some(direction) {
+                return .Some(Ray { origin: c.eye, direction: direction })
+            }
+            return .None
+        }
+        let ortho_height = c.ortho_width / aspect
+        let local = Vec3 { x: (u / width.to_f64() - 0.5) * c.ortho_width, y: (0.5 - v / height.to_f64()) * ortho_height, z: 0.0 }
+        if pose.z.scale(-1.0).unit() is .Some(direction) {
+            return .Some(Ray { origin: pose.point(local), direction: direction })
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct RenderSettings {
+    pub width: u64
+    pub height: u64
+    /// Samples per pixel, 1..64. Sample 1 is the pixel center.
+    pub samples: u64
+    pub seed: u64
+    pub exposure: f64
+    /// DisplayTransform curve: 0 linear, 1 Reinhard, 2 filmic.
+    pub curve: u64
+    pub srgb: bool
+    /// Linear background when the scene has no environment.
+    pub background: Vec3
+    pub environment: bool
+    pub reflections: bool
+}
+
+pub fn RenderSettings.default(width: u64, height: u64) -> RenderSettings {
+    RenderSettings { width: width, height: height, samples: 1, seed: 0, exposure: 1.0, curve: 2, srgb: true, background: Vec3 { x: 0.04, y: 0.06, z: 0.09 }, environment: true, reflections: true }
+}
+
+pub fn RenderSettings.valid(s: RenderSettings) -> bool {
+    if s.width == 0 || s.height == 0 || s.width > 1024 || s.height > 1024 {
+        return false
+    }
+    if s.samples == 0 || s.samples > 64 {
+        return false
+    }
+    // Total sample budget keeps one render call bounded for agents.
+    if s.width * s.height * s.samples > 4194304 {
+        return false
+    }
+    s.exposure.is_finite() && s.exposure >= 0.0 && s.curve <= 2 && render_nonnegative(s.background)
+}
+
+pub struct RenderImage {
+    pub revision: u64
+    pub width: u64
+    pub height: u64
+    pub samples: u64
+    pub seed: u64
+    /// Synchronized AOVs from the pixel-center ray; rgb is the
+    /// sample-averaged linear radiance.
+    pub pixels: Vec<Pixel>
+    /// Fraction of samples that hit geometry, per pixel.
+    pub coverage: Vec<f64>
+    pub display: DisplayTransform
+}
+
+@derive(Copy)
+pub struct RenderStats {
+    pub valid_pixels: u64
+    pub coverage: f64
+    pub mean_rgb: Vec3
+    pub min_depth: f64
+    pub max_depth: f64
+    pub shadowed: u64
+    pub lit: u64
+}
+
+pub fn RenderImage.stats(image: RenderImage) -> RenderStats {
+    let valid: u64 = 0
+    let coverage_sum = 0.0
+    let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let min_depth = 0.0
+    let max_depth = 0.0
+    let shadowed: u64 = 0
+    let lit: u64 = 0
+    for i in 0..image.pixels.len() {
+        let p = image.pixels[i]
+        sum = sum.add(p.rgb)
+        if i < image.coverage.len() {
+            coverage_sum += image.coverage[i]
+        }
+        shadowed += p.shadowed
+        lit += p.lit
+        if p.valid {
+            if valid == 0 || p.depth < min_depth { min_depth = p.depth }
+            if valid == 0 || p.depth > max_depth { max_depth = p.depth }
+            valid += 1
+        }
+    }
+    let count = image.pixels.len().to_f64()
+    let mean = if count > 0.0 { sum.scale(1.0 / count) } else { sum }
+    let mean_coverage = if count > 0.0 { coverage_sum / count } else { 0.0 }
+    RenderStats { valid_pixels: valid, coverage: mean_coverage, mean_rgb: mean, min_depth: min_depth, max_depth: max_depth, shadowed: shadowed, lit: lit }
+}
+
+pub fn RenderImage.object_ids(image: RenderImage) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..image.pixels.len() {
+        let p = image.pixels[i]
+        if p.valid { out.push(p.object.to_i64()) } else { out.push(-1) }
+    }
+    out
+}
+
+pub fn RenderImage.material_ids(image: RenderImage) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..image.pixels.len() {
+        let p = image.pixels[i]
+        let id: i64 = -1
+        if p.valid {
+            if p.material is .Some(material) { id = material.to_i64() }
+        }
+        out.push(id)
+    }
+    out
+}
+
+pub fn RenderImage.depths(image: RenderImage) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..image.pixels.len() {
+        out.push(image.pixels[i].depth)
+    }
+    out
+}
+
+pub fn RenderImage.normals(image: RenderImage) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    for i in 0..image.pixels.len() {
+        out.push(image.pixels[i].normal)
+    }
+    out
+}
+
+// Deterministic Halton low-discrepancy offsets, rotated by the seed so
+// different seeds decorrelate while a fixed seed reproduces exactly.
+fn halton(index: u64, base: u64) -> f64 {
+    let result = 0.0
+    let fraction = 1.0
+    let i = index
+    for step in 0..32 {
+        if i == 0 { break }
+        fraction = fraction / base.to_f64()
+        result += fraction * (i % base).to_f64()
+        i = i / base
+    }
+    result
+}
+
+fn sample_offset(seed: u64, pixel: u64, sample: u64, samples: u64) -> (f64, f64) {
+    if samples <= 1 {
+        return (0.5, 0.5)
+    }
+    let index = sample + 1 + (seed % 251) * 64 + (pixel % 1021) * 0
+    let u = halton(index, 2) + (seed % 97).to_f64() / 97.0
+    let v = halton(index, 3) + (seed % 89).to_f64() / 89.0
+    (u - u.floor(), v - v.floor())
+}
+
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if edge1 <= edge0 {
+        return if x >= edge1 { 1.0 } else { 0.0 }
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn multiply_rgb(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+struct LightSample {
+    priv direction: Vec3
+    priv distance: f64
+    priv irradiance: Vec3
+}
+
+// One shadow-tested direct-light evaluation. Returns (radiance added,
+// lit count, shadowed count). Area lights average stratified points so
+// occlusion edges soften with the sample budget.
+fn direct_light(s: Scene, m: Material, point: Vec3, geometric: Vec3, normal: Vec3, view: Vec3, light: RenderLight, strata: u64) -> (Vec3, u64, u64) {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if !light.valid() || light.intensity == 0.0 {
+        return (zero, 0, 0)
+    }
+    let evaluations: Vec<LightSample> = []
+    if light.kind == 0 {
+        if light.direction.unit() is .Some(direction) {
+            evaluations.push(LightSample { direction: direction, distance: std.f64.MAX, irradiance: light.color.scale(light.intensity) })
+        }
+    } else if light.kind == 3 {
+        let grid = if strata < 1 { 1 } else if strata > 4 { 4 } else { strata }
+        let area = light.area_size()
+        if light.direction.unit() is .Some(emission) {
+            for gy in 0..grid {
+                for gx in 0..grid {
+                    let fu = ((gx.to_f64() + 0.5) / grid.to_f64()) * 2.0 - 1.0
+                    let fv = ((gy.to_f64() + 0.5) / grid.to_f64()) * 2.0 - 1.0
+                    let target = light.position.add(light.half_u.scale(fu)).add(light.half_v.scale(fv))
+                    let delta = target.sub(point)
+                    let distance = delta.dot(delta).sqrt()
+                    if distance > 0.0 {
+                        if delta.unit() is .Some(direction) {
+                            let cos_light = emission.dot(direction.scale(-1.0))
+                            if cos_light > 0.0 {
+                                // Radiance * projected solid angle share.
+                                let share = light.intensity * area * cos_light / (distance * distance) / (grid * grid).to_f64()
+                                evaluations.push(LightSample { direction: direction, distance: distance, irradiance: light.color.scale(share) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let delta = light.position.sub(point)
+        let distance = delta.dot(delta).sqrt()
+        if distance > 0.0 {
+            if delta.unit() is .Some(direction) {
+                let falloff = 1.0
+                if light.kind == 2 {
+                    if light.direction.unit() is .Some(axis) {
+                        let cos_angle = axis.dot(direction.scale(-1.0))
+                        falloff = smoothstep(light.outer_angle.cos(), light.inner_angle.cos(), cos_angle)
+                    } else {
+                        falloff = 0.0
+                    }
+                }
+                if falloff > 0.0 {
+                    evaluations.push(LightSample { direction: direction, distance: distance, irradiance: light.color.scale(light.intensity * falloff / (distance * distance)) })
+                }
+            }
+        }
+    }
+    let rgb = zero
+    let lit: u64 = 0
+    let shadowed: u64 = 0
+    for i in 0..evaluations.len() {
+        let evaluation = evaluations[i]
+        let cosine = normal.dot(evaluation.direction)
+        if cosine <= 0.0 || geometric.dot(evaluation.direction) <= 0.0 {
+            continue
+        }
+        let origin = point.add(geometric.scale(0.000001))
+        if s.blocked(Ray { origin: origin, direction: evaluation.direction }, 0.000001, evaluation.distance) {
+            shadowed += 1
+        } else if m.brdf(normal, view, evaluation.direction) is .Some(response) {
+            rgb = rgb.add(multiply_rgb(response, evaluation.irradiance.scale(cosine)))
+            lit += 1
+        }
+    }
+    (rgb, lit, shadowed)
+}
+
+fn legacy_lights(lights: Vec<RenderLight>) -> Vec<Light> {
+    let out: Vec<Light> = []
+    for i in 0..lights.len() {
+        let light = lights[i]
+        if light.kind == 0 {
+            out.push(Light { point: false, vector: light.direction, color: light.color, intensity: light.intensity })
+        } else if light.kind == 1 {
+            out.push(Light { point: true, vector: light.position, color: light.color, intensity: light.intensity })
+        }
+    }
+    out
+}
+
+fn scene_render_lights(s: Scene, lights: Vec<RenderLight>) -> Vec<RenderLight> {
+    if lights.len() > 0 {
+        return lights.clone()
+    }
+    let out: Vec<RenderLight> = []
+    for light in move s.lights() {
+        if light.point {
+            out.push(RenderLight.point(light.vector, light.color, light.intensity))
+        } else {
+            out.push(RenderLight.directional(light.vector, light.color, light.intensity))
+        }
+    }
+    out
+}
+
+/// Sampled PBR render with synchronized AOVs. Empty lights fall back to
+/// the scene's authored lights; no lights at all renders environment /
+/// background only. Deterministic for a fixed seed.
+pub fn Scene.render_image(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
+    if !camera.valid() || !settings.valid() || !s.visible_evaluation_valid() {
+        return .None
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() {
+            return .None
+        }
+    }
+    let active = scene_render_lights(s, lights)
+    let legacy = legacy_lights(active)
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    let strata = if settings.samples >= 16 { 4 } else if settings.samples >= 4 { 2 } else { 1 }
+    for y in 0..settings.height {
+        for x in 0..settings.width {
+            let pixel_index = y * settings.width + x
+            let sum = zero
+            let hits: u64 = 0
+            let lit_total: u64 = 0
+            let shadowed_total: u64 = 0
+            for sample in 0..settings.samples {
+                let offset = sample_offset(settings.seed, pixel_index, sample, settings.samples)
+                if camera.ray(settings.width, settings.height, x.to_f64() + offset.0, y.to_f64() + offset.1) is .Some(ray) {
+                    let shade = shade_ray(s, ray, camera, active, legacy, settings, strata)
+                    sum = sum.add(shade.0)
+                    if shade.1 { hits += 1 }
+                    lit_total += shade.2
+                    shadowed_total += shade.3
+                }
+            }
+            // Synchronized AOVs come from the pixel-center ray.
+            let center = Pixel { valid: false, object: 0, face: 0, depth: 0.0, normal: zero, geometric_normal: zero, rgb: zero, material: .None, direct: zero, shadowed: 0, lit: 0 }
+            if camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                if s.trace_ray(ray, camera.near, camera.far) is .Some(hit) {
+                    if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(unit) {
+                        if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
+                            let normal = unit
+                            if s.mapped_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(mapped) {
+                                normal = mapped
+                            }
+                            center = Pixel { valid: true, object: hit.object, face: hit.face, depth: hit.hit.t, normal: normal, geometric_normal: geometric, rgb: zero, material: s.face_material_id(hit.object, hit.face), direct: zero, shadowed: 0, lit: 0 }
+                        }
+                    }
+                }
+            }
+            center.rgb = sum.scale(1.0 / settings.samples.to_f64())
+            center.lit = lit_total
+            center.shadowed = shadowed_total
+            pixels.push(center)
+            coverage.push(hits.to_f64() / settings.samples.to_f64())
+        }
+    }
+    .Some(RenderImage {
+        revision: s.revision()
+        width: settings.width
+        height: settings.height
+        samples: settings.samples
+        seed: settings.seed
+        pixels: pixels
+        coverage: coverage
+        display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+    })
+}
+
+fn shade_ray(s: Scene, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, legacy: Vec<Light>, settings: RenderSettings, strata: u64) -> (Vec3, bool, u64, u64) {
+    if s.trace_ray(ray, camera.near, camera.far) is .Some(hit) {
+        if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(unit) {
+            if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
+                let normal = unit
+                if s.mapped_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(mapped) {
+                    normal = mapped
+                }
+                let material = Material { base: Vec3 { x: 0.7, y: 0.7, z: 0.7 }, roughness: 0.5, metallic: 0.0, emission: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+                if s.face_material_id(hit.object, hit.face) is .Some(id) {
+                    if s.material(id) is .Some(found) {
+                        material = found
+                    }
+                }
+                material = s.surface_material(hit.object, hit.face, hit.hit.u, hit.hit.v, material)
+                let view = ray.direction.scale(-1.0)
+                let rgb = material.emission
+                let lit: u64 = 0
+                let shadowed: u64 = 0
+                for i in 0..lights.len() {
+                    let contribution = direct_light(s, material, hit.hit.point, geometric, normal, view, lights[i], strata)
+                    rgb = rgb.add(contribution.0)
+                    lit += contribution.1
+                    shadowed += contribution.2
+                }
+                if settings.environment {
+                    rgb = rgb.add(s.environment_diffuse(material, hit.hit.point, geometric, normal))
+                    rgb = rgb.add(s.environment_reflection(material, hit.hit.point, geometric, normal, view))
+                }
+                if settings.reflections {
+                    rgb = rgb.add(s.reflected_radiance(material, hit.hit.point, geometric, normal, view, legacy))
+                }
+                return (rgb, true, lit, shadowed)
+            }
+        }
+    }
+    if settings.environment {
+        if s.environment() is .Some(environment) {
+            if environment.sample(ray.direction) is .Some(rgb) {
+                return (rgb, false, 0, 0)
+            }
+        }
+    }
+    (settings.background, false, 0, 0)
+}
+
+// --- Image encoding -------------------------------------------------------
+
+fn display_bytes(image: RenderImage) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for i in 0..image.pixels.len() {
+        if image.display.apply(image.pixels[i].rgb) is .Some(color) {
+            out.push((color.x.max(0.0).min(1.0) * 255.0 + 0.5).to_u64().to_u8())
+            out.push((color.y.max(0.0).min(1.0) * 255.0 + 0.5).to_u64().to_u8())
+            out.push((color.z.max(0.0).min(1.0) * 255.0 + 0.5).to_u64().to_u8())
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Binary PPM (P6) display image.
+pub fn RenderImage.ppm_bytes(image: RenderImage) -> Option<Vec<u8>> {
+    if display_bytes(image) is .Some(rgb) {
+        let header = "P6\n${image.width} ${image.height}\n255\n"
+        let out: Vec<u8> = []
+        for i in 0..header.len() {
+            out.push(header.byte(i))
+        }
+        for i in 0..rgb.len() {
+            out.push(rgb[i])
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+fn xor32(a: u64, b: u64) -> u64 {
+    let result: u64 = 0
+    let place: u64 = 1
+    let x = a
+    let y = b
+    for bit in 0..32 {
+        if (x % 2) != (y % 2) {
+            result += place
+        }
+        x = x / 2
+        y = y / 2
+        place = place * 2
+    }
+    result
+}
+
+fn crc32(bytes: Vec<u8>, start: u64, count: u64) -> u64 {
+    let crc: u64 = 4294967295
+    for i in 0..count {
+        crc = xor32(crc, bytes[start + i].to_u64())
+        for step in 0..8 {
+            if crc % 2 == 1 {
+                crc = xor32(crc / 2, 3988292384)
+            } else {
+                crc = crc / 2
+            }
+        }
+    }
+    xor32(crc, 4294967295)
+}
+
+fn adler32(bytes: Vec<u8>) -> u64 {
+    let a: u64 = 1
+    let b: u64 = 0
+    for i in 0..bytes.len() {
+        a = (a + bytes[i].to_u64()) % 65521
+        b = (b + a) % 65521
+    }
+    b * 65536 + a
+}
+
+fn push_u32(mut out: Vec<u8>, value: u64) {
+    out.push((value / 16777216 % 256).to_u8())
+    out.push((value / 65536 % 256).to_u8())
+    out.push((value / 256 % 256).to_u8())
+    out.push((value % 256).to_u8())
+}
+
+fn push_chunk(mut out: Vec<u8>, kind: str, data: Vec<u8>) {
+    push_u32(mut out, data.len())
+    let start = out.len()
+    for i in 0..4 {
+        out.push(kind.byte(i))
+    }
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    let crc = crc32(out, start, 4 + data.len())
+    push_u32(mut out, crc)
+}
+
+/// PNG display image (8-bit RGB, stored zlib blocks; no filtering
+/// beyond the mandatory per-row filter byte 0).
+pub fn RenderImage.png_bytes(image: RenderImage) -> Option<Vec<u8>> {
+    if display_bytes(image) is .Some(rgb) {
+        let raw: Vec<u8> = []
+        for y in 0..image.height {
+            raw.push(0)
+            for x in 0..image.width {
+                let base = (y * image.width + x) * 3
+                raw.push(rgb[base])
+                raw.push(rgb[base + 1])
+                raw.push(rgb[base + 2])
+            }
+        }
+        let idat: Vec<u8> = [120, 1]
+        let offset: u64 = 0
+        loop {
+            let remaining = raw.len() - offset
+            let block = if remaining > 65535 { 65535 } else { remaining }
+            let last: u64 = if offset + block >= raw.len() { 1 } else { 0 }
+            idat.push(last.to_u8())
+            idat.push((block % 256).to_u8())
+            idat.push((block / 256 % 256).to_u8())
+            let inverse = 65535 - block
+            idat.push((inverse % 256).to_u8())
+            idat.push((inverse / 256 % 256).to_u8())
+            for i in 0..block {
+                idat.push(raw[offset + i])
+            }
+            offset += block
+            if last == 1 { break }
+        }
+        push_u32(mut idat, adler32(raw))
+        let ihdr: Vec<u8> = []
+        push_u32(mut ihdr, image.width)
+        push_u32(mut ihdr, image.height)
+        ihdr.push(8)
+        ihdr.push(2)
+        ihdr.push(0)
+        ihdr.push(0)
+        ihdr.push(0)
+        let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        push_chunk(mut out, "IHDR", ihdr)
+        push_chunk(mut out, "IDAT", idat)
+        push_chunk(mut out, "IEND", [])
+        return .Some(out)
+    }
+    .None
+}
+

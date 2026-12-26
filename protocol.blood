@@ -915,6 +915,32 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("data", "string", true, "File text, or base64 for stl_binary (max 8 MiB)")
             param("mtl", "string", false, "MTL text for obj import")
         ])
+        spec("render.image", false, "Render the evaluated scene (PBR direct light, spot/area lights, environment, sampled AA) to a base64 PNG/PPM display image with stats; protocol bounds 256x256, 16 samples, 32 lights", [
+            revision_param(false)
+            param("width", "integer", false, "Image width 1..256 (default 64)")
+            param("height", "integer", false, "Image height 1..256 (default 64)")
+            param("samples", "integer", false, "Samples per pixel 1..16, seeded stratified (default 1)")
+            param("seed", "integer", false, "Sampling seed; fixed seed reproduces identical bytes (default 0)")
+            param("camera", "object", false, "{projection: perspective|orthographic, eye, target, up, focal_mm, sensor_width_mm, ortho_width, near, far}")
+            param("lights", "array", false, "Render lights [{kind: directional|point|spot|area, position, direction, color, intensity, inner_angle, outer_angle, half_u, half_v}]; empty uses scene lights")
+            param("exposure", "number", false, "Display exposure >= 0 (default 1)")
+            param("curve", "string", false, "linear|reinhard|filmic tone curve (default filmic)")
+            param("srgb", "boolean", false, "sRGB display encoding (default true)")
+            param("background", "vec3", false, "Linear background when no environment (default dark blue)")
+            param("environment", "boolean", false, "Environment diffuse/reflection/background (default true)")
+            param("reflections", "boolean", false, "One-bounce mirror reflection (default true)")
+            param("format", "string", false, "png|ppm (default png)")
+        ])
+        spec("observe.buffers", false, "Synchronized observation buffers from one render: object/material IDs, depth, normals, coverage and linear RGB arrays in row-major pixel order", [
+            revision_param(false)
+            param("width", "integer", false, "Image width 1..256 (default 64)")
+            param("height", "integer", false, "Image height 1..256 (default 64)")
+            param("samples", "integer", false, "Samples per pixel 1..16 (default 1)")
+            param("seed", "integer", false, "Sampling seed (default 0)")
+            param("camera", "object", false, "Same camera object as render.image")
+            param("lights", "array", false, "Same lights array as render.image")
+            param("buffers", "array", false, "Subset of object_ids|material_ids|depths|normals|coverage|rgb (default all)")
+        ])
         spec("transaction.batch", true, "Apply operations atomically: all commit or none do; later ops see earlier revisions", [
             revision_param(true)
             param("operations", "array", true, "Array of {method, params} entries; nested batches reject")
@@ -2580,6 +2606,249 @@ fn execute_inspect_sim(s: Scene, params: Json) -> (Option<Json>, Option<Protocol
     ])), .None)
 }
 
+// --- Render / observe (M10, issue #113) -----------------------------------
+//
+// Read-only operations over Scene.render_image. Protocol bounds are
+// tighter than engine bounds so one response stays transport-sized:
+// at most 256x256 pixels, 16 samples, 32 lights.
+
+fn render_param_names() -> Vec<str> {
+    ["expected_revision", "width", "height", "samples", "seed", "camera", "lights", "exposure", "curve", "srgb", "background", "environment", "reflections", "format", "buffers"]
+}
+
+fn decode_render_camera(params: Json) -> Option<RenderCamera> {
+    let camera = RenderCamera.perspective(Vec3 { x: 0.0, y: 0.0, z: 5.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 35.0, 36.0, 0.1, 1000.0)
+    if params.clone().field("camera") is .Some(value) {
+        if check_known_fields(value.clone(), ["projection", "eye", "target", "up", "focal_mm", "sensor_width_mm", "ortho_width", "near", "far"]).is_some() {
+            return .None
+        }
+        if value.clone().field("projection") is .Some(field) {
+            if field.as_text() is .Some(name) {
+                if name == "perspective" { camera.projection = 0 }
+                else if name == "orthographic" { camera.projection = 1 }
+                else { return .None }
+            } else { return .None }
+        }
+        if value.clone().field("eye") is .Some(field) {
+            if decode_vec3(field) is .Some(decoded) { camera.eye = decoded } else { return .None }
+        }
+        if value.clone().field("target") is .Some(field) {
+            if decode_vec3(field) is .Some(decoded) { camera.target = decoded } else { return .None }
+        }
+        if value.clone().field("up") is .Some(field) {
+            if decode_vec3(field) is .Some(decoded) { camera.up = decoded } else { return .None }
+        }
+        if value.clone().field("focal_mm") is .Some(field) {
+            if finite_number(field) is .Some(decoded) { camera.focal_mm = decoded } else { return .None }
+        }
+        if value.clone().field("sensor_width_mm") is .Some(field) {
+            if finite_number(field) is .Some(decoded) { camera.sensor_width_mm = decoded } else { return .None }
+        }
+        if value.clone().field("ortho_width") is .Some(field) {
+            if finite_number(field) is .Some(decoded) { camera.ortho_width = decoded } else { return .None }
+        }
+        if value.clone().field("near") is .Some(field) {
+            if finite_number(field) is .Some(decoded) { camera.near = decoded } else { return .None }
+        }
+        if value.clone().field("far") is .Some(field) {
+            if finite_number(field) is .Some(decoded) { camera.far = decoded } else { return .None }
+        }
+    }
+    if camera.valid() { .Some(camera) } else { .None }
+}
+
+fn decode_render_light(value: Json) -> Option<RenderLight> {
+    if check_known_fields(value.clone(), ["kind", "position", "direction", "color", "intensity", "inner_angle", "outer_angle", "half_u", "half_v"]).is_some() {
+        return .None
+    }
+    let kind = ""
+    if value.clone().field("kind") is .Some(field) {
+        if field.as_text() is .Some(name) { kind = name } else { return .None }
+    } else { return .None }
+    let position = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let direction = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let color = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let intensity = 1.0
+    let inner_angle = 0.0
+    let outer_angle = 0.0
+    let half_u = Vec3 { x: 0.5, y: 0.0, z: 0.0 }
+    let half_v = Vec3 { x: 0.0, y: 0.5, z: 0.0 }
+    if value.clone().field("position") is .Some(field) {
+        if decode_vec3(field) is .Some(decoded) { position = decoded } else { return .None }
+    }
+    if value.clone().field("direction") is .Some(field) {
+        if decode_vec3(field) is .Some(decoded) { direction = decoded } else { return .None }
+    }
+    if value.clone().field("color") is .Some(field) {
+        if decode_vec3(field) is .Some(decoded) { color = decoded } else { return .None }
+    }
+    if value.clone().field("intensity") is .Some(field) {
+        if finite_number(field) is .Some(decoded) { intensity = decoded } else { return .None }
+    }
+    if value.clone().field("inner_angle") is .Some(field) {
+        if finite_number(field) is .Some(decoded) { inner_angle = decoded } else { return .None }
+    }
+    if value.clone().field("outer_angle") is .Some(field) {
+        if finite_number(field) is .Some(decoded) { outer_angle = decoded } else { return .None }
+    }
+    if value.clone().field("half_u") is .Some(field) {
+        if decode_vec3(field) is .Some(decoded) { half_u = decoded } else { return .None }
+    }
+    if value.clone().field("half_v") is .Some(field) {
+        if decode_vec3(field) is .Some(decoded) { half_v = decoded } else { return .None }
+    }
+    let light = RenderLight.directional(direction, color, intensity)
+    if kind == "directional" {
+        light = RenderLight.directional(direction, color, intensity)
+    } else if kind == "point" {
+        light = RenderLight.point(position, color, intensity)
+    } else if kind == "spot" {
+        light = RenderLight.spot(position, direction, color, intensity, inner_angle, outer_angle)
+    } else if kind == "area" {
+        light = RenderLight.area(position, half_u, half_v, color, intensity)
+    } else {
+        return .None
+    }
+    if light.valid() { .Some(light) } else { .None }
+}
+
+fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), render_param_names()) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let settings = RenderSettings.default(64, 64)
+    if params.clone().field("width") is .Some(v) {
+        if v.as_u64() is .Some(n) { settings.width = n } else { return (.None, .Some(invalid_params("width must be a non-negative integer"))) }
+    }
+    if params.clone().field("height") is .Some(v) {
+        if v.as_u64() is .Some(n) { settings.height = n } else { return (.None, .Some(invalid_params("height must be a non-negative integer"))) }
+    }
+    if params.clone().field("samples") is .Some(v) {
+        if v.as_u64() is .Some(n) { settings.samples = n } else { return (.None, .Some(invalid_params("samples must be a non-negative integer"))) }
+    }
+    if params.clone().field("seed") is .Some(v) {
+        if v.as_u64() is .Some(n) { settings.seed = n } else { return (.None, .Some(invalid_params("seed must be a non-negative integer"))) }
+    }
+    if params.clone().field("exposure") is .Some(v) {
+        if finite_number(v) is .Some(n) { settings.exposure = n } else { return (.None, .Some(invalid_params("exposure must be a finite number"))) }
+    }
+    if params.clone().field("curve") is .Some(v) {
+        if v.as_text() is .Some(name) {
+            if name == "linear" { settings.curve = 0 }
+            else if name == "reinhard" { settings.curve = 1 }
+            else if name == "filmic" { settings.curve = 2 }
+            else { return (.None, .Some(invalid_params("curve must be linear|reinhard|filmic"))) }
+        } else { return (.None, .Some(invalid_params("curve must be a string"))) }
+    }
+    if params.clone().field("srgb") is .Some(v) {
+        if v.as_bool() is .Some(flag) { settings.srgb = flag } else { return (.None, .Some(invalid_params("srgb must be a boolean"))) }
+    }
+    if params.clone().field("background") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { settings.background = decoded } else { return (.None, .Some(invalid_params("background must be a vec3"))) }
+    }
+    if params.clone().field("environment") is .Some(v) {
+        if v.as_bool() is .Some(flag) { settings.environment = flag } else { return (.None, .Some(invalid_params("environment must be a boolean"))) }
+    }
+    if params.clone().field("reflections") is .Some(v) {
+        if v.as_bool() is .Some(flag) { settings.reflections = flag } else { return (.None, .Some(invalid_params("reflections must be a boolean"))) }
+    }
+    if settings.width == 0 || settings.height == 0 || settings.width > 256 || settings.height > 256 || settings.samples == 0 || settings.samples > 16 {
+        return (.None, .Some(invalid_params("protocol render bounds: width/height 1..256, samples 1..16")))
+    }
+    if !settings.valid() {
+        return (.None, .Some(invalid_params("render settings are invalid (exposure/background/curve)")))
+    }
+    let camera = RenderCamera.perspective(Vec3 { x: 0.0, y: 0.0, z: 5.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 35.0, 36.0, 0.1, 1000.0)
+    if decode_render_camera(params.clone()) is .Some(decoded) { camera = decoded } else { return (.None, .Some(invalid_params("camera is invalid (projection/eye/target/up/focal/sensor/ortho/near/far)"))) }
+    let lights: Vec<RenderLight> = []
+    if params.clone().field("lights") is .Some(v) {
+        if v.as_array() is .Some(items) {
+            if items.len() > 32 { return (.None, .Some(invalid_params("lights exceeds the 32-light protocol limit"))) }
+            for i in 0..items.len() {
+                if decode_render_light(items[i].clone()) is .Some(light) {
+                    lights.push(light)
+                } else {
+                    return (.None, .Some(invalid_params("lights[${i}] is invalid (kind/position/direction/color/intensity/angles/half extents)")))
+                }
+            }
+        } else { return (.None, .Some(invalid_params("lights must be an array"))) }
+    }
+    if s.render_image(camera, lights, settings) is .Some(image) {
+        let stats = image.stats()
+        let fields: Vec<JsonField> = [
+            JsonField { key: "width", value: json_number(image.width) }
+            JsonField { key: "height", value: json_number(image.height) }
+            JsonField { key: "samples", value: json_number(image.samples) }
+            JsonField { key: "seed", value: json_number(image.seed) }
+            JsonField { key: "valid_pixels", value: json_number(stats.valid_pixels) }
+            JsonField { key: "coverage", value: Json.Number(stats.coverage) }
+            JsonField { key: "mean_rgb", value: json_vec3(stats.mean_rgb) }
+            JsonField { key: "min_depth", value: Json.Number(stats.min_depth) }
+            JsonField { key: "max_depth", value: Json.Number(stats.max_depth) }
+        ]
+        if observe {
+            let wanted: Vec<str> = ["object_ids", "material_ids", "depths", "normals", "coverage", "rgb"]
+            if params.clone().field("buffers") is .Some(v) {
+                if v.as_array() is .Some(items) {
+                    wanted = []
+                    for i in 0..items.len() {
+                        if items[i].clone().as_text() is .Some(name) {
+                            if name != "object_ids" && name != "material_ids" && name != "depths" && name != "normals" && name != "coverage" && name != "rgb" {
+                                return (.None, .Some(invalid_params("buffers entries must be object_ids|material_ids|depths|normals|coverage|rgb")))
+                            }
+                            wanted.push(name)
+                        } else { return (.None, .Some(invalid_params("buffers must be an array of strings"))) }
+                    }
+                } else { return (.None, .Some(invalid_params("buffers must be an array"))) }
+            }
+            for name in wanted {
+                if name == "object_ids" {
+                    let values: Vec<Json> = []
+                    for id in move image.object_ids() { values.push(Json.Number(id.to_f64())) }
+                    fields.push(JsonField { key: "object_ids", value: Json.Array(values) })
+                } else if name == "material_ids" {
+                    let values: Vec<Json> = []
+                    for id in move image.material_ids() { values.push(Json.Number(id.to_f64())) }
+                    fields.push(JsonField { key: "material_ids", value: Json.Array(values) })
+                } else if name == "depths" {
+                    let values: Vec<Json> = []
+                    for depth in move image.depths() { values.push(Json.Number(depth)) }
+                    fields.push(JsonField { key: "depths", value: Json.Array(values) })
+                } else if name == "normals" {
+                    let values: Vec<Json> = []
+                    for normal in move image.normals() { values.push(json_vec3(normal)) }
+                    fields.push(JsonField { key: "normals", value: Json.Array(values) })
+                } else if name == "coverage" {
+                    let values: Vec<Json> = []
+                    for i in 0..image.coverage.len() { values.push(Json.Number(image.coverage[i])) }
+                    fields.push(JsonField { key: "coverage_buffer", value: Json.Array(values) })
+                } else if name == "rgb" {
+                    let values: Vec<Json> = []
+                    for i in 0..image.pixels.len() { values.push(json_vec3(image.pixels[i].rgb)) }
+                    fields.push(JsonField { key: "rgb", value: Json.Array(values) })
+                }
+            }
+            return (.Some(result_with_revision(s, fields)), .None)
+        }
+        let format = "png"
+        if params.clone().field("format") is .Some(v) {
+            if v.as_text() is .Some(name) { format = name } else { return (.None, .Some(invalid_params("format must be png|ppm"))) }
+        }
+        let bytes: Vec<u8> = []
+        if format == "png" {
+            if image.png_bytes() is .Some(encoded) { bytes = encoded } else { return (.None, .Some(rejected("PNG encoding failed"))) }
+        } else if format == "ppm" {
+            if image.ppm_bytes() is .Some(encoded) { bytes = encoded } else { return (.None, .Some(rejected("PPM encoding failed"))) }
+        } else {
+            return (.None, .Some(invalid_params("format must be png|ppm")))
+        }
+        fields.push(JsonField { key: "format", value: Json.Text(format) })
+        fields.push(JsonField { key: "bytes", value: json_number(bytes.len()) })
+        fields.push(JsonField { key: "image_base64", value: Json.Text(base64_encode(bytes)) })
+        return (.Some(result_with_revision(s, fields)), .None)
+    }
+    (.None, .Some(rejected("render rejected (invalid evaluated scene or settings)")))
+}
+
 fn execute_raycast(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
     if check_known_fields(params.clone(), ["expected_revision", "origin", "direction", "near", "far"]) is .Some(e) { return (.None, .Some(e)) }
     if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
@@ -3273,6 +3542,8 @@ pub fn operation_execute(mut s: Scene, method: str, params: Json) -> (Option<Jso
     if method == "query.contains" { return execute_contains(s, params.clone()) }
     if method == "query.distance" { return execute_object_distance(s, params.clone()) }
     if method == "inspect.defects" { return execute_inspect_defects(s, params.clone()) }
+    if method == "render.image" { return execute_render(s, params.clone(), false) }
+    if method == "observe.buffers" { return execute_render(s, params.clone(), true) }
     if method == "uv.report" { return execute_uv_report(s, params.clone()) }
     if method == "evaluation.report" { return execute_evaluation_report(s, params.clone()) }
     if method == "mograph.inspect" { return execute_inspect_cloner(s, params.clone()) }
