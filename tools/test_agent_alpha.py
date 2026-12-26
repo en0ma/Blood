@@ -815,6 +815,125 @@ class ProjectFileTransport(unittest.TestCase):
             self.assertTrue(json.loads(proc.stdout)["ok"])
 
 
+
+class AgentWorkflow2(unittest.TestCase):
+    """M28 slice 2 (#171): MCP/CLI fixture + HTTP hardening."""
+
+    def test_agent_workflow_fixture(self):
+        proc = subprocess.run(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "agent_workflow_fixture.py"),
+             "--json"],
+            capture_output=True, text=True, timeout=180,
+            env={**os.environ, "BLOOD_ENGINE": ENGINE})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["format"], "agent-workflow/1")
+        self.assertEqual(data["status"], "pass")
+        self.assertGreater(data["assertions"], 30)
+        self.assertEqual(data["evidence"]["operation_count"], 187)
+        self.assertTrue(data["evidence"]["registry_digest"]
+                        .startswith("fnv1a64:"))
+        self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
+        self.assertEqual(data["evidence"]["job"]["state"], "completed")
+        self.assertGreater(data["evidence"]["journal_bytes"], 0)
+
+    def test_http_hardening_rate_limit_and_headers(self):
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+        import blood_http
+
+        class FakeEngine:
+            def call(self, method, params=None):
+                return {"jsonrpc": "2.0", "id": 1,
+                        "result": {"method": method}}
+
+            def close(self):
+                pass
+
+        app = blood_http.BloodHttp(
+            "secret-token", "blood-project-x", engine=FakeEngine(),
+            rate_capacity=3, rate_refill=0.001)
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     blood_http.make_handler(app))
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            def request(method, path, headers=None, body=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port,
+                                                  timeout=5)
+                conn.request(method, path, body=body,
+                             headers=headers or {})
+                response = conn.getresponse()
+                payload = response.read()
+                conn.close()
+                return response, payload
+
+            auth = {"authorization": "Bearer secret-token",
+                    "x-blood-project": "blood-project-x"}
+            response, _ = request("GET", "/health")
+            self.assertEqual(response.status, 401)
+            self.assertEqual(response.getheader("cache-control"),
+                             "no-store")
+            self.assertEqual(
+                response.getheader("x-content-type-options"), "nosniff")
+            response, payload = request("GET", "/health", auth)
+            self.assertEqual(response.status, 200)
+            self.assertTrue(json.loads(payload)["ok"])
+            # Third request still inside burst; fourth is throttled
+            # before auth, with Retry-After.
+            response, _ = request("GET", "/health", auth)
+            self.assertEqual(response.status, 200)
+            response, payload = request("GET", "/health", auth)
+            self.assertEqual(response.status, 429)
+            self.assertIsNotNone(response.getheader("retry-after"))
+            self.assertEqual(json.loads(payload)["error"], "rate_limited")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # Oversized declared body rejects without reading it; missing
+        # content-length on POST is 411; smuggling shapes are 400.
+        app2 = blood_http.BloodHttp("secret-token", engine=FakeEngine())
+        server2 = ThreadingHTTPServer(("127.0.0.1", 0),
+                                      blood_http.make_handler(app2))
+        thread2 = threading.Thread(target=server2.serve_forever,
+                                   daemon=True)
+        thread2.start()
+        port2 = server2.server_address[1]
+        try:
+            import socket
+
+            def raw(payload):
+                with socket.create_connection(("127.0.0.1", port2),
+                                              timeout=5) as sock:
+                    sock.sendall(payload)
+                    return sock.recv(4096).decode("latin-1")
+
+            oversized = raw(
+                b"POST /rpc HTTP/1.1\r\nhost: x\r\n"
+                b"authorization: Bearer secret-token\r\n"
+                b"content-length: 2097152\r\n\r\n")
+            self.assertIn(" 413 ", oversized)
+            missing = raw(
+                b"POST /rpc HTTP/1.1\r\nhost: x\r\n"
+                b"authorization: Bearer secret-token\r\n\r\n{}")
+            self.assertIn(" 411 ", missing)
+            chunked = raw(
+                b"POST /rpc HTTP/1.1\r\nhost: x\r\n"
+                b"authorization: Bearer secret-token\r\n"
+                b"transfer-encoding: chunked\r\n"
+                b"content-length: 2\r\n\r\n{}")
+            self.assertIn(" 400 ", chunked)
+        finally:
+            server2.shutdown()
+            server2.server_close()
+
+
 class McpAdapter(unittest.TestCase):
     def run_mcp(self, messages):
         proc = subprocess.run(
