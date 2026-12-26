@@ -37,7 +37,9 @@ adapters can wrap it without re-implementing semantics.
   to the current revision; reads accept an optional guard. Stale
   requests reject with code -32001 and the current revision in
   `error.data`, without mutating.
-- Atomicity: every mutation runs inside a scene checkpoint. A failed
+- Atomicity: one scene checkpoint covers the entire transaction.
+  Children use the same validation and dispatch as standalone requests.
+  The batch owner restores its snapshot on the first failing child. A failed
   operation or `transaction.batch` (entries guard on the revision the
   previous entry produced; nested batches reject; 256-entry limit)
   restores the exact prior state, revision counters included, because
@@ -70,5 +72,7 @@ adapters can wrap it without re-implementing semantics.
   sessions, or durable project sessions. See [rendering](rendering.md) for the
   implemented render and observation operations.
 - IDs and revisions are JSON numbers, exact up to 2^53-1.
-- Checkpoint-per-mutation is a full scene clone; fine for correctness,
-  not yet a performance story for large scenes.
+- A standalone mutation or atomic batch still clones the full scene.
+  A batch of N mutating children now takes one protocol snapshot
+  instead of N + 1. This count excludes internal engine allocations.
+  No wall-clock speedup has been measured.
