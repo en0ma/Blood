@@ -94,11 +94,14 @@ Continuation after reopen is bit-identical, pinned by
 
 ## Gap audit
 
-- `render.sequence` evaluates particles, smoke and liquid per frame
-  but not rigid bodies or garments: the sequence shows the sparks
-  and fire evolving over a frozen crate stack and banner. Rigid and
-  cloth sequence evaluation is the largest remaining shot gap.
-  (M08/M22/M25)
+- ~~`render.sequence` evaluates particles, smoke and liquid per
+  frame but not rigid bodies or garments~~ — closed by the M29
+  wrap-up slice: `physics`/`garments` sequence params step rigid
+  worlds and garments to each frame (forward-only, frame-interval
+  increments; one-shot/chunked/scrubbed manifests agree) in the
+  still, temporal and GI paths. Remaining: no subframe solver
+  motion blur (temporal frames evaluate solvers at frame center)
+  and no solver seek. See `docs/creative-domain-audit.md`.
 - No two-way coupling between systems: crates do not push the
   banner, the banner does not deflect sparks, smoke does not lift
   cloth. Each solver sees only its own colliders. (M08/M21/M22/M23)

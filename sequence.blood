@@ -234,6 +234,148 @@ fn seq_frame_entry(image: RenderImage, spec: SequenceSpec, index: u64, builds: u
     .None
 }
 
+
+// --- Rigid/garment sequence evaluation (M29 wrap-up, #172) --------
+//
+// Physics worlds and garments are fixed-step integrators with no
+// seek, so sequence evaluation steps them forward from their
+// pinned solver time to each frame time. Stepping happens in
+// frame-interval increments aligned to absolute frame-time
+// boundaries, evaluating animation/cloners at every increment
+// boundary before stepping: a scrubbed frame (fresh pin, pre-roll
+// increments), a chunked job (staged scene already at the previous
+// frame) and the one-shot sequence therefore issue the identical
+// solver step calls with the identical attachment targets, and
+// their manifests agree digest-for-digest. Frame times before the
+// pinned solver time reject (no time travel); agents start the
+// sequence at or after the solver time. Solver time lands on the
+// nearest tick to the frame time.
+
+pub fn sequence_max_solver_steps() -> u64 { 2000000 }
+
+fn seq_solver_ticks(time: f64, dt: f64) -> Option<u64> {
+    if !time.is_finite() || !(dt > 0.0) || !dt.is_finite() { return .None }
+    let ticks = (time / dt + 0.5).floor()
+    if ticks < 0.0 || ticks > 100000000.0 { return .None }
+    .Some(ticks.to_u64())
+}
+
+/// Step one physics world to `time` (nearest tick, forward only).
+pub fn Scene.physics_evaluate_to(mut s: Scene, world: u64, time: f64) -> bool {
+    let dt = s.physics_dt(world) ?? return false
+    let current = s.physics_time(world) ?? return false
+    let target = seq_solver_ticks(time, dt) ?? return false
+    let done = seq_solver_ticks(current, dt) ?? return false
+    if target < done { return false }
+    let remaining = target - done
+    if remaining > sequence_max_solver_steps() { return false }
+    loop {
+        if remaining == 0 { break }
+        let take = if remaining > 100000 { 100000 } else { remaining }
+        if !s.physics_step(s.revision(), world, take) { return false }
+        remaining -= take
+    }
+    true
+}
+
+/// Step one garment to `time` (nearest tick, forward only).
+pub fn Scene.garment_evaluate_to(mut s: Scene, id: u64, time: f64) -> bool {
+    let dt = s.garment_dt(id) ?? return false
+    let current = s.garment_time(id) ?? return false
+    let target = seq_solver_ticks(time, dt) ?? return false
+    let done = seq_solver_ticks(current, dt) ?? return false
+    if target < done { return false }
+    let remaining = target - done
+    if remaining > sequence_max_solver_steps() { return false }
+    loop {
+        if remaining == 0 { break }
+        let take = if remaining > 100000 { 100000 } else { remaining }
+        if !s.garment_step(s.revision(), id, take, false) { return false }
+        remaining -= take
+    }
+    true
+}
+
+pub fn seq_validate_ids(ids: Vec<u64>, count: u64) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] >= count { return false }
+        for j in 0..i {
+            if ids[j] == ids[i] { return false }
+        }
+    }
+    true
+}
+
+/// Evaluate animation/cloners plus rigid/garment solvers to
+/// `time`, stepping solvers in frame-interval increments aligned
+/// to absolute boundaries (see header). `frame_dt` is the sequence
+/// frame interval; increments never cross a boundary, so the
+/// step-call sequence depends only on the pinned state and the
+/// target time, not on how rendering was chunked or scrubbed.
+pub fn Scene.sequence_evaluate_systems(mut s: Scene, time: f64, frame_dt: f64, animation: Option<u64>, cloners: Vec<u64>, physics: Vec<u64>, garments: Vec<u64>) -> bool {
+    if !time.is_finite() || !(frame_dt > 0.0) || !frame_dt.is_finite() { return false }
+    if physics.len() == 0 && garments.len() == 0 {
+        if animation is .Some(id) {
+            if !s.evaluate_animation(s.revision(), id, time) { return false }
+        }
+        for i in 0..cloners.len() {
+            if !s.evaluate_cloner(s.revision(), cloners[i], time) { return false }
+        }
+        return true
+    }
+    // Current solver time: every listed solver must agree on the
+    // trajectory clock within one frame interval; the earliest
+    // clock drives the increment boundaries.
+    let clock = time
+    for i in 0..physics.len() {
+        let t = s.physics_time(physics[i]) ?? return false
+        if t > time + frame_dt { return false }
+        if t < clock { clock = t }
+    }
+    for i in 0..garments.len() {
+        let t = s.garment_time(garments[i]) ?? return false
+        if t > time + frame_dt { return false }
+        if t < clock { clock = t }
+    }
+    let guard: u64 = 0
+    loop {
+        if clock >= time - 0.000000001 { break }
+        guard += 1
+        if guard > 100000 { return false }
+        // Next absolute frame boundary strictly after the clock.
+        let boundary = ((clock / frame_dt) + 0.000000001).floor() * frame_dt + frame_dt
+        let next = if boundary < time { boundary } else { time }
+        if animation is .Some(id) {
+            if !s.evaluate_animation(s.revision(), id, next) { return false }
+        }
+        for i in 0..cloners.len() {
+            if !s.evaluate_cloner(s.revision(), cloners[i], next) { return false }
+        }
+        for i in 0..physics.len() {
+            let t = s.physics_time(physics[i]) ?? return false
+            if t < next - 0.000000001 {
+                if !s.physics_evaluate_to(physics[i], next) { return false }
+            }
+        }
+        for i in 0..garments.len() {
+            let t = s.garment_time(garments[i]) ?? return false
+            if t < next - 0.000000001 {
+                if !s.garment_evaluate_to(garments[i], next) { return false }
+            }
+        }
+        clock = next
+    }
+    // Final absolute evaluation at the frame time (covers the
+    // already-at-time case and camera channels).
+    if animation is .Some(id) {
+        if !s.evaluate_animation(s.revision(), id, time) { return false }
+    }
+    for i in 0..cloners.len() {
+        if !s.evaluate_cloner(s.revision(), cloners[i], time) { return false }
+    }
+    true
+}
+
 /// Render frames [first_index, first_index + count) of the sequence
 /// on `s`, evaluating the animation (when given) and each cloner at
 /// each frame time in order. The scene value is advanced frame by
@@ -322,6 +464,88 @@ pub fn Scene.render_sequence_range_fluids(mut s: Scene, spec: SequenceSpec, firs
         // (M21 slice 2); instance mode already rendered.
         let image = if particles.len() > 0 {
             s.composite_particles(move image, camera, particles, 1.0) ?? return .None
+        } else {
+            image
+        }
+        let entry = seq_frame_entry(image, spec, index, s.object_hierarchy_builds(), s.object_hierarchy_refits()) ?? return .None
+        entries.push(entry)
+    }
+    .Some(move entries)
+}
+
+/// Still/fluids sequence range with rigid/garment solver
+/// evaluation and stored-camera channels: after animation
+/// evaluation each frame renders through the evaluated stored
+/// camera asset when `camera_id` is given (camera animation
+/// channels 18-29 reach the pixels), otherwise the snapshot.
+pub fn Scene.render_sequence_range_systems(mut s: Scene, spec: SequenceSpec, first_index: u64, count: u64, camera: RenderCamera, camera_id: Option<u64>, lights: Vec<RenderLight>, settings: RenderSettings, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>, smoke: Vec<u64>, liquid: Vec<u64>, volumes: bool, physics: Vec<u64>, garments: Vec<u64>) -> Option<Vec<FrameManifest>> {
+    if !spec.valid() || !camera.valid() || !settings.valid() { return .None }
+    if count == 0 || first_index >= spec.frame_count || count > spec.frame_count - first_index { return .None }
+    if count * settings.width * settings.height * settings.samples > sequence_max_samples() { return .None }
+    if animation is .Some(id) {
+        if id >= s.animation_count() { return .None }
+    }
+    for i in 0..cloners.len() {
+        if cloners[i] >= s.cloner_count() { return .None }
+        for j in 0..i {
+            if cloners[j] == cloners[i] { return .None }
+        }
+    }
+    for i in 0..particles.len() {
+        if particles[i] >= s.particle_system_count() { return .None }
+        for j in 0..i {
+            if particles[j] == particles[i] { return .None }
+        }
+    }
+    for i in 0..smoke.len() {
+        if smoke[i] >= s.smoke_count() { return .None }
+        for j in 0..i {
+            if smoke[j] == smoke[i] { return .None }
+        }
+    }
+    for i in 0..liquid.len() {
+        if liquid[i] >= s.liquid_count() { return .None }
+        for j in 0..i {
+            if liquid[j] == liquid[i] { return .None }
+        }
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    if !seq_validate_ids(physics, s.physics_world_count()) { return .None }
+    if !seq_validate_ids(garments, s.garment_count()) { return .None }
+    if camera_id is .Some(id) {
+        if s.scene_camera(id).is_none() { return .None }
+    }
+    let entries: Vec<FrameManifest> = []
+    for offset in 0..count {
+        let index = first_index + offset
+        let time = spec.frame_time(index) ?? return .None
+        let frame_dt = spec.fps_den.to_f64() / spec.fps_num.to_f64()
+        if !s.sequence_evaluate_systems(time, frame_dt, animation, cloners, physics, garments) { return .None }
+        let frame_camera = camera
+        if camera_id is .Some(id) {
+            let stored = s.scene_camera(id) ?? return .None
+            frame_camera = stored.to_render_camera() ?? return .None
+        }
+        for i in 0..particles.len() {
+            if !s.particle_evaluate_to(s.revision(), particles[i], time) { return .None }
+        }
+        for i in 0..smoke.len() {
+            if !s.smoke_seek(s.revision(), smoke[i], time) { return .None }
+        }
+        for i in 0..liquid.len() {
+            if !s.liquid_seek(s.revision(), liquid[i], time) { return .None }
+        }
+        let image = if volumes || smoke.len() > 0 {
+            s.render_image_volumes(frame_camera, lights, settings) ?? return .None
+        } else {
+            s.render_image_prepared(frame_camera, lights, settings) ?? return .None
+        }
+        // Sprite/ribbon particle modes composite over the frame
+        // (M21 slice 2); instance mode already rendered.
+        let image = if particles.len() > 0 {
+            s.composite_particles(move image, frame_camera, particles, 1.0) ?? return .None
         } else {
             image
         }
