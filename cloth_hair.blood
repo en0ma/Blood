@@ -1,0 +1,1767 @@
+namespace spatial
+
+// M22 cloth / hair depth (issue #165), built on the M09 XPBD core in
+// softsim.blood (same namespace, so the garment solver drives the
+// network internals directly instead of forking them).
+//
+// GarmentCloth: cloth from an arbitrary rest mesh (structural edges,
+// shear diagonals across quads recovered from shared edges, bend across
+// edge-adjacent opposite vertices), seam constraints, kinematic
+// attachments to moving anchors, pressure on closed meshes, tearing
+// (stretch-threshold topology edits recorded as events; faces sharing a
+// torn edge leave the surface), triangle mesh colliders with linear +
+// angular surface velocity (moving/animated bodies), swept
+// segment-triangle continuous collision so fast particles cannot
+// tunnel through collider triangles in one step, and two-way coupling
+// with dynamic rigid spheres (contact impulses move both sides,
+// momentum is exchanged, not absorbed). Cache frames carry positions
+// plus the torn-edge topology version, so playback after a tear is
+// exact and restart-before-tear replay is bit-identical.
+//
+// HairGroom: guide strands rooted by (scalp face, barycentrics) with
+// per-strand seeds, child strands interpolated from guide neighbourhoods
+// weighted by a per-face density map, grooming operators (clump, curl,
+// seeded noise) applied in root-transported frames, XPBD length/bend
+// strand dynamics with roots pinned to a moving scalp transform, and
+// radius-tapered tube meshes for rendering with a material binding.
+// Strand IDs are stable across grooming, stepping, save/open and
+// targeted repair (re-rooting one strand never renumbers the others).
+//
+// Scene assets bind garments and grooms to mesh objects written back
+// under revision guards; authored records persist in blood-project/1
+// (project.blood). See docs/cloth-hair.md.
+
+fn ch_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn ch_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn ch_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn ch_unit(v: Vec3) -> Vec3 {
+    let l = ch_len(v)
+    if l < 0.000000000001 { return ch_zero() }
+    v.scale(1.0 / l)
+}
+fn ch_clamp(x: f64, lo: f64, hi: f64) -> f64 { x.max(lo).min(hi) }
+
+// ------------------------------------------------------- mesh collider
+
+/// Triangle-mesh collider in local space with a moving pose. The pose
+/// advances by `linear_velocity` + `angular_velocity` (about `center`)
+/// each garment step; contact surface velocity includes both terms, so
+/// friction drags cloth with an animated body. `thickness` keeps
+/// particles that far off the surface.
+pub struct MeshCollider {
+    priv triangles: Vec<Triangle>
+    priv center: Vec3
+    priv linear_velocity: Vec3
+    priv angular_velocity: Vec3
+    priv friction: f64
+    priv thickness: f64
+    priv rotation: Vec3
+}
+
+pub fn MeshCollider.from_mesh(mesh: Mesh, center: Vec3, friction: f64, thickness: f64) -> Option<MeshCollider> {
+    if !ch_finite(center) { return .None }
+    if !(friction >= 0.0 && friction.is_finite()) { return .None }
+    if !(thickness >= 0.0 && thickness.is_finite()) { return .None }
+    if mesh.face_count() == 0 || mesh.face_count() > 65536 { return .None }
+    let triangles: Vec<Triangle> = []
+    for i in 0..mesh.face_count() {
+        if mesh.triangle(i) is .Some(t) {
+            if !ch_finite(t.a) || !ch_finite(t.b) || !ch_finite(t.c) { return .None }
+            // Store relative to the pose center so rotation is exact.
+            triangles.push(Triangle { a: t.a.sub(center), b: t.b.sub(center), c: t.c.sub(center) })
+        } else { return .None }
+    }
+    .Some(MeshCollider {
+        triangles: triangles
+        center: center
+        linear_velocity: ch_zero()
+        angular_velocity: ch_zero()
+        friction: friction
+        thickness: thickness
+        rotation: ch_zero()
+    })
+}
+
+pub fn MeshCollider.set_velocity(mut c: MeshCollider, linear: Vec3, angular: Vec3) -> bool {
+    if !ch_finite(linear) || !ch_finite(angular) { return false }
+    c.linear_velocity = linear
+    c.angular_velocity = angular
+    true
+}
+
+pub fn MeshCollider.triangle_count(c: MeshCollider) -> u64 { c.triangles.len() }
+pub fn MeshCollider.center(c: MeshCollider) -> Vec3 { c.center }
+pub fn MeshCollider.linear_velocity(c: MeshCollider) -> Vec3 { c.linear_velocity }
+pub fn MeshCollider.angular_velocity(c: MeshCollider) -> Vec3 { c.angular_velocity }
+pub fn MeshCollider.friction(c: MeshCollider) -> f64 { c.friction }
+pub fn MeshCollider.thickness(c: MeshCollider) -> f64 { c.thickness }
+pub fn MeshCollider.rotation(c: MeshCollider) -> Vec3 { c.rotation }
+
+/// Rotate a vector by Euler XYZ angles (radians), X then Y then Z.
+fn ch_rotate(v: Vec3, e: Vec3) -> Vec3 {
+    let cx = e.x.cos()
+    let sx = e.x.sin()
+    let p = Vec3 { x: v.x, y: v.y * cx - v.z * sx, z: v.y * sx + v.z * cx }
+    let cy = e.y.cos()
+    let sy = e.y.sin()
+    let p = Vec3 { x: p.x * cy + p.z * sy, y: p.y, z: -p.x * sy + p.z * cy }
+    let cz = e.z.cos()
+    let sz = e.z.sin()
+    Vec3 { x: p.x * cz - p.y * sz, y: p.x * sz + p.y * cz, z: p.z }
+}
+
+pub fn MeshCollider.world_triangle(c: MeshCollider, id: u64) -> Option<Triangle> {
+    if c.triangles.get_cloned(id) is .Some(t) {
+        return .Some(Triangle {
+            a: ch_rotate(t.a, c.rotation).add(c.center)
+            b: ch_rotate(t.b, c.rotation).add(c.center)
+            c: ch_rotate(t.c, c.rotation).add(c.center)
+        })
+    }
+    .None
+}
+
+pub fn MeshCollider.surface_velocity(c: MeshCollider, point: Vec3) -> Vec3 {
+    c.linear_velocity.add(c.angular_velocity.cross(point.sub(c.center)))
+}
+
+fn ch_advance_collider(mut c: MeshCollider, dt: f64) {
+    c.center = c.center.add(c.linear_velocity.scale(dt))
+    c.rotation = c.rotation.add(c.angular_velocity.scale(dt))
+}
+
+/// Closest point on a triangle to p; returns (point, barycentric u,v,w).
+fn ch_closest_triangle(p: Vec3, t: Triangle) -> (Vec3, f64, f64, f64) {
+    let ab = t.b.sub(t.a)
+    let ac = t.c.sub(t.a)
+    let ap = p.sub(t.a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return (t.a, 1.0, 0.0, 0.0) }
+    let bp = p.sub(t.b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return (t.b, 0.0, 1.0, 0.0) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return (t.a.add(ab.scale(v)), 1.0 - v, v, 0.0)
+    }
+    let cp = p.sub(t.c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return (t.c, 0.0, 0.0, 1.0) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return (t.a.add(ac.scale(w)), 1.0 - w, 0.0, w)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return (t.b.add(t.c.sub(t.b).scale(w)), 0.0, 1.0 - w, w)
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    (t.a.add(ab.scale(v)).add(ac.scale(w)), 1.0 - v - w, v, w)
+}
+
+/// Segment vs triangle (Moeller-Trumbore). Returns the segment
+/// parameter in [0,1] of the crossing, or .None.
+fn ch_segment_triangle(from: Vec3, to: Vec3, t: Triangle) -> Option<f64> {
+    let dir = to.sub(from)
+    let e1 = t.b.sub(t.a)
+    let e2 = t.c.sub(t.a)
+    let pvec = dir.cross(e2)
+    let det = e1.dot(pvec)
+    if det.abs() < 0.000000000001 { return .None }
+    let inv = 1.0 / det
+    let tvec = from.sub(t.a)
+    let u = tvec.dot(pvec) * inv
+    if u < 0.0 || u > 1.0 { return .None }
+    let qvec = tvec.cross(e1)
+    let v = dir.dot(qvec) * inv
+    if v < 0.0 || u + v > 1.0 { return .None }
+    let s = e2.dot(qvec) * inv
+    if s < 0.0 || s > 1.0 { return .None }
+    .Some(s)
+}
+
+// --------------------------------------------------------- rigid proxy
+
+/// Dynamic rigid sphere coupled two-way with garment cloth: cloth
+/// contacts apply equal/opposite impulses, so a heavy garment drags
+/// the sphere and a falling sphere dents (and is slowed by) the cloth.
+@derive(Copy)
+pub struct RigidSphere {
+    pub center: Vec3
+    pub velocity: Vec3
+    pub radius: f64
+    pub mass: f64
+    pub friction: f64
+}
+
+pub fn RigidSphere.new(center: Vec3, velocity: Vec3, radius: f64, mass: f64, friction: f64) -> Option<RigidSphere> {
+    if !ch_finite(center) || !ch_finite(velocity) { return .None }
+    if !(radius > 0.0 && radius.is_finite()) { return .None }
+    if !(mass > 0.0 && mass.is_finite()) { return .None }
+    if !(friction >= 0.0 && friction.is_finite()) { return .None }
+    .Some(RigidSphere { center: center, velocity: velocity, radius: radius, mass: mass, friction: friction })
+}
+
+// ------------------------------------------------------------ garment
+
+@derive(Copy)
+pub struct TearEvent {
+    pub tick: u64
+    pub a: u64
+    pub b: u64
+    pub stretch: f64
+}
+
+pub struct GarmentFrame {
+    pub tick: u64
+    pub positions: Vec<Vec3>
+    pub topology_version: u64
+    pub torn_edges: u64
+}
+
+pub struct GarmentAttachment {
+    priv particle: u64
+    priv anchor: Vec3
+    priv velocity: Vec3
+}
+
+pub struct GarmentCloth {
+    priv net: XpbdNetwork
+    priv rest_faces: Vec<Face>
+    priv faces: Vec<Face>
+    priv mesh_colliders: Vec<MeshCollider>
+    priv rigid: Vec<RigidSphere>
+    priv attachments: Vec<GarmentAttachment>
+    priv tear_threshold: f64
+    priv tears: Vec<TearEvent>
+    priv topology_version: u64
+    priv pressure: f64
+    priv closed: bool
+    priv cache: Vec<GarmentFrame>
+    priv recording: bool
+    priv last_contacts: u64
+    priv last_max_penetration: f64
+    priv gravity: Vec3
+    priv dt: f64
+}
+
+fn ch_edge_key(a: u64, b: u64) -> (u64, u64) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// Garment from a rest mesh. Structural constraints on unique edges,
+/// shear on the diagonal pair across each pair of edge-adjacent faces,
+/// bend between opposite vertices of edge-adjacent faces. Closedness
+/// is measured (every edge shared by exactly two faces); pressure is
+/// rejected later on open meshes.
+pub fn GarmentCloth.from_mesh(mesh: Mesh, particle_mass: f64, structural: f64, shear: f64, bend: f64, dt: f64, gravity: Vec3) -> Option<GarmentCloth> {
+    if mesh.vertex_count() < 3 || mesh.vertex_count() > 65536 { return .None }
+    if mesh.face_count() == 0 || mesh.face_count() > 131072 { return .None }
+    if XpbdNetwork.new(dt, gravity) is .Some(net) {
+        for i in 0..mesh.vertex_count() {
+            if mesh.vertex(i) is .Some(p) {
+                if net.add_particle(p, particle_mass).is_none() { return .None }
+            } else { return .None }
+        }
+        let faces: Vec<Face> = []
+        for i in 0..mesh.face_count() {
+            if mesh.face(i) is .Some(f) { faces.push(f) } else { return .None }
+        }
+        // Unique structural edges + edge -> (face, opposite vertex) map
+        // kept as parallel vectors (deterministic scan order).
+        let edge_a: Vec<u64> = []
+        let edge_b: Vec<u64> = []
+        let edge_faces: Vec<u64> = []
+        let edge_opp: Vec<u64> = []
+        for fi in 0..faces.len() {
+            let f = faces[fi]
+            let corners = [(f.a, f.b, f.c), (f.b, f.c, f.a), (f.c, f.a, f.b)]
+            for k in 0..3 {
+                let key = ch_edge_key(corners[k].0, corners[k].1)
+                let found: Option<u64> = .None
+                for e in 0..edge_a.len() {
+                    if edge_a[e] == key.0 && edge_b[e] == key.1 { found = .Some(e) }
+                }
+                if found is .Some(e) {
+                    edge_faces[e] += 1
+                    // Shear diagonal + bend across the shared edge.
+                    if net.add_constraint(edge_opp[e], corners[k].2, bend, 2).is_none() { return .None }
+                    if net.add_constraint(key.0, corners[k].2, shear, 1).is_none() { return .None }
+                    if net.add_constraint(key.1, corners[k].2, shear, 1).is_none() { return .None }
+                } else {
+                    edge_a.push(key.0)
+                    edge_b.push(key.1)
+                    edge_faces.push(1)
+                    edge_opp.push(corners[k].2)
+                    if net.add_constraint(key.0, key.1, structural, 0).is_none() { return .None }
+                }
+            }
+        }
+        let closed = true
+        for e in 0..edge_a.len() {
+            if edge_faces[e] != 2 { closed = false }
+        }
+        return .Some(GarmentCloth {
+            net: move net
+            rest_faces: faces.clone()
+            faces: faces
+            mesh_colliders: []
+            rigid: []
+            attachments: []
+            tear_threshold: 0.0
+            tears: []
+            topology_version: 0
+            pressure: 0.0
+            closed: closed
+            cache: []
+            recording: false
+            last_contacts: 0
+            last_max_penetration: 0.0
+            gravity: gravity
+            dt: dt
+        })
+    }
+    .None
+}
+
+pub fn GarmentCloth.particle_count(g: GarmentCloth) -> u64 { g.net.particle_count() }
+pub fn GarmentCloth.constraint_count(g: GarmentCloth) -> u64 { g.net.constraint_count() }
+pub fn GarmentCloth.face_count(g: GarmentCloth) -> u64 { g.faces.len() }
+pub fn GarmentCloth.time(g: GarmentCloth) -> f64 { g.net.time() }
+pub fn GarmentCloth.ticks(g: GarmentCloth) -> u64 { g.net.ticks() }
+pub fn GarmentCloth.contact_count(g: GarmentCloth) -> u64 { g.last_contacts }
+pub fn GarmentCloth.max_penetration(g: GarmentCloth) -> f64 { g.last_max_penetration }
+pub fn GarmentCloth.max_stretch(g: GarmentCloth) -> f64 { g.net.max_stretch() }
+pub fn GarmentCloth.kinetic_energy(g: GarmentCloth) -> f64 { g.net.kinetic_energy() }
+pub fn GarmentCloth.momentum(g: GarmentCloth) -> Vec3 { g.net.momentum() }
+pub fn GarmentCloth.positions(g: GarmentCloth) -> Vec<Vec3> { g.net.positions() }
+pub fn GarmentCloth.particle(g: GarmentCloth, id: u64) -> Option<SimParticle> { g.net.particle(id) }
+pub fn GarmentCloth.is_closed(g: GarmentCloth) -> bool { g.closed }
+pub fn GarmentCloth.tear_count(g: GarmentCloth) -> u64 { g.tears.len() }
+pub fn GarmentCloth.topology_version(g: GarmentCloth) -> u64 { g.topology_version }
+pub fn GarmentCloth.mesh_collider_count(g: GarmentCloth) -> u64 { g.mesh_colliders.len() }
+pub fn GarmentCloth.rigid_count(g: GarmentCloth) -> u64 { g.rigid.len() }
+pub fn GarmentCloth.attachment_count(g: GarmentCloth) -> u64 { g.attachments.len() }
+
+pub fn GarmentCloth.tear_event(g: GarmentCloth, id: u64) -> Option<TearEvent> {
+    g.tears.get_cloned(id)
+}
+
+pub fn GarmentCloth.pin(mut g: GarmentCloth, id: u64) -> bool { g.net.pin(id) }
+pub fn GarmentCloth.pin_at(mut g: GarmentCloth, id: u64, position: Vec3) -> bool { g.net.pin_at(id, position) }
+pub fn GarmentCloth.unpin(mut g: GarmentCloth, id: u64) -> bool { g.net.unpin(id) }
+pub fn GarmentCloth.is_pinned(g: GarmentCloth, id: u64) -> bool { g.net.is_pinned(id) }
+pub fn GarmentCloth.set_velocity(mut g: GarmentCloth, id: u64, velocity: Vec3) -> bool { g.net.set_velocity(id, velocity) }
+pub fn GarmentCloth.set_wind(mut g: GarmentCloth, wind: Vec3, drag: f64) -> bool { g.net.set_wind(wind, drag) }
+pub fn GarmentCloth.set_damping(mut g: GarmentCloth, damping: f64) -> bool { g.net.set_damping(damping) }
+pub fn GarmentCloth.set_solver(mut g: GarmentCloth, substeps: u64, iterations: u64) -> bool { g.net.set_solver(substeps, iterations) }
+pub fn GarmentCloth.set_self_collision(mut g: GarmentCloth, enabled: bool, thickness: f64) -> bool { g.net.set_self_collision(enabled, thickness) }
+pub fn GarmentCloth.add_collider(mut g: GarmentCloth, collider: SimCollider) -> Option<u64> { g.net.add_collider(collider) }
+
+/// Seam constraint between two particles (sewn panels). Rest length is
+/// the current distance; use `seam_at` for a target rest length.
+pub fn GarmentCloth.add_seam(mut g: GarmentCloth, a: u64, b: u64, compliance: f64) -> Option<u64> {
+    g.net.add_constraint(a, b, compliance, 0)
+}
+
+pub fn GarmentCloth.set_tear_threshold(mut g: GarmentCloth, threshold: f64) -> bool {
+    if !(threshold >= 0.0 && threshold.is_finite()) { return false }
+    g.tear_threshold = threshold
+    true
+}
+
+/// Pressure (Pa-like force density) on a closed garment; rejected on
+/// open meshes per the #165 failure-handling spec.
+pub fn GarmentCloth.set_pressure(mut g: GarmentCloth, pressure: f64) -> bool {
+    if !pressure.is_finite() { return false }
+    if pressure != 0.0 && !g.closed { return false }
+    g.pressure = pressure
+    true
+}
+
+pub fn GarmentCloth.add_mesh_collider(mut g: GarmentCloth, move collider: MeshCollider) -> Option<u64> {
+    if g.mesh_colliders.len() >= 64 { return .None }
+    let id = g.mesh_colliders.len()
+    g.mesh_colliders.push(move collider)
+    .Some(id)
+}
+
+pub fn GarmentCloth.set_mesh_collider_velocity(mut g: GarmentCloth, id: u64, linear: Vec3, angular: Vec3) -> bool {
+    if id >= g.mesh_colliders.len() { return false }
+    g.mesh_colliders[id].set_velocity(linear, angular)
+}
+
+pub fn GarmentCloth.mesh_collider_center(g: GarmentCloth, id: u64) -> Option<Vec3> {
+    if id >= g.mesh_colliders.len() { return .None }
+    .Some(g.mesh_colliders[id].center())
+}
+
+pub fn GarmentCloth.add_rigid_sphere(mut g: GarmentCloth, sphere: RigidSphere) -> Option<u64> {
+    if g.rigid.len() >= 64 { return .None }
+    let id = g.rigid.len()
+    g.rigid.push(sphere)
+    .Some(id)
+}
+
+pub fn GarmentCloth.rigid_sphere(g: GarmentCloth, id: u64) -> Option<RigidSphere> {
+    g.rigid.get_cloned(id)
+}
+
+/// Kinematic attachment: particle follows an anchor moving at constant
+/// velocity (animated-body attachment point). Persisted with the asset.
+pub fn GarmentCloth.attach(mut g: GarmentCloth, particle: u64, anchor: Vec3, velocity: Vec3) -> Option<u64> {
+    if particle >= g.net.particle_count() { return .None }
+    if !ch_finite(anchor) || !ch_finite(velocity) { return .None }
+    if g.attachments.len() >= 4096 { return .None }
+    let id = g.attachments.len()
+    g.attachments.push(GarmentAttachment { particle: particle, anchor: anchor, velocity: velocity })
+    g.net.pin_at(particle, anchor)
+    .Some(id)
+}
+
+pub fn GarmentCloth.attachment_anchor(g: GarmentCloth, id: u64) -> Option<Vec3> {
+    if id >= g.attachments.len() { return .None }
+    .Some(g.attachments[id].anchor)
+}
+
+pub fn GarmentCloth.volume(g: GarmentCloth) -> f64 {
+    let total = 0.0
+    for i in 0..g.faces.len() {
+        let f = g.faces[i]
+        let a = g.net.particles[f.a].position
+        let b = g.net.particles[f.b].position
+        let c = g.net.particles[f.c].position
+        total += a.dot(b.cross(c)) / 6.0
+    }
+    total
+}
+
+fn ch_apply_pressure(mut g: GarmentCloth) {
+    if g.pressure == 0.0 { return }
+    // Per-vertex force = pressure * sum of incident face area vectors
+    // / 3 (divergence theorem), applied as a velocity increment.
+    let forces: Vec<Vec3> = []
+    for i in 0..g.net.particles.len() { forces.push(ch_zero()) }
+    for i in 0..g.faces.len() {
+        let f = g.faces[i]
+        let a = g.net.particles[f.a].position
+        let b = g.net.particles[f.b].position
+        let c = g.net.particles[f.c].position
+        let area_vec = b.sub(a).cross(c.sub(a)).scale(0.5 / 3.0)
+        forces[f.a] = forces[f.a].add(area_vec)
+        forces[f.b] = forces[f.b].add(area_vec)
+        forces[f.c] = forces[f.c].add(area_vec)
+    }
+    for i in 0..g.net.particles.len() {
+        if g.net.pins[i].is_some() { continue }
+        let p = g.net.particles[i]
+        g.net.particles[i].velocity = p.velocity.add(forces[i].scale(g.pressure * p.inv_mass * g.dt))
+    }
+}
+
+/// Mesh-collider contact for one particle. `from` is the position at
+/// the start of the step (swept CCD), `to` the solved position.
+/// Returns (corrected, contacts, penetration_before_correction).
+fn ch_mesh_contact(collider: MeshCollider, from: Vec3, to: Vec3) -> (Vec3, u64, f64) {
+    let corrected = to
+    let contacts: u64 = 0
+    let penetration: f64 = 0.0
+    for ti in 0..collider.triangles.len() {
+        if collider.world_triangle(ti) is .Some(t) {
+            let normal = ch_unit(t.b.sub(t.a).cross(t.c.sub(t.a)))
+            if ch_len(normal) == 0.0 { continue }
+            // Swept test first: crossing the triangle plane inside the
+            // triangle during this step is a tunnel, even if the end
+            // position is already clear on the far side.
+            if ch_segment_triangle(from, corrected, t) is .Some(s) {
+                let hit = from.add(corrected.sub(from).scale(s))
+                let side = if from.sub(hit).dot(normal) >= 0.0 { 1.0 } else { -1.0 }
+                let depth = corrected.sub(hit).dot(normal.scale(side))
+                if depth < collider.thickness {
+                    penetration = penetration.max(collider.thickness - depth)
+                    corrected = hit.add(normal.scale(side * collider.thickness))
+                        .add(corrected.sub(hit).sub(normal.scale(corrected.sub(hit).dot(normal))))
+                    contacts += 1
+                    continue
+                }
+            }
+            // Static proximity: within thickness of the surface.
+            let closest = ch_closest_triangle(corrected, t)
+            let delta = corrected.sub(closest.0)
+            let dist = ch_len(delta)
+            if dist < collider.thickness {
+                let push_dir = if dist > 0.000000001 { delta.scale(1.0 / dist) } else { normal }
+                penetration = penetration.max(collider.thickness - dist)
+                corrected = closest.0.add(push_dir.scale(collider.thickness))
+                contacts += 1
+            }
+        }
+    }
+    (corrected, contacts, penetration)
+}
+
+fn ch_tear_pass(mut g: GarmentCloth) {
+    if g.tear_threshold <= 0.0 { return }
+    let torn: Vec<(u64, u64)> = []
+    let kept: Vec<SimConstraint> = []
+    for i in 0..g.net.constraints.len() {
+        let c = g.net.constraints[i]
+        if c.kind == 0 {
+            let dist = ch_len(g.net.particles[c.a].position.sub(g.net.particles[c.b].position))
+            let stretch = dist / c.rest
+            if stretch > g.tear_threshold {
+                torn.push((c.a, c.b))
+                g.tears.push(TearEvent { tick: g.net.ticks(), a: c.a, b: c.b, stretch: stretch })
+                continue
+            }
+        }
+        kept.push(c)
+    }
+    if torn.len() == 0 { return }
+    g.net.constraints = kept
+    // Faces sharing a torn edge leave the surface (topology edit).
+    let faces: Vec<Face> = []
+    for i in 0..g.faces.len() {
+        let f = g.faces[i]
+        let drop = false
+        for k in 0..torn.len() {
+            let a = torn[k].0
+            let b = torn[k].1
+            let has_a = f.a == a || f.b == a || f.c == a
+            let has_b = f.a == b || f.b == b || f.c == b
+            if has_a && has_b { drop = true }
+        }
+        if !drop { faces.push(f) }
+    }
+    g.faces = faces
+    g.topology_version += 1
+}
+
+/// Tear detection on predicted positions (pos + v*dt): XPBD projection
+/// can hide transient overstretch that would rip real cloth.
+fn ch_tear_pass_predicted(mut g: GarmentCloth) {
+    if g.tear_threshold <= 0.0 { return }
+    let torn: Vec<(u64, u64)> = []
+    let kept: Vec<SimConstraint> = []
+    for i in 0..g.net.constraints.len() {
+        let c = g.net.constraints[i]
+        if c.kind == 0 && g.net.pins[c.a].is_none() && g.net.pins[c.b].is_none() {
+            let pa = g.net.particles[c.a].position.add(g.net.particles[c.a].velocity.scale(g.dt))
+            let pb = g.net.particles[c.b].position.add(g.net.particles[c.b].velocity.scale(g.dt))
+            let stretch = ch_len(pa.sub(pb)) / c.rest
+            if stretch > g.tear_threshold {
+                torn.push((c.a, c.b))
+                g.tears.push(TearEvent { tick: g.net.ticks(), a: c.a, b: c.b, stretch: stretch })
+                continue
+            }
+        }
+        kept.push(c)
+    }
+    if torn.len() == 0 { return }
+    g.net.constraints = kept
+    let faces: Vec<Face> = []
+    for i in 0..g.faces.len() {
+        let f = g.faces[i]
+        let drop = false
+        for k in 0..torn.len() {
+            let has_a = f.a == torn[k].0 || f.b == torn[k].0 || f.c == torn[k].0
+            let has_b = f.a == torn[k].1 || f.b == torn[k].1 || f.c == torn[k].1
+            if has_a && has_b { drop = true }
+        }
+        if !drop { faces.push(f) }
+    }
+    g.faces = faces
+    g.topology_version += 1
+}
+
+pub fn GarmentCloth.step(mut g: GarmentCloth) -> bool {
+    let before = g.net.positions()
+    // Moving anchors + colliders advance first; attachments pin the
+    // particle at the anchor's new position with anchor velocity.
+    for i in 0..g.attachments.len() {
+        g.attachments[i].anchor = g.attachments[i].anchor.add(g.attachments[i].velocity.scale(g.dt))
+        g.net.pin_at(g.attachments[i].particle, g.attachments[i].anchor)
+    }
+    for i in 0..g.mesh_colliders.len() {
+        ch_advance_collider(mut g.mesh_colliders[i], g.dt)
+    }
+    ch_apply_pressure(mut g)
+    ch_tear_pass_predicted(mut g)
+    if !ss_step_network(mut g.net, [], 0.0, 0.0) { return false }
+    let contacts: u64 = 0
+    let penetration: f64 = 0.0
+    // Mesh colliders (swept CCD + proximity) with surface-velocity
+    // friction: tangential velocity blends toward the surface velocity.
+    for i in 0..g.net.particles.len() {
+        if g.net.pins[i].is_some() { continue }
+        for k in 0..g.mesh_colliders.len() {
+            let hit = ch_mesh_contact(g.mesh_colliders[k], before[i], g.net.particles[i].position)
+            if hit.1 > 0 {
+                contacts += hit.1
+                penetration = penetration.max(hit.2)
+                g.net.particles[i].position = hit.0
+                let surface_v = g.mesh_colliders[k].surface_velocity(hit.0)
+                let mu = ch_clamp(g.mesh_colliders[k].friction, 0.0, 1.0)
+                let v = g.net.particles[i].velocity
+                g.net.particles[i].velocity = v.add(surface_v.sub(v).scale(mu))
+            }
+        }
+    }
+    // Two-way rigid spheres: integrate, then exchange contact impulses.
+    for r in 0..g.rigid.len() {
+        g.rigid[r].velocity = g.rigid[r].velocity.add(g.gravity.scale(g.dt))
+        g.rigid[r].center = g.rigid[r].center.add(g.rigid[r].velocity.scale(g.dt))
+    }
+    for r in 0..g.rigid.len() {
+        let sphere = g.rigid[r]
+        for contact_iteration in 0..4 {
+        for i in 0..g.net.particles.len() {
+            if g.net.pins[i].is_some() { continue }
+            let delta = g.net.particles[i].position.sub(sphere.center)
+            let dist = ch_len(delta)
+            if dist >= sphere.radius || dist < 0.000000001 { continue }
+            let normal = delta.scale(1.0 / dist)
+            let depth = sphere.radius - dist
+            penetration = penetration.max(depth)
+            contacts += 1
+            let particle_mass = 1.0 / g.net.particles[i].inv_mass
+            let total = particle_mass + sphere.mass
+            // Positional split by mass share (two-way).
+            g.net.particles[i].position = g.net.particles[i].position.add(normal.scale(depth * sphere.mass / total))
+            sphere.center = sphere.center.sub(normal.scale(depth * particle_mass / total))
+            // Normal impulse exchange (inelastic contact).
+            let rel = g.net.particles[i].velocity.sub(sphere.velocity).dot(normal)
+            if rel < 0.0 {
+                let impulse = -rel / (g.net.particles[i].inv_mass + 1.0 / sphere.mass)
+                g.net.particles[i].velocity = g.net.particles[i].velocity.add(normal.scale(impulse * g.net.particles[i].inv_mass))
+                sphere.velocity = sphere.velocity.sub(normal.scale(impulse / sphere.mass))
+            }
+            // Friction: tangential blend toward sphere velocity.
+            let mu = ch_clamp(sphere.friction, 0.0, 1.0)
+            let v = g.net.particles[i].velocity
+            let tangent_v = v.sub(normal.scale(v.dot(normal)))
+            let sphere_tangent = sphere.velocity.sub(normal.scale(sphere.velocity.dot(normal)))
+            g.net.particles[i].velocity = v.add(sphere_tangent.sub(tangent_v).scale(mu))
+        }
+        // Face-sphere contact: prevents the sphere slipping between
+        // particles; correction distributed by barycentric weights.
+        for fi in 0..g.faces.len() {
+            let f = g.faces[fi]
+            let tri = Triangle {
+                a: g.net.particles[f.a].position
+                b: g.net.particles[f.b].position
+                c: g.net.particles[f.c].position
+            }
+            let closest = ch_closest_triangle(sphere.center, tri)
+            let delta = closest.0.sub(sphere.center)
+            let dist = ch_len(delta)
+            if dist >= sphere.radius || dist < 0.000000001 { continue }
+            let normal = delta.scale(1.0 / dist)
+            let depth = sphere.radius - dist
+            penetration = penetration.max(depth)
+            contacts += 1
+            let weights = [closest.1, closest.2, closest.3]
+            let ids = [f.a, f.b, f.c]
+            let face_mass = 0.0
+            for k in 0..3 {
+                if g.net.pins[ids[k]].is_none() {
+                    face_mass += weights[k] / g.net.particles[ids[k]].inv_mass
+                }
+            }
+            let total = face_mass + sphere.mass
+            if total <= 0.0 { continue }
+            for k in 0..3 {
+                if g.net.pins[ids[k]].is_none() && weights[k] > 0.0 {
+                    g.net.particles[ids[k]].position = g.net.particles[ids[k]].position
+                        .add(normal.scale(depth * sphere.mass / total))
+                    let rel = g.net.particles[ids[k]].velocity.sub(sphere.velocity).dot(normal)
+                    if rel < 0.0 {
+                        let impulse = -rel * weights[k] / (g.net.particles[ids[k]].inv_mass + weights[k] / sphere.mass)
+                        g.net.particles[ids[k]].velocity = g.net.particles[ids[k]].velocity
+                            .add(normal.scale(impulse * g.net.particles[ids[k]].inv_mass))
+                        sphere.velocity = sphere.velocity.sub(normal.scale(impulse / sphere.mass))
+                    }
+                }
+            }
+            sphere.center = sphere.center.sub(normal.scale(depth * face_mass / total))
+        }
+        }
+        g.rigid[r] = sphere
+    }
+    g.last_contacts = contacts
+    g.last_max_penetration = penetration
+    ch_tear_pass(mut g)
+    if g.recording {
+        g.cache.push(GarmentFrame {
+            tick: g.net.ticks()
+            positions: g.net.positions()
+            topology_version: g.topology_version
+            torn_edges: g.tears.len()
+        })
+    }
+    true
+}
+
+pub fn GarmentCloth.step_n(mut g: GarmentCloth, steps: u64) -> bool {
+    if steps == 0 || steps > 100000 { return false }
+    for i in 0..steps {
+        if !g.step() { return false }
+    }
+    true
+}
+
+/// Bake steps into the cache (positions + topology version per frame).
+pub fn GarmentCloth.bake(mut g: GarmentCloth, steps: u64) -> bool {
+    if steps == 0 || steps > 100000 { return false }
+    g.cache = []
+    g.recording = true
+    let ok = g.step_n(steps)
+    g.recording = false
+    ok
+}
+
+pub fn GarmentCloth.cache_frames(g: GarmentCloth) -> u64 { g.cache.len() }
+
+pub fn GarmentCloth.cache_frame(g: GarmentCloth, frame: u64) -> Option<GarmentFrame> {
+    g.cache.get_cloned(frame)
+}
+
+pub struct GarmentSnapshot {
+    priv net: XpbdSnapshot
+    priv faces: Vec<Face>
+    priv tears: Vec<TearEvent>
+    priv topology_version: u64
+    priv colliders: Vec<MeshCollider>
+    priv rigid: Vec<RigidSphere>
+    priv anchors: Vec<Vec3>
+}
+
+pub fn GarmentCloth.snapshot(g: GarmentCloth) -> GarmentSnapshot {
+    let anchors: Vec<Vec3> = []
+    for i in 0..g.attachments.len() { anchors.push(g.attachments[i].anchor) }
+    GarmentSnapshot {
+        net: g.net.snapshot()
+        faces: g.faces.clone()
+        tears: g.tears.clone()
+        topology_version: g.topology_version
+        colliders: g.mesh_colliders.clone()
+        rigid: g.rigid.clone()
+        anchors: anchors
+    }
+}
+
+pub fn GarmentCloth.restore(mut g: GarmentCloth, snapshot: GarmentSnapshot) -> bool {
+    if snapshot.anchors.len() != g.attachments.len() { return false }
+    if !g.net.restore(snapshot.net) { return false }
+    g.faces = snapshot.faces.clone()
+    g.tears = snapshot.tears.clone()
+    g.topology_version = snapshot.topology_version
+    g.mesh_colliders = snapshot.colliders.clone()
+    g.rigid = snapshot.rigid.clone()
+    for i in 0..g.attachments.len() {
+        g.attachments[i].anchor = snapshot.anchors[i]
+    }
+    true
+}
+
+/// Current surface mesh (torn faces removed; vertex IDs stable).
+pub fn GarmentCloth.mesh(g: GarmentCloth) -> Mesh {
+    let mesh = Mesh.new()
+    for i in 0..g.net.particles.len() {
+        mesh.add_vertex(g.net.particles[i].position)
+    }
+    for i in 0..g.faces.len() {
+        mesh.add_face(g.faces[i])
+    }
+    mesh
+}
+
+// --------------------------------------------------------------- hair
+
+@derive(Copy)
+pub struct HairRoot {
+    pub face: u64
+    pub barycentric: Vec3
+    pub seed: u64
+}
+
+pub struct HairStrand {
+    priv id: u64
+    priv root: HairRoot
+    priv guide: bool
+    priv points: Vec<Vec3>
+    priv prev: Vec<Vec3>
+    priv rest: Vec<Vec3>
+    priv length: f64
+}
+
+pub struct HairGroom {
+    priv scalp: Mesh
+    priv strands: Vec<HairStrand>
+    priv density: Vec<f64>
+    priv segments: u64
+    priv gravity: Vec3
+    priv dt: f64
+    priv ticks: u64
+    priv scalp_origin: Vec3
+    priv scalp_velocity: Vec3
+    priv radius: f64
+    priv material: Option<u64>
+    priv clump: f64
+    priv curl: f64
+    priv noise: f64
+    priv last_root_drift: f64
+}
+
+fn ch_rng(mut state: u64) -> (u64, f64) {
+    state = state.wrapping_add(11400714819323198485u64)
+    let z = state
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931u64)
+    z = z ^ (z >> 31)
+    (state, (z >> 11).to_f64() / 9007199254740992.0)
+}
+
+fn ch_scalp_point(scalp: Mesh, root: HairRoot) -> Option<(Vec3, Vec3)> {
+    if scalp.triangle(root.face) is .Some(t) {
+        let w = root.barycentric
+        let point = t.a.scale(w.x).add(t.b.scale(w.y)).add(t.c.scale(w.z))
+        let normal = ch_unit(t.b.sub(t.a).cross(t.c.sub(t.a)))
+        if ch_len(normal) == 0.0 { return .None }
+        return .Some((point, normal))
+    }
+    .None
+}
+
+fn ch_root_valid(scalp: Mesh, root: HairRoot) -> bool {
+    if root.face >= scalp.face_count() { return false }
+    let w = root.barycentric
+    if !ch_finite(w) { return false }
+    if w.x < 0.0 || w.y < 0.0 || w.z < 0.0 { return false }
+    (w.x + w.y + w.z - 1.0).abs() < 0.000001
+}
+
+/// Groom over a scalp mesh. Guides are added explicitly; children are
+/// generated from guide neighbourhoods + density map. Strand rest
+/// shape grows along the root normal with a seeded droop.
+pub fn HairGroom.new(move scalp: Mesh, segments: u64, dt: f64, gravity: Vec3) -> Option<HairGroom> {
+    if scalp.face_count() == 0 || scalp.face_count() > 65536 { return .None }
+    if segments < 1 || segments > 64 { return .None }
+    if !(dt > 0.0 && dt.is_finite()) || !ch_finite(gravity) { return .None }
+    let density: Vec<f64> = []
+    for i in 0..scalp.face_count() { density.push(1.0) }
+    .Some(HairGroom {
+        scalp: scalp
+        strands: []
+        density: density
+        segments: segments
+        gravity: gravity
+        dt: dt
+        ticks: 0
+        scalp_origin: ch_zero()
+        scalp_velocity: ch_zero()
+        radius: 0.001
+        material: .None
+        clump: 0.0
+        curl: 0.0
+        noise: 0.0
+        last_root_drift: 0.0
+    })
+}
+
+fn ch_strand_rest(g: HairGroom, root: HairRoot, length: f64) -> Option<Vec<Vec3>> {
+    if ch_scalp_point(g.scalp, root) is .Some(found) {
+        let origin = found.0.add(g.scalp_origin)
+        let normal = found.1
+        let helper = if normal.y.abs() < 0.9 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+        let tangent = ch_unit(normal.cross(helper))
+        let state = root.seed
+        let draw = ch_rng(mut state)
+        let lean = (draw.1 - 0.5) * 0.4
+        let points: Vec<Vec3> = []
+        for i in 0..(g.segments + 1) {
+            let t = i.to_f64() / g.segments.to_f64()
+            // Normal growth bending toward gravity droop + seeded lean.
+            let p = origin
+                .add(normal.scale(length * t * (1.0 - 0.15 * t)))
+                .add(Vec3 { x: 0.0, y: -length * 0.15 * t * t, z: 0.0 })
+                .add(tangent.scale(length * lean * t))
+            points.push(p)
+        }
+        return .Some(points)
+    }
+    .None
+}
+
+pub fn HairGroom.add_guide(mut g: HairGroom, root: HairRoot, length: f64) -> Option<u64> {
+    let root = HairRoot { face: root.face, barycentric: root.barycentric, seed: root.seed % 9007199254740992u64 }
+    if !ch_root_valid(g.scalp, root) { return .None }
+    if !(length > 0.0 && length.is_finite()) { return .None }
+    if g.strands.len() >= 65536 { return .None }
+    if ch_strand_rest(g, root, length) is .Some(points) {
+        let id = g.strands.len()
+        g.strands.push(HairStrand {
+            id: id
+            root: root
+            guide: true
+            points: points.clone()
+            prev: points.clone()
+            rest: points
+            length: length
+        })
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn HairGroom.set_density(mut g: HairGroom, face: u64, density: f64) -> bool {
+    if face >= g.density.len() { return false }
+    if !(density >= 0.0 && density.is_finite()) { return false }
+    g.density[face] = density
+    true
+}
+
+/// Generate child strands: for each guide, `per_guide` children rooted
+/// near the guide root (seeded barycentric jitter on the same face,
+/// count scaled by the face density, rounded deterministically).
+/// Children inherit guide length with seeded variation. Existing
+/// strand IDs never change.
+pub fn HairGroom.generate_children(mut g: HairGroom, per_guide: u64, seed: u64) -> Option<u64> {
+    if per_guide > 256 { return .None }
+    let guides: Vec<u64> = []
+    for i in 0..g.strands.len() {
+        if g.strands[i].guide { guides.push(i) }
+    }
+    if guides.len() == 0 { return .None }
+    let added: u64 = 0
+    let state = seed
+    for gi in 0..guides.len() {
+        let guide = g.strands[guides[gi]].clone()
+        let scaled = per_guide.to_f64() * g.density[guide.root.face]
+        let count = scaled.floor().to_u64()
+        for k in 0..count {
+            if g.strands.len() >= 65536 { return .Some(added) }
+            let d1 = ch_rng(mut state)
+            state = d1.0
+            let d2 = ch_rng(mut state)
+            state = d2.0
+            let d3 = ch_rng(mut state)
+            state = d3.0
+            // Jitter barycentrics toward a seeded point, renormalize.
+            let w = guide.root.barycentric
+            let jitter = Vec3 { x: d1.1, y: d2.1, z: d3.1 }
+            let mixed = w.scale(0.6).add(jitter.scale(0.4))
+            let sum = mixed.x + mixed.y + mixed.z
+            let root = HairRoot {
+                face: guide.root.face
+                barycentric: mixed.scale(1.0 / sum)
+                seed: (state ^ (k + 1).wrapping_mul(1099511628211u64)) % 9007199254740992u64
+            }
+            let length = guide.length * (0.85 + 0.3 * d2.1)
+            if ch_strand_rest(g, root, length) is .Some(points) {
+                // Blend child shape toward the guide (interpolation).
+                for i in 0..points.len() {
+                    points[i] = points[i].scale(0.5).add(guide.rest[i].scale(0.5))
+                }
+                let id = g.strands.len()
+                g.strands.push(HairStrand {
+                    id: id
+                    root: root
+                    guide: false
+                    points: points.clone()
+                    prev: points.clone()
+                    rest: points
+                    length: length
+                })
+                added += 1
+            }
+        }
+    }
+    .Some(added)
+}
+
+/// Grooming operators, applied to rest shapes in root frames:
+/// clump pulls children toward their nearest guide rest shape, curl
+/// adds a helix around the strand axis, noise adds seeded offsets
+/// growing toward the tip. Re-applying with the same parameters from
+/// the same rest state is deterministic; parameters are stored.
+pub fn HairGroom.groom(mut g: HairGroom, clump: f64, curl: f64, noise: f64) -> bool {
+    if !(clump >= 0.0 && clump <= 1.0) { return false }
+    if !curl.is_finite() || !(noise >= 0.0 && noise.is_finite()) { return false }
+    g.clump = clump
+    g.curl = curl
+    g.noise = noise
+    for si in 0..g.strands.len() {
+        let strand = g.strands[si].clone()
+        // Nearest guide by root point.
+        let nearest: Option<u64> = .None
+        let best = 1000000000.0
+        if !strand.guide {
+            for gi in 0..g.strands.len() {
+                if g.strands[gi].guide {
+                    let d = ch_len(strand.rest[0].sub(g.strands[gi].rest[0]))
+                    if d < best { best = d; nearest = .Some(gi) }
+                }
+            }
+        }
+        let state = strand.root.seed
+        for i in 0..strand.rest.len() {
+            let t = i.to_f64() / g.segments.to_f64()
+            let p = strand.rest[i]
+            if nearest is .Some(gi) && clump > 0.0 {
+                let guide_p = g.strands[gi].rest[i]
+                let offset = strand.rest[0].sub(g.strands[gi].rest[0])
+                p = p.add(guide_p.add(offset).sub(p).scale(clump * t))
+            }
+            if curl != 0.0 && i > 0 {
+                let axis = ch_unit(strand.rest[g.segments].sub(strand.rest[0]))
+                let helper = if axis.y.abs() < 0.9 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+                let u = ch_unit(axis.cross(helper))
+                let v = axis.cross(u)
+                let angle = curl * t * 6.283185307179586
+                let r = strand.length * 0.05 * t
+                p = p.add(u.scale(angle.cos() * r)).add(v.scale(angle.sin() * r))
+            }
+            if noise > 0.0 && i > 0 {
+                let d1 = ch_rng(mut state)
+                state = d1.0
+                let d2 = ch_rng(mut state)
+                state = d2.0
+                let d3 = ch_rng(mut state)
+                state = d3.0
+                p = p.add(Vec3 {
+                    x: (d1.1 - 0.5) * noise * t
+                    y: (d2.1 - 0.5) * noise * t
+                    z: (d3.1 - 0.5) * noise * t
+                })
+            }
+            strand.rest[i] = p
+            strand.points[i] = p
+            strand.prev[i] = p
+        }
+        g.strands[si] = strand
+    }
+    true
+}
+
+pub fn HairGroom.set_scalp_velocity(mut g: HairGroom, velocity: Vec3) -> bool {
+    if !ch_finite(velocity) { return false }
+    g.scalp_velocity = velocity
+    true
+}
+
+pub fn HairGroom.set_radius(mut g: HairGroom, radius: f64) -> bool {
+    if !(radius > 0.0 && radius.is_finite()) { return false }
+    g.radius = radius
+    true
+}
+
+pub fn HairGroom.set_material(mut g: HairGroom, material: Option<u64>) -> bool {
+    g.material = material
+    true
+}
+
+pub fn HairGroom.material(g: HairGroom) -> Option<u64> { g.material }
+pub fn HairGroom.strand_count(g: HairGroom) -> u64 { g.strands.len() }
+pub fn HairGroom.guide_count(g: HairGroom) -> u64 {
+    let n: u64 = 0
+    for i in 0..g.strands.len() { if g.strands[i].guide { n += 1 } }
+    n
+}
+pub fn HairGroom.ticks(g: HairGroom) -> u64 { g.ticks }
+pub fn HairGroom.time(g: HairGroom) -> f64 { g.ticks.to_f64() * g.dt }
+pub fn HairGroom.root_drift(g: HairGroom) -> f64 { g.last_root_drift }
+pub fn HairGroom.scalp_origin(g: HairGroom) -> Vec3 { g.scalp_origin }
+
+pub fn HairGroom.strand_points(g: HairGroom, id: u64) -> Option<Vec<Vec3>> {
+    if id >= g.strands.len() { return .None }
+    .Some(g.strands[id].points.clone())
+}
+
+pub fn HairGroom.strand_root(g: HairGroom, id: u64) -> Option<HairRoot> {
+    if id >= g.strands.len() { return .None }
+    .Some(g.strands[id].root)
+}
+
+pub fn HairGroom.strand_length(g: HairGroom, id: u64) -> Option<f64> {
+    if id >= g.strands.len() { return .None }
+    let total = 0.0
+    for i in 1..g.strands[id].points.len() {
+        total += ch_len(g.strands[id].points[i].sub(g.strands[id].points[i - 1]))
+    }
+    .Some(total)
+}
+
+/// Targeted repair: re-root one strand (new face/barycentrics),
+/// preserving its ID, guide flag and every other strand exactly.
+pub fn HairGroom.repair_root(mut g: HairGroom, id: u64, root: HairRoot) -> bool {
+    let root = HairRoot { face: root.face, barycentric: root.barycentric, seed: root.seed % 9007199254740992u64 }
+    if id >= g.strands.len() { return false }
+    if !ch_root_valid(g.scalp, root) { return false }
+    let length = g.strands[id].length
+    if ch_strand_rest(g, root, length) is .Some(points) {
+        g.strands[id].root = root
+        g.strands[id].rest = points.clone()
+        g.strands[id].points = points.clone()
+        g.strands[id].prev = points
+        return true
+    }
+    false
+}
+
+/// Strand dynamics: Verlet integration with gravity, root pinned to
+/// the moving scalp, length constraints (segment rest lengths from the
+/// groomed rest shape) and bend smoothing toward the rest direction.
+pub fn HairGroom.step(mut g: HairGroom) -> bool {
+    g.scalp_origin = g.scalp_origin.add(g.scalp_velocity.scale(g.dt))
+    let drift: f64 = 0.0
+    for si in 0..g.strands.len() {
+        let strand = g.strands[si].clone()
+        if ch_scalp_point(g.scalp, strand.root) is .Some(found) {
+            let root_point = found.0.add(g.scalp_origin)
+            drift = drift.max(ch_len(strand.points[0].sub(root_point)))
+            strand.points[0] = root_point
+            strand.prev[0] = root_point
+        } else { return false }
+        for i in 1..strand.points.len() {
+            let velocity = strand.points[i].sub(strand.prev[i]).scale(0.98)
+            strand.prev[i] = strand.points[i]
+            strand.points[i] = strand.points[i].add(velocity).add(g.gravity.scale(g.dt * g.dt))
+        }
+        for iteration in 0..8 {
+            strand.points[0] = strand.rest[0].add(g.scalp_origin)
+            for i in 1..strand.points.len() {
+                let rest_len = ch_len(strand.rest[i].sub(strand.rest[i - 1]))
+                let delta = strand.points[i].sub(strand.points[i - 1])
+                let dist = ch_len(delta)
+                if dist < 0.000000000001 { continue }
+                let correction = delta.scale((dist - rest_len) / dist)
+                if i == 1 {
+                    strand.points[i] = strand.points[i].sub(correction)
+                } else {
+                    strand.points[i] = strand.points[i].sub(correction.scale(0.5))
+                    strand.points[i - 1] = strand.points[i - 1].add(correction.scale(0.5))
+                }
+            }
+            // Bend: pull toward rest-shape direction from the root.
+            for i in 2..strand.points.len() {
+                let rest_dir = strand.rest[i].sub(strand.rest[i - 2])
+                let target = strand.points[i - 2].add(rest_dir)
+                strand.points[i] = strand.points[i].add(target.sub(strand.points[i]).scale(0.05))
+            }
+        }
+        g.strands[si] = strand
+    }
+    g.last_root_drift = drift
+    g.ticks += 1
+    true
+}
+
+pub fn HairGroom.step_n(mut g: HairGroom, steps: u64) -> bool {
+    if steps == 0 || steps > 100000 { return false }
+    for i in 0..steps {
+        if !g.step() { return false }
+    }
+    true
+}
+
+/// Radius-tapered tube mesh over all strands (render curves as
+/// geometry; radial segments around each strand point, parallel
+/// transported frames). Material binding is carried by the asset.
+pub fn HairGroom.tube_mesh(g: HairGroom, radial: u64) -> Option<Mesh> {
+    if radial < 3 || radial > 16 { return .None }
+    let mesh = Mesh.new()
+    for si in 0..g.strands.len() {
+        let strand = g.strands[si].clone()
+        let base = mesh.vertex_count()
+        let frame_u = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        for i in 0..strand.points.len() {
+            let t = i.to_f64() / g.segments.to_f64()
+            let r = g.radius * (1.0 - 0.7 * t)
+            let tangent = if i + 1 < strand.points.len() {
+                ch_unit(strand.points[i + 1].sub(strand.points[i]))
+            } else {
+                ch_unit(strand.points[i].sub(strand.points[i - 1]))
+            }
+            if ch_len(tangent) == 0.0 { continue }
+            if frame_u.sub(tangent.scale(frame_u.dot(tangent))).dot(frame_u) < 0.01 {
+                frame_u = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+            }
+            frame_u = ch_unit(frame_u.sub(tangent.scale(frame_u.dot(tangent))))
+            let frame_v = tangent.cross(frame_u)
+            for k in 0..radial {
+                let angle = k.to_f64() / radial.to_f64() * 6.283185307179586
+                let offset = frame_u.scale(angle.cos() * r).add(frame_v.scale(angle.sin() * r))
+                mesh.add_vertex(strand.points[i].add(offset))
+            }
+        }
+        for i in 0..g.segments {
+            for k in 0..radial {
+                let k2 = (k + 1) % radial
+                let a = base + i * radial + k
+                let b = base + i * radial + k2
+                let c = base + (i + 1) * radial + k
+                let d = base + (i + 1) * radial + k2
+                mesh.add_face(Face { a: a, b: c, c: b })
+                mesh.add_face(Face { a: b, b: c, c: d })
+            }
+        }
+    }
+    .Some(mesh)
+}
+
+pub struct HairSnapshot {
+    priv points: Vec<Vec<Vec3>>
+    priv prev: Vec<Vec<Vec3>>
+    priv ticks: u64
+    priv scalp_origin: Vec3
+}
+
+pub fn HairGroom.snapshot(g: HairGroom) -> HairSnapshot {
+    let points: Vec<Vec<Vec3>> = []
+    let prev: Vec<Vec<Vec3>> = []
+    for i in 0..g.strands.len() {
+        points.push(g.strands[i].points.clone())
+        prev.push(g.strands[i].prev.clone())
+    }
+    HairSnapshot { points: points, prev: prev, ticks: g.ticks, scalp_origin: g.scalp_origin }
+}
+
+pub fn HairGroom.restore(mut g: HairGroom, snapshot: HairSnapshot) -> bool {
+    if snapshot.points.len() != g.strands.len() { return false }
+    for i in 0..g.strands.len() {
+        g.strands[i].points = snapshot.points[i].clone()
+        g.strands[i].prev = snapshot.prev[i].clone()
+    }
+    g.ticks = snapshot.ticks
+    g.scalp_origin = snapshot.scalp_origin
+    true
+}
+
+// -------------------------------------------------------- scene assets
+
+pub struct GarmentAsset {
+    priv garment: GarmentCloth
+    priv object: u64
+}
+
+pub struct HairAsset {
+    priv groom: HairGroom
+    priv object: u64
+}
+
+fn ch_replace_mesh(mut s: Scene, object: u64, move mesh: Mesh) -> bool {
+    if object >= s.objects.len() { return false }
+    s.objects[object].mesh = move mesh
+    s.objects[object].mesh_revision += 1
+    s.objects[object].topology_revision += 1
+    s.objects[object].local_cache = .None
+    s.cached_bvh = .None
+    s.cached_tlas = .None
+    s.dirty_objects = []
+    true
+}
+
+pub fn Scene.add_garment(mut s: Scene, expected: u64, move garment: GarmentCloth) -> Option<u64> {
+    if expected != s.revision { return .None }
+    let staged = s.clone()
+    if staged.add(move garment.mesh(), ss_identity(), .None) is .Some(object) {
+        let id = staged.garments.len()
+        staged.garments.push(GarmentAsset { garment: move garment, object: object })
+        staged.revision += 1
+        s = move staged
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn Scene.garment_count(s: Scene) -> u64 { s.garments.len() }
+
+pub fn Scene.garment_object(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.garments.len() { return .None }
+    .Some(s.garments[id].object)
+}
+
+pub fn Scene.garment_step(mut s: Scene, expected: u64, id: u64, steps: u64, bake: bool) -> bool {
+    if expected != s.revision || id >= s.garments.len() { return false }
+    let staged = s.clone()
+    let ok = if bake {
+        staged.garments[id].garment.bake(steps)
+    } else {
+        staged.garments[id].garment.step_n(steps)
+    }
+    if !ok { return false }
+    let object = staged.garments[id].object
+    if !ch_replace_mesh(mut staged, object, staged.garments[id].garment.mesh()) { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.garment_add_mesh_collider(mut s: Scene, expected: u64, id: u64, move collider: MeshCollider) -> Option<u64> {
+    if expected != s.revision || id >= s.garments.len() { return .None }
+    let staged = s.clone()
+    if staged.garments[id].garment.add_mesh_collider(move collider) is .Some(cid) {
+        staged.revision += 1
+        s = move staged
+        return .Some(cid)
+    }
+    .None
+}
+
+pub fn Scene.garment_add_rigid_sphere(mut s: Scene, expected: u64, id: u64, sphere: RigidSphere) -> Option<u64> {
+    if expected != s.revision || id >= s.garments.len() { return .None }
+    let staged = s.clone()
+    if staged.garments[id].garment.add_rigid_sphere(sphere) is .Some(rid) {
+        staged.revision += 1
+        s = move staged
+        return .Some(rid)
+    }
+    .None
+}
+
+pub fn Scene.garment_attach(mut s: Scene, expected: u64, id: u64, particle: u64, anchor: Vec3, velocity: Vec3) -> Option<u64> {
+    if expected != s.revision || id >= s.garments.len() { return .None }
+    let staged = s.clone()
+    if staged.garments[id].garment.attach(particle, anchor, velocity) is .Some(aid) {
+        staged.revision += 1
+        s = move staged
+        return .Some(aid)
+    }
+    .None
+}
+
+pub fn Scene.garment_inspect(s: Scene, id: u64) -> Option<(f64, u64, u64, u64, f64, f64)> {
+    if id >= s.garments.len() { return .None }
+    let g = s.garments[id].garment
+    .Some((g.time(), g.particle_count(), g.face_count(), g.tear_count(), g.max_stretch(), g.max_penetration()))
+}
+
+pub fn Scene.add_hair_groom(mut s: Scene, expected: u64, move groom: HairGroom) -> Option<u64> {
+    if expected != s.revision { return .None }
+    let staged = s.clone()
+    if groom.tube_mesh(5) is .Some(mesh) {
+        if staged.add(move mesh, ss_identity(), .None) is .Some(object) {
+            if groom.material() is .Some(material) {
+                if material < staged.materials.len() {
+                    staged.objects[object].material = .Some(material)
+                }
+            }
+            let id = staged.hair_grooms.len()
+            staged.hair_grooms.push(HairAsset { groom: move groom, object: object })
+            staged.revision += 1
+            s = move staged
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+pub fn Scene.hair_count(s: Scene) -> u64 { s.hair_grooms.len() }
+
+pub fn Scene.hair_object(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.hair_grooms.len() { return .None }
+    .Some(s.hair_grooms[id].object)
+}
+
+pub fn Scene.hair_step(mut s: Scene, expected: u64, id: u64, steps: u64) -> bool {
+    if expected != s.revision || id >= s.hair_grooms.len() { return false }
+    let staged = s.clone()
+    if !staged.hair_grooms[id].groom.step_n(steps) { return false }
+    let object = staged.hair_grooms[id].object
+    if staged.hair_grooms[id].groom.tube_mesh(5) is .Some(mesh) {
+        if !ch_replace_mesh(mut staged, object, move mesh) { return false }
+    } else { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.hair_inspect(s: Scene, id: u64) -> Option<(f64, u64, u64, f64)> {
+    if id >= s.hair_grooms.len() { return .None }
+    let g = s.hair_grooms[id].groom
+    .Some((g.time(), g.strand_count(), g.guide_count(), g.root_drift()))
+}
+
+// ------------------------------------------- authored project records
+// Encoded/decoded here; project.blood only wires the optional
+// "garments" / "hair_grooms" scene fields (omitted when empty, so
+// documents without them stay byte-identical).
+
+fn ch_jfaces(faces: Vec<Face>) -> Json {
+    let flat: Vec<u64> = []
+    for i in 0..faces.len() {
+        flat.push(faces[i].a)
+        flat.push(faces[i].b)
+        flat.push(faces[i].c)
+    }
+    jflat_u64(flat)
+}
+
+fn ch_dfaces(value: Json, key: str, vertex_count: u64) -> Option<Vec<Face>> {
+    let flat = dflat_u64(parr(value, key) ?? return .None) ?? return .None
+    if flat.len() % 3 != 0 || flat.len() / 3 > 131072 { return .None }
+    let faces: Vec<Face> = []
+    let i: u64 = 0
+    while i < flat.len() {
+        if flat[i] >= vertex_count || flat[i + 1] >= vertex_count || flat[i + 2] >= vertex_count { return .None }
+        faces.push(Face { a: flat[i], b: flat[i + 1], c: flat[i + 2] })
+        i += 3
+    }
+    .Some(faces)
+}
+
+fn jgarment(asset: GarmentAsset, id: u64) -> Json {
+    let g = asset.garment
+    let positions: Vec<Vec3> = []
+    let velocities: Vec<Vec3> = []
+    let inv_masses: Vec<f64> = []
+    let pins: Vec<Json> = []
+    for i in 0..g.net.particles.len() {
+        positions.push(g.net.particles[i].position)
+        velocities.push(g.net.particles[i].velocity)
+        inv_masses.push(g.net.particles[i].inv_mass)
+        if g.net.pins[i] is .Some(pin) { pins.push(jv3(pin)) } else { pins.push(Json.Null) }
+    }
+    let constraints: Vec<Json> = []
+    for i in 0..g.net.constraints.len() {
+        let c = g.net.constraints[i]
+        constraints.push(Json.Object([
+            jf("a", ju(c.a)), jf("b", ju(c.b)), jf("rest", jn(c.rest))
+            jf("compliance", jn(c.compliance)), jf("kind", ju(c.kind))
+        ]))
+    }
+    let colliders: Vec<Json> = []
+    for i in 0..g.net.colliders.len() {
+        let c = g.net.colliders[i]
+        colliders.push(Json.Object([
+            jf("kind", ju(c.collider.kind)), jf("radius", jn(c.collider.radius))
+            jf("half", jv3(c.collider.half)), jf("normal", jv3(c.collider.normal))
+            jf("offset", jn(c.collider.offset)), jf("center", jv3(c.center))
+            jf("friction", jn(c.friction)), jf("restitution", jn(c.restitution))
+            jf("thickness", jn(c.thickness))
+        ]))
+    }
+    let mesh_colliders: Vec<Json> = []
+    for i in 0..g.mesh_colliders.len() {
+        let c = g.mesh_colliders[i]
+        let triangles: Vec<Vec3> = []
+        for k in 0..c.triangles.len() {
+            triangles.push(c.triangles[k].a)
+            triangles.push(c.triangles[k].b)
+            triangles.push(c.triangles[k].c)
+        }
+        mesh_colliders.push(Json.Object([
+            jf("triangles", jflat_vec3(triangles)), jf("center", jv3(c.center))
+            jf("linear_velocity", jv3(c.linear_velocity))
+            jf("angular_velocity", jv3(c.angular_velocity))
+            jf("friction", jn(c.friction)), jf("thickness", jn(c.thickness))
+            jf("rotation", jv3(c.rotation))
+        ]))
+    }
+    let rigid: Vec<Json> = []
+    for i in 0..g.rigid.len() {
+        let r = g.rigid[i]
+        rigid.push(Json.Object([
+            jf("center", jv3(r.center)), jf("velocity", jv3(r.velocity))
+            jf("radius", jn(r.radius)), jf("mass", jn(r.mass)), jf("friction", jn(r.friction))
+        ]))
+    }
+    let attachments: Vec<Json> = []
+    for i in 0..g.attachments.len() {
+        let a = g.attachments[i]
+        attachments.push(Json.Object([
+            jf("particle", ju(a.particle)), jf("anchor", jv3(a.anchor)), jf("velocity", jv3(a.velocity))
+        ]))
+    }
+    let tears: Vec<Json> = []
+    for i in 0..g.tears.len() {
+        let t = g.tears[i]
+        tears.push(Json.Object([
+            jf("tick", ju(t.tick)), jf("a", ju(t.a)), jf("b", ju(t.b)), jf("stretch", jn(t.stretch))
+        ]))
+    }
+    Json.Object([
+        jf("type", js("garment")), jf("schema", ju(1)), jf("id", ju(id))
+        jf("object", ju(asset.object))
+        jf("positions", jflat_vec3(positions)), jf("velocities", jflat_vec3(velocities))
+        jf("inv_masses", jflat_f64(inv_masses)), jf("pins", Json.Array(pins))
+        jf("constraints", Json.Array(constraints))
+        jf("faces", ch_jfaces(g.faces.clone())), jf("rest_faces", ch_jfaces(g.rest_faces.clone()))
+        jf("colliders", Json.Array(colliders)), jf("mesh_colliders", Json.Array(mesh_colliders))
+        jf("rigid", Json.Array(rigid)), jf("attachments", Json.Array(attachments))
+        jf("tears", Json.Array(tears)), jf("topology_version", ju(g.topology_version))
+        jf("tear_threshold", jn(g.tear_threshold)), jf("pressure", jn(g.pressure))
+        jf("closed", jb(g.closed)), jf("gravity", jv3(g.gravity)), jf("dt", jn(g.dt))
+        jf("ticks", ju(g.net.ticks)), jf("wind", jv3(g.net.wind))
+        jf("wind_drag", jn(g.net.wind_drag)), jf("damping", jn(g.net.damping))
+        jf("substeps", ju(g.net.substeps)), jf("iterations", ju(g.net.iterations))
+        jf("thickness", jn(g.net.thickness)), jf("self_collision", jb(g.net.self_collision))
+    ])
+}
+
+fn dgarment(value: Json, id: u64, object_count: u64) -> Option<GarmentAsset> {
+    if pstr(value.clone(), "type") is .Some(kind) { if kind != "garment" { return .None } } else { return .None }
+    if pu64(value.clone(), "id") is .Some(found) { if found != id { return .None } } else { return .None }
+    let object = pu64(value.clone(), "object") ?? return .None
+    if object >= object_count { return .None }
+    let positions = dflat_vec3(parr(value.clone(), "positions") ?? return .None) ?? return .None
+    let velocities = dflat_vec3(parr(value.clone(), "velocities") ?? return .None) ?? return .None
+    let inv_masses = dflat_f64(parr(value.clone(), "inv_masses") ?? return .None) ?? return .None
+    if positions.len() < 3 || positions.len() > 65536 { return .None }
+    if velocities.len() != positions.len() || inv_masses.len() != positions.len() { return .None }
+    let dt = pf64(value.clone(), "dt") ?? return .None
+    let gravity = pvec3(value.clone(), "gravity") ?? return .None
+    if XpbdNetwork.new(dt, gravity) is .Some(net) {
+        for i in 0..positions.len() {
+            if !(inv_masses[i] > 0.0) { return .None }
+            net.particles.push(SimParticle { position: positions[i], velocity: velocities[i], inv_mass: inv_masses[i] })
+            net.prev.push(positions[i])
+            net.pins.push(.None)
+        }
+        let raw_pins = parr(value.clone(), "pins") ?? return .None
+        if raw_pins.len() != positions.len() { return .None }
+        for i in 0..raw_pins.len() {
+            if !raw_pins[i].clone().is_null() {
+                let pin = dvec3(raw_pins[i].clone()) ?? return .None
+                net.pins[i] = .Some(pin)
+            }
+        }
+        let raw_constraints = parr(value.clone(), "constraints") ?? return .None
+        if raw_constraints.len() > 524288 { return .None }
+        for i in 0..raw_constraints.len() {
+            let item = raw_constraints[i].clone()
+            let a = pu64(item.clone(), "a") ?? return .None
+            let b = pu64(item.clone(), "b") ?? return .None
+            if a >= positions.len() || b >= positions.len() || a == b { return .None }
+            let rest = pf64(item.clone(), "rest") ?? return .None
+            let compliance = pf64(item.clone(), "compliance") ?? return .None
+            let kind = pu64(item, "kind") ?? return .None
+            if !(rest > 0.0) || compliance < 0.0 || kind > 3 { return .None }
+            net.constraints.push(SimConstraint { a: a, b: b, rest: rest, compliance: compliance, kind: kind })
+        }
+        let raw_colliders = parr(value.clone(), "colliders") ?? return .None
+        for i in 0..raw_colliders.len() {
+            let item = raw_colliders[i].clone()
+            let collider = SimCollider {
+                collider: Collider {
+                    kind: pu64(item.clone(), "kind") ?? return .None
+                    radius: pf64(item.clone(), "radius") ?? return .None
+                    half: pvec3(item.clone(), "half") ?? return .None
+                    half_height: 0.0
+                    normal: pvec3(item.clone(), "normal") ?? return .None
+                    offset: pf64(item.clone(), "offset") ?? return .None
+                }
+                center: pvec3(item.clone(), "center") ?? return .None
+                friction: pf64(item.clone(), "friction") ?? return .None
+                restitution: pf64(item.clone(), "restitution") ?? return .None
+                thickness: pf64(item, "thickness") ?? return .None
+            }
+            if net.add_collider(collider).is_none() { return .None }
+        }
+        net.wind = pvec3(value.clone(), "wind") ?? return .None
+        net.wind_drag = pf64(value.clone(), "wind_drag") ?? return .None
+        net.damping = pf64(value.clone(), "damping") ?? return .None
+        net.substeps = pu64(value.clone(), "substeps") ?? return .None
+        net.iterations = pu64(value.clone(), "iterations") ?? return .None
+        net.thickness = pf64(value.clone(), "thickness") ?? return .None
+        net.self_collision = pbool(value.clone(), "self_collision") ?? return .None
+        net.ticks = pu64(value.clone(), "ticks") ?? return .None
+        if net.substeps == 0 || net.substeps > 256 || net.iterations == 0 || net.iterations > 100 { return .None }
+        let mesh_colliders: Vec<MeshCollider> = []
+        let raw_mesh = parr(value.clone(), "mesh_colliders") ?? return .None
+        if raw_mesh.len() > 64 { return .None }
+        for i in 0..raw_mesh.len() {
+            let item = raw_mesh[i].clone()
+            let flat = dflat_vec3(parr(item.clone(), "triangles") ?? return .None) ?? return .None
+            if flat.len() == 0 || flat.len() % 3 != 0 { return .None }
+            let triangles: Vec<Triangle> = []
+            let k: u64 = 0
+            while k < flat.len() {
+                triangles.push(Triangle { a: flat[k], b: flat[k + 1], c: flat[k + 2] })
+                k += 3
+            }
+            mesh_colliders.push(MeshCollider {
+                triangles: triangles
+                center: pvec3(item.clone(), "center") ?? return .None
+                linear_velocity: pvec3(item.clone(), "linear_velocity") ?? return .None
+                angular_velocity: pvec3(item.clone(), "angular_velocity") ?? return .None
+                friction: pf64(item.clone(), "friction") ?? return .None
+                thickness: pf64(item.clone(), "thickness") ?? return .None
+                rotation: pvec3(item, "rotation") ?? return .None
+            })
+        }
+        let rigid: Vec<RigidSphere> = []
+        let raw_rigid = parr(value.clone(), "rigid") ?? return .None
+        for i in 0..raw_rigid.len() {
+            let item = raw_rigid[i].clone()
+            if RigidSphere.new(
+                pvec3(item.clone(), "center") ?? return .None,
+                pvec3(item.clone(), "velocity") ?? return .None,
+                pf64(item.clone(), "radius") ?? return .None,
+                pf64(item.clone(), "mass") ?? return .None,
+                pf64(item, "friction") ?? return .None
+            ) is .Some(sphere) { rigid.push(sphere) } else { return .None }
+        }
+        let attachments: Vec<GarmentAttachment> = []
+        let raw_attach = parr(value.clone(), "attachments") ?? return .None
+        for i in 0..raw_attach.len() {
+            let item = raw_attach[i].clone()
+            let particle = pu64(item.clone(), "particle") ?? return .None
+            if particle >= positions.len() { return .None }
+            attachments.push(GarmentAttachment {
+                particle: particle
+                anchor: pvec3(item.clone(), "anchor") ?? return .None
+                velocity: pvec3(item, "velocity") ?? return .None
+            })
+        }
+        let tears: Vec<TearEvent> = []
+        let raw_tears = parr(value.clone(), "tears") ?? return .None
+        for i in 0..raw_tears.len() {
+            let item = raw_tears[i].clone()
+            tears.push(TearEvent {
+                tick: pu64(item.clone(), "tick") ?? return .None
+                a: pu64(item.clone(), "a") ?? return .None
+                b: pu64(item.clone(), "b") ?? return .None
+                stretch: pf64(item, "stretch") ?? return .None
+            })
+        }
+        let garment = GarmentCloth {
+            net: move net
+            rest_faces: ch_dfaces(value.clone(), "rest_faces", positions.len()) ?? return .None
+            faces: ch_dfaces(value.clone(), "faces", positions.len()) ?? return .None
+            mesh_colliders: mesh_colliders
+            rigid: rigid
+            attachments: attachments
+            tear_threshold: pf64(value.clone(), "tear_threshold") ?? return .None
+            tears: tears
+            topology_version: pu64(value.clone(), "topology_version") ?? return .None
+            pressure: pf64(value.clone(), "pressure") ?? return .None
+            closed: pbool(value, "closed") ?? return .None
+            cache: []
+            recording: false
+            last_contacts: 0
+            last_max_penetration: 0.0
+            gravity: gravity
+            dt: dt
+        }
+        if garment.pressure != 0.0 && !garment.closed { return .None }
+        return .Some(GarmentAsset { garment: move garment, object: object })
+    }
+    .None
+}
+
+fn jhair(asset: HairAsset, id: u64) -> Json {
+    let g = asset.groom
+    let scalp_vertices: Vec<Vec3> = []
+    for i in 0..g.scalp.vertex_count() {
+        if g.scalp.vertex(i) is .Some(v) { scalp_vertices.push(v) }
+    }
+    let scalp_faces: Vec<Face> = []
+    for i in 0..g.scalp.face_count() {
+        if g.scalp.face(i) is .Some(f) { scalp_faces.push(f) }
+    }
+    let strands: Vec<Json> = []
+    for i in 0..g.strands.len() {
+        let s = g.strands[i]
+        strands.push(Json.Object([
+            jf("id", ju(s.id)), jf("face", ju(s.root.face))
+            jf("barycentric", jv3(s.root.barycentric)), jf("seed", ju(s.root.seed))
+            jf("guide", jb(s.guide)), jf("length", jn(s.length))
+            jf("points", jflat_vec3(s.points.clone()))
+            jf("prev", jflat_vec3(s.prev.clone()))
+            jf("rest", jflat_vec3(s.rest.clone()))
+        ]))
+    }
+    Json.Object([
+        jf("type", js("hair_groom")), jf("schema", ju(1)), jf("id", ju(id))
+        jf("object", ju(asset.object))
+        jf("scalp_vertices", jflat_vec3(scalp_vertices))
+        jf("scalp_faces", ch_jfaces(scalp_faces))
+        jf("strands", Json.Array(strands)), jf("density", jflat_f64(g.density.clone()))
+        jf("segments", ju(g.segments)), jf("gravity", jv3(g.gravity)), jf("dt", jn(g.dt))
+        jf("ticks", ju(g.ticks)), jf("scalp_origin", jv3(g.scalp_origin))
+        jf("scalp_velocity", jv3(g.scalp_velocity)), jf("radius", jn(g.radius))
+        jf("material", jopt(g.material)), jf("clump", jn(g.clump))
+        jf("curl", jn(g.curl)), jf("noise", jn(g.noise))
+    ])
+}
+
+fn dhair(value: Json, id: u64, object_count: u64, material_count: u64) -> Option<HairAsset> {
+    if pstr(value.clone(), "type") is .Some(kind) { if kind != "hair_groom" { return .None } } else { return .None }
+    if pu64(value.clone(), "id") is .Some(found) { if found != id { return .None } } else { return .None }
+    let object = pu64(value.clone(), "object") ?? return .None
+    if object >= object_count { return .None }
+    let vertices = dflat_vec3(parr(value.clone(), "scalp_vertices") ?? return .None) ?? return .None
+    if vertices.len() == 0 || vertices.len() > 65536 { return .None }
+    let scalp = Mesh.new()
+    for i in 0..vertices.len() { scalp.add_vertex(vertices[i]) }
+    let faces = ch_dfaces(value.clone(), "scalp_faces", vertices.len()) ?? return .None
+    if faces.len() == 0 { return .None }
+    for i in 0..faces.len() {
+        if scalp.add_face(faces[i]).is_none() { return .None }
+    }
+    let segments = pu64(value.clone(), "segments") ?? return .None
+    let dt = pf64(value.clone(), "dt") ?? return .None
+    let gravity = pvec3(value.clone(), "gravity") ?? return .None
+    if HairGroom.new(move scalp, segments, dt, gravity) is .Some(groom) {
+        let density = dflat_f64(parr(value.clone(), "density") ?? return .None) ?? return .None
+        if density.len() != groom.density.len() { return .None }
+        for i in 0..density.len() {
+            if density[i] < 0.0 { return .None }
+        }
+        groom.density = density
+        let raw_strands = parr(value.clone(), "strands") ?? return .None
+        if raw_strands.len() > 65536 { return .None }
+        for i in 0..raw_strands.len() {
+            let item = raw_strands[i].clone()
+            if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
+            let root = HairRoot {
+                face: pu64(item.clone(), "face") ?? return .None
+                barycentric: pvec3(item.clone(), "barycentric") ?? return .None
+                seed: pu64(item.clone(), "seed") ?? return .None
+            }
+            if !ch_root_valid(groom.scalp, root) { return .None }
+            let points = dflat_vec3(parr(item.clone(), "points") ?? return .None) ?? return .None
+            let prev = dflat_vec3(parr(item.clone(), "prev") ?? return .None) ?? return .None
+            let rest = dflat_vec3(parr(item.clone(), "rest") ?? return .None) ?? return .None
+            if points.len() != segments + 1 || prev.len() != segments + 1 || rest.len() != segments + 1 { return .None }
+            let length = pf64(item.clone(), "length") ?? return .None
+            if !(length > 0.0) { return .None }
+            groom.strands.push(HairStrand {
+                id: i
+                root: root
+                guide: pbool(item, "guide") ?? return .None
+                points: points
+                prev: prev
+                rest: rest
+                length: length
+            })
+        }
+        groom.ticks = pu64(value.clone(), "ticks") ?? return .None
+        groom.scalp_origin = pvec3(value.clone(), "scalp_origin") ?? return .None
+        groom.scalp_velocity = pvec3(value.clone(), "scalp_velocity") ?? return .None
+        groom.radius = pf64(value.clone(), "radius") ?? return .None
+        if !(groom.radius > 0.0) { return .None }
+        let material = popt(value.clone(), "material") ?? return .None
+        if material is .Some(m) {
+            if m >= material_count { return .None }
+        }
+        groom.material = material
+        groom.clump = pf64(value.clone(), "clump") ?? return .None
+        groom.curl = pf64(value.clone(), "curl") ?? return .None
+        groom.noise = pf64(value, "noise") ?? return .None
+        return .Some(HairAsset { groom: move groom, object: object })
+    }
+    .None
+}

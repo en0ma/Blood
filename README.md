@@ -86,6 +86,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/simulation.md` — XPBD cloth, soft bodies and particle emission (M09)
 - `docs/particles.md` — particle emitters, forces/fields, trails, cache/seek, instanced rendering (M21)
 - `docs/fluids.md` — MAC smoke/fire, PIC/FLIP liquid, SDF volumes, volume rendering, cache/seek (M23)
+- `docs/cloth-hair.md` — garment cloth, mesh colliders, tearing, hair grooming (M22)
 - `docs/interchange.md` — OBJ/MTL, glTF, STL, PLY and native scene JSON import/export (M13)
 - `docs/perception.md` — BVH spatial queries and structured defect inspection (M11)
 - `docs/splines-text.md` — spline depth, stroke + user-supplied outline-font text, sweep/wrap and title paths (M18)
