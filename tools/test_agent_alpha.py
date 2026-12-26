@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Agent alpha end-to-end tests against the real engine binary.
+
+Run after `blood build`:  python3 tools/test_agent_alpha.py
+Engine: $BLOOD_ENGINE or repo-root ./app. Not part of `blood test`
+(which covers the session layer in server_tests.blood); this covers
+transport, MCP framing and the shipped examples.
+"""
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENGINE = os.environ.get("BLOOD_ENGINE", os.path.join(ROOT, "app"))
+
+
+def run_engine(args, stdin=""):
+    return subprocess.run([ENGINE] + args, input=stdin, text=True,
+                          capture_output=True, timeout=60)
+
+
+class ServeTransport(unittest.TestCase):
+    def test_session_persistence_and_malformed_resilience(self):
+        lines = [
+            '{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[2,2,2]}}',
+            "not json",
+            '{"jsonrpc":"2.0","id":2,"method":"scene.describe"}',
+            '{"jsonrpc":"2.0","id":3,"method":"server.shutdown"}',
+            '{"jsonrpc":"2.0","id":4,"method":"scene.describe"}',
+        ]
+        proc = run_engine(["serve"], "\n".join(lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertEqual(len(out), 4)  # shutdown ends session, 5th unanswered
+        self.assertEqual(out[0]["result"], {"revision": 1, "object": 0})
+        self.assertEqual(out[1]["error"]["code"], -32700)
+        self.assertEqual(out[2]["result"]["object_count"], 1)
+        self.assertTrue(out[3]["result"]["shutdown"])
+
+    def test_eof_without_shutdown_exits_clean(self):
+        proc = run_engine(["serve"],
+                          '{"jsonrpc":"2.0","id":1,"method":"server.info"}\n')
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("0.1.0-alpha", proc.stdout)
+
+    def test_partial_last_line_at_eof_is_handled(self):
+        proc = run_engine(["serve"],
+                          '{"jsonrpc":"2.0","id":1,"method":"server.info"}')
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn('"name":"blood"', proc.stdout)
+
+
+class CliModes(unittest.TestCase):
+    def test_version_and_help(self):
+        self.assertIn("0.1.0-alpha", run_engine(["version"]).stdout)
+        self.assertIn("serve", run_engine(["help"]).stdout)
+        self.assertEqual(run_engine(["bogus"]).returncode, 2)
+
+    def test_request_and_discover(self):
+        proc = run_engine(["request",
+                           '{"jsonrpc":"2.0","id":1,"method":"protocol.discover","params":{"limit":100}}'])
+        self.assertEqual(proc.returncode, 0)
+        ops = json.loads(proc.stdout)["result"]["operations"]
+        self.assertGreaterEqual(len(ops), 18)
+        bad = run_engine(["request", '{"jsonrpc":"2.0","id":1,"method":"nope"}'])
+        self.assertEqual(bad.returncode, 1)
+
+    def test_examples_match_golden_output(self):
+        for name in ("district", "product", "array"):
+            proc = run_engine(["script", os.path.join(ROOT, "examples", f"{name}.jsonl")])
+            self.assertEqual(proc.returncode, 0, f"{name}: {proc.stdout} {proc.stderr}")
+            with open(os.path.join(ROOT, "examples", f"{name}.expected.jsonl")) as fh:
+                self.assertEqual(proc.stdout, fh.read(), name)
+
+
+class McpAdapter(unittest.TestCase):
+    def run_mcp(self, messages):
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "tools", "blood_mcp.py")],
+            input="\n".join(json.dumps(m) for m in messages) + "\n",
+            text=True, capture_output=True, timeout=60,
+            env={**os.environ, "BLOOD_ENGINE": ENGINE})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return [json.loads(l) for l in proc.stdout.splitlines()]
+
+    def test_initialize_tools_and_call(self):
+        out = self.run_mcp([
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "blood_object_create_box",
+                        "arguments": {"size": [2, 2, 2]}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+             "params": {"name": "blood_boolean_create",
+                        "arguments": {"a": 0, "b": 0, "mode": "difference"}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "ping"},
+        ])
+        self.assertEqual(out[0]["result"]["serverInfo"]["name"], "blood")
+        tools = out[1]["result"]["tools"]
+        self.assertGreaterEqual(len(tools), 18)
+        create = next(t for t in tools if t["name"] == "blood_object_create_box")
+        self.assertIn("size", create["inputSchema"]["required"])
+        self.assertEqual(out[2]["result"]["structuredContent"],
+                         {"revision": 1, "object": 0})
+        self.assertFalse(out[2]["result"]["isError"])
+        self.assertTrue(out[3]["result"]["isError"])  # self-difference rejected
+        self.assertEqual(out[4]["result"], {})
+
+    def test_unknown_tool_and_method(self):
+        out = self.run_mcp([
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "blood_nope", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/list"},
+        ])
+        self.assertTrue(out[0]["result"]["isError"])
+        self.assertEqual(out[1]["error"]["code"], -32601)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
