@@ -1109,6 +1109,26 @@ pub fn operation_registry() -> Vec<OperationSpec> {
         spec("branch.discard", true, "Discard a preview branch (always allowed, including stale branches)", [
             param("name", "string", true, "Branch name")
         ])
+        spec("job.submit", true, "Submit a cooperative background job (render.image|observe.buffers|io.export|sim.step|physics.step|scene.evaluate|animate.evaluate|mograph.evaluate) pinned to the routed scene/branch snapshot and project generation; returns a typed handle with deterministic progress/cost. Mutating jobs stage on the pin and commit atomically as one undoable step only if the live target is unchanged; idempotency_key replays the original handle", [
+            param("method", "string", true, "Job operation name (see summary)")
+            param("params", "object", false, "Operation params (no scene/branch/idempotency_key routing fields; expected_revision guards the pinned revision)")
+            param("chunk_size", "integer", false, "Work units per chunk: render rows (default 8), sim/physics steps (default 16), else 1")
+            param("max_units", "integer", false, "Upfront budget in work units; jobs needing more reject at submit")
+        ])
+        spec("job.poll", true, "Advance a job by bounded chunks (cooperative single-process execution) and return progress/cost, plus result when completed; cancelled jobs must job.resume first, stale-generation jobs fail closed", [
+            param("job", "integer", true, "Job handle from job.submit")
+            param("chunks", "integer", false, "Chunks to advance this poll, 1..64 (default 1)")
+        ])
+        spec("job.status", false, "Read job state, progress, cost, stale flag and result/error without advancing it", [
+            param("job", "integer", true, "Job handle from job.submit")
+        ])
+        spec("job.cancel", true, "Cancel a queued/running job at a chunk boundary; checkpoint retained for job.resume, live scene untouched; completed/failed jobs conflict", [
+            param("job", "integer", true, "Job handle from job.submit")
+        ])
+        spec("job.resume", true, "Resume a cancelled job from its retained checkpoint; stale-generation jobs fail closed", [
+            param("job", "integer", true, "Job handle from job.submit")
+        ])
+        spec("job.list", false, "List session jobs with handles, states, progress and cost", [])
         spec("transaction.batch", true, "Apply operations atomically: all commit or none do. Entries {method, params, as?}; later params may reference earlier results with typed refs {\"$$ref\":\"alias.field\",\"$$type\":\"object_id\"}; omitted expected_revision in an entry means the staged revision; alias map returns only on success; nested batches and session/project.open entries reject", [
             revision_param(true)
             param("operations", "array", true, "Array of {method, params, as?} entries (max 256)")
@@ -1359,12 +1379,16 @@ fn execute_discover(params: Json) -> (Option<Json>, Option<ProtocolError>) {
             JsonField { key: "project_generation", value: Json.Bool(true) }
             JsonField { key: "idempotency_keys", value: Json.Bool(true) }
             JsonField { key: "typed_batch_refs", value: Json.Bool(true) }
-            JsonField { key: "jobs", value: Json.Bool(false) }
+            JsonField { key: "jobs", value: Json.Bool(true) }
+            JsonField { key: "job_methods", value: Json.Array([Json.Text("render.image"), Json.Text("observe.buffers"), Json.Text("io.export"), Json.Text("sim.step"), Json.Text("physics.step"), Json.Text("scene.evaluate"), Json.Text("animate.evaluate"), Json.Text("mograph.evaluate")]) }
+            JsonField { key: "cost_reporting", value: Json.Bool(true) }
         ]) }
         JsonField { key: "limits", value: Json.Object([
             JsonField { key: "max_input_bytes", value: json_number(json_max_input_bytes()) }
             JsonField { key: "max_depth", value: json_number(json_max_depth()) }
             JsonField { key: "max_nodes", value: json_number(json_max_nodes()) }
+            JsonField { key: "max_active_jobs", value: json_number(job_max_jobs()) }
+            JsonField { key: "max_chunks_per_poll", value: json_number(job_max_chunks_per_poll()) }
         ]) }
     ])), .None)
 }
@@ -2897,7 +2921,15 @@ fn decode_render_light(value: Json) -> Option<RenderLight> {
     if light.valid() { .Some(light) } else { .None }
 }
 
-fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Option<ProtocolError>) {
+struct RenderRequest {
+    priv camera: RenderCamera
+    priv lights: Vec<RenderLight>
+    priv settings: RenderSettings
+}
+
+// Shared render/observe parameter decoding: the one-shot operations
+// and cooperative render jobs validate identically.
+fn decode_render_request(s: Scene, params: Json) -> (Option<RenderRequest>, Option<ProtocolError>) {
     if check_known_fields(params, render_param_names()) is .Some(e) { return (.None, .Some(e)) }
     if revision_guard(s, params, false) is .Some(e) { return (.None, .Some(e)) }
     let settings = RenderSettings.default(64, 64)
@@ -2957,7 +2989,13 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
             }
         } else { return (.None, .Some(invalid_params("lights must be an array"))) }
     }
-    if s.render_image(camera, lights, settings) is .Some(image) {
+    (.Some(RenderRequest { camera: camera, lights: lights, settings: settings }), .None)
+}
+
+// Encode a completed render (one-shot or assembled from job row
+// chunks) as the render.image / observe.buffers result.
+fn render_result_json(s: Scene, image: RenderImage, camera: RenderCamera, params: Json, observe: bool) -> (Option<Json>, Option<ProtocolError>) {
+    if true {
         let stats = image.stats()
         let fields: Vec<JsonField> = [
             JsonField { key: "width", value: json_number(image.width) }
@@ -3035,6 +3073,17 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
         fields.push(JsonField { key: "bytes", value: json_number(bytes.len()) })
         fields.push(JsonField { key: "image_base64", value: Json.Text(base64_encode(bytes)) })
         return (.Some(result_with_revision(s, fields)), .None)
+    }
+    (.None, .Some(rejected("render rejected (invalid evaluated scene or settings)")))
+}
+
+fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Option<ProtocolError>) {
+    let decoded = decode_render_request(s, params.clone())
+    if decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
+    if decoded.0 is .Some(request) {
+        if s.render_image(request.camera, request.lights.clone(), request.settings) is .Some(image) {
+            return render_result_json(s, image, request.camera, params, observe)
+        }
     }
     (.None, .Some(rejected("render rejected (invalid evaluated scene or settings)")))
 }
@@ -4813,12 +4862,14 @@ fn error_kind(code: i64) -> str {
     if code == rpc_scene_not_found() { return "scene_not_found" }
     if code == rpc_branch_conflict() { return "branch_conflict" }
     if code == rpc_branch_not_found() { return "branch_not_found" }
+    if code == rpc_job_not_found() { return "job_not_found" }
+    if code == rpc_job_conflict() { return "job_conflict" }
     if code == rpc_rejected() { return "rejected" }
     "internal_error"
 }
 
 fn error_retryable(code: i64) -> bool {
-    code == rpc_stale_revision() || code == rpc_branch_conflict()
+    code == rpc_stale_revision() || code == rpc_branch_conflict() || code == rpc_job_conflict()
 }
 
 fn rpc_error_response(id: Json, error: ProtocolError, revision: u64) -> Json {
