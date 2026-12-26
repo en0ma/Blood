@@ -28,11 +28,7 @@ and `tools/*.py` as the adapters (`BLOOD_ENGINE=/path/to/app`).
 ### MCP (recommended)
 
 `blood-mcp` is a zero-dependency Python stdlib MCP stdio server. Tools
-are generated dynamically from `protocol.discover` (22 operations at
-alpha: create/duplicate/transform/visibility/reparent/inspect,
-`boolean.create`, modeling fill/collapse/simplify/repair, UV
-unwrap/report, MoGraph cloner/effector/evaluate/inspect, raycast,
-atomic `transaction.batch`, discovery).
+are generated dynamically from `protocol.discover` at runtime. Check the registry for the installed build.
 
 ```json
 { "mcpServers": { "blood": { "command": "/home/you/.local/bin/blood-mcp" } } }
@@ -76,17 +72,24 @@ blood-agent discover                          # Python client, same surface
 - `array.jsonl` — 4×4 cube grid via duplicate+transform batch
   (duplicate+transform pattern; MoGraph cloners: mograph.create_cloner).
 
-## Honest alpha limits
+## Preview and inspect
 
-- No render/observe protocol operations yet: observe via
-  `scene.describe`, `object.inspect`, `query.raycast`, `uv.report`.
-  `blood-engine` with no arguments renders the reference scene
-  (PPM/CSV artifacts) — that is not yet agent-driven.
-- No object delete (`object.set_visible(false)` is removal), no
-  scene persistence/save-load, no multi-scene routing, no auth —
-  stdio is a local trust boundary, do not expose it to a network.
-- One scene per process; checkpoint-per-mutation is a full clone, so
-  very large scenes will be slow before they are wrong.
-- Pre-alpha engine: capabilities beyond the registry (animation,
-  rigging, simulation, production rendering) are roadmap items
-  (M06–M14 and the M15+ extension), not hidden features.
+Send these requests after creating a box in the same session. The second
+request selects camera-axis meters and center-ray IDs for spatial checks.
+
+```jsonl
+{"jsonrpc":"2.0","id":5,"method":"render.image","params":{"width":64,"height":64}}
+{"jsonrpc":"2.0","id":6,"method":"observe.buffers","params":{"width":64,"height":64,"buffers":["object_ids","axial_depths"]}}
+```
+
+Use the same expected_revision on both reads when edits may intervene.
+See [rendering](rendering.md) and [materials](materials.md) for limits.
+
+## Alpha limits
+
+- One scene per process. Keep stdio local. The server has no authentication.
+- Hiding an object preserves its ID and data. There is no object deletion.
+- Mutations checkpoint the scene. Profile large batches before scaling.
+- `io.export` supports evaluated snapshots. Keep your authoring script
+  and assets for replay because snapshots omit authored state such as
+  animation curves and shader graphs.

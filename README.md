@@ -5,12 +5,11 @@ An independent, headless, Cinema 4D-class 3D engine written in native
 agents: agents own creative intent, the engine owns geometry, evaluation,
 rendering and observation.
 
-> **Status: pre-alpha, in active development.** The scene document, mesh and
-> solid-geometry core, CPU reference renderer and observation passes work and
-> are tested. Production solid Booleans (roadmap M01) are the current focus.
-> The agent authoring protocol, asset interchange and several simulation and
-> character capabilities are not implemented yet. No feature should be assumed
-> supported until it is implemented and tested.
+> **Pre-alpha.** Use `protocol.discover` to inspect the running build.
+> Agents can author geometry, materials and animation, render previews
+> and inspect observations. Scene JSON exports evaluated content and
+> cannot restore a fully editable project. See the
+> [production review](docs/production-review.md) for proposed release gates.
 
 ## What exists today
 
@@ -20,19 +19,17 @@ rendering and observation.
   splines and parametric surfaces, UVs and per-face material bindings.
 - Solid geometry and Booleans (union / intersection / difference) with
   coplanar ownership, provenance, mixed materials and atomic batches.
-- CPU reference renderer: PBR lighting, BVH acceleration, shadows,
-  reflections, and synchronized observation output (RGB, depth, normals,
-  object/material IDs) as PPM/CSV artifacts.
-- Animation tracks, deformers, rigid-body and simulation primitives.
-- 290+ native tests plus executable smoke scenes, run in CI on every push.
+- CPU rendering with sampled direct lighting, material graphs, PNG/PPM
+  previews and synchronized observations. Separate BVH/TLAS paths exist.
+- Animation curves, MoGraph, rigging, rigid bodies and simulation primitives.
+- Native tests, executable smoke scenes and reference artifacts in CI.
 
 ## Roadmap
 
 Capability-driven, tracked in GitHub issues: the
 [engineering roadmap (#103)](https://github.com/en0ma/Blood/issues/103)
-covers M01–M14, from production solid geometry through MoGraph, animation,
-rigging, simulation, production rendering, agent perception and authoring,
-extensibility/interchange, and final production acceptance. A capability is
+covers M01–M29. M14 checks integration and M29 checks creative workflows
+across six domains. A capability is
 only closed when its acceptance criteria are verified on `main`.
 
 ## Agent alpha: install and connect

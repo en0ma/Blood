@@ -110,3 +110,8 @@ materials. A failed graph sample retains the stored material and mapped
 normal. Reuse a ShadeCache only for the same compiled graph and shading
 context. Start a new cache when either changes. Dirty indices refer to
 nodes in that graph. The cache does not detect a changed UV or view.
+
+Scene assignment compiles the evaluation order once. Updating the graph
+or its images replaces that plan. Image-only assets retain the stored
+material until shading nodes are assigned. Node evaluation borrows the
+intermediate value array. No measured rendering speedup is claimed.
