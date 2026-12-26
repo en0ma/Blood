@@ -1602,13 +1602,15 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("particles", "array", false, "Particle system IDs evaluated to each frame time (each subframe when temporal) and rendered/composited by render mode (max 64, no duplicates; M21 slice 2)")
             param("smoke", "array", false, "Smoke system IDs seeked to each frame time and volume-composited (max 64, no duplicates; M23)")
             param("liquid", "array", false, "Liquid system IDs seeked to each frame time; surface mesh renders (max 64, no duplicates; M23)")
+            param("physics", "array", false, "Rigid physics world IDs stepped to each frame time in frame-interval increments (forward-only: frame times before the pinned solver time reject; max 64, no duplicates; M29 wrap-up)")
+            param("garments", "array", false, "Garment IDs stepped to each frame time in frame-interval increments (forward-only; temporal frames evaluate at frame center; max 64, no duplicates; M29 wrap-up)")
             param("width", "integer", false, "Image width 1..256 (default 64)")
             param("height", "integer", false, "Image height 1..256 (default 64)")
             param("samples", "integer", false, "Samples per pixel 1..16, seeded stratified (default 1)")
             param("seed", "integer", false, "Sampling seed; fixed seed reproduces identical digests (default 0)")
             param("camera", "object", false, "Same camera object as render.image")
             param("physical_camera", "object", false, "Physical camera object; renders temporal frames through it (distortion, depth of field, vignette, exposure, shutter)")
-            param("camera_id", "integer", false, "Stored camera asset ID (mutually exclusive with physical_camera)")
+            param("camera_id", "integer", false, "Stored camera asset ID (mutually exclusive with physical_camera); camera animation channels are read back after evaluation at frame center/subframes/shutter boundaries, so focal/eye moves reach sequence pixels (M29 wrap-up)")
             param("lights", "array", false, "Same lights array as render.image")
             param("exposure", "number", false, "Display exposure >= 0 (default 1)")
             param("curve", "string", false, "linear|reinhard|filmic|aces tone curve (default filmic; aces = ACES fitted, M16)")
@@ -6295,6 +6297,10 @@ fn decode_render_light(value: Json) -> Option<RenderLight> {
 struct RenderRequest {
     priv camera: RenderCamera
     priv physical: Option<PhysicalCamera>
+    // Stored camera asset ID when the request named camera_id:
+    // temporal/GI/sequence paths read the evaluated asset so
+    // camera animation channels reach the pixels (M29 wrap-up).
+    priv camera_id: Option<u64>
     priv lights: Vec<RenderLight>
     priv settings: RenderSettings
     // M16 temporal options, raw as authored; resolve_temporal
@@ -6494,6 +6500,7 @@ fn decode_render_request(s: Scene, params: Json) -> (Option<RenderRequest>, Opti
         } else { return (.None, .Some(invalid_params("lights must be an array"))) }
     }
     let physical: Option<PhysicalCamera> = .None
+    let camera_id: Option<u64> = .None
     if params.clone().field("physical_camera") is .Some(value) {
         if decode_physical_camera(value) is .Some(decoded) {
             physical = .Some(decoded)
@@ -6508,6 +6515,7 @@ fn decode_render_request(s: Scene, params: Json) -> (Option<RenderRequest>, Opti
         if value.as_u64() is .Some(id) {
             if s.scene_camera(id) is .Some(decoded) {
                 physical = .Some(decoded)
+                camera_id = .Some(id)
             } else {
                 return (.None, .Some(invalid_params("camera_id does not name a camera asset")))
             }
@@ -6741,7 +6749,7 @@ fn decode_render_request(s: Scene, params: Json) -> (Option<RenderRequest>, Opti
         return (.None, .Some(invalid_params("camera_output stereo/equirect/rolling_shutter needs physical_camera or camera_id")))
     }
     (.Some(RenderRequest {
-        camera: camera, physical: physical, lights: lights, settings: settings
+        camera: camera, physical: physical, camera_id: camera_id, lights: lights, settings: settings
         shutter_seconds: shutter_seconds, shutter_phase: shutter_phase
         temporal_samples: temporal_samples, aperture_samples: aperture_samples
         time: time, animation: animation, cloners: cloners, particles: particles
@@ -7127,7 +7135,7 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
                     }
                     if temporal_physical_camera(request.clone()) is .Some(physical) {
                         let staged = s.clone()
-                        if staged.render_temporal_gi_frame(request.time, physical, .None, request.lights.clone(), settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone()) is .Some(frame) {
+                        if staged.render_temporal_gi_frame_systems(request.time, physical, .None, request.lights.clone(), settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), request.camera_id) is .Some(frame) {
                             let denoised = apply_gi_denoise(request.clone(), move frame.gi.clone())
                             let result = denoised.0
                             result.image.revision = s.revision()
@@ -7194,7 +7202,7 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
                 }
                 if temporal_physical_camera(request.clone()) is .Some(physical) {
                     let staged = s.clone()
-                    if staged.render_temporal_frame_particles(request.time, physical, .None, request.lights.clone(), settings, resolved, request.animation, request.cloners.clone(), request.particles.clone()) is .Some(frame) {
+                    if staged.render_temporal_frame_systems(request.time, physical, .None, request.lights.clone(), settings, resolved, request.animation, request.cloners.clone(), request.particles.clone(), request.camera_id) is .Some(frame) {
                         // Observation identity binds to the live
                         // authored revision; subframe evaluation
                         // on the staged clone is derived state.
@@ -7271,10 +7279,33 @@ struct SequenceRequest {
     priv particles: Vec<u64>
     priv smoke: Vec<u64>
     priv liquid: Vec<u64>
+    // Rigid physics worlds / garments stepped to each frame
+    // (M29 wrap-up); forward-only, frame-interval increments.
+    priv physics: Vec<u64>
+    priv garments: Vec<u64>
+}
+
+fn decode_id_array(params: Json, name: str, count: u64, label: str) -> (Vec<u64>, Option<ProtocolError>) {
+    let ids: Vec<u64> = []
+    if params.clone().field(name) is .Some(v) {
+        if v.as_array() is .Some(items) {
+            if items.len() > 64 { return (ids, .Some(invalid_params("${label} exceeds the 64-system protocol limit"))) }
+            for i in 0..items.len() {
+                if items[i].clone().as_u64() is .Some(id) {
+                    if id >= count { return (ids, .Some(invalid_params("${label}[${i}] must be an existing ${label} ID"))) }
+                    for j in 0..ids.len() {
+                        if ids[j] == id { return (ids, .Some(invalid_params("${label} must not contain duplicates"))) }
+                    }
+                    ids.push(id)
+                } else { return (ids, .Some(invalid_params("${label} must be an array of integer IDs"))) }
+            }
+        } else { return (ids, .Some(invalid_params("${label} must be an array"))) }
+    }
+    (ids, .None)
 }
 
 fn sequence_param_names() -> Vec<str> {
-    ["expected_revision", "start_frame", "frame_count", "fps_num", "fps_den", "animation", "cloners", "particles", "smoke", "liquid", "volumes", "width", "height", "samples", "seed", "camera", "physical_camera", "camera_id", "lights", "exposure", "curve", "srgb", "background", "environment", "reflections", "gi_bounces", "gi_samples", "gi_emissive_sampling", "gi_adaptive", "gi_target_error", "gi_denoise", "gi_denoise_radius", "gi_denoise_strength", "gi_portals", "gi_guiding", "gi_guide_strength", "gi_temporal_denoise", "gi_temporal_denoise_strength", "shutter_seconds", "shutter_phase", "temporal_samples", "aperture_samples"]
+    ["expected_revision", "start_frame", "frame_count", "fps_num", "fps_den", "animation", "cloners", "particles", "smoke", "liquid", "physics", "garments", "volumes", "width", "height", "samples", "seed", "camera", "physical_camera", "camera_id", "lights", "exposure", "curve", "srgb", "background", "environment", "reflections", "gi_bounces", "gi_samples", "gi_emissive_sampling", "gi_adaptive", "gi_target_error", "gi_denoise", "gi_denoise_radius", "gi_denoise_strength", "gi_portals", "gi_guiding", "gi_guide_strength", "gi_temporal_denoise", "gi_temporal_denoise_strength", "shutter_seconds", "shutter_phase", "temporal_samples", "aperture_samples"]
 }
 
 /// Resolved temporal spec for a sequence request, or .None for
@@ -7391,6 +7422,12 @@ fn decode_sequence_request(s: Scene, params: Json) -> (Option<SequenceRequest>, 
             }
         } else { return (.None, .Some(invalid_params("liquid must be an array"))) }
     }
+    let physics_decoded = decode_id_array(params.clone(), "physics", s.physics_world_count(), "physics")
+    if physics_decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
+    let physics = physics_decoded.0
+    let garments_decoded = decode_id_array(params.clone(), "garments", s.garment_count(), "garments")
+    if garments_decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
+    let garments = garments_decoded.0
     // Render sub-request: copy only render fields, validated by the
     // shared decoder exactly as render.image.
     let render_fields: Vec<JsonField> = []
@@ -7403,7 +7440,7 @@ fn decode_sequence_request(s: Scene, params: Json) -> (Option<SequenceRequest>, 
     if decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
     if decoded.0 is .Some(request) {
         let settings = request.settings
-        let sequence_request = SequenceRequest { spec: spec, render: request.clone(), animation: animation, cloners: cloners, particles: particles.clone(), smoke: smoke.clone(), liquid: liquid.clone() }
+        let sequence_request = SequenceRequest { spec: spec, render: request.clone(), animation: animation, cloners: cloners, particles: particles.clone(), smoke: smoke.clone(), liquid: liquid.clone(), physics: physics, garments: garments }
         let joint = settings.samples
         if sequence_temporal(sequence_request.clone()) is .Some(temporal) {
             if smoke.len() > 0 || liquid.len() > 0 {
@@ -7632,21 +7669,40 @@ fn execute_render_sequence(s: Scene, params: Json) -> (Option<Json>, Option<Prot
             if temporal.is_some() && physical.is_none() {
                 return (.None, .Some(invalid_params("temporal GI sequence needs a physical_camera/camera_id")))
             }
-            if staged.render_sequence_gi(request.spec, render.camera, physical, render.lights.clone(), render.settings, temporal, gi, render.gi_portals.clone(), request.animation, request.cloners.clone(), gi_temporal_denoise_settings(render.clone()), gi_denoise_settings(render.clone())) is .Some(result) {
+            if staged.render_sequence_gi_systems(request.spec, render.camera, physical, render.lights.clone(), render.settings, temporal, gi, render.gi_portals.clone(), request.animation, request.cloners.clone(), gi_temporal_denoise_settings(render.clone()), gi_denoise_settings(render.clone()), render.camera_id, request.physics.clone(), request.garments.clone()) is .Some(result) {
                 return (.Some(gi_sequence_result_json(s.revision(), request, result.frames, result.hierarchy_builds, result.hierarchy_refits)), .None)
             }
             return (.None, .Some(rejected("GI sequence rejected (invalid evaluated scene, animation/cloner evaluation, or settings)")))
         }
         if sequence_temporal(request.clone()) is .Some(temporal) {
             if temporal_physical_camera(render.clone()) is .Some(physical) {
-                if staged.render_sequence_temporal_particles(request.spec, physical, .None, render.lights.clone(), render.settings, temporal, request.animation, request.cloners.clone(), request.particles.clone()) is .Some(result) {
+                if staged.render_sequence_temporal_systems(request.spec, physical, .None, render.lights.clone(), render.settings, temporal, request.animation, request.cloners.clone(), request.particles.clone(), render.camera_id, request.physics.clone(), request.garments.clone()) is .Some(result) {
                     return (.Some(temporal_sequence_result_json(s.revision(), request, result.frames, result.hierarchy_builds, result.hierarchy_refits)), .None)
                 }
                 return (.None, .Some(rejected("temporal sequence rejected (invalid evaluated scene, animation/cloner evaluation, or settings)")))
             }
             return (.None, .Some(invalid_params("temporal sequence needs a perspective camera or physical_camera/camera_id")))
         }
-        if staged.render_sequence_fluids(request.spec, render.camera, render.lights.clone(), render.settings, request.animation, request.cloners.clone(), request.particles.clone(), request.smoke.clone(), request.liquid.clone(), render.volumes) is .Some(result) {
+        if staged.render_sequence_range_systems(request.spec, 0, request.spec.frame_count, render.camera, render.camera_id, render.lights.clone(), render.settings, request.animation, request.cloners.clone(), request.particles.clone(), request.smoke.clone(), request.liquid.clone(), render.volumes, request.physics.clone(), request.garments.clone()) is .Some(frames) {
+            let total_valid: u64 = 0
+            for i in 0..frames.len() {
+                total_valid += frames[i].valid_pixels
+            }
+            let result = SequenceResult {
+                start_frame: request.spec.start_frame
+                frame_count: request.spec.frame_count
+                fps_num: request.spec.fps_num
+                fps_den: request.spec.fps_den
+                width: render.settings.width
+                height: render.settings.height
+                samples: render.settings.samples
+                seed: render.settings.seed
+                manifest_digest: sequence_manifest_digest(frames.clone())
+                frames: frames
+                total_valid_pixels: total_valid
+                hierarchy_builds: staged.object_hierarchy_builds()
+                hierarchy_refits: staged.object_hierarchy_refits()
+            }
             return (.Some(sequence_result_json(s.revision(), request, result.frames, result.hierarchy_builds, result.hierarchy_refits)), .None)
         }
     }

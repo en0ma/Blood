@@ -1267,6 +1267,58 @@ class TextSlice2(unittest.TestCase):
             os.unlink(path)
 
 
+    def test_m29_sequence_solvers_and_camera_channels(self):
+        # M29 wrap-up: render.sequence steps rigid/garment solvers
+        # and reads the evaluated stored camera (focal push), with
+        # chunked-job manifest == one-shot and live state untouched.
+        def call(i, method, params, revision=None):
+            params = dict(params)
+            if params.pop("mutate", False):
+                params["expected_revision"] = revision
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params}
+        lines = [
+            call(1, "object.create_box", {"mutate": True, "size": [8, 0.2, 8], "origin": [0, -0.1, 0]}, 0),
+            call(2, "object.create_box", {"mutate": True, "size": [0.8, 0.8, 0.8], "origin": [-1.2, 2.2, 0]}, 1),
+            call(3, "physics.create_world", {"mutate": True, "dt": 1 / 240, "gravity": [0, -10, 0], "substeps": 4}, 2),
+            call(4, "physics.add_body", {"mutate": True, "world": 0, "shape": "plane", "dynamic": False}, 3),
+            call(5, "physics.add_body", {"mutate": True, "world": 0, "object": 1, "shape": "box", "half_extents": [0.4, 0.4, 0.4], "mass": 1}, 4),
+        ]
+        # Known revision counts: garment.create adds
+        # object+garment (2), every other mutation adds one.
+        lines.append(call(6, "garment.create", {"mutate": True, "cols": 6, "rows": 6, "pin_edge": 0}, 5))
+        lines.append(call(7, "camera.add", {"mutate": True, "camera": {"eye": [0, 1.4, 6], "target": [0, 0.7, 0], "focal_mm": 24}}, 7))
+        lines.append(call(8, "animate.create", {"mutate": True}, 8))
+        lines.append(call(9, "animate.bind", {"mutate": True, "animation": 0, "channel": "camera.focal_mm", "target": 0, "layers": [{"keys": [{"time": 0, "value": 24}, {"time": 1, "value": 60}]}]}, 9))
+        seq = {"frame_count": 13, "fps_num": 24, "fps_den": 1,
+               "width": 32, "height": 24, "samples": 1, "seed": 5,
+               "animation": 0, "physics": [0], "garments": [0],
+               "camera_id": 0}
+        lines.append(call(10, "render.sequence", seq))
+        lines.append(call(11, "job.submit", {"method": "render.sequence", "params": seq, "chunk_size": 5}))
+        lines.append(call(12, "job.poll", {"job": 1, "chunks": 64}))
+        lines.append(call(13, "physics.inspect", {"world": 0}))
+        snap = dict(seq)
+        del snap["camera_id"]
+        snap["physical_camera"] = {"eye": [0, 1.4, 6], "target": [0, 0.7, 0], "focal_mm": 24}
+        lines.append(call(14, "render.sequence", snap))
+        lines.append({"jsonrpc": "2.0", "id": 15, "method": "server.shutdown"})
+        proc = run_engine(["serve"], "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertNotIn("error", entry, entry)
+        digest = out[9]["result"]["manifest_digest"]
+        self.assertEqual(out[11]["result"]["state"], "completed")
+        self.assertEqual(out[11]["result"]["result"]["manifest_digest"], digest)
+        self.assertEqual(out[12]["result"]["time"], 0)
+        self.assertNotEqual(out[13]["result"]["manifest_digest"], digest)
+        frames = out[9]["result"]["frames"]
+        self.assertEqual(len(frames), 13)
+        self.assertNotEqual(frames[0]["digest"], frames[12]["digest"])
+
+
+
 class McpAdapter(unittest.TestCase):
     def run_mcp(self, messages):
         proc = subprocess.run(
