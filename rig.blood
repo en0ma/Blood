@@ -1,0 +1,954 @@
+namespace spatial
+
+// M07 character rigging and skinning foundation (issue #110): joint
+// hierarchies with rest/bind poses, normalized skin weights, linear-blend
+// and dual-quaternion skinning, FK pose application with joint limits,
+// analytic two-bone IK and FABRIK chain IK, and revision-guarded scene
+// rig assets whose deformed output object keeps stable IDs.
+//
+// A `Skeleton` is authored data: joints in append-only order (parents
+// always precede children, so cycles are unrepresentable), each with a
+// rest-local transform and a pose delta (rotation about the joint origin
+// plus a translation offset) applied on top of rest. World transforms are
+// a pure function of the skeleton; skinning is a pure function of
+// (bind vertices, skeleton, weights, mode). The scene layer stores rig
+// assets bound to a source object and materializes the deformed mesh into
+// a dedicated output object, rewriting only its vertices so face IDs,
+// materials and attributes survive pose changes.
+//
+// Skin modes: 0 linear blend, 1 dual quaternion.
+
+pub fn rig_max_joints() -> u64 { 512 }
+pub fn rig_max_influences() -> u64 { 8 }
+pub fn rig_skin_linear() -> u64 { 0 }
+pub fn rig_skin_dual_quaternion() -> u64 { 1 }
+
+fn rig_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn rig_one() -> Vec3 { Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+fn rig_identity_q() -> Quaternion { Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+fn rig_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn rig_length(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+/// Twist limit about a joint-local axis. The twist component of the pose
+/// rotation about `axis` is clamped into [min_angle, max_angle] radians;
+/// swing (rotation about perpendicular axes) is preserved.
+@derive(Copy)
+pub struct JointLimit {
+    pub enabled: bool
+    pub axis: Vec3
+    pub min_angle: f64
+    pub max_angle: f64
+}
+
+pub fn JointLimit.none() -> JointLimit {
+    JointLimit { enabled: false, axis: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, min_angle: 0.0, max_angle: 0.0 }
+}
+
+pub fn JointLimit.twist(axis: Vec3, min_angle: f64, max_angle: f64) -> JointLimit {
+    JointLimit { enabled: true, axis: axis, min_angle: min_angle, max_angle: max_angle }
+}
+
+pub fn JointLimit.valid(limit: JointLimit) -> bool {
+    if !limit.enabled { return true }
+    rig_finite(limit.axis) && limit.axis.dot(limit.axis) > 0.0
+        && limit.min_angle.is_finite() && limit.max_angle.is_finite()
+        && limit.min_angle <= limit.max_angle
+        && limit.min_angle >= -std.f64.PI && limit.max_angle <= std.f64.PI
+}
+
+/// Clamp the twist of `q` about the limit axis into range, preserving
+/// swing. Returns .None for invalid input.
+pub fn JointLimit.clamp(limit: JointLimit, q: Quaternion) -> Option<Quaternion> {
+    if !limit.valid() { return .None }
+    if q.unit() is .Some(unit_q) {
+        if !limit.enabled { return .Some(unit_q) }
+        if limit.axis.unit() is .Some(axis) {
+            // Swing-twist decomposition: twist = normalized projection of
+            // q onto the (axis, w) plane; swing = q * twist^-1.
+            let proj = Vec3 { x: unit_q.x, y: unit_q.y, z: unit_q.z }.dot(axis)
+            let norm = (proj * proj + unit_q.w * unit_q.w).sqrt()
+            if norm < 0.000000000001 {
+                // Pure 180-degree swing: no twist component to clamp.
+                return .Some(unit_q)
+            }
+            let twist = Quaternion {
+                x: axis.x * proj / norm
+                y: axis.y * proj / norm
+                z: axis.z * proj / norm
+                w: unit_q.w / norm
+            }
+            let angle = 2.0 * (proj / norm).atan2(unit_q.w / norm)
+            let clamped = angle.max(limit.min_angle).min(limit.max_angle)
+            if clamped == angle { return .Some(unit_q) }
+            let twist_inverse = Quaternion { x: -twist.x, y: -twist.y, z: -twist.z, w: twist.w }
+            let swing = unit_q.compose(twist_inverse)
+            if Quaternion.axis_angle(axis, clamped) is .Some(new_twist) {
+                return swing.compose(new_twist).unit()
+            }
+        }
+    }
+    .None
+}
+
+pub struct Joint {
+    pub parent: Option<u64>
+    pub rest_local: Transform
+    pub pose_rotation: Quaternion
+    pub pose_translation: Vec3
+    pub limit: JointLimit
+}
+
+pub struct Skeleton {
+    priv joints: Vec<Joint>
+}
+
+pub fn Skeleton.new() -> Skeleton {
+    Skeleton { joints: [] }
+}
+
+pub fn Skeleton.joint_count(s: Skeleton) -> u64 { s.joints.len() }
+
+pub fn Skeleton.joint(s: Skeleton, id: u64) -> Option<Joint> {
+    s.joints.get_cloned(id)
+}
+
+/// Append a joint. Parents must already exist (append-only IDs make
+/// hierarchy cycles unrepresentable). Rest basis must be invertible and
+/// finite; the limit must be valid.
+pub fn Skeleton.add_joint(mut s: Skeleton, parent: Option<u64>, rest_local: Transform, limit: JointLimit) -> Option<u64> {
+    if s.joints.len() >= rig_max_joints() { return .None }
+    if parent is .Some(p) {
+        if p >= s.joints.len() { return .None }
+    }
+    if !rig_finite(rest_local.x) || !rig_finite(rest_local.y) || !rig_finite(rest_local.z) || !rig_finite(rest_local.origin) {
+        return .None
+    }
+    if rest_local.inverse().is_none() { return .None }
+    if !limit.valid() { return .None }
+    let id = s.joints.len()
+    s.joints.push(Joint {
+        parent: parent
+        rest_local: rest_local
+        pose_rotation: rig_identity_q()
+        pose_translation: rig_zero()
+        limit: limit
+    })
+    .Some(id)
+}
+
+pub fn Skeleton.valid(s: Skeleton) -> bool {
+    if s.joints.len() == 0 || s.joints.len() > rig_max_joints() { return false }
+    for i in 0..s.joints.len() {
+        let joint = s.joints[i].clone()
+        if joint.parent is .Some(p) {
+            if p >= i { return false }
+        }
+        if !rig_finite(joint.rest_local.origin) || joint.rest_local.inverse().is_none() { return false }
+        if joint.pose_rotation.unit().is_none() || !rig_finite(joint.pose_translation) { return false }
+        if !joint.limit.valid() { return false }
+    }
+    true
+}
+
+fn rig_pose_local(joint: Joint) -> Option<Transform> {
+    if Transform.trs(joint.pose_translation, joint.pose_rotation, rig_one()) is .Some(delta) {
+        return .Some(joint.rest_local.compose(delta))
+    }
+    .None
+}
+
+/// World transform of every joint in rest pose (bind pose).
+pub fn Skeleton.rest_worlds(s: Skeleton) -> Option<Vec<Transform>> {
+    if !s.valid() { return .None }
+    let worlds: Vec<Transform> = []
+    for i in 0..s.joints.len() {
+        let joint = s.joints[i].clone()
+        if joint.parent is .Some(p) {
+            worlds.push(worlds[p].compose(joint.rest_local))
+        } else {
+            worlds.push(joint.rest_local)
+        }
+    }
+    .Some(move worlds)
+}
+
+/// World transform of every joint in the current pose.
+pub fn Skeleton.pose_worlds(s: Skeleton) -> Option<Vec<Transform>> {
+    if !s.valid() { return .None }
+    let worlds: Vec<Transform> = []
+    for i in 0..s.joints.len() {
+        let joint = s.joints[i].clone()
+        if rig_pose_local(joint) is .Some(local) {
+            if joint.parent is .Some(p) {
+                worlds.push(worlds[p].compose(local))
+            } else {
+                worlds.push(local)
+            }
+        } else { return .None }
+    }
+    .Some(move worlds)
+}
+
+pub fn Skeleton.joint_world(s: Skeleton, id: u64) -> Option<Transform> {
+    if s.pose_worlds() is .Some(worlds) {
+        return worlds.get_cloned(id)
+    }
+    .None
+}
+
+pub fn Skeleton.joint_rest_world(s: Skeleton, id: u64) -> Option<Transform> {
+    if s.rest_worlds() is .Some(worlds) {
+        return worlds.get_cloned(id)
+    }
+    .None
+}
+
+/// Inverse bind matrix per joint: inverse of the rest world transform.
+pub fn Skeleton.inverse_bind(s: Skeleton) -> Option<Vec<Transform>> {
+    if s.rest_worlds() is .Some(worlds) {
+        let inverses: Vec<Transform> = []
+        for i in 0..worlds.len() {
+            if worlds[i].inverse() is .Some(inverse) {
+                inverses.push(inverse)
+            } else { return .None }
+        }
+        return .Some(move inverses)
+    }
+    .None
+}
+
+/// Skin matrix per joint: pose world composed with inverse bind. At rest
+/// pose every skin matrix is the identity.
+pub fn Skeleton.skin_matrices(s: Skeleton) -> Option<Vec<Transform>> {
+    if s.pose_worlds() is .Some(worlds) {
+        if s.inverse_bind() is .Some(inverses) {
+            let matrices: Vec<Transform> = []
+            for i in 0..worlds.len() {
+                matrices.push(worlds[i].compose(inverses[i]))
+            }
+            return .Some(move matrices)
+        }
+    }
+    .None
+}
+
+/// Set one joint's pose delta. The rotation is normalized and clamped by
+/// the joint limit; invalid input rejects without mutating the skeleton.
+pub fn Skeleton.set_pose(mut s: Skeleton, id: u64, rotation: Quaternion, translation: Vec3) -> bool {
+    if id >= s.joints.len() || !rig_finite(translation) { return false }
+    if s.joints[id].limit.clamp(rotation) is .Some(clamped) {
+        s.joints[id].pose_rotation = clamped
+        s.joints[id].pose_translation = translation
+        return true
+    }
+    false
+}
+
+pub fn Skeleton.reset_pose(mut s: Skeleton) {
+    for i in 0..s.joints.len() {
+        s.joints[i].pose_rotation = rig_identity_q()
+        s.joints[i].pose_translation = rig_zero()
+    }
+}
+
+/// A captured pose: per-joint pose deltas, round-trippable through
+/// `Skeleton.apply_pose`.
+pub struct Pose {
+    pub rotations: Vec<Quaternion>
+    pub translations: Vec<Vec3>
+}
+
+pub fn Skeleton.pose(s: Skeleton) -> Pose {
+    let rotations: Vec<Quaternion> = []
+    let translations: Vec<Vec3> = []
+    for i in 0..s.joints.len() {
+        rotations.push(s.joints[i].pose_rotation)
+        translations.push(s.joints[i].pose_translation)
+    }
+    Pose { rotations: rotations, translations: translations }
+}
+
+/// Apply a captured pose atomically: every entry is validated (and limit
+/// clamped) before any joint changes.
+pub fn Skeleton.apply_pose(mut s: Skeleton, pose: Pose) -> bool {
+    if pose.rotations.len() != s.joints.len() || pose.translations.len() != s.joints.len() {
+        return false
+    }
+    let staged = s.clone()
+    for i in 0..s.joints.len() {
+        if !staged.set_pose(i, pose.rotations[i], pose.translations[i]) {
+            return false
+        }
+    }
+    s = move staged
+    true
+}
+
+/// Blend two poses of the same skeleton (slerp rotations, lerp
+/// translations). `t` must lie in [0, 1].
+pub fn pose_blend(a: Pose, b: Pose, t: f64) -> Option<Pose> {
+    if !(t >= 0.0 && t <= 1.0) { return .None }
+    if a.rotations.len() != b.rotations.len() || a.translations.len() != b.translations.len()
+        || a.rotations.len() != a.translations.len() {
+        return .None
+    }
+    let rotations: Vec<Quaternion> = []
+    let translations: Vec<Vec3> = []
+    for i in 0..a.rotations.len() {
+        if Quaternion.slerp(a.rotations[i], b.rotations[i], t) is .Some(q) {
+            rotations.push(q)
+        } else { return .None }
+        if !rig_finite(a.translations[i]) || !rig_finite(b.translations[i]) { return .None }
+        translations.push(a.translations[i].scale(1.0 - t).add(b.translations[i].scale(t)))
+    }
+    .Some(Pose { rotations: rotations, translations: translations })
+}
+
+@derive(Copy)
+pub struct SkinInfluence {
+    pub joint: u64
+    pub weight: f64
+}
+
+/// Per-vertex joint influences. Every vertex must carry 1..=max
+/// influences with finite non-negative weights summing to 1 (within
+/// tolerance); construction helpers normalize and prune.
+pub struct SkinWeights {
+    priv per_vertex: Vec<Vec<SkinInfluence>>
+}
+
+pub fn SkinWeights.new(move per_vertex: Vec<Vec<SkinInfluence>>) -> SkinWeights {
+    SkinWeights { per_vertex: per_vertex }
+}
+
+pub fn SkinWeights.vertex_count(w: SkinWeights) -> u64 { w.per_vertex.len() }
+
+pub fn SkinWeights.influences(w: SkinWeights, vertex: u64) -> Vec<SkinInfluence> {
+    if w.per_vertex.get_cloned(vertex) is .Some(list) {
+        return list
+    }
+    []
+}
+
+pub fn SkinWeights.valid(w: SkinWeights, joint_count: u64, max_influences: u64) -> bool {
+    if max_influences == 0 || max_influences > rig_max_influences() { return false }
+    if joint_count == 0 { return false }
+    for v in 0..w.per_vertex.len() {
+        let list = w.per_vertex[v].clone()
+        if list.len() == 0 || list.len() > max_influences { return false }
+        let total = 0.0
+        for i in 0..list.len() {
+            let influence = list[i]
+            if influence.joint >= joint_count { return false }
+            if !(influence.weight.is_finite() && influence.weight >= 0.0) { return false }
+            for j in 0..i {
+                if list[j].joint == influence.joint { return false }
+            }
+            total += influence.weight
+        }
+        if (total - 1.0).abs() > 0.000001 { return false }
+    }
+    true
+}
+
+/// Normalize raw influences: drop non-positive entries, keep the largest
+/// `max_influences`, sort by descending weight (ties by joint ID for
+/// determinism) and scale to sum exactly 1. .None when nothing usable.
+pub fn skin_normalize_influences(raw: Vec<SkinInfluence>, joint_count: u64, max_influences: u64) -> Option<Vec<SkinInfluence>> {
+    if max_influences == 0 || max_influences > rig_max_influences() { return .None }
+    let kept: Vec<SkinInfluence> = []
+    for i in 0..raw.len() {
+        let influence = raw[i]
+        if influence.joint >= joint_count { return .None }
+        if !influence.weight.is_finite() { return .None }
+        if influence.weight > 0.0 {
+            let merged = false
+            for j in 0..kept.len() {
+                if kept[j].joint == influence.joint {
+                    kept[j].weight += influence.weight
+                    merged = true
+                }
+            }
+            if !merged { kept.push(influence) }
+        }
+    }
+    if kept.len() == 0 { return .None }
+    // Deterministic insertion sort: weight descending, joint ascending.
+    for i in 1..kept.len() {
+        let j = i
+        while j > 0 && (kept[j].weight > kept[j - 1].weight
+            || (kept[j].weight == kept[j - 1].weight && kept[j].joint < kept[j - 1].joint)) {
+            let swap = kept[j]
+            kept[j] = kept[j - 1]
+            kept[j - 1] = swap
+            j -= 1
+        }
+    }
+    if kept.len() > max_influences {
+        let trimmed: Vec<SkinInfluence> = []
+        for i in 0..max_influences { trimmed.push(kept[i]) }
+        kept = move trimmed
+    }
+    let total = 0.0
+    for i in 0..kept.len() { total += kept[i].weight }
+    if !(total > 0.0 && total.is_finite()) { return .None }
+    for i in 0..kept.len() { kept[i].weight = kept[i].weight / total }
+    .Some(move kept)
+}
+
+/// Automatic weights by inverse distance to joint origins in rest pose.
+/// (Segment distance was rejected: a leaf joint's parent segment ends at
+/// the leaf origin, so end vertices tie between parent and leaf.)
+/// Deterministic; ties break by joint ID in normalization.
+pub fn skin_weights_auto(mesh: Mesh, skeleton: Skeleton, max_influences: u64, power: f64) -> Option<SkinWeights> {
+    if !(power.is_finite() && power > 0.0) { return .None }
+    if skeleton.rest_worlds() is .Some(worlds) {
+        let per_vertex: Vec<Vec<SkinInfluence>> = []
+        for v in 0..mesh.vertex_count() {
+            if mesh.vertex(v) is .Some(p) {
+                if !rig_finite(p) { return .None }
+                let raw: Vec<SkinInfluence> = []
+                for j in 0..worlds.len() {
+                    let distance = rig_length(p.sub(worlds[j].origin))
+                    let weight = 1.0 / (distance + 0.000001).pow(power)
+                    raw.push(SkinInfluence { joint: j, weight: weight })
+                }
+                if skin_normalize_influences(raw, worlds.len(), max_influences) is .Some(list) {
+                    per_vertex.push(move list)
+                } else { return .None }
+            } else { return .None }
+        }
+        return .Some(SkinWeights { per_vertex: per_vertex })
+    }
+    .None
+}
+
+fn rig_quat_from_basis(x: Vec3, y: Vec3, z: Vec3) -> Option<Quaternion> {
+    // Basis columns are the rotated unit axes; normalize to strip scale.
+    if x.unit() is .Some(cx) {
+        if y.unit() is .Some(cy) {
+            if z.unit() is .Some(cz) {
+                let trace = cx.x + cy.y + cz.z
+                let q = rig_identity_q()
+                if trace > 0.0 {
+                    let s = (trace + 1.0).sqrt() * 2.0
+                    q = Quaternion { x: (cy.z - cz.y) / s, y: (cz.x - cx.z) / s, z: (cx.y - cy.x) / s, w: 0.25 * s }
+                } else if cx.x > cy.y && cx.x > cz.z {
+                    let s = (1.0 + cx.x - cy.y - cz.z).sqrt() * 2.0
+                    q = Quaternion { x: 0.25 * s, y: (cy.x + cx.y) / s, z: (cz.x + cx.z) / s, w: (cy.z - cz.y) / s }
+                } else if cy.y > cz.z {
+                    let s = (1.0 + cy.y - cx.x - cz.z).sqrt() * 2.0
+                    q = Quaternion { x: (cy.x + cx.y) / s, y: 0.25 * s, z: (cz.y + cy.z) / s, w: (cz.x - cx.z) / s }
+                } else {
+                    let s = (1.0 + cz.z - cx.x - cy.y).sqrt() * 2.0
+                    q = Quaternion { x: (cz.x + cx.z) / s, y: (cz.y + cy.z) / s, z: 0.25 * s, w: (cx.y - cy.x) / s }
+                }
+                return q.unit()
+            }
+        }
+    }
+    .None
+}
+
+fn rig_rotate(q: Quaternion, p: Vec3) -> Vec3 {
+    let v = Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = v.cross(p).scale(2.0)
+    p.add(t.scale(q.w)).add(v.cross(t))
+}
+
+/// Deform bind-space points by the skeleton pose. Linear blend blends
+/// skin matrices; dual quaternion blends rigid transforms (scale in skin
+/// matrices is stripped by basis normalization, documented limitation).
+/// Returns .None on any invalid input; never partial results.
+pub fn skin_points(points: Vec<Vec3>, skeleton: Skeleton, weights: SkinWeights, mode: u64) -> Option<Vec<Vec3>> {
+    if mode != rig_skin_linear() && mode != rig_skin_dual_quaternion() { return .None }
+    if points.len() != weights.vertex_count() { return .None }
+    if !weights.valid(skeleton.joint_count(), rig_max_influences()) { return .None }
+    if skeleton.skin_matrices() is .Some(matrices) {
+        let rotations: Vec<Quaternion> = []
+        if mode == rig_skin_dual_quaternion() {
+            for i in 0..matrices.len() {
+                if rig_quat_from_basis(matrices[i].x, matrices[i].y, matrices[i].z) is .Some(q) {
+                    rotations.push(q)
+                } else { return .None }
+            }
+        }
+        let out: Vec<Vec3> = []
+        for v in 0..points.len() {
+            let p = points[v]
+            if !rig_finite(p) { return .None }
+            let list = weights.influences(v)
+            if mode == rig_skin_linear() {
+                let acc = rig_zero()
+                for i in 0..list.len() {
+                    let influence = list[i]
+                    acc = acc.add(matrices[influence.joint].point(p).scale(influence.weight))
+                }
+                out.push(acc)
+            } else {
+                // Dual-quaternion blend with hemisphere alignment against
+                // the strongest influence.
+                let reference = rotations[list[0].joint]
+                let real = Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+                let dual = Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+                for i in 0..list.len() {
+                    let influence = list[i]
+                    let q = rotations[influence.joint]
+                    let sign: f64 = 1.0
+                    if q.x * reference.x + q.y * reference.y + q.z * reference.z + q.w * reference.w < 0.0 {
+                        sign = -1.0
+                    }
+                    let w = influence.weight * sign
+                    real = Quaternion {
+                        x: real.x + q.x * w
+                        y: real.y + q.y * w
+                        z: real.z + q.z * w
+                        w: real.w + q.w * w
+                    }
+                    // dual = 0.5 * t_quat * q, t_quat = (t, 0)
+                    let t = matrices[influence.joint].origin
+                    let dq = Quaternion {
+                        x: 0.5 * (t.x * q.w + t.y * q.z - t.z * q.y)
+                        y: 0.5 * (-t.x * q.z + t.y * q.w + t.z * q.x)
+                        z: 0.5 * (t.x * q.y - t.y * q.x + t.z * q.w)
+                        w: 0.5 * (-t.x * q.x - t.y * q.y - t.z * q.z)
+                    }
+                    dual = Quaternion {
+                        x: dual.x + dq.x * w
+                        y: dual.y + dq.y * w
+                        z: dual.z + dq.z * w
+                        w: dual.w + dq.w * w
+                    }
+                }
+                if real.unit() is .Some(unit_real) {
+                    let norm = (real.x * real.x + real.y * real.y + real.z * real.z + real.w * real.w).sqrt()
+                    let scaled_dual = Quaternion {
+                        x: dual.x / norm
+                        y: dual.y / norm
+                        z: dual.z / norm
+                        w: dual.w / norm
+                    }
+                    // t = 2 * dual * conj(real)
+                    let conj = Quaternion { x: -unit_real.x, y: -unit_real.y, z: -unit_real.z, w: unit_real.w }
+                    let t_quat = scaled_dual.compose(conj)
+                    let translation = Vec3 { x: 2.0 * t_quat.x, y: 2.0 * t_quat.y, z: 2.0 * t_quat.z }
+                    out.push(rig_rotate(unit_real, p).add(translation))
+                } else { return .None }
+            }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Deform a whole mesh, preserving faces and vertex/face IDs exactly.
+pub fn skin_mesh(mesh: Mesh, skeleton: Skeleton, weights: SkinWeights, mode: u64) -> Option<Mesh> {
+    let points: Vec<Vec3> = []
+    for v in 0..mesh.vertex_count() {
+        if mesh.vertex(v) is .Some(p) {
+            points.push(p)
+        } else { return .None }
+    }
+    if skin_points(points, skeleton, weights, mode) is .Some(deformed) {
+        let out = mesh.clone()
+        for v in 0..deformed.len() {
+            if !out.set_vertex(v, deformed[v]) { return .None }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+fn rig_swing(from: Vec3, to: Vec3) -> Option<Quaternion> {
+    if from.unit() is .Some(a) {
+        if to.unit() is .Some(b) {
+            let d = a.dot(b).max(-1.0).min(1.0)
+            if d > 0.999999999 {
+                return .Some(rig_identity_q())
+            }
+            if d < -0.999999999 {
+                // Antiparallel: rotate 180 degrees about any perpendicular.
+                let seed = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+                if a.x.abs() > 0.9 { seed = Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+                return Quaternion.axis_angle(a.cross(seed), std.f64.PI)
+            }
+            return Quaternion.axis_angle(a.cross(b), d.acos())
+        }
+    }
+    .None
+}
+
+fn rig_quat_inverse(q: Quaternion) -> Quaternion {
+    Quaternion { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+/// Set a joint's pose rotation so its world orientation becomes
+/// `desired_world` (rotation part only; rest scale/translation and pose
+/// translation are preserved). Limit clamping still applies.
+fn rig_set_world_rotation(mut s: Skeleton, id: u64, desired_world: Quaternion) -> bool {
+    if s.pose_worlds() is .Some(worlds) {
+        let joint = s.joints[id].clone()
+        if rig_quat_from_basis(joint.rest_local.x, joint.rest_local.y, joint.rest_local.z) is .Some(rest_q) {
+            let parent_q = rig_identity_q()
+            if joint.parent is .Some(p) {
+                if rig_quat_from_basis(worlds[p].x, worlds[p].y, worlds[p].z) is .Some(pq) {
+                    parent_q = pq
+                } else { return false }
+            }
+            let local_q = rig_quat_inverse(parent_q).compose(desired_world)
+            let pose_q = rig_quat_inverse(rest_q).compose(local_q)
+            return s.set_pose(id, pose_q, joint.pose_translation)
+        }
+    }
+    false
+}
+
+/// Rotate each chain joint (root..end-1) so its bone direction matches
+/// the desired joint positions, root first, recomputing worlds as we go.
+fn rig_apply_chain_positions(mut s: Skeleton, chain: Vec<u64>, desired: Vec<Vec3>) -> bool {
+    for i in 0..chain.len() - 1 {
+        if s.pose_worlds() is .Some(worlds) {
+            let joint = chain[i]
+            let current_dir = worlds[chain[i + 1]].origin.sub(worlds[joint].origin)
+            let desired_dir = desired[i + 1].sub(worlds[joint].origin)
+            if rig_length(desired_dir) < 0.000000000001 {
+                continue
+            }
+            if rig_swing(current_dir, desired_dir) is .Some(swing) {
+                if rig_quat_from_basis(worlds[joint].x, worlds[joint].y, worlds[joint].z) is .Some(world_q) {
+                    if !rig_set_world_rotation(mut s, joint, swing.compose(world_q)) {
+                        return false
+                    }
+                } else { return false }
+            } else { return false }
+        } else { return false }
+    }
+    true
+}
+
+fn rig_chain(s: Skeleton, root: u64, end: u64) -> Option<Vec<u64>> {
+    if root >= s.joints.len() || end >= s.joints.len() || root == end { return .None }
+    let reversed: Vec<u64> = []
+    let cursor = end
+    while true {
+        reversed.push(cursor)
+        if cursor == root { break }
+        if s.joints[cursor].parent is .Some(p) {
+            cursor = p
+        } else { return .None }
+        if reversed.len() > s.joints.len() { return .None }
+    }
+    let chain: Vec<u64> = []
+    let i = reversed.len()
+    while i > 0 {
+        i -= 1
+        chain.push(reversed[i])
+    }
+    if chain.len() < 2 { return .None }
+    .Some(move chain)
+}
+
+/// Analytic two-bone IK: chain root -> mid -> end (end must be the
+/// grandchild of root). `pole` selects the bend plane. Unreachable
+/// targets stretch the chain toward the target. Returns the final
+/// end-effector distance to target (0 when reached, subject to limits).
+pub fn Skeleton.solve_two_bone(mut s: Skeleton, root: u64, target: Vec3, pole: Vec3) -> Option<f64> {
+    if !rig_finite(target) || !rig_finite(pole) { return .None }
+    if s.pose_worlds() is .Some(worlds) {
+        if root >= s.joints.len() { return .None }
+        let mid: Option<u64> = .None
+        let end: Option<u64> = .None
+        for i in 0..s.joints.len() {
+            if s.joints[i].parent is .Some(p) {
+                if p == root && mid.is_none() { mid = .Some(i) }
+            }
+        }
+        if mid is .Some(m) {
+            for i in 0..s.joints.len() {
+                if s.joints[i].parent is .Some(p) {
+                    if p == m && end.is_none() { end = .Some(i) }
+                }
+            }
+        }
+        if mid is .Some(m) {
+            if end is .Some(e) {
+                let a = worlds[root].origin
+                let l1 = rig_length(worlds[m].origin.sub(a))
+                let l2 = rig_length(worlds[e].origin.sub(worlds[m].origin))
+                if l1 <= 0.0 || l2 <= 0.0 { return .None }
+                let to_target = target.sub(a)
+                let distance = rig_length(to_target)
+                if distance < 0.000000000001 { return .None }
+                let direction = to_target.scale(1.0 / distance)
+                let reach = distance.min(l1 + l2 - 0.000000001).max((l1 - l2).abs() + 0.000000001)
+                // Law of cosines: projection of mid onto root->target.
+                let proj = (l1 * l1 - l2 * l2 + reach * reach) / (2.0 * reach)
+                let height = (l1 * l1 - proj * proj).max(0.0).sqrt()
+                let pole_dir = pole.sub(a)
+                let bend = pole_dir.sub(direction.scale(pole_dir.dot(direction)))
+                let bend_unit = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+                if bend.unit() is .Some(unit) {
+                    bend_unit = unit
+                } else if direction.cross(Vec3 { x: 0.0, y: 1.0, z: 0.0 }).unit() is .Some(perp) {
+                    bend_unit = perp.cross(direction)
+                }
+                let mid_pos = a.add(direction.scale(proj)).add(bend_unit.scale(height))
+                let end_pos = a.add(direction.scale(reach))
+                let staged = s.clone()
+                if rig_apply_chain_positions(mut staged, [root, m, e], [a, mid_pos, end_pos]) {
+                    if staged.pose_worlds() is .Some(posed) {
+                        let error = rig_length(posed[e].origin.sub(target))
+                        s = move staged
+                        return .Some(error)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// FABRIK chain IK from `root` to descendant `end`: iterative
+/// forward/backward position passes preserving segment lengths, then
+/// swing rotations applied root-first. Returns final end distance to
+/// target; unreachable targets stretch toward the target. Joint limits
+/// may leave residual error, reported honestly in the return value.
+pub fn Skeleton.solve_fabrik(mut s: Skeleton, root: u64, end: u64, target: Vec3, iterations: u64, tolerance: f64) -> Option<f64> {
+    if !rig_finite(target) || iterations == 0 || iterations > 256 { return .None }
+    if !(tolerance.is_finite() && tolerance >= 0.0) { return .None }
+    if rig_chain(s, root, end) is .Some(chain) {
+        if s.pose_worlds() is .Some(worlds) {
+            let positions: Vec<Vec3> = []
+            let lengths: Vec<f64> = []
+            for i in 0..chain.len() {
+                positions.push(worlds[chain[i]].origin)
+            }
+            for i in 0..chain.len() - 1 {
+                let length = rig_length(positions[i + 1].sub(positions[i]))
+                if length <= 0.0 { return .None }
+                lengths.push(length)
+            }
+            let base = positions[0]
+            let total = 0.0
+            for i in 0..lengths.len() { total += lengths[i] }
+            if rig_length(target.sub(base)) >= total {
+                // Unreachable: stretch straight toward the target.
+                if target.sub(base).unit() is .Some(direction) {
+                    let travelled = 0.0
+                    for i in 1..chain.len() {
+                        travelled += lengths[i - 1]
+                        positions[i] = base.add(direction.scale(travelled))
+                    }
+                } else { return .None }
+            } else {
+                for iteration in 0..iterations {
+                    if rig_length(positions[chain.len() - 1].sub(target)) <= tolerance {
+                        break
+                    }
+                    // Backward pass: pin end at target.
+                    positions[chain.len() - 1] = target
+                    let i = chain.len() - 1
+                    while i > 0 {
+                        i -= 1
+                        if positions[i].sub(positions[i + 1]).unit() is .Some(direction) {
+                            positions[i] = positions[i + 1].add(direction.scale(lengths[i]))
+                        } else { return .None }
+                    }
+                    // Forward pass: pin root at base.
+                    positions[0] = base
+                    for j in 1..chain.len() {
+                        if positions[j].sub(positions[j - 1]).unit() is .Some(direction) {
+                            positions[j] = positions[j - 1].add(direction.scale(lengths[j - 1]))
+                        } else { return .None }
+                    }
+                }
+            }
+            let staged = s.clone()
+            if rig_apply_chain_positions(mut staged, chain.clone(), positions) {
+                if staged.pose_worlds() is .Some(posed) {
+                    let error = rig_length(posed[end].origin.sub(target))
+                    s = move staged
+                    return .Some(error)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub struct RigAsset {
+    priv skeleton: Skeleton
+    priv source: u64
+    priv output: u64
+    priv weights: SkinWeights
+    priv bind_vertices: Vec<Vec3>
+    priv mode: u64
+    priv evaluations: u64
+}
+
+fn rig_refresh_output(mut staged: Scene, asset: RigAsset) -> bool {
+    if skin_points(asset.bind_vertices.clone(), asset.skeleton.clone(), asset.weights.clone(), asset.mode) is .Some(deformed) {
+        if asset.output >= staged.objects.len() { return false }
+        if staged.objects[asset.output].mesh.vertex_count() != deformed.len() { return false }
+        for v in 0..deformed.len() {
+            if !staged.objects[asset.output].mesh.set_vertex(v, deformed[v]) { return false }
+        }
+        staged.objects[asset.output].mesh_revision += 1
+        staged.objects[asset.output].local_cache = .None
+        staged.mark_dirty(asset.output)
+        return true
+    }
+    false
+}
+
+/// Bind a skeleton + weights to a source object and materialize the
+/// deformed mesh into a new output object at the source's world
+/// transform. Bind vertices are captured from the source's authored mesh;
+/// later source topology edits do not rebind (documented). Atomic and
+/// revision-guarded.
+pub fn Scene.add_rig(mut s: Scene, expected: u64, source: u64, skeleton: Skeleton, weights: SkinWeights, mode: u64) -> Option<u64> {
+    if expected != s.revision || source >= s.objects.len() { return .None }
+    if !skeleton.valid() { return .None }
+    let bind_vertices: Vec<Vec3> = []
+    for v in 0..s.objects[source].mesh.vertex_count() {
+        if s.objects[source].mesh.vertex(v) is .Some(p) {
+            bind_vertices.push(p)
+        } else { return .None }
+    }
+    if bind_vertices.len() == 0 || bind_vertices.len() != weights.vertex_count() { return .None }
+    if skin_points(bind_vertices.clone(), skeleton.clone(), weights.clone(), mode).is_none() { return .None }
+    if s.world(source) is .Some(world) {
+        let staged = s.clone()
+        let output_mesh = staged.objects[source].mesh.clone()
+        if staged.add(move output_mesh, world, .None) is .Some(output) {
+            staged.objects[output].material = staged.objects[source].material
+            staged.objects[output].face_materials = staged.objects[source].face_materials.clone()
+            staged.objects[output].uv = staged.objects[source].uv.clone()
+            staged.objects[output].base_uv = staged.objects[source].base_uv.clone()
+            staged.objects[output].smooth = staged.objects[source].smooth
+            staged.objects[output].smooth_angle = staged.objects[source].smooth_angle
+            let asset = RigAsset {
+                skeleton: skeleton.clone()
+                source: source
+                output: output
+                weights: weights.clone()
+                bind_vertices: bind_vertices
+                mode: mode
+                evaluations: 1
+            }
+            if rig_refresh_output(mut staged, asset.clone()) {
+                let id = staged.rigs.len()
+                staged.rigs.push(move asset)
+                staged.revision += 1
+                staged.geometry_revision += 1
+                s = move staged
+                return .Some(id)
+            }
+        }
+    }
+    .None
+}
+
+fn rig_commit(mut s: Scene, expected: u64, id: u64, skeleton: Skeleton) -> bool {
+    if expected != s.revision || id >= s.rigs.len() { return false }
+    let staged = s.clone()
+    staged.rigs[id].skeleton = skeleton.clone()
+    staged.rigs[id].evaluations += 1
+    let asset = staged.rigs[id].clone()
+    if rig_refresh_output(mut staged, asset) {
+        staged.revision += 1
+        staged.geometry_revision += 1
+        s = move staged
+        return true
+    }
+    false
+}
+
+/// Set one joint pose and re-skin the output object. Atomic,
+/// revision-guarded, limit-clamped.
+pub fn Scene.set_rig_pose(mut s: Scene, expected: u64, id: u64, joint: u64, rotation: Quaternion, translation: Vec3) -> bool {
+    if id >= s.rigs.len() { return false }
+    let skeleton = s.rigs[id].skeleton.clone()
+    if !skeleton.set_pose(joint, rotation, translation) { return false }
+    rig_commit(mut s, expected, id, skeleton)
+}
+
+/// Apply a whole pose and re-skin. Atomic and revision-guarded.
+pub fn Scene.apply_rig_pose(mut s: Scene, expected: u64, id: u64, pose: Pose) -> bool {
+    if id >= s.rigs.len() { return false }
+    let skeleton = s.rigs[id].skeleton.clone()
+    if !skeleton.apply_pose(pose) { return false }
+    rig_commit(mut s, expected, id, skeleton)
+}
+
+/// Solve IK on a rig and re-skin. `solver` 0 = two-bone analytic
+/// (root's grandchild is the end effector, `pole` required),
+/// 1 = FABRIK root->end. Returns final end distance to target.
+pub fn Scene.solve_rig_ik(mut s: Scene, expected: u64, id: u64, solver: u64, root: u64, end: u64, target: Vec3, pole: Vec3) -> Option<f64> {
+    if expected != s.revision || id >= s.rigs.len() { return .None }
+    let skeleton = s.rigs[id].skeleton.clone()
+    let error: Option<f64> = .None
+    if solver == 0 {
+        error = skeleton.solve_two_bone(root, target, pole)
+    } else if solver == 1 {
+        error = skeleton.solve_fabrik(root, end, target, 64, 0.000000001)
+    } else { return .None }
+    if error is .Some(distance) {
+        if rig_commit(mut s, expected, id, skeleton) {
+            return .Some(distance)
+        }
+    }
+    .None
+}
+
+/// Re-skin the output at the current pose and refresh its transform from
+/// the source object's current world transform.
+pub fn Scene.evaluate_rig(mut s: Scene, expected: u64, id: u64) -> bool {
+    if expected != s.revision || id >= s.rigs.len() { return false }
+    let source = s.rigs[id].source
+    if s.world(source) is .Some(world) {
+        let staged = s.clone()
+        staged.objects[staged.rigs[id].output].local = world
+        staged.rigs[id].evaluations += 1
+        let asset = staged.rigs[id].clone()
+        if rig_refresh_output(mut staged, asset) {
+            staged.revision += 1
+            staged.geometry_revision += 1
+            staged.placement_revision += 1
+            s = move staged
+            return true
+        }
+    }
+    false
+}
+
+pub fn Scene.rig_count(s: Scene) -> u64 { s.rigs.len() }
+
+pub fn Scene.rig_output(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.rigs.len() { return .None }
+    .Some(s.rigs[id].output)
+}
+
+pub fn Scene.rig_source(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.rigs.len() { return .None }
+    .Some(s.rigs[id].source)
+}
+
+pub fn Scene.rig_skeleton(s: Scene, id: u64) -> Option<Skeleton> {
+    if id >= s.rigs.len() { return .None }
+    .Some(s.rigs[id].skeleton.clone())
+}
+
+pub fn Scene.rig_joint_world(s: Scene, id: u64, joint: u64) -> Option<Transform> {
+    if id >= s.rigs.len() { return .None }
+    s.rigs[id].skeleton.joint_world(joint)
+}
+
+pub fn Scene.rig_evaluations(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.rigs.len() { return .None }
+    .Some(s.rigs[id].evaluations)
+}

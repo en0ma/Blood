@@ -690,6 +690,35 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("cloner", "integer", true, "Cloner ID")
             param("time", "number", false, "Evaluate attributes at this time instead of the stored time")
         ])
+        spec("rig.create", true, "Bind a joint skeleton to an object with auto or explicit skin weights; deformed output object materializes with stable IDs", [
+            revision_param(true)
+            param("object", "integer", true, "Source object ID whose authored mesh is the bind geometry")
+            param("joints", "array", true, "Joints in parent-first order: [{parent: integer|null, origin: vec3, rotation: Euler vec3, limit: {axis, min, max}}] in source local space")
+            param("weights", "array|string", false, "\"auto\" (default, inverse bone-segment distance) or per-vertex [[joint, weight], ...] lists, normalized by the engine")
+            param("max_influences", "integer", false, "Max influences per vertex, 1..=8 (default 4)")
+            param("power", "number", false, "Auto-weight inverse-distance power > 0 (default 2)")
+            param("skin_mode", "string", false, "linear (default) or dual_quaternion")
+        ])
+        spec("rig.pose", true, "Set one joint pose delta (Euler XYZ radians about the joint origin, limit-clamped) and re-skin the output", [
+            revision_param(true)
+            param("rig", "integer", true, "Rig ID")
+            param("joint", "integer", true, "Joint ID")
+            param("rotation", "vec3", false, "Euler rotation radians XYZ (default 0,0,0)")
+            param("translation", "vec3", false, "Pose translation offset in parent space (default 0,0,0)")
+        ])
+        spec("rig.ik", true, "Solve IK on a rig chain and re-skin; reports final end-effector error and whether the target was reached", [
+            revision_param(true)
+            param("rig", "integer", true, "Rig ID")
+            param("solver", "string", false, "fabrik (default) or two_bone")
+            param("root", "integer", true, "Chain root joint ID")
+            param("end", "integer", false, "Chain end joint ID (required for fabrik; two_bone uses root's grandchild)")
+            param("target", "vec3", true, "Target position in source local space")
+            param("pole", "vec3", false, "Pole position selecting the bend plane for two_bone (default 0,0,1)")
+        ])
+        spec("rig.inspect", false, "Rig source/output objects, evaluation count and per-joint parent + world position", [
+            revision_param(false)
+            param("rig", "integer", true, "Rig ID")
+        ])
         spec("transaction.batch", true, "Apply operations atomically: all commit or none do; later ops see earlier revisions", [
             revision_param(true)
             param("operations", "array", true, "Array of {method, params} entries; nested batches reject")
@@ -1565,6 +1594,264 @@ fn execute_raycast(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolErro
 }
 
 
+
+// Rigging operations (M07): typed wrappers over the revision-guarded rig
+// scene operations; skeleton/skinning/IK semantics live in rig.blood.
+fn decode_euler_quaternion(rotation: Vec3) -> Option<Quaternion> {
+    // Applied X, then Y, then Z (same convention as MoGraph effectors).
+    if Quaternion.axis_angle(Vec3 { x: 1.0, y: 0.0, z: 0.0 }, rotation.x) is .Some(qx) {
+        if Quaternion.axis_angle(Vec3 { x: 0.0, y: 1.0, z: 0.0 }, rotation.y) is .Some(qy) {
+            if Quaternion.axis_angle(Vec3 { x: 0.0, y: 0.0, z: 1.0 }, rotation.z) is .Some(qz) {
+                return .Some(qz.compose(qy).compose(qx))
+            }
+        }
+    }
+    .None
+}
+
+fn decode_rig_id(s: Scene, params: Json) -> Option<u64> {
+    if params.clone().field("rig") is .Some(v) {
+        if v.as_u64() is .Some(id) {
+            if id < s.rig_count() { return .Some(id) }
+        }
+    }
+    .None
+}
+
+fn execute_create_rig(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "object", "joints", "weights", "max_influences", "power", "skin_mode"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let object: u64 = 0
+    if required_object(s, params.clone(), "object") is .Some(id) { object = id } else { return (.None, .Some(invalid_params("object must be an existing object ID"))) }
+    let joint_entries: Vec<Json> = []
+    if params.clone().field("joints") is .Some(v) {
+        if v.as_array() is .Some(items) { joint_entries = items } else { return (.None, .Some(invalid_params("joints must be an array"))) }
+    } else { return (.None, .Some(invalid_params("joints is required"))) }
+    if joint_entries.len() == 0 || joint_entries.len() > rig_max_joints() {
+        return (.None, .Some(invalid_params("joints must contain 1..=512 entries")))
+    }
+    let skeleton = Skeleton.new()
+    for index in 0..joint_entries.len() {
+        let entry = joint_entries[index].clone()
+        if check_known_fields(entry.clone(), ["parent", "origin", "rotation", "limit"]) is .Some(e) { return (.None, .Some(e)) }
+        let parent: Option<u64> = .None
+        if entry.clone().field("parent") is .Some(v) {
+            if v.clone().is_null() {
+                parent = .None
+            } else if v.as_u64() is .Some(p) {
+                parent = .Some(p)
+            } else { return (.None, .Some(invalid_params("joints[].parent must be an integer or null"))) }
+        }
+        let origin = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        if entry.clone().field("origin") is .Some(v) {
+            if decode_vec3(v) is .Some(decoded) { origin = decoded } else { return (.None, .Some(invalid_params("joints[].origin must be a vec3"))) }
+        }
+        let rotation = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        if entry.clone().field("rotation") is .Some(v) {
+            if decode_vec3(v) is .Some(decoded) { rotation = decoded } else { return (.None, .Some(invalid_params("joints[].rotation must be a vec3 of Euler radians XYZ"))) }
+        }
+        let limit = JointLimit.none()
+        if entry.clone().field("limit") is .Some(v) {
+            if check_known_fields(v.clone(), ["axis", "min", "max"]) is .Some(e) { return (.None, .Some(e)) }
+            let axis = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+            if v.clone().field("axis") is .Some(av) {
+                if decode_vec3(av) is .Some(decoded) { axis = decoded } else { return (.None, .Some(invalid_params("limit.axis must be a vec3"))) }
+            }
+            let min_angle: f64 = -std.f64.PI
+            if v.clone().field("min") is .Some(mv) {
+                if finite_number(mv) is .Some(n) { min_angle = n } else { return (.None, .Some(invalid_params("limit.min must be a finite number"))) }
+            }
+            let max_angle: f64 = std.f64.PI
+            if v.clone().field("max") is .Some(mv) {
+                if finite_number(mv) is .Some(n) { max_angle = n } else { return (.None, .Some(invalid_params("limit.max must be a finite number"))) }
+            }
+            limit = JointLimit.twist(axis, min_angle, max_angle)
+        }
+        if decode_euler_quaternion(rotation) is .Some(q) {
+            if Transform.trs(origin, q, Vec3 { x: 1.0, y: 1.0, z: 1.0 }) is .Some(rest) {
+                if skeleton.add_joint(parent, rest, limit).is_none() {
+                    return (.None, .Some(invalid_params("joint rejected: parent must precede child, rest must be invertible, limit must be valid")))
+                }
+            } else { return (.None, .Some(invalid_params("joint rotation is invalid"))) }
+        } else { return (.None, .Some(invalid_params("joint rotation is invalid"))) }
+    }
+    let max_influences: u64 = 4
+    if params.clone().field("max_influences") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n >= 1 && n <= rig_max_influences() { max_influences = n } else { return (.None, .Some(invalid_params("max_influences must be within 1..=8"))) }
+        } else { return (.None, .Some(invalid_params("max_influences must be a non-negative integer"))) }
+    }
+    let power: f64 = 2.0
+    if params.clone().field("power") is .Some(v) {
+        if finite_number(v) is .Some(n) {
+            if n > 0.0 { power = n } else { return (.None, .Some(invalid_params("power must be > 0"))) }
+        } else { return (.None, .Some(invalid_params("power must be a finite number"))) }
+    }
+    let mode = rig_skin_linear()
+    if params.clone().field("skin_mode") is .Some(v) {
+        if v.as_text() is .Some(name) {
+            if name == "linear" { mode = rig_skin_linear() }
+            else if name == "dual_quaternion" { mode = rig_skin_dual_quaternion() }
+            else { return (.None, .Some(invalid_params("skin_mode must be linear or dual_quaternion"))) }
+        } else { return (.None, .Some(invalid_params("skin_mode must be a string"))) }
+    }
+    let weights = SkinWeights.new([])
+    if params.clone().field("weights") is .Some(v) {
+        if v.clone().as_text() is .Some(name) {
+            if name != "auto" { return (.None, .Some(invalid_params("weights must be \"auto\" or an explicit per-vertex array"))) }
+            if skin_weights_auto(s.objects[object].mesh.clone(), skeleton.clone(), max_influences, power) is .Some(auto) {
+                weights = auto
+            } else { return (.None, .Some(rejected("automatic weights failed; scene unchanged"))) }
+        } else if v.as_array() is .Some(per_vertex) {
+            let lists: Vec<Vec<SkinInfluence>> = []
+            for vertex in 0..per_vertex.len() {
+                if per_vertex[vertex].clone().as_array() is .Some(entries) {
+                    let raw: Vec<SkinInfluence> = []
+                    for i in 0..entries.len() {
+                        if entries[i].clone().as_array() is .Some(pair) {
+                            if pair.len() == 2 {
+                                if pair[0].clone().as_u64() is .Some(joint) {
+                                    if finite_number(pair[1].clone()) is .Some(weight) {
+                                        raw.push(SkinInfluence { joint: joint, weight: weight })
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                        return (.None, .Some(invalid_params("weights entries must be [joint, weight] pairs")))
+                    }
+                    if skin_normalize_influences(raw, skeleton.joint_count(), max_influences) is .Some(list) {
+                        lists.push(move list)
+                    } else { return (.None, .Some(invalid_params("weights for a vertex are empty or reference unknown joints"))) }
+                } else { return (.None, .Some(invalid_params("weights must be a per-vertex array of [joint, weight] pairs"))) }
+            }
+            weights = SkinWeights.new(move lists)
+        } else { return (.None, .Some(invalid_params("weights must be \"auto\" or an explicit per-vertex array"))) }
+    } else {
+        if skin_weights_auto(s.objects[object].mesh.clone(), skeleton.clone(), max_influences, power) is .Some(auto) {
+            weights = auto
+        } else { return (.None, .Some(rejected("automatic weights failed; scene unchanged"))) }
+    }
+    if s.add_rig(s.revision(), object, skeleton.clone(), weights, mode) is .Some(id) {
+        let output: u64 = 0
+        if s.rig_output(id) is .Some(found) { output = found }
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "rig", value: json_number(id) }
+            JsonField { key: "output", value: json_number(output) }
+            JsonField { key: "joints", value: json_number(skeleton.joint_count()) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("rig rejected (weights must cover every source vertex); scene unchanged")))
+}
+
+fn execute_pose_rig(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "rig", "joint", "rotation", "translation"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let rig: u64 = 0
+    if decode_rig_id(s, params.clone()) is .Some(id) { rig = id } else { return (.None, .Some(invalid_params("rig must be an existing rig ID"))) }
+    let joint: u64 = 0
+    if params.clone().field("joint") is .Some(v) {
+        if v.as_u64() is .Some(id) { joint = id } else { return (.None, .Some(invalid_params("joint must be a non-negative integer"))) }
+    } else { return (.None, .Some(invalid_params("joint is required"))) }
+    let rotation = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("rotation") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { rotation = decoded } else { return (.None, .Some(invalid_params("rotation must be a vec3 of Euler radians XYZ"))) }
+    }
+    let translation = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("translation") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { translation = decoded } else { return (.None, .Some(invalid_params("translation must be a vec3"))) }
+    }
+    if decode_euler_quaternion(rotation) is .Some(q) {
+        if s.set_rig_pose(s.revision(), rig, joint, q, translation) {
+            let world = Json.Null
+            if s.rig_joint_world(rig, joint) is .Some(transform) { world = json_vec3(transform.origin) }
+            return (.Some(result_with_revision(s, [
+                JsonField { key: "rig", value: json_number(rig) }
+                JsonField { key: "joint", value: json_number(joint) }
+                JsonField { key: "joint_world", value: world }
+            ])), .None)
+        }
+    }
+    (.None, .Some(rejected("pose rejected (unknown joint or invalid rotation); scene unchanged")))
+}
+
+fn execute_ik_rig(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "rig", "solver", "root", "end", "target", "pole"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let rig: u64 = 0
+    if decode_rig_id(s, params.clone()) is .Some(id) { rig = id } else { return (.None, .Some(invalid_params("rig must be an existing rig ID"))) }
+    let solver_name = "fabrik"
+    if params.clone().field("solver") is .Some(v) {
+        if v.as_text() is .Some(name) { solver_name = name.clone() } else { return (.None, .Some(invalid_params("solver must be a string"))) }
+    }
+    let solver: u64 = 1
+    if solver_name == "two_bone" { solver = 0 }
+    else if solver_name == "fabrik" { solver = 1 }
+    else { return (.None, .Some(invalid_params("solver must be two_bone or fabrik"))) }
+    let root: u64 = 0
+    if params.clone().field("root") is .Some(v) {
+        if v.as_u64() is .Some(id) { root = id } else { return (.None, .Some(invalid_params("root must be a non-negative integer"))) }
+    } else { return (.None, .Some(invalid_params("root is required"))) }
+    let end: u64 = 0
+    if params.clone().field("end") is .Some(v) {
+        if v.as_u64() is .Some(id) { end = id } else { return (.None, .Some(invalid_params("end must be a non-negative integer"))) }
+    } else if solver == 1 { return (.None, .Some(invalid_params("end is required for fabrik"))) }
+    let target = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("target") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { target = decoded } else { return (.None, .Some(invalid_params("target must be a vec3"))) }
+    } else { return (.None, .Some(invalid_params("target is required"))) }
+    let pole = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    if params.clone().field("pole") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { pole = decoded } else { return (.None, .Some(invalid_params("pole must be a vec3"))) }
+    }
+    if s.solve_rig_ik(s.revision(), rig, solver, root, end, target, pole) is .Some(error) {
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "rig", value: json_number(rig) }
+            JsonField { key: "solver", value: Json.Text(solver_name) }
+            JsonField { key: "error", value: Json.Number(error) }
+            JsonField { key: "reached", value: Json.Bool(error <= 0.000001) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("IK rejected (invalid chain or target); scene unchanged")))
+}
+
+fn execute_inspect_rig(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "rig"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let rig: u64 = 0
+    if decode_rig_id(s, params.clone()) is .Some(id) { rig = id } else { return (.None, .Some(invalid_params("rig must be an existing rig ID"))) }
+    if s.rig_skeleton(rig) is .Some(skeleton) {
+        let joints: Vec<Json> = []
+        for j in 0..skeleton.joint_count() {
+            let parent = Json.Null
+            let world = Json.Null
+            if skeleton.joint(j) is .Some(joint) {
+                if joint.parent is .Some(p) { parent = json_number(p) }
+            }
+            if skeleton.joint_world(j) is .Some(transform) { world = json_vec3(transform.origin) }
+            joints.push(Json.Object([
+                JsonField { key: "joint", value: json_number(j) }
+                JsonField { key: "parent", value: parent }
+                JsonField { key: "world", value: world }
+            ]))
+        }
+        let output: u64 = 0
+        if s.rig_output(rig) is .Some(found) { output = found }
+        let source: u64 = 0
+        if s.rig_source(rig) is .Some(found) { source = found }
+        let evaluations: u64 = 0
+        if s.rig_evaluations(rig) is .Some(found) { evaluations = found }
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "rig", value: json_number(rig) }
+            JsonField { key: "source", value: json_number(source) }
+            JsonField { key: "output", value: json_number(output) }
+            JsonField { key: "evaluations", value: json_number(evaluations) }
+            JsonField { key: "joints", value: Json.Array(joints) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("rig has no skeleton")))
+}
+
 // Roll back to a checkpoint and restore the exact pre-operation revision
 // counters. Rollback alone bumps revisions to stay monotonic across an
 // exposed state change; here the intermediate state was never exposed
@@ -1597,6 +1884,7 @@ pub fn operation_execute(mut s: Scene, method: str, params: Json) -> (Option<Jso
     if method == "query.raycast" { return execute_raycast(s, params.clone()) }
     if method == "uv.report" { return execute_uv_report(s, params.clone()) }
     if method == "mograph.inspect" { return execute_inspect_cloner(s, params.clone()) }
+    if method == "rig.inspect" { return execute_inspect_rig(s, params.clone()) }
     if method == "transaction.batch" { return execute_batch(mut s, params.clone()) }
     // Remaining operations mutate: checkpoint, run, roll back on error.
     let checkpoint = s.checkpoint()
@@ -1619,6 +1907,9 @@ pub fn operation_execute(mut s: Scene, method: str, params: Json) -> (Option<Jso
     else if method == "mograph.create_cloner" { outcome = execute_create_cloner(mut s, params.clone()) }
     else if method == "mograph.add_effector" { outcome = execute_add_effector(mut s, params.clone()) }
     else if method == "mograph.evaluate" { outcome = execute_evaluate_cloner(mut s, params.clone()) }
+    else if method == "rig.create" { outcome = execute_create_rig(mut s, params.clone()) }
+    else if method == "rig.pose" { outcome = execute_pose_rig(mut s, params.clone()) }
+    else if method == "rig.ik" { outcome = execute_ik_rig(mut s, params.clone()) }
     if outcome.1.is_some() && s.revision() != before {
         rollback_exact(mut s, move checkpoint, before, geometry_before, placement_before)
     }
