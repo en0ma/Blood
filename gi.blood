@@ -53,38 +53,102 @@ namespace spatial
 // existing linear/Reinhard/filmic curves, then sRGB encoding.
 // Tone mapping never touches linear AOVs or HDR exports.
 //
-// Limitations (docs/rendering.md): no volumetric scattering (later
-// M16 slice), no denoiser, no light-path guiding / portals /
-// emissive-mesh sampling, area-light next-event estimation uses
-// stratified points (no LTC), transmission is thin-dielectric
-// roulette without absorption volume or rough refraction blur,
-// CPU only.
+// M16 slice 3 adds emissive-mesh + portal next-event sampling
+// (one power-weighted area source per vertex; emission gather at
+// bounce >= 1 is replaced by that estimator so nothing double
+// counts), adaptive path allocation against a standard-error
+// target, and cryptomatte-style ranked object/material coverage.
+// Denoising and temporal/physical-camera GI live in
+// render_depth3.blood on top of this integrator.
+//
+// Limitations (docs/rendering.md): no volumetric scattering in
+// the GI path, no light-path guiding, area-light next-event
+// estimation uses stratified points (no LTC), transmission is
+// thin-dielectric roulette without absorption volume or rough
+// refraction blur, CPU only.
 
 @derive(Copy)
 pub struct GiSettings {
     pub enabled: bool
     /// Continuation bounces beyond the primary hit, 0..8.
     pub bounces: u64
-    /// Independent paths per spatial sample, 1..1024.
+    /// Independent paths per spatial sample, 1..1024. With
+    /// adaptive sampling this is the per-pixel path budget cap
+    /// (rounds), not a fixed count.
     pub path_samples: u64
     /// Russian roulette from this bounce onward (0 = never,
     /// otherwise 1..bounces; default 2).
     pub roulette_start: u64
+    /// Next-event sample emissive mesh triangles and portals
+    /// (M16 slice 3). Default on for GiSettings.new.
+    pub emissive_sampling: bool
+    /// Adaptive allocation: pilot rounds, then doubling rounds
+    /// until the luminance standard error meets target_error
+    /// or the path budget is exhausted.
+    pub adaptive: bool
+    /// Relative standard-error target for adaptive sampling:
+    /// stop when se <= target_error * (1 + mean luminance).
+    pub target_error: f64
 }
 
 pub fn GiSettings.off() -> GiSettings {
-    GiSettings { enabled: false, bounces: 0, path_samples: 1, roulette_start: 0 }
+    GiSettings { enabled: false, bounces: 0, path_samples: 1, roulette_start: 0, emissive_sampling: false, adaptive: false, target_error: 0.01 }
 }
 
 pub fn GiSettings.new(bounces: u64, path_samples: u64) -> GiSettings {
-    GiSettings { enabled: true, bounces: bounces, path_samples: path_samples, roulette_start: 2 }
+    GiSettings { enabled: true, bounces: bounces, path_samples: path_samples, roulette_start: 2, emissive_sampling: true, adaptive: false, target_error: 0.01 }
 }
 
 pub fn GiSettings.valid(gi: GiSettings) -> bool {
     if gi.bounces > 8 || gi.path_samples == 0 || gi.path_samples > 1024 {
         return false
     }
+    if !gi.target_error.is_finite() || gi.target_error <= 0.0 || gi.target_error > 1.0 {
+        return false
+    }
     gi.roulette_start <= 8
+}
+
+/// A portal light: a rectangular opening emitting radiance from
+/// one side (normal = normalize(cross(half_u, half_v))). Portals
+/// guide light through openings (windows, softboxes) by being
+/// next-event sampled like emissive geometry; they are not scene
+/// geometry, cast no shadow of their own, and are invisible to
+/// primary rays.
+@derive(Copy)
+pub struct GiPortal {
+    pub center: Vec3
+    pub half_u: Vec3
+    pub half_v: Vec3
+    /// Emitted radiance (linear RGB, >= 0).
+    pub radiance: Vec3
+}
+
+pub fn GiPortal.new(center: Vec3, half_u: Vec3, half_v: Vec3, radiance: Vec3) -> GiPortal {
+    GiPortal { center: center, half_u: half_u, half_v: half_v, radiance: radiance }
+}
+
+pub fn GiPortal.area(p: GiPortal) -> f64 {
+    let cross = p.half_u.cross(p.half_v)
+    4.0 * cross.dot(cross).sqrt()
+}
+
+pub fn GiPortal.valid(p: GiPortal) -> bool {
+    let finite = p.center.x.is_finite() && p.center.y.is_finite() && p.center.z.is_finite()
+        && p.half_u.x.is_finite() && p.half_u.y.is_finite() && p.half_u.z.is_finite()
+        && p.half_v.x.is_finite() && p.half_v.y.is_finite() && p.half_v.z.is_finite()
+        && p.radiance.x.is_finite() && p.radiance.y.is_finite() && p.radiance.z.is_finite()
+    finite && p.area() > 0.0 && p.radiance.x >= 0.0 && p.radiance.y >= 0.0 && p.radiance.z >= 0.0
+        && (p.radiance.x > 0.0 || p.radiance.y > 0.0 || p.radiance.z > 0.0)
+}
+
+/// Deterministic cryptomatte-style hash of an authored ID into
+/// [0, 1): kind 0 = object, 1 = material. Exact integer IDs are
+/// also carried in GiImage; the hash is for EXR-style mattes
+/// where IDs travel as floats.
+pub fn cryptomatte_hash(id: i64, kind: u64) -> f64 {
+    let raw = if id < 0 { 18446744073709551615u64 } else { id.to_f64().to_u64() }
+    gi_random(12648430, raw, kind, 0, 77)
 }
 
 /// Total path budget for one GI render call (pixels x spatial
@@ -105,10 +169,30 @@ pub struct GiImage {
     pub variance: Vec<f64>
     pub bounces: u64
     pub path_samples: u64
-    /// Paths averaged per pixel (spatial samples x path_samples).
+    /// Path budget per pixel (spatial x aperture x path_samples).
+    /// With adaptive sampling individual pixels may use fewer;
+    /// see sample_counts.
     pub paths_per_pixel: u64
     /// Secondary rays traced (continuation + shadow), all pixels.
     pub rays_traced: u64
+    /// Paths actually averaged per pixel (adaptive allocation;
+    /// equal to paths_per_pixel when not adaptive).
+    pub sample_counts: Vec<u64>
+    /// Cryptomatte-style ranked coverage: crypto_rank entries
+    /// per pixel, pixel-major, coverage descending (ID ascending
+    /// on ties), -1 / 0 padding. Coverage is the fraction of
+    /// primary (spatial x aperture) samples whose first hit was
+    /// that object/material; entries sum to <= 1 (background and
+    /// beyond-rank IDs are the remainder).
+    pub crypto_rank: u64
+    pub crypto_object_ids: Vec<i64>
+    pub crypto_object_coverage: Vec<f64>
+    pub crypto_material_ids: Vec<i64>
+    pub crypto_material_coverage: Vec<f64>
+    /// Emissive triangles next-event sampled (0 when disabled,
+    /// none present, or the scan cap fell back to gather).
+    pub emissive_triangles: u64
+    pub portal_count: u64
 }
 
 @derive(Copy)
@@ -123,6 +207,10 @@ pub struct GiStats {
     pub mean_standard_error: f64
     pub max_luminance: f64
     pub reconstruction_error: f64
+    /// Adaptive allocation actually used, paths per pixel.
+    pub mean_sample_count: f64
+    pub min_sample_count: u64
+    pub max_sample_count: u64
 }
 
 fn gi_luminance(c: Vec3) -> f64 {
@@ -140,6 +228,9 @@ pub fn GiImage.stats(gi: GiImage) -> GiStats {
     let error_sum = 0.0
     let recon: f64 = 0.0
     let max_lum: f64 = 0.0
+    let sample_sum: u64 = 0
+    let sample_min: u64 = 0
+    let sample_max: u64 = 0
     let count = gi.image.pixels.len()
     for i in 0..count {
         let beauty = gi.image.pixels[i].rgb
@@ -149,9 +240,13 @@ pub fn GiImage.stats(gi: GiImage) -> GiStats {
         emission = emission.add(gi.emission[i])
         indirect = indirect.add(gi.indirect[i])
         variance_sum += gi.variance[i]
-        if gi.paths_per_pixel > 0 {
-            error_sum += (gi.variance[i] / gi.paths_per_pixel.to_f64()).sqrt()
+        let used = if i < gi.sample_counts.len() && gi.sample_counts[i] > 0 { gi.sample_counts[i] } else { gi.paths_per_pixel }
+        if used > 0 {
+            error_sum += (gi.variance[i] / used.to_f64()).sqrt()
         }
+        sample_sum += used
+        if i == 0 || used < sample_min { sample_min = used }
+        if used > sample_max { sample_max = used }
         let sum = gi.diffuse[i].add(gi.specular[i]).add(gi.emission[i])
         recon = recon.max((sum.x - beauty.x).abs()).max((sum.y - beauty.y).abs()).max((sum.z - beauty.z).abs())
         max_lum = max_lum.max(gi_luminance(beauty))
@@ -167,6 +262,9 @@ pub fn GiImage.stats(gi: GiImage) -> GiStats {
         mean_standard_error: error_sum / n
         max_luminance: max_lum
         reconstruction_error: recon
+        mean_sample_count: sample_sum.to_f64() / n
+        min_sample_count: sample_min
+        max_sample_count: sample_max
     }
 }
 
@@ -387,12 +485,125 @@ struct GiLightSample {
     priv irradiance: Vec3
 }
 
+// --- Emissive-mesh + portal area sources (M16 slice 3) ---------------------
+//
+// One power-weighted area source is next-event sampled per path
+// vertex. Emissive triangles are double-sided (matching the
+// emission-gather contract they replace at bounce >= 1); portals
+// are single-sided. Radiance is constant per triangle: the face
+// material emission, graph-evaluated at the centroid when a shade
+// graph drives it. Scan/list caps fall back to plain emission
+// gather (empty source list) rather than biasing the estimator
+// by truncating the source set.
+
+struct GiAreaSource {
+    priv a: Vec3
+    priv b: Vec3
+    priv c: Vec3
+    priv normal: Vec3
+    priv radiance: Vec3
+    priv area: f64
+    priv power: f64
+    priv double_sided: bool
+}
+
+fn gi_area_source(a: Vec3, b: Vec3, c: Vec3, radiance: Vec3, double_sided: bool) -> Option<GiAreaSource> {
+    let cross = b.sub(a).cross(c.sub(a))
+    let twice_area = cross.dot(cross).sqrt()
+    if !(twice_area > 0.0) || !twice_area.is_finite() {
+        return .None
+    }
+    let area = 0.5 * twice_area
+    let power = area * gi_luminance(radiance)
+    if !(power > 0.0) || !power.is_finite() {
+        return .None
+    }
+    if cross.unit() is .Some(normal) {
+        return .Some(GiAreaSource { a: a, b: b, c: c, normal: normal, radiance: radiance, area: area, power: power, double_sided: double_sided })
+    }
+    .None
+}
+
+fn gi_face_emission(s: Scene, object: u64, face: u64) -> Vec3 {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if s.face_material_id(object, face) is .Some(id) {
+        if s.material(id) is .Some(material) {
+            let emission = material.emission
+            if s.has_material_graph(id) {
+                if s.geometric_normal(object, face) is .Some(geometric) {
+                    if s.surface_shaded_material(object, face, 1.0 / 3.0, 1.0 / 3.0, geometric, geometric.scale(-1.0), material) is .Some(shaded) {
+                        emission = shaded.material.emission
+                    }
+                }
+            }
+            return Vec3 { x: emission.x.max(0.0), y: emission.y.max(0.0), z: emission.z.max(0.0) }
+        }
+    }
+    zero
+}
+
+/// Build the area-source list. Returns (sources, total_power,
+/// emissive_triangle_count). Empty when sampling is disabled or
+/// a cap is exceeded (caller then keeps emission gather).
+fn gi_area_sources(s: Scene, gi: GiSettings, portals: Vec<GiPortal>) -> (Vec<GiAreaSource>, f64, u64) {
+    let sources: Vec<GiAreaSource> = []
+    if !gi.emissive_sampling {
+        return (sources, 0.0, 0)
+    }
+    let scanned: u64 = 0
+    let emissive_count: u64 = 0
+    for object in 0..s.object_count() {
+        if !s.visible(object) { continue }
+        let faces = s.evaluated_face_count(object)
+        scanned += faces
+        if scanned > 1048576 {
+            return ([], 0.0, 0)
+        }
+        for face in 0..faces {
+            let emission = gi_face_emission(s, object, face)
+            if emission.x <= 0.0 && emission.y <= 0.0 && emission.z <= 0.0 {
+                continue
+            }
+            if s.world_triangle(object, face) is .Some(tri) {
+                if gi_area_source(tri.a, tri.b, tri.c, emission, true) is .Some(source) {
+                    sources.push(source)
+                    emissive_count += 1
+                    if sources.len() > 65536 {
+                        return ([], 0.0, 0)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..portals.len() {
+        let p = portals[i]
+        let a = p.center.sub(p.half_u).sub(p.half_v)
+        let b = p.center.add(p.half_u).sub(p.half_v)
+        let c = p.center.add(p.half_u).add(p.half_v)
+        let d = p.center.sub(p.half_u).add(p.half_v)
+        if gi_area_source(a, b, c, p.radiance, false) is .Some(source) {
+            sources.push(source)
+        }
+        if gi_area_source(a, c, d, p.radiance, false) is .Some(source) {
+            sources.push(source)
+        }
+    }
+    let total = 0.0
+    for i in 0..sources.len() {
+        total += sources[i].power
+    }
+    if !(total > 0.0) || !total.is_finite() {
+        return ([], 0.0, 0)
+    }
+    (sources, total, emissive_count)
+}
+
 // Next-event estimation at one path vertex, split into diffuse and
 // specular components. Mirrors direct_light in render_image.blood
 // (same light model, same area strata) so bounces == 0 direct
 // light matches the still path term for term. Returns
 // (diffuse, specular, lit, shadowed, shadow_rays).
-fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view: Vec3, lights: Vec<RenderLight>, strata: u64) -> (Vec3, Vec3, u64, u64, u64) {
+fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view: Vec3, lights: Vec<RenderLight>, strata: u64, sources: Vec<GiAreaSource>, source_power: f64, seed: u64, pixel: u64, path: u64, bounce: u64) -> (Vec3, Vec3, u64, u64, u64) {
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     let diffuse = zero
     let specular = zero
@@ -484,6 +695,59 @@ fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view
             }
         }
     }
+    // Emissive-mesh / portal next-event sample (M16 slice 3):
+    // one source chosen by power, one point uniform on it.
+    // pdf_area = (power_i / total) / area_i, so the irradiance
+    // estimator is Le * cos_light / (dist^2 * pdf_area), the
+    // same convention as the stratified area-light term above.
+    if sources.len() > 0 && source_power > 0.0 {
+        let pick = gi_random(seed, pixel, path, bounce, 20) * source_power
+        let chosen = sources[0]
+        let accumulated = 0.0
+        for i in 0..sources.len() {
+            accumulated += sources[i].power
+            if pick < accumulated {
+                chosen = sources[i]
+                break
+            }
+            chosen = sources[i]
+        }
+        let r1 = gi_random(seed, pixel, path, bounce, 21)
+        let r2 = gi_random(seed, pixel, path, bounce, 22)
+        let root = r1.sqrt()
+        let wa = 1.0 - root
+        let wb = root * (1.0 - r2)
+        let wc = root * r2
+        let target = chosen.a.scale(wa).add(chosen.b.scale(wb)).add(chosen.c.scale(wc))
+        let delta = target.sub(surface.point)
+        let distance = delta.dot(delta).sqrt()
+        if distance > 0.000001 {
+            if delta.unit() is .Some(direction) {
+                let cosine = surface.normal.dot(direction)
+                let cos_light_raw = chosen.normal.dot(direction.scale(-1.0))
+                let cos_light = if chosen.double_sided { cos_light_raw.abs() } else { cos_light_raw }
+                if cosine > 0.0 && surface.geometric.dot(direction) > 0.0 && cos_light > 0.0 {
+                    let pdf_area = (chosen.power / source_power) / chosen.area
+                    let irradiance = chosen.radiance.scale(cos_light / (distance * distance * pdf_area))
+                    let origin = surface.point.add(surface.geometric.scale(0.000001))
+                    let shadow_ray = Ray { origin: origin, direction: direction }
+                    rays += 1
+                    if gi_occluded(s, tree, shadow_ray, 0.000001, distance * 0.999999) {
+                        shadowed += 1
+                    } else if (if surface.layers.is_default() {
+                        surface.material.brdf_components(surface.normal, view, direction)
+                    } else {
+                        layered_brdf_components(surface.material, surface.layers, surface.normal, view, direction, surface.tangent)
+                    }) is .Some(components) {
+                        let incident = irradiance.scale(cosine * opaque_share)
+                        diffuse = diffuse.add(gi_mul(components.0, incident))
+                        specular = specular.add(gi_mul(components.1, incident))
+                        lit += 1
+                    }
+                }
+            }
+        }
+    }
     (diffuse, specular, lit, shadowed, rays)
 }
 
@@ -502,7 +766,7 @@ struct GiPathResult {
 
 // Trace one path from a primary ray. Bounce 0 is the primary
 // vertex; continuation segments are attributed to their lobe.
-fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: f64, far: f64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, pixel: u64, path: u64, strata: u64) -> GiPathResult {
+fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: f64, far: f64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, pixel: u64, path: u64, strata: u64, sources: Vec<GiAreaSource>, source_power: f64) -> GiPathResult {
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     let result = GiPathResult { diffuse: zero, specular: zero, emission: zero, indirect: zero, hit: false, lit: 0, shadowed: 0, rays: 0 }
     let ray = primary
@@ -510,6 +774,11 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
     // Lobe that generated the current segment: 0 primary,
     // 1 diffuse, 2 specular/transmission.
     let segment_lobe: u64 = 0
+    // Transmission amount at the previous vertex: emissive
+    // next-event sampling is scaled by the opaque share there,
+    // so gathered emission keeps the transmitted share (exact
+    // at amount 0 and 1, interpolated between).
+    let prev_transmission: f64 = 0.0
     for bounce in 0..gi.bounces + 1 {
         let hit = gi_trace(s, tree, ray, if bounce == 0 { near } else { 0.000001 }, if bounce == 0 { far } else { std.f64.MAX })
         if hit.is_none() {
@@ -542,11 +811,18 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
         if bounce == 0 { result.hit = true }
         let view = ray.direction.scale(-1.0)
         let surface = gi_surface(s, found, view) ?? return result
-        // Emission on hit, weighted by path throughput.
-        let emitted = gi_mul(throughput, surface.material.emission)
-        result.emission = result.emission.add(emitted)
-        if bounce > 0 {
-            result.indirect = result.indirect.add(emitted)
+        // Emission on hit, weighted by path throughput. When
+        // emissive/portal next-event sampling is active it
+        // replaces this gather at bounce >= 1 (the estimator in
+        // gi_direct), so emitted light is never double counted;
+        // the primary hit always shows the emitter itself.
+        let gather_scale = if bounce == 0 || sources.len() == 0 { 1.0 } else { prev_transmission }
+        if gather_scale > 0.0 {
+            let emitted = gi_mul(throughput, surface.material.emission).scale(gather_scale)
+            result.emission = result.emission.add(emitted)
+            if bounce > 0 {
+                result.indirect = result.indirect.add(emitted)
+            }
         }
         // Next-event direct light at this vertex. Back-facing
         // vertices (inside a transmissive solid, enclosure seen
@@ -558,7 +834,7 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
             shade_surface.normal = surface.normal.scale(-1.0)
             shade_surface.geometric = surface.geometric.scale(-1.0)
         }
-        let direct = gi_direct(s, tree, shade_surface, view, lights, strata)
+        let direct = gi_direct(s, tree, shade_surface, view, lights, strata, sources, source_power, settings.seed, pixel, path, bounce)
         result.rays += direct.4
         if bounce == 0 {
             result.lit += direct.2
@@ -570,6 +846,10 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
         result.specular = result.specular.add(direct_specular)
         if bounce > 0 {
             result.indirect = result.indirect.add(direct_diffuse).add(direct_specular)
+        }
+        prev_transmission = 0.0
+        if surface.transmission is .Some(record) {
+            prev_transmission = record.amount
         }
         if bounce >= gi.bounces {
             return result
@@ -683,17 +963,88 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
 
 // --- GI render entry --------------------------------------------------------
 
+/// Ranked cryptomatte entries kept per pixel.
+pub fn cryptomatte_rank() -> u64 { 4 }
+
+fn gi_crypto_push(mut ids: Vec<i64>, mut counts: Vec<u64>, id: i64) {
+    for i in 0..ids.len() {
+        if ids[i] == id {
+            counts[i] += 1
+            return
+        }
+    }
+    ids.push(id)
+    counts.push(1)
+}
+
+// Emit rank entries sorted coverage descending, ID ascending on
+// ties (selection over at most spatial*aperture distinct IDs).
+fn gi_crypto_emit(ids: Vec<i64>, counts: Vec<u64>, total: u64, mut out_ids: Vec<i64>, mut out_coverage: Vec<f64>) {
+    let used: Vec<bool> = []
+    for i in 0..ids.len() { used.push(false) }
+    for rank in 0..cryptomatte_rank() {
+        let best: Option<u64> = .None
+        for i in 0..ids.len() {
+            if used[i] { continue }
+            if best is .Some(b) {
+                if counts[i] > counts[b] || (counts[i] == counts[b] && ids[i] < ids[b]) {
+                    best = .Some(i)
+                }
+            } else {
+                best = .Some(i)
+            }
+        }
+        if best is .Some(b) {
+            used[b] = true
+            out_ids.push(ids[b])
+            out_coverage.push(counts[b].to_f64() / total.to_f64())
+        } else {
+            out_ids.push(-1)
+            out_coverage.push(0.0)
+        }
+    }
+}
+
+// Primary ray for one spatial/aperture sample. Physical cameras
+// keep distortion (chief ray) and thin-lens aperture (lens ray);
+// the render camera is the pinhole equivalent used for near/far.
+fn gi_primary_ray(camera: RenderCamera, physical: Option<PhysicalCamera>, settings: RenderSettings, x: u64, y: u64, sample: u64, aperture: u64, aperture_samples: u64) -> Option<Ray> {
+    let offset = gi_sample_offset(settings.seed, sample, settings.samples)
+    let u = x.to_f64() + offset.0
+    let v = y.to_f64() + offset.1
+    if physical is .Some(cam) {
+        if aperture_samples > 1 {
+            if aperture_disk_sample(aperture, aperture_samples) is .Some(disk) {
+                return cam.lens_ray(settings.width, settings.height, u, v, disk.0, disk.1)
+            }
+            return .None
+        }
+        return cam.ray(settings.width, settings.height, u, v)
+    }
+    camera.ray(settings.width, settings.height, u, v)
+}
+
 /// Path-traced render with component AOVs. When gi.enabled is
 /// false this delegates to Scene.render_image and the beauty is
 /// byte-identical to the current renderer (components then hold
-/// the still image in emission, variance 0). Row range [y0, y1)
-/// assembles identically to the one-shot render because sample
-/// addresses use full-frame coordinates.
-pub fn Scene.render_image_gi_rows(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, y0: u64, y1: u64) -> Option<GiImage> {
+/// the still image in emission, variance 0, cryptomatte holds
+/// the center ID at coverage). Row range [y0, y1) assembles
+/// identically to the one-shot render because sample addresses
+/// use full-frame coordinates — including adaptive allocation,
+/// whose pilot/stop decision is per pixel.
+fn gi_render_rows(s: Scene, camera: RenderCamera, physical: Option<PhysicalCamera>, aperture_samples: u64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, y0: u64, y1: u64) -> Option<GiImage> {
     if y0 > y1 || y1 > settings.height {
         return .None
     }
     if !gi.valid() || !camera.valid() || !settings.valid() || !s.visible_evaluation_valid() {
+        return .None
+    }
+    if aperture_samples == 0 || aperture_samples > 64 {
+        return .None
+    }
+    if physical is .Some(cam) {
+        if !cam.valid() { return .None }
+    } else if aperture_samples > 1 {
         return .None
     }
     for i in 0..lights.len() {
@@ -701,7 +1052,18 @@ pub fn Scene.render_image_gi_rows(s: Scene, camera: RenderCamera, lights: Vec<Re
             return .None
         }
     }
+    if portals.len() > 64 {
+        return .None
+    }
+    for i in 0..portals.len() {
+        if !portals[i].valid() {
+            return .None
+        }
+    }
     if !gi.enabled {
+        if physical.is_some() || portals.len() > 0 {
+            return .None
+        }
         if s.render_image_rows(camera, lights, settings, y0, y1) is .Some(image) {
             let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
             let diffuse: Vec<Vec3> = []
@@ -709,12 +1071,39 @@ pub fn Scene.render_image_gi_rows(s: Scene, camera: RenderCamera, lights: Vec<Re
             let emission: Vec<Vec3> = []
             let indirect: Vec<Vec3> = []
             let variance: Vec<f64> = []
+            let sample_counts: Vec<u64> = []
+            let crypto_object_ids: Vec<i64> = []
+            let crypto_object_coverage: Vec<f64> = []
+            let crypto_material_ids: Vec<i64> = []
+            let crypto_material_coverage: Vec<f64> = []
             for i in 0..image.pixels.len() {
                 diffuse.push(zero)
                 specular.push(zero)
                 emission.push(image.pixels[i].rgb)
                 indirect.push(zero)
                 variance.push(0.0)
+                sample_counts.push(settings.samples)
+                let object_id: i64 = -1
+                let material_id: i64 = -1
+                if image.pixels[i].valid {
+                    object_id = image.pixels[i].object.to_f64().to_i64()
+                    if image.pixels[i].material is .Some(id) {
+                        material_id = id.to_f64().to_i64()
+                    }
+                }
+                for rank in 0..cryptomatte_rank() {
+                    if rank == 0 {
+                        crypto_object_ids.push(object_id)
+                        crypto_object_coverage.push(image.coverage[i])
+                        crypto_material_ids.push(material_id)
+                        crypto_material_coverage.push(if material_id >= 0 { image.coverage[i] } else { 0.0 })
+                    } else {
+                        crypto_object_ids.push(-1)
+                        crypto_object_coverage.push(0.0)
+                        crypto_material_ids.push(-1)
+                        crypto_material_coverage.push(0.0)
+                    }
+                }
             }
             return .Some(GiImage {
                 image: image
@@ -727,15 +1116,27 @@ pub fn Scene.render_image_gi_rows(s: Scene, camera: RenderCamera, lights: Vec<Re
                 path_samples: 1
                 paths_per_pixel: settings.samples
                 rays_traced: 0
+                sample_counts: sample_counts
+                crypto_rank: cryptomatte_rank()
+                crypto_object_ids: crypto_object_ids
+                crypto_object_coverage: crypto_object_coverage
+                crypto_material_ids: crypto_material_ids
+                crypto_material_coverage: crypto_material_coverage
+                emissive_triangles: 0
+                portal_count: 0
             })
         }
         return .None
     }
-    if settings.width * (y1 - y0) * settings.samples * gi.path_samples > gi_max_paths() {
+    let spatial = settings.samples * aperture_samples
+    if settings.width * (y1 - y0) * spatial * gi.path_samples > gi_max_paths() {
         return .None
     }
     let active = render_active_lights(s, lights)
     let tree = s.object_hierarchy()
+    let area = gi_area_sources(s, gi, portals)
+    let sources = area.0
+    let source_power = area.1
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     let pixels: Vec<Pixel> = []
     let coverage: Vec<f64> = []
@@ -744,52 +1145,124 @@ pub fn Scene.render_image_gi_rows(s: Scene, camera: RenderCamera, lights: Vec<Re
     let emission_out: Vec<Vec3> = []
     let indirect_out: Vec<Vec3> = []
     let variance_out: Vec<f64> = []
+    let sample_counts: Vec<u64> = []
+    let crypto_object_ids: Vec<i64> = []
+    let crypto_object_coverage: Vec<f64> = []
+    let crypto_material_ids: Vec<i64> = []
+    let crypto_material_coverage: Vec<f64> = []
     let rays_total: u64 = 0
-    let strata = if settings.samples * gi.path_samples >= 16 { 4 } else if settings.samples * gi.path_samples >= 4 { 2 } else { 1 }
-    let paths = settings.samples * gi.path_samples
+    let strata = if spatial * gi.path_samples >= 16 { 4 } else if spatial * gi.path_samples >= 4 { 2 } else { 1 }
+    let paths = spatial * gi.path_samples
+    // Adaptive rounds: pilot, then doubling until the standard
+    // error target or the round budget. Non-adaptive runs the
+    // full budget in one round, path addresses unchanged from
+    // slice 2 when aperture_samples == 1 (round-major order:
+    // path index = round * spatial + spatial_index; with one
+    // spatial sample this is the old sequential addressing, and
+    // per-path randoms are address-hashed either way).
+    let pilot_rounds = if gi.adaptive {
+        let pilot = gi.path_samples / 4
+        if pilot < 1 { 1 } else if pilot > 8 { 8 } else { pilot }
+    } else {
+        gi.path_samples
+    }
     for y in y0..y1 {
         for x in 0..settings.width {
             let pixel_index = y * settings.width + x
+            // Primary rays + cryptomatte over spatial/aperture
+            // samples (coverage is pixel area, not path count).
+            let rays: Vec<Option<Ray>> = []
+            let crypto_objects: Vec<i64> = []
+            let crypto_object_counts: Vec<u64> = []
+            let crypto_materials: Vec<i64> = []
+            let crypto_material_counts: Vec<u64> = []
+            let primary_hits: u64 = 0
+            for aperture in 0..aperture_samples {
+                for sample in 0..settings.samples {
+                    let ray = gi_primary_ray(camera, physical, settings, x, y, sample, aperture, aperture_samples)
+                    rays.push(ray)
+                    let object_id: i64 = -1
+                    let material_id: i64 = -1
+                    if ray is .Some(found_ray) {
+                        if gi_trace(s, tree, found_ray, camera.near, camera.far) is .Some(hit) {
+                            primary_hits += 1
+                            object_id = hit.object.to_f64().to_i64()
+                            if s.face_material_id(hit.object, hit.face) is .Some(id) {
+                                material_id = id.to_f64().to_i64()
+                            }
+                        }
+                    }
+                    gi_crypto_push(mut crypto_objects, mut crypto_object_counts, object_id)
+                    gi_crypto_push(mut crypto_materials, mut crypto_material_counts, material_id)
+                }
+            }
+            gi_crypto_emit(crypto_objects, crypto_object_counts, spatial, mut crypto_object_ids, mut crypto_object_coverage)
+            gi_crypto_emit(crypto_materials, crypto_material_counts, spatial, mut crypto_material_ids, mut crypto_material_coverage)
             let diffuse_sum = zero
             let specular_sum = zero
             let emission_sum = zero
             let indirect_sum = zero
-            let hits: u64 = 0
             let lit_total: u64 = 0
             let shadowed_total: u64 = 0
-            // Welford luminance variance over paths.
             let mean_lum = 0.0
             let m2 = 0.0
             let seen: u64 = 0
-            for sample in 0..settings.samples {
-                let offset = gi_sample_offset(settings.seed, sample, settings.samples)
-                if camera.ray(settings.width, settings.height, x.to_f64() + offset.0, y.to_f64() + offset.1) is .Some(ray) {
-                    for path in 0..gi.path_samples {
-                        let traced = gi_trace_path(s, tree, ray, camera.near, camera.far, active, settings, gi, pixel_index, sample * gi.path_samples + path, strata)
-                        diffuse_sum = diffuse_sum.add(traced.diffuse)
-                        specular_sum = specular_sum.add(traced.specular)
-                        emission_sum = emission_sum.add(traced.emission)
-                        indirect_sum = indirect_sum.add(traced.indirect)
-                        rays_total += traced.rays
-                        if traced.hit { hits += 1 }
-                        lit_total += traced.lit
-                        shadowed_total += traced.shadowed
-                        seen += 1
-                        let lum = gi_luminance(traced.diffuse.add(traced.specular).add(traced.emission))
-                        let delta = lum - mean_lum
-                        mean_lum += delta / seen.to_f64()
-                        m2 += delta * (lum - mean_lum)
+            let rounds_done: u64 = 0
+            let round_target = pilot_rounds
+            for batch in 0..64 {
+                if rounds_done >= gi.path_samples { break }
+                if round_target > gi.path_samples { round_target = gi.path_samples }
+                for round in rounds_done..round_target {
+                    for spatial_index in 0..spatial {
+                        if rays[spatial_index] is .Some(ray) {
+                            let path_index = round * spatial + spatial_index
+                            let traced = gi_trace_path(s, tree, ray, camera.near, camera.far, active, settings, gi, pixel_index, path_index, strata, sources, source_power)
+                            diffuse_sum = diffuse_sum.add(traced.diffuse)
+                            specular_sum = specular_sum.add(traced.specular)
+                            emission_sum = emission_sum.add(traced.emission)
+                            indirect_sum = indirect_sum.add(traced.indirect)
+                            rays_total += traced.rays
+                            lit_total += traced.lit
+                            shadowed_total += traced.shadowed
+                            seen += 1
+                            let lum = gi_luminance(traced.diffuse.add(traced.specular).add(traced.emission))
+                            let delta = lum - mean_lum
+                            mean_lum += delta / seen.to_f64()
+                            m2 += delta * (lum - mean_lum)
+                        }
                     }
                 }
+                rounds_done = round_target
+                if !gi.adaptive || rounds_done >= gi.path_samples {
+                    break
+                }
+                let variance_now = if seen > 1 { m2 / (seen - 1).to_f64() } else { 0.0 }
+                let standard_error = if seen > 0 { (variance_now / seen.to_f64()).sqrt() } else { 0.0 }
+                if standard_error <= gi.target_error * (1.0 + mean_lum.abs()) {
+                    break
+                }
+                round_target = rounds_done * 2
+                if round_target <= rounds_done { round_target = rounds_done + 1 }
             }
-            let scale = 1.0 / paths.to_f64()
+            // Physical-camera gain/vignette scale the whole
+            // estimator (variance by gain^2), as in the still
+            // physical path.
+            let gain = 1.0
+            if physical is .Some(cam) {
+                gain = cam.exposure_gain() * cam.vignette_factor(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5)
+            }
+            let scale = if seen > 0 { gain / seen.to_f64() } else { 0.0 }
             let diffuse = diffuse_sum.scale(scale)
             let specular = specular_sum.scale(scale)
             let emission = emission_sum.scale(scale)
-            // Synchronized AOVs from the pixel-center ray, as in
-            // render_image.
+            // Synchronized AOVs from the pixel-center chief ray.
             let center = Pixel { valid: false, object: 0, face: 0, depth: 0.0, normal: zero, geometric_normal: zero, rgb: zero, material: .None, direct: zero, shadowed: 0, lit: 0 }
-            if camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+            let center_ray = if physical is .Some(cam) {
+                cam.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5)
+            } else {
+                camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5)
+            }
+            if center_ray is .Some(ray) {
                 if gi_trace(s, tree, ray, camera.near, camera.far) is .Some(hit) {
                     if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(unit) {
                         if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
@@ -815,12 +1288,13 @@ pub fn Scene.render_image_gi_rows(s: Scene, camera: RenderCamera, lights: Vec<Re
             center.lit = lit_total
             center.shadowed = shadowed_total
             pixels.push(center)
-            coverage.push(hits.to_f64() / paths.to_f64())
+            coverage.push(primary_hits.to_f64() / spatial.to_f64())
             diffuse_out.push(diffuse)
             specular_out.push(specular)
             emission_out.push(emission)
             indirect_out.push(indirect_sum.scale(scale))
-            variance_out.push(if seen > 1 { m2 / (seen - 1).to_f64() } else { 0.0 })
+            variance_out.push(if seen > 1 { m2 / (seen - 1).to_f64() * gain * gain } else { 0.0 })
+            sample_counts.push(seen)
         }
     }
     .Some(GiImage {
@@ -843,11 +1317,47 @@ pub fn Scene.render_image_gi_rows(s: Scene, camera: RenderCamera, lights: Vec<Re
         path_samples: gi.path_samples
         paths_per_pixel: paths
         rays_traced: rays_total
+        sample_counts: sample_counts
+        crypto_rank: cryptomatte_rank()
+        crypto_object_ids: crypto_object_ids
+        crypto_object_coverage: crypto_object_coverage
+        crypto_material_ids: crypto_material_ids
+        crypto_material_coverage: crypto_material_coverage
+        emissive_triangles: area.2
+        portal_count: portals.len()
     })
+}
+
+pub fn Scene.render_image_gi_rows(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, y0: u64, y1: u64) -> Option<GiImage> {
+    gi_render_rows(s, camera, .None, 1, lights, settings, gi, [], y0, y1)
 }
 
 pub fn Scene.render_image_gi(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings) -> Option<GiImage> {
     s.render_image_gi_rows(camera, lights, settings, gi, 0, settings.height)
+}
+
+/// GI with portal lights next-event sampled alongside emissive
+/// mesh (M16 slice 3).
+pub fn Scene.render_image_gi_portals_rows(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, y0: u64, y1: u64) -> Option<GiImage> {
+    gi_render_rows(s, camera, .None, 1, lights, settings, gi, portals, y0, y1)
+}
+
+pub fn Scene.render_image_gi_portals(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>) -> Option<GiImage> {
+    s.render_image_gi_portals_rows(camera, lights, settings, gi, portals, 0, settings.height)
+}
+
+/// GI through a physical camera (M16 slice 3): distortion on
+/// chief rays, thin-lens aperture samples for depth of field,
+/// exposure gain and vignette applied to the estimator.
+pub fn Scene.render_image_gi_physical_rows(s: Scene, camera: PhysicalCamera, aperture_samples: u64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, y0: u64, y1: u64) -> Option<GiImage> {
+    if camera.to_render_camera() is .Some(render_camera) {
+        return gi_render_rows(s, render_camera, .Some(camera), aperture_samples, lights, settings, gi, portals, y0, y1)
+    }
+    .None
+}
+
+pub fn Scene.render_image_gi_physical(s: Scene, camera: PhysicalCamera, aperture_samples: u64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>) -> Option<GiImage> {
+    s.render_image_gi_physical_rows(camera, aperture_samples, lights, settings, gi, portals, 0, settings.height)
 }
 
 // --- Color management: ACES fitted ------------------------------------------

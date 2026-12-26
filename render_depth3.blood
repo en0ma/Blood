@@ -1,0 +1,579 @@
+namespace spatial
+
+// M16 rendering depth slice 3 (#159): AOV-guided variance-aware
+// denoising and GI combined with temporal motion blur / physical
+// cameras. Emissive-mesh + portal sampling, adaptive allocation
+// and cryptomatte coverage live in gi.blood; GI job chunking in
+// jobs.blood.
+//
+// Denoising is a deterministic joint bilateral (a-trous) filter:
+// guide buffers are the synchronized AOVs (normal, depth, object
+// and material ID) and the per-pixel luminance variance the GI
+// estimator already reports. Pixels only mix within the same
+// object/material (or both background), so silhouettes and
+// material boundaries never bleed. The range kernel widens with
+// the pixel's own standard error: converged pixels barely move,
+// noisy pixels borrow from guide-similar neighbours. Components
+// (diffuse/specular/emission/indirect) are filtered with the
+// same weights, so the partition diffuse+specular+emission ==
+// beauty survives exactly. Strength 0 is the identity.
+//
+// Temporal GI evaluates animation/cloners/rig absolutely at each
+// stratified subframe (the render_temporal_frame contract) and
+// path-traces every subframe through the physical camera, so
+// motion blur, depth of field and indirect light compose.
+// Subframe seeds derive from the quantized center time and the
+// subframe index, so scrubbing to the same time reproduces the
+// frame bit-exactly. The motion AOV tracks the center surface
+// point between shutter open and close, as in slice 1.
+
+@derive(Copy)
+pub struct DenoiseSettings {
+    /// A-trous iterations, 1..4 (step 1, 2, 4, 8).
+    pub radius: u64
+    /// 0 = identity, 1 = full filter.
+    pub strength: f64
+}
+
+pub fn DenoiseSettings.new(radius: u64, strength: f64) -> DenoiseSettings {
+    DenoiseSettings { radius: radius, strength: strength }
+}
+
+pub fn DenoiseSettings.valid(settings: DenoiseSettings) -> bool {
+    settings.radius >= 1 && settings.radius <= 4
+        && settings.strength.is_finite() && settings.strength >= 0.0 && settings.strength <= 1.0
+}
+
+pub struct DenoisedImage {
+    pub gi: GiImage
+    /// Mean per-pixel luminance variance before / after (the
+    /// after value is the filter's variance estimate:
+    /// sum(w^2 * var) / sum(w)^2 averaged over pixels).
+    pub mean_variance_before: f64
+    pub mean_variance_after: f64
+    /// Mean absolute beauty change per channel.
+    pub mean_abs_change: f64
+}
+
+fn rd3_luminance(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+fn rd3_same_surface(a: Pixel, b: Pixel) -> bool {
+    if a.valid != b.valid { return false }
+    if !a.valid { return true }
+    if a.object != b.object { return false }
+    if a.material is .Some(ma) {
+        if b.material is .Some(mb) { return ma == mb }
+        return false
+    }
+    b.material.is_none()
+}
+
+/// Denoise a GI image in place of a fresh render: returns a new
+/// GiImage whose beauty/components are filtered; AOVs, coverage,
+/// cryptomatte and sample counts carry over unchanged, variance
+/// becomes the post-filter estimate.
+pub fn GiImage.denoise(gi: GiImage, settings: DenoiseSettings) -> Option<DenoisedImage> {
+    if !settings.valid() { return .None }
+    let width = gi.image.width
+    let height = gi.image.height
+    let count = gi.image.pixels.len()
+    if count != width * height || gi.diffuse.len() != count || gi.specular.len() != count
+        || gi.emission.len() != count || gi.indirect.len() != count || gi.variance.len() != count {
+        return .None
+    }
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let variance_before = 0.0
+    for i in 0..count { variance_before += gi.variance[i] }
+    let mean_before = if count == 0 { 0.0 } else { variance_before / count.to_f64() }
+    if settings.strength == 0.0 || count == 0 {
+        return .Some(DenoisedImage {
+            gi: gi.clone()
+            mean_variance_before: mean_before
+            mean_variance_after: mean_before
+            mean_abs_change: 0.0
+        })
+    }
+    // Current component buffers; each a-trous pass reads the
+    // previous pass and writes the next.
+    let diffuse = gi.diffuse.clone()
+    let specular = gi.specular.clone()
+    let emission = gi.emission.clone()
+    let indirect = gi.indirect.clone()
+    let variance = gi.variance.clone()
+    let step: u64 = 1
+    for pass in 0..settings.radius {
+        let next_diffuse: Vec<Vec3> = []
+        let next_specular: Vec<Vec3> = []
+        let next_emission: Vec<Vec3> = []
+        let next_indirect: Vec<Vec3> = []
+        let next_variance: Vec<f64> = []
+        for y in 0..height {
+            for x in 0..width {
+                let i = y * width + x
+                let center_pixel = gi.image.pixels[i]
+                let center_beauty = diffuse[i].add(specular[i]).add(emission[i])
+                let center_lum = rd3_luminance(center_beauty)
+                let used = if i < gi.sample_counts.len() && gi.sample_counts[i] > 0 { gi.sample_counts[i] } else { gi.paths_per_pixel }
+                let standard_error = if used > 0 { (variance[i] / used.to_f64()).sqrt() } else { 0.0 }
+                // Range sigma: relative floor plus the pixel's own
+                // noise scale, so converged areas stay put.
+                let sigma = 0.02 * (1.0 + center_lum.abs()) + 3.0 * standard_error
+                let weight_sum = 0.0
+                let diffuse_sum = zero
+                let specular_sum = zero
+                let emission_sum = zero
+                let indirect_sum = zero
+                let variance_sum = 0.0
+                for dy_index in 0..3 {
+                    for dx_index in 0..3 {
+                        let dx = dx_index.to_f64() - 1.0
+                        let dy = dy_index.to_f64() - 1.0
+                        let nx = x.to_f64() + dx * step.to_f64()
+                        let ny = y.to_f64() + dy * step.to_f64()
+                        if nx < 0.0 || ny < 0.0 || nx >= width.to_f64() || ny >= height.to_f64() {
+                            continue
+                        }
+                        let j = ny.to_u64() * width + nx.to_u64()
+                        let neighbor = gi.image.pixels[j]
+                        if !rd3_same_surface(center_pixel, neighbor) {
+                            continue
+                        }
+                        // Spatial tent weight.
+                        let spatial = (1.0 - 0.5 * dx.abs()) * (1.0 - 0.5 * dy.abs())
+                        // Guide weights: normal agreement and
+                        // relative depth agreement (background
+                        // pairs have no guides and mix freely).
+                        let guide = 1.0
+                        if center_pixel.valid && neighbor.valid {
+                            let facing = center_pixel.normal.dot(neighbor.normal).max(0.0)
+                            guide = guide * facing * facing * facing * facing
+                            let depth_scale = 0.05 * (1.0 + center_pixel.depth.abs())
+                            let depth_delta = (neighbor.depth - center_pixel.depth).abs() / depth_scale
+                            guide = guide / (1.0 + depth_delta * depth_delta)
+                        }
+                        // Range weight on luminance difference.
+                        let neighbor_lum = rd3_luminance(diffuse[j].add(specular[j]).add(emission[j]))
+                        let range_delta = (neighbor_lum - center_lum).abs() / sigma
+                        let range = 1.0 / (1.0 + range_delta * range_delta)
+                        let weight = spatial * guide * range
+                        if weight <= 0.0 { continue }
+                        weight_sum += weight
+                        diffuse_sum = diffuse_sum.add(diffuse[j].scale(weight))
+                        specular_sum = specular_sum.add(specular[j].scale(weight))
+                        emission_sum = emission_sum.add(emission[j].scale(weight))
+                        indirect_sum = indirect_sum.add(indirect[j].scale(weight))
+                        variance_sum += weight * weight * variance[j]
+                    }
+                }
+                if weight_sum > 0.0 {
+                    let inv = 1.0 / weight_sum
+                    let blend = settings.strength
+                    let keep = 1.0 - blend
+                    next_diffuse.push(diffuse[i].scale(keep).add(diffuse_sum.scale(inv * blend)))
+                    next_specular.push(specular[i].scale(keep).add(specular_sum.scale(inv * blend)))
+                    next_emission.push(emission[i].scale(keep).add(emission_sum.scale(inv * blend)))
+                    next_indirect.push(indirect[i].scale(keep).add(indirect_sum.scale(inv * blend)))
+                    let filtered_variance = variance_sum * inv * inv
+                    next_variance.push(variance[i] * keep * keep + filtered_variance * blend * blend)
+                } else {
+                    next_diffuse.push(diffuse[i])
+                    next_specular.push(specular[i])
+                    next_emission.push(emission[i])
+                    next_indirect.push(indirect[i])
+                    next_variance.push(variance[i])
+                }
+            }
+        }
+        diffuse = next_diffuse
+        specular = next_specular
+        emission = next_emission
+        indirect = next_indirect
+        variance = next_variance
+        step = step * 2
+    }
+    let pixels = gi.image.pixels.clone()
+    let change_sum = 0.0
+    let variance_after = 0.0
+    for i in 0..count {
+        let beauty = diffuse[i].add(specular[i]).add(emission[i])
+        let before = gi.image.pixels[i].rgb
+        change_sum += ((beauty.x - before.x).abs() + (beauty.y - before.y).abs() + (beauty.z - before.z).abs()) / 3.0
+        pixels[i].rgb = beauty
+        variance_after += variance[i]
+    }
+    let image = gi.image.clone()
+    image.pixels = pixels
+    let out = gi.clone()
+    out.image = image
+    out.diffuse = diffuse
+    out.specular = specular
+    out.emission = emission
+    out.indirect = indirect
+    out.variance = variance
+    .Some(DenoisedImage {
+        gi: out
+        mean_variance_before: mean_before
+        mean_variance_after: if count == 0 { 0.0 } else { variance_after / count.to_f64() }
+        mean_abs_change: if count == 0 { 0.0 } else { change_sum / count.to_f64() }
+    })
+}
+
+// --- Temporal GI ------------------------------------------------------------
+
+pub struct TemporalGiImage {
+    pub gi: GiImage
+    pub motion: Vec<MotionVector>
+    pub center_time: f64
+    pub shutter_open: f64
+    pub shutter_close: f64
+    pub temporal_samples: u64
+    pub aperture_samples: u64
+    pub subframe_times: Vec<f64>
+    /// Paths averaged per pixel across subframes (budget).
+    pub evaluated_paths: u64
+}
+
+fn rd3_evaluate(mut s: Scene, time: f64, animation: Option<u64>, cloners: Vec<u64>) -> bool {
+    if animation is .Some(id) {
+        if !s.evaluate_animation(s.revision(), id, time) { return false }
+    }
+    for i in 0..cloners.len() {
+        if !s.evaluate_cloner(s.revision(), cloners[i], time) { return false }
+    }
+    true
+}
+
+fn rd3_camera_at(camera: PhysicalCamera, rig: Option<CameraRig>, time: f64) -> Option<PhysicalCamera> {
+    if rig is .Some(found) {
+        return found.evaluate(time)
+    }
+    .Some(camera)
+}
+
+struct Rd3CenterHit {
+    priv valid: bool
+    priv object: u64
+    priv face: u64
+    priv u: f64
+    priv v: f64
+}
+
+fn rd3_tracked_point(s: Scene, hit: Rd3CenterHit) -> Option<Vec3> {
+    if s.world_triangle(hit.object, hit.face) is .Some(triangle) {
+        let w = 1.0 - hit.u - hit.v
+        return .Some(triangle.a.scale(w).add(triangle.b.scale(hit.u)).add(triangle.c.scale(hit.v)))
+    }
+    .None
+}
+
+/// Path-traced temporal frame: GI at every stratified subframe
+/// through the physical camera (distortion, aperture DoF,
+/// exposure/vignette), averaged with component AOVs, pooled
+/// variance, merged cryptomatte coverage and the motion AOV.
+/// The scene value is advanced through absolute evaluations;
+/// callers that must preserve authored state pass a clone.
+pub fn Scene.render_temporal_gi_frame(mut s: Scene, center_time: f64, camera: PhysicalCamera, rig: Option<CameraRig>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>) -> Option<TemporalGiImage> {
+    if !temporal.valid() || !camera.valid() || !settings.valid() || !center_time.is_finite() || !gi.valid() || !gi.enabled {
+        return .None
+    }
+    if rig is .Some(found) {
+        if !found.valid() { return .None }
+    }
+    if animation is .Some(id) {
+        if id >= s.animation_count() { return .None }
+    }
+    for i in 0..cloners.len() {
+        if cloners[i] >= s.cloner_count() { return .None }
+        for j in 0..i {
+            if cloners[j] == cloners[i] { return .None }
+        }
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    if portals.len() > 64 { return .None }
+    for i in 0..portals.len() {
+        if !portals[i].valid() { return .None }
+    }
+    let time_varying = animation.is_some() || cloners.len() > 0 || rig.is_some()
+    let effective_temporal: u64 = if temporal.shutter_seconds == 0.0 || temporal.temporal_samples == 1 || !time_varying {
+        1
+    } else {
+        temporal.temporal_samples
+    }
+    // Path budget across subframes, same cap as the still GI path.
+    if settings.width * settings.height * settings.samples * temporal.aperture_samples * gi.path_samples * effective_temporal > gi_max_paths() {
+        return .None
+    }
+    let subframe_times: Vec<f64> = []
+    if effective_temporal == 1 {
+        subframe_times.push(center_time)
+    } else {
+        let all = temporal.subframe_times(center_time) ?? return .None
+        for i in 0..all.len() { subframe_times.push(all[i]) }
+    }
+    // Center evaluation for AOVs and tracked surface points.
+    if !rd3_evaluate(mut s, center_time, animation, cloners) { return .None }
+    let center_camera = rd3_camera_at(camera, rig, center_time) ?? return .None
+    if !s.visible_evaluation_valid() { return .None }
+    let center_hits: Vec<Rd3CenterHit> = []
+    for y in 0..settings.height {
+        for x in 0..settings.width {
+            let hit = Rd3CenterHit { valid: false, object: 0, face: 0, u: 0.0, v: 0.0 }
+            if center_camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                if s.trace_ray(ray, center_camera.near, center_camera.far) is .Some(found) {
+                    hit.valid = true
+                    hit.object = found.object
+                    hit.face = found.face
+                    hit.u = found.hit.u
+                    hit.v = found.hit.v
+                }
+            }
+            center_hits.push(hit)
+        }
+    }
+    let count = settings.width * settings.height
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let diffuse_sum: Vec<Vec3> = []
+    let specular_sum: Vec<Vec3> = []
+    let emission_sum: Vec<Vec3> = []
+    let indirect_sum: Vec<Vec3> = []
+    let variance_sum: Vec<f64> = []
+    let luminance_means: Vec<Vec<f64>> = []
+    let sample_sum: Vec<u64> = []
+    let coverage_sum: Vec<f64> = []
+    let lit_sum: Vec<u64> = []
+    let shadowed_sum: Vec<u64> = []
+    for i in 0..count {
+        diffuse_sum.push(zero)
+        specular_sum.push(zero)
+        emission_sum.push(zero)
+        indirect_sum.push(zero)
+        variance_sum.push(0.0)
+        luminance_means.push([])
+        sample_sum.push(0)
+        coverage_sum.push(0.0)
+        lit_sum.push(0)
+        shadowed_sum.push(0)
+    }
+    // Cryptomatte merge state: per-pixel ID -> coverage sum.
+    let crypto_objects: Vec<Vec<i64>> = []
+    let crypto_object_sums: Vec<Vec<f64>> = []
+    let crypto_materials: Vec<Vec<i64>> = []
+    let crypto_material_sums: Vec<Vec<f64>> = []
+    for i in 0..count {
+        crypto_objects.push([])
+        crypto_object_sums.push([])
+        crypto_materials.push([])
+        crypto_material_sums.push([])
+    }
+    let center_gi: Option<GiImage> = .None
+    let rays_total: u64 = 0
+    let emissive_triangles: u64 = 0
+    let quantized_time = (center_time * 1000000.0).floor().to_i64()
+    for sub in 0..effective_temporal {
+        let time = subframe_times[sub]
+        if !rd3_evaluate(mut s, time, animation, cloners) { return .None }
+        let sub_camera = rd3_camera_at(camera, rig, time) ?? return .None
+        let sub_settings = settings
+        // Deterministic per-subframe decorrelation: same center
+        // time + index reproduces; distinct subframes draw
+        // independent paths.
+        if effective_temporal > 1 {
+            sub_settings.seed = settings.seed.wrapping_add(quantized_time.to_f64().to_u64().wrapping_mul(1000003)).wrapping_add(sub.wrapping_mul(7919))
+        }
+        let frame = s.render_image_gi_physical(sub_camera, temporal.aperture_samples, lights, sub_settings, gi, portals) ?? return .None
+        rays_total += frame.rays_traced
+        emissive_triangles = frame.emissive_triangles
+        if sub == effective_temporal / 2 {
+            center_gi = .Some(frame.clone())
+        }
+        for i in 0..count {
+            diffuse_sum[i] = diffuse_sum[i].add(frame.diffuse[i])
+            specular_sum[i] = specular_sum[i].add(frame.specular[i])
+            emission_sum[i] = emission_sum[i].add(frame.emission[i])
+            indirect_sum[i] = indirect_sum[i].add(frame.indirect[i])
+            variance_sum[i] += frame.variance[i]
+            luminance_means[i].push(rd3_luminance(frame.diffuse[i].add(frame.specular[i]).add(frame.emission[i])))
+            sample_sum[i] += frame.sample_counts[i]
+            coverage_sum[i] += frame.image.coverage[i]
+            lit_sum[i] += frame.image.pixels[i].lit
+            shadowed_sum[i] += frame.image.pixels[i].shadowed
+            for rank in 0..frame.crypto_rank {
+                let at = i * frame.crypto_rank + rank
+                let object_id = frame.crypto_object_ids[at]
+                let object_cov = frame.crypto_object_coverage[at]
+                if object_cov > 0.0 {
+                    let found_at: Option<u64> = .None
+                    for k in 0..crypto_objects[i].len() {
+                        if crypto_objects[i][k] == object_id { found_at = .Some(k) }
+                    }
+                    if found_at is .Some(k) {
+                        crypto_object_sums[i][k] += object_cov
+                    } else {
+                        crypto_objects[i].push(object_id)
+                        crypto_object_sums[i].push(object_cov)
+                    }
+                }
+                let material_id = frame.crypto_material_ids[at]
+                let material_cov = frame.crypto_material_coverage[at]
+                if material_cov > 0.0 {
+                    let found_at: Option<u64> = .None
+                    for k in 0..crypto_materials[i].len() {
+                        if crypto_materials[i][k] == material_id { found_at = .Some(k) }
+                    }
+                    if found_at is .Some(k) {
+                        crypto_material_sums[i][k] += material_cov
+                    } else {
+                        crypto_materials[i].push(material_id)
+                        crypto_material_sums[i].push(material_cov)
+                    }
+                }
+            }
+        }
+    }
+    let base = center_gi ?? return .None
+    let n = effective_temporal.to_f64()
+    let diffuse: Vec<Vec3> = []
+    let specular: Vec<Vec3> = []
+    let emission: Vec<Vec3> = []
+    let indirect: Vec<Vec3> = []
+    let variance: Vec<f64> = []
+    let coverage: Vec<f64> = []
+    let pixels = base.image.pixels.clone()
+    for i in 0..count {
+        let d = diffuse_sum[i].scale(1.0 / n)
+        let sp = specular_sum[i].scale(1.0 / n)
+        let e = emission_sum[i].scale(1.0 / n)
+        diffuse.push(d)
+        specular.push(sp)
+        emission.push(e)
+        indirect.push(indirect_sum[i].scale(1.0 / n))
+        // Pooled variance of the subframe average: within-frame
+        // path variance plus between-subframe mean spread, each
+        // divided by the subframe count. An estimate for
+        // denoiser guidance, documented as such.
+        let mean_of_means = 0.0
+        for k in 0..luminance_means[i].len() { mean_of_means += luminance_means[i][k] }
+        mean_of_means = mean_of_means / n
+        let spread = 0.0
+        for k in 0..luminance_means[i].len() {
+            let delta = luminance_means[i][k] - mean_of_means
+            spread += delta * delta
+        }
+        variance.push(variance_sum[i] / (n * n) + spread / (n * n))
+        coverage.push(coverage_sum[i] / n)
+        pixels[i].rgb = d.add(sp).add(e)
+        pixels[i].lit = lit_sum[i]
+        pixels[i].shadowed = shadowed_sum[i]
+    }
+    // Merged cryptomatte, re-ranked.
+    let crypto_object_ids: Vec<i64> = []
+    let crypto_object_coverage: Vec<f64> = []
+    let crypto_material_ids: Vec<i64> = []
+    let crypto_material_coverage: Vec<f64> = []
+    for i in 0..count {
+        rd3_crypto_merge(crypto_objects[i], crypto_object_sums[i], n, mut crypto_object_ids, mut crypto_object_coverage)
+        rd3_crypto_merge(crypto_materials[i], crypto_material_sums[i], n, mut crypto_material_ids, mut crypto_material_coverage)
+    }
+    // Motion AOV: tracked center point, shutter open vs close.
+    let open_time = temporal.shutter_open(center_time)
+    let close_time = temporal.shutter_close(center_time)
+    let motion: Vec<MotionVector> = []
+    if effective_temporal == 1 || open_time == close_time {
+        for i in 0..count {
+            motion.push(MotionVector { dx: 0.0, dy: 0.0, valid: center_hits[i].valid })
+        }
+    } else {
+        if !rd3_evaluate(mut s, open_time, animation, cloners) { return .None }
+        let open_camera = rd3_camera_at(camera, rig, open_time) ?? return .None
+        let open_points: Vec<Option<Vec3>> = []
+        for i in 0..count {
+            if center_hits[i].valid {
+                open_points.push(rd3_tracked_point(s, center_hits[i]))
+            } else {
+                open_points.push(.None)
+            }
+        }
+        if !rd3_evaluate(mut s, close_time, animation, cloners) { return .None }
+        let close_camera = rd3_camera_at(camera, rig, close_time) ?? return .None
+        for i in 0..count {
+            let vector = MotionVector { dx: 0.0, dy: 0.0, valid: false }
+            if center_hits[i].valid {
+                if open_points[i] is .Some(open_point) {
+                    if rd3_tracked_point(s, center_hits[i]) is .Some(close_point) {
+                        if open_camera.project(open_point, settings.width, settings.height) is .Some(open_uv) {
+                            if close_camera.project(close_point, settings.width, settings.height) is .Some(close_uv) {
+                                vector.dx = close_uv.u - open_uv.u
+                                vector.dy = close_uv.v - open_uv.v
+                                vector.valid = true
+                            }
+                        }
+                    }
+                }
+            }
+            motion.push(vector)
+        }
+    }
+    let image = base.image.clone()
+    image.pixels = pixels
+    image.coverage = coverage
+    .Some(TemporalGiImage {
+        gi: GiImage {
+            image: image
+            diffuse: diffuse
+            specular: specular
+            emission: emission
+            indirect: indirect
+            variance: variance
+            bounces: gi.bounces
+            path_samples: gi.path_samples
+            paths_per_pixel: settings.samples * temporal.aperture_samples * gi.path_samples * effective_temporal
+            rays_traced: rays_total
+            sample_counts: sample_sum
+            crypto_rank: cryptomatte_rank()
+            crypto_object_ids: crypto_object_ids
+            crypto_object_coverage: crypto_object_coverage
+            crypto_material_ids: crypto_material_ids
+            crypto_material_coverage: crypto_material_coverage
+            emissive_triangles: emissive_triangles
+            portal_count: portals.len()
+        }
+        motion: motion
+        center_time: center_time
+        shutter_open: open_time
+        shutter_close: close_time
+        temporal_samples: effective_temporal
+        aperture_samples: temporal.aperture_samples
+        subframe_times: subframe_times
+        evaluated_paths: settings.samples * temporal.aperture_samples * gi.path_samples * effective_temporal
+    })
+}
+
+fn rd3_crypto_merge(ids: Vec<i64>, sums: Vec<f64>, divisor: f64, mut out_ids: Vec<i64>, mut out_coverage: Vec<f64>) {
+    let used: Vec<bool> = []
+    for i in 0..ids.len() { used.push(false) }
+    for rank in 0..cryptomatte_rank() {
+        let best: Option<u64> = .None
+        for i in 0..ids.len() {
+            if used[i] { continue }
+            if best is .Some(b) {
+                if sums[i] > sums[b] || (sums[i] == sums[b] && ids[i] < ids[b]) {
+                    best = .Some(i)
+                }
+            } else {
+                best = .Some(i)
+            }
+        }
+        if best is .Some(b) {
+            used[b] = true
+            out_ids.push(ids[b])
+            out_coverage.push(sums[b] / divisor)
+        } else {
+            out_ids.push(-1)
+            out_coverage.push(0.0)
+        }
+    }
+}

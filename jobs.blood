@@ -87,6 +87,19 @@ struct JobState {
     priv pinned_faces: u64
     priv pixels: Vec<Pixel>
     priv coverage: Vec<f64>
+    // M16 slice 3 GI row-chunk accumulators (empty for still jobs).
+    priv gi_diffuse: Vec<Vec3>
+    priv gi_specular: Vec<Vec3>
+    priv gi_emission: Vec<Vec3>
+    priv gi_indirect: Vec<Vec3>
+    priv gi_variance: Vec<f64>
+    priv gi_sample_counts: Vec<u64>
+    priv gi_crypto_object_ids: Vec<i64>
+    priv gi_crypto_object_coverage: Vec<f64>
+    priv gi_crypto_material_ids: Vec<i64>
+    priv gi_crypto_material_coverage: Vec<f64>
+    priv gi_rays: u64
+    priv gi_emissive_triangles: u64
     priv frame_manifests: Vec<FrameManifest>
     priv temporal_frame_manifests: Vec<TemporalFrameManifest>
     priv result: Option<Json>
@@ -223,8 +236,23 @@ fn job_plan(method: str, params: Json, pinned: Scene) -> (u64, u64, Option<Proto
             if render_request_temporal(request.clone()) {
                 return (0, 0, .Some(invalid_params("temporal render.image/observe.buffers jobs are not chunked; run one-shot or as a render.sequence job")))
             }
-            if render_request_gi(request.clone()) {
-                return (0, 0, .Some(invalid_params("GI render.image/observe.buffers jobs are not chunked; run one-shot within the protocol GI budget")))
+            if request.volumes {
+                // Volume compositing has no row-chunk path; reject
+                // rather than silently rendering without volumes.
+                return (0, 0, .Some(invalid_params("volumes render.image/observe.buffers jobs are not chunked; run one-shot")))
+            }
+            if resolve_gi(request.clone()) is .Some(gi) {
+                // M16 slice 3: GI jobs chunk by rows (physical
+                // camera and portals included; denoise applies at
+                // assembly). Temporal GI stays one-shot /
+                // render.sequence, rejected above.
+                let settings = request.settings
+                let aperture: u64 = 1
+                if request.aperture_samples is .Some(value) { aperture = value }
+                if settings.width * settings.height * settings.samples * aperture * gi.path_samples > 1048576 {
+                    return (0, 0, .Some(invalid_params("protocol GI budget: width * height * samples * aperture_samples * gi_samples <= 1048576")))
+                }
+                return (settings.height, settings.width * settings.samples * aperture * gi.path_samples, .None)
             }
             if params.clone().field("buffers") is .Some(v) {
                 if v.as_array() is .Some(items) {
@@ -410,6 +438,18 @@ fn job_submit(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64>
         pinned_faces: job_pinned_faces(pinned)
         pixels: []
         coverage: []
+        gi_diffuse: []
+        gi_specular: []
+        gi_emission: []
+        gi_indirect: []
+        gi_variance: []
+        gi_sample_counts: []
+        gi_crypto_object_ids: []
+        gi_crypto_object_coverage: []
+        gi_crypto_material_ids: []
+        gi_crypto_material_coverage: []
+        gi_rays: 0
+        gi_emissive_triangles: 0
         frame_manifests: []
         temporal_frame_manifests: []
         result: .None
@@ -420,6 +460,45 @@ fn job_submit(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64>
     session.cost.jobs_submitted += 1
     session.jobs.push(job.clone())
     (.Some(job_handle_json(session, job, false)), .None)
+}
+
+// Append one GI row chunk to a job's accumulators. Row chunks
+// assemble identically to the one-shot GI render (sample
+// addresses are full-frame), including adaptive allocation.
+fn job_append_gi(mut job: JobState, chunk: GiImage) {
+    for i in 0..chunk.image.pixels.len() {
+        job.pixels.push(chunk.image.pixels[i])
+        job.coverage.push(chunk.image.coverage[i])
+        job.gi_diffuse.push(chunk.diffuse[i])
+        job.gi_specular.push(chunk.specular[i])
+        job.gi_emission.push(chunk.emission[i])
+        job.gi_indirect.push(chunk.indirect[i])
+        job.gi_variance.push(chunk.variance[i])
+        job.gi_sample_counts.push(chunk.sample_counts[i])
+    }
+    for i in 0..chunk.crypto_object_ids.len() {
+        job.gi_crypto_object_ids.push(chunk.crypto_object_ids[i])
+        job.gi_crypto_object_coverage.push(chunk.crypto_object_coverage[i])
+        job.gi_crypto_material_ids.push(chunk.crypto_material_ids[i])
+        job.gi_crypto_material_coverage.push(chunk.crypto_material_coverage[i])
+    }
+    job.gi_rays += chunk.rays_traced
+    job.gi_emissive_triangles = chunk.emissive_triangles
+}
+
+fn job_clear_gi(mut job: JobState) {
+    job.pixels = []
+    job.coverage = []
+    job.gi_diffuse = []
+    job.gi_specular = []
+    job.gi_emission = []
+    job.gi_indirect = []
+    job.gi_variance = []
+    job.gi_sample_counts = []
+    job.gi_crypto_object_ids = []
+    job.gi_crypto_object_coverage = []
+    job.gi_crypto_material_ids = []
+    job.gi_crypto_material_coverage = []
 }
 
 // Execute one chunk. Returns an error only for job-level failures that
@@ -435,6 +514,65 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
         if decoded.0 is .Some(request) {
             let y0 = job.units_done
             let y1 = y0 + take
+            if resolve_gi(request.clone()) is .Some(gi) {
+                let aperture: u64 = 1
+                if request.aperture_samples is .Some(value) { aperture = value }
+                let chunk: Option<GiImage> = if request.physical is .Some(physical) {
+                    job.staged.render_image_gi_physical_rows(physical, aperture, request.lights.clone(), request.settings, gi, request.gi_portals.clone(), y0, y1)
+                } else {
+                    job.staged.render_image_gi_portals_rows(request.camera, request.lights.clone(), request.settings, gi, request.gi_portals.clone(), y0, y1)
+                }
+                if chunk is .Some(rows) {
+                    let updated = session.jobs[at].clone()
+                    job_append_gi(mut updated, rows)
+                    updated.units_done = y1
+                    updated.chunks += 1
+                    session.jobs[at] = updated
+                    if y1 >= job.units_total {
+                        let settings = request.settings
+                        let assembled = GiImage {
+                            image: RenderImage {
+                                revision: job.base_revision
+                                width: settings.width
+                                height: settings.height
+                                samples: settings.samples
+                                seed: settings.seed
+                                pixels: session.jobs[at].pixels.clone()
+                                coverage: session.jobs[at].coverage.clone()
+                                display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+                            }
+                            diffuse: session.jobs[at].gi_diffuse.clone()
+                            specular: session.jobs[at].gi_specular.clone()
+                            emission: session.jobs[at].gi_emission.clone()
+                            indirect: session.jobs[at].gi_indirect.clone()
+                            variance: session.jobs[at].gi_variance.clone()
+                            bounces: gi.bounces
+                            path_samples: gi.path_samples
+                            paths_per_pixel: settings.samples * aperture * gi.path_samples
+                            rays_traced: session.jobs[at].gi_rays
+                            sample_counts: session.jobs[at].gi_sample_counts.clone()
+                            crypto_rank: cryptomatte_rank()
+                            crypto_object_ids: session.jobs[at].gi_crypto_object_ids.clone()
+                            crypto_object_coverage: session.jobs[at].gi_crypto_object_coverage.clone()
+                            crypto_material_ids: session.jobs[at].gi_crypto_material_ids.clone()
+                            crypto_material_coverage: session.jobs[at].gi_crypto_material_coverage.clone()
+                            emissive_triangles: session.jobs[at].gi_emissive_triangles
+                            portal_count: request.gi_portals.len()
+                        }
+                        let denoised = apply_gi_denoise(request.clone(), move assembled)
+                        let encoded = render_result_json(job.staged, denoised.0.image.clone(), request.camera, job.params.clone(), job.method == "observe.buffers", .None, .Some(denoised.0), denoised.1)
+                        if encoded.clone().1 is .Some(e) { job_fail(mut session, at, e); return }
+                        session.jobs[at].result = encoded.0
+                        session.jobs[at].state = "completed"
+                        let cleared = session.jobs[at].clone()
+                        job_clear_gi(mut cleared)
+                        session.jobs[at] = cleared
+                    }
+                    return
+                }
+                job_fail(mut session, at, rejected("GI render chunk rejected (invalid evaluated scene or settings)"))
+                return
+            }
             let chunk: Option<RenderImage> = if request.physical is .Some(physical) {
                 job.staged.render_physical_camera_rows(physical, request.lights.clone(), request.settings, y0, y1)
             } else {
@@ -459,7 +597,7 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
                         coverage: session.jobs[at].coverage.clone()
                         display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
                     }
-                    let encoded = render_result_json(job.staged, image, request.camera, job.params.clone(), job.method == "observe.buffers", .None, .None)
+                    let encoded = render_result_json(job.staged, image, request.camera, job.params.clone(), job.method == "observe.buffers", .None, .None, .None)
                     if encoded.clone().1 is .Some(e) { job_fail(mut session, at, e); return }
                     session.jobs[at].result = encoded.0
                     session.jobs[at].state = "completed"
