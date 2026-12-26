@@ -178,6 +178,44 @@ class CliModes(unittest.TestCase):
             self.assertGreater(data["phases"][phase]["ops"], 0)
 
 
+    def test_product_viz_fixture(self):
+        # M29 domain fixture 1 (#172): studio product scene, stored
+        # physical camera, material separation, turntable sequence,
+        # HDR export, reopen + label defect/repair.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = os.path.join(tmp, "report.json")
+            render = os.path.join(tmp, "hero.png")
+            hdr = os.path.join(tmp, "hero.hdr")
+            proc = subprocess.run(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", "product_viz.py"),
+                 "--engine", ENGINE, "--report", report,
+                 "--render", render, "--hdr", hdr],
+                capture_output=True, text=True, timeout=180)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(report) as fh:
+                data = json.load(fh)
+            self.assertEqual(data["schema"], "product-viz/1")
+            self.assertEqual(data["status"], "pass")
+            self.assertGreater(data["assertions"], 100)
+            self.assertEqual(data["evidence"]["object_ids"],
+                             list(range(10)))
+            self.assertEqual(data["evidence"]["defect"]["object"], 6)
+            self.assertEqual(
+                data["evidence"]["baseline"]["png_sha256"],
+                data["evidence"]["final"]["png_sha256"])
+            self.assertEqual(
+                data["evidence"]["baseline"]["hdr_sha256"],
+                data["evidence"]["final"]["hdr_sha256"])
+            self.assertEqual(
+                len(set(data["evidence"]["baseline"]
+                        ["sequence_digests"])), 25)
+            with open(render, "rb") as fh:
+                self.assertEqual(fh.read(8), b"\x89PNG\r\n\x1a\n")
+            with open(hdr, "rb") as fh:
+                self.assertEqual(fh.read(2), b"#?")
+
+
 class ProjectFileTransport(unittest.TestCase):
     """Gate A #116: authored project files across fresh processes."""
 
