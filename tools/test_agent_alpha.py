@@ -9,6 +9,7 @@ transport, MCP framing and the shipped examples.
 import json
 import os
 import subprocess
+import tempfile
 import sys
 import unittest
 
@@ -110,6 +111,41 @@ class CliModes(unittest.TestCase):
         out = [json.loads(l) for l in proc.stdout.splitlines()]
         self.assertTrue(out[2]["result"]["undone"])
         self.assertNotIn('"visible":false', proc.stdout.splitlines()[-1].replace(" ", ""))
+
+
+    def test_gate_a_turntable_fixture(self):
+        # Gate A (#172/#169): external harness, two engine processes,
+        # branch/reopen/defect-repair with measurement report.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = os.path.join(tmp, "report.json")
+            document = os.path.join(tmp, "project.json")
+            render = os.path.join(tmp, "turntable.png")
+            proc = subprocess.run(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", "gate_a_turntable.py"),
+                 "--engine", ENGINE, "--report", report,
+                 "--document", document, "--render", render],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(report) as fh:
+                data = json.load(fh)
+            self.assertEqual(data["schema"], "gate-a-turntable/1")
+            self.assertEqual(data["status"], "pass")
+            self.assertGreater(data["assertions"], 50)
+            self.assertEqual(data["evidence"]["object_ids"],
+                             list(range(9)))
+            self.assertEqual(data["evidence"]["defect"]["object"], 2)
+            self.assertEqual(
+                data["evidence"]["baseline"]["png_sha256"],
+                data["evidence"]["final"]["png_sha256"])
+            self.assertGreater(data["evidence"]["document"]["bytes"], 1000)
+            for phase in ("build", "save", "reopen_branch_repair"):
+                self.assertIn(phase, data["phases"])
+                self.assertGreater(data["phases"][phase]["ops"], 0)
+            with open(render, "rb") as fh:
+                self.assertEqual(fh.read(8), b"\x89PNG\r\n\x1a\n")
+            with open(document) as fh:
+                self.assertIn("blood-project/1", fh.read())
 
 
 class McpAdapter(unittest.TestCase):
