@@ -86,3 +86,5 @@ self-colliding cloth stability run.
   normal-based pressure; no turbulence fields (M20/M21 depth).
 - Cache bake stores full positions per frame in memory; no compressed
   or on-disk cache format yet (M13/M27 interchange).
+
+Garment cloth with mesh colliders, tearing and hair grooming build on this core; see `docs/cloth-hair.md` (M22).
