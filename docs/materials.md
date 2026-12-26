@@ -4,7 +4,8 @@ Production material authoring for agents: a typed shade graph over the
 existing PBR `Material` (linear base color, roughness, metallic,
 emission), procedural and image textures, presets as data, and
 protocol operations. Implementation: `materials.blood`, tests:
-`materials_tests.blood`, `materials_depth_tests.blood`.
+`materials_tests.blood`, `materials_depth_tests.blood`,
+`materials2_tests.blood`.
 
 ## Shade graph
 
@@ -101,8 +102,18 @@ including a clearcoat-0 graph rendering identically to graphless).
 `layered_brdf_components` splits diffuse/specular for GI AOVs:
 clearcoat is a second GGX lobe (F0 0.04) attenuating the base by
 (1 − clearcoat·F(view)); sheen is a grazing retroreflective lobe added
-to diffuse; subsurface is a documented wrap-diffuse approximation
-(diffuse blends toward subsurface_color/π · wrap(n·l, radius));
+to diffuse; subsurface is a normalized-diffusion BSSRDF
+(Christensen & Burley profile `R(r) = albedo·(e^(−r/d)+e^(−r/3d))/(8πdr)`,
+integrating over the plane to exactly the albedo, with per-channel
+diffusion scale `d` from `subsurface_radius`/`subsurface_color` —
+`bssrdf_profile`/`bssrdf_pdf`/`bssrdf_cdf`/`bssrdf_sample_radius`).
+The local BRDF factor is the profile's directional falloff
+`exp(−(1−n·l)/(2·radius))`, positive for backlit light (n·l < 0), so
+thin geometry transmits: `layered_brdf_components` returns the
+transmission share for backlit directions and `illuminate_layered`
+lights the front face from behind (thin-surface approximation, no
+shadow test on the transmitted share). Diffuse blends toward
+subsurface_color/π · factor;
 anisotropy stretches GGX alpha along the (rotated) tangent with
 isotropic Smith G. Transmission is not a BRDF term: it derives the
 authored `Transmission` record, so still rendering composites it and
@@ -114,11 +125,20 @@ instead of clamping. `material.displace` /
 `Scene.apply_graph_displacement` bakes per-vertex heights along vertex
 normals into the object's modifier stack (geometry owner,
 unsubdivided, UV-assigned; heights averaged over incident faces).
+`material.displace` with `tessellation` 0–2 (or
+`Scene.apply_graph_displacement_tessellated`) first subdivides the
+object to that level — corner UVs subdivided with it — then bakes at
+the refined vertex count as a sculpt-delta layer bound to the level.
+The bake is staged on a clone: failure leaves the scene
+byte-identical, success is one revision step, and the authored
+project round-trips subdivision plus delta layer. Changing the
+level afterwards makes the layer fail closed until removed.
 
 ## Texture formats and UDIM
 
 `material.import_texture` / `parse_texture` dispatch by magic bytes:
-PNG (in-repo inflate; 8/16-bit, gray/RGB/RGBA/palette), baseline JPEG
+PNG (in-repo inflate; 8/16-bit, gray/RGB/RGBA/palette/gray+alpha,
+interlaced Adam7 or not), baseline JPEG
 (Huffman DCT, 4:4:4/4:2:2/4:2:0), OpenEXR scanline (half/float/uint,
 HDR texels preserved above 1), and PPM P3/P6. Input is bounded at
 64 MiB; malformed or truncated files reject atomically with the scene
@@ -135,21 +155,51 @@ Graph serialization in `blood-project/1` emits layered outputs, UDIM
 tiles and a non-default displacement bound only when driven, so legacy
 documents stay byte-identical.
 
+## Mip selection, KHR interchange (M15 slice 2)
+
+Graph image nodes honor the shading context mip level:
+`ShadeContext.lod` (0–32) and `trilinear`, exposed as
+`material.evaluate` `lod`/`trilinear` parameters. lod 0 without
+trilinear is the legacy base-level sample byte-for-byte; any
+positive lod samples the box-filter mip chain (nearest level, or
+blended between levels when trilinear), including UDIM tiles. The
+chain is built per evaluation — correct at agent shading rates,
+documented rather than cached across graph edits.
+
+Layered channels travel through glTF as standard KHR extensions
+(`export_gltf_depth` / `import_gltf_resources`, so `io.export` /
+`io.import` inherit it): clearcoat → `KHR_materials_clearcoat`,
+sheen → `KHR_materials_sheen`, transmission → `KHR_materials_transmission`
++ `KHR_materials_ior`, transmission tint → `KHR_materials_volume`
+attenuationColor, subsurface → `KHR_materials_diffuse_transmission`
+with the BSSRDF radius as volume thicknessFactor, anisotropy →
+`KHR_materials_anisotropy` (strength = |anisotropy|; a negative
+stretch folds into a quarter-turn rotation). Export evaluates the
+graph at UV (0,0), normal/view +z, like base color. Import builds a
+constant-output shade graph per material carrying extensions, so
+layered channels shade and round-trip; out-of-range factors and
+texture fields inside these extensions reject the import atomically.
+Displacement has no KHR form and is a documented export loss (bake
+it with `material.displace` first).
+
 
 ## Limitations (honest gaps)
 
-- Subsurface is a wrap-diffuse approximation, not a BSSRDF profile;
-  sheen/clearcoat use documented lobe approximations with isotropic
-  Smith G under anisotropy.
-- Displacement bakes to the modifier stack at current tessellation;
-  no render-time tessellation or vector displacement.
+- Subsurface uses the normalized-diffusion profile with a local
+  directional factor, not a full multi-scatter BSSRDF integration
+  over entry points; sheen/clearcoat use documented lobe
+  approximations with isotropic Smith G under anisotropy.
+- Displacement bakes to the modifier stack (optionally after
+  subdivision refinement to level 2); no render-time tessellation
+  or vector displacement.
 - JPEG is baseline DCT only (no progressive/arithmetic); EXR is
-  uncompressed scanline only; PNG interlace (Adam7) rejects. No
-  mip/trilinear selection inside graph image nodes (scene material
-  maps keep their existing mip path).
-- Graphs are not serialized by interchange formats yet (OBJ/glTF/
-  scene JSON export evaluated/stored parameters only), and the
-  evaluation graph does not yet track graph-node dirtiness.
+  uncompressed scanline only in the materials parser. Graph image
+  mip chains are rebuilt per evaluation, not cached.
+- Interchange carries evaluated layered channels via KHR glTF
+  extensions (constant graphs on import); the node graph itself is
+  not serialized by interchange formats (OBJ/scene JSON export
+  evaluated/stored parameters only), and the evaluation graph does
+  not yet track graph-node dirtiness.
 - Node inputs are untyped Vec3 channels; there is no per-socket type
   checking beyond required-input presence.
 

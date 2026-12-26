@@ -112,7 +112,7 @@ Implemented in `interchange_depth.blood`, wired into the protocol
   uncompressed scanline, arbitrary channel names/order, half/float/
   uint, alpha and ID channels, data-window offsets. ZIP/ZIPS compressed EXR in slice 2.
 - **PNG subset** (`png_encode_rgb`/`png_decode_rgb`): stored-zlib
-  encode; decode of 8-bit gray/RGB/RGBA non-interlaced with all five
+  encode; decode of gray/RGB/RGBA/palette/gray+alpha, 8/16-bit, interlaced or not, with all five
   filters and CRC verification. Compressed IDAT in slice 2.
 - **Asset library and packaging.** `AssetLibrary` registry with
   FNV-1a64 digests (`asset_digest`), safe-name validation, dedupe on
@@ -197,7 +197,7 @@ glTF/USDA/PNG/EXR paths, wired into the protocol and the
   filter choice (`png_encode_rgb_compressed`, `png_encode_rgb8`);
   decode accepts compressed IDAT (`png_decode_rgb`, and
   `png_decode_any` adds palette, gray+alpha and 16-bit;
-  interlaced Adam7 still rejects). EXR gains ZIP (16 lines/chunk)
+  interlaced Adam7 included via the materials parser). EXR gains ZIP (16 lines/chunk)
   and ZIPS decode in `exr_decode_channels` (raw-chunk fallback
   accepted) and `exr_encode_channels_compressed` encode with the
   OpenEXR even/odd split + delta predictor transform.
