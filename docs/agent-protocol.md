@@ -97,13 +97,40 @@ protocol version 0.2:
   dependent cleanup reported in the result.
 - Structured errors carry `error.data.kind` and `retryable` alongside
   reason and revision. New codes: -32003 idempotency conflict, -32005
-  scene not found, -32006 branch conflict, -32007 branch not found.
+  scene not found, -32006 branch conflict, -32007 branch not found,
+  -32008 job not found, -32009 job conflict (retryable).
+- **Background jobs with cost reporting**: `job.submit` pins a
+  snapshot of the routed scene/branch bound to project generation and
+  base revision, for `render.image`, `observe.buffers`, `io.export`,
+  `sim.step`, `physics.step`, `scene.evaluate`, `animate.evaluate`
+  and `mograph.evaluate`. Execution is cooperative and honest about
+  the single process: there is no worker thread, `job.poll` advances
+  bounded deterministic chunks (render rows, sim/physics steps) and
+  `job.status` is a pure read. Read-only jobs observe the pin even
+  after live edits; mutating jobs stage on the pin and commit
+  atomically as one undoable step only if the live target is still at
+  the base revision in the same generation, otherwise they fail
+  closed with the live scene untouched. `job.cancel` stops at a chunk
+  boundary retaining the checkpoint; `job.resume` continues it.
+  Chunked render rows assemble byte-identically to a one-shot render
+  (`Scene.render_image_rows`), and chunked stepping replays the same
+  fixed steps. A reopen (generation change), slot replacement or
+  branch discard makes outstanding jobs stale: poll/resume fail
+  closed, status reports `stale`, cancel/list still work. Every
+  handle carries deterministic cost: unit, units total/done, chunk
+  size/count, estimated/work-done counters (pixels x samples, steps,
+  evaluated faces), pinned object/face counts and result bytes;
+  `max_units` rejects over-budget jobs at submit. `job.submit`
+  honours `idempotency_key` (identical retry returns the original
+  handle). Max 64 active jobs, 64 chunks per poll.
 
 ### Limitations of this slice
 
-- No authentication, HTTP transport, background jobs, observation
-  streaming or cost reporting yet (#171 remainder). Idempotency and
-  branch state are session-lifetime only.
+- No authentication, HTTP transport or observation streaming yet
+  (#171 remainder). Job, idempotency and branch state are
+  session-lifetime only; jobs do not survive process restart, and
+  single-unit kinds (evaluate/export/animate) cannot be interrupted
+  mid-operation, only cancelled before their chunk runs.
 - See [rendering](rendering.md) for the implemented render and
   observation operations.
 - IDs and revisions are JSON numbers, exact up to 2^53-1.
