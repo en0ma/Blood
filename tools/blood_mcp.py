@@ -196,7 +196,13 @@ class McpServer:
             return {"content": [{"type": "text", "text": f"unknown tool: {name}"}],
                     "isError": True}
         params = dict(arguments or {})
-        if op["mutates"] and "expected_revision" not in params:
+        # Only scene mutations carry expected_revision; session
+        # mutations (job/stream/branch/candidate ops) guard through
+        # their own handles and reject unknown parameters.
+        accepts_revision = any(p["name"] == "expected_revision"
+                               for p in op["params"])
+        if op["mutates"] and accepts_revision \
+                and "expected_revision" not in params:
             described = self.engine.call("scene.describe")
             params["expected_revision"] = described["result"]["revision"]
         resp = self.engine.call(op["name"], params)

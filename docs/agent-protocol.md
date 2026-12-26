@@ -157,8 +157,10 @@ protocol version 0.2:
   guards cross-project restore. Retries after a lost response replay
   committed results after restart; branch commit and job
   cancel/resume keep their generation/base-revision meaning; handle
-  counters never recycle. Undo/redo stacks and open streams are
-  transient and not journaled. A scene/job whose authored state
+  counters never recycle. Slice 2 journals undo/redo stacks and
+  open streams additively (below); older journals without those
+  fields restore with empty history/streams. A scene/job whose
+  authored state
   `blood-project/1` cannot persist yet (physics, cloth, ...) makes
   snapshot fail explicitly naming it. Journals travel as protocol
   text under the 1 MiB line, or via `session.journal_save/load`
@@ -212,6 +214,64 @@ protocol version 0.2:
   New error codes: -32010 stream not found, -32011 stream conflict,
   -32012 session conflict.
 
+### M28 slice 2 (agent_workflow2.blood, #171/#196/#197)
+
+- **Stream + undo/redo journaling**: `blood-session/1` payloads now
+  carry additive `streams` and per-slot/branch history fields.
+  Buffered stream chunks journal verbatim with their checksums;
+  restore re-validates sequence contiguity, window bounds, checksum
+  recomputation, slot/project/generation binding and handle
+  non-recycling before swapping, so a tampered chunk rejects with
+  the live session untouched. Undo/redo stacks (main and branch)
+  restore as authored documents, so undo after restart behaves
+  exactly as before shutdown. Journals written before slice 2 (no
+  `streams`/history fields) restore with empty history/streams.
+  History/stream bytes count toward the 64 MiB journal bound; a
+  dirty live session (including history- or stream-only dirt)
+  still requires `force`.
+- **Protocol conformance**: `protocol.conformance` returns a
+  deterministic `blood-protocol-conformance/1` report: operation
+  and mutating counts, a registry digest over the canonical
+  registry JSON, and named checks (unique namespaced names,
+  parameter schemas, dispatch-table parity, discovery pagination
+  tiling, error-code allocation, workflow surface, transport/session
+  limits). Adapters and external agents can pin the digest to
+  detect registry drift.
+- **Camera candidates (#196/#197 support)**: isolated preview
+  branches are compared on matched frame evidence with
+  `camera.candidate_compare` — every candidate must share one
+  base revision and current generation; subjects are measured
+  visible and isolated (coverage, centroid, bbox, margins, edge
+  contact, visible fraction, silhouette overlap) at one
+  resolution/seed, with residuals against agent-supplied targets
+  and weights. The score ranks closeness to those targets; it is
+  explicitly not a beauty score, and geometry digests plus
+  changed-object IDs prove candidates differ only where intended.
+  `camera.candidate_select` validates the whole set, then commits
+  the selected branch as one undoable step and discards the rest;
+  a moved mainline conflicts unless `force`. This is candidate
+  measurement/selection support: composition continuity tracking
+  (#196) and reference-camera pose solving/refinement (#197)
+  remain their own slices.
+- **HTTP hardening**: native parser rejects request-smuggling
+  shapes (space before header colon, non-token header names,
+  control bytes in values/paths, backslash/fragment paths,
+  absolute-URI targets, `Expect`, non-JSON declared content type,
+  leading-zero Content-Length); responses carry security headers
+  (`cache-control: no-store`, `nosniff`, frame denial, no-referrer)
+  and 429/Retry-After support. The Python transport adds per-client
+  token-bucket rate limiting before auth (default burst 120,
+  refill 60/s; `--rate-capacity`/`--rate-refill`), strict
+  Content-Length validation before reading any body (411/400/413
+  without unbounded reads), header count/size bounds, duplicate
+  header rejection, socket timeouts and one request per connection.
+- **External fixture**: `tools/agent_workflow_fixture.py` drives
+  MCP tools/call (conformance, candidate compare/select, idempotent
+  retry + key conflict, cancellable render job, stream
+  backpressure, journal save) and then the CLI in a fresh process
+  (discover, journal load, restored stream window) and emits an
+  `agent-workflow/1` JSON evidence report.
+
 ### M28 limitations
 
 - Journal restore replays render/sequence checkpoints by recomputing
@@ -219,9 +279,13 @@ protocol version 0.2:
   Stepped-job progress rides in the staged authored document, so
   jobs whose staged scene is unpersistable (physics/cloth) block
   snapshot explicitly.
-- Streams are not journaled; temporal/GI/volume streaming and
-  per-vertex velocity remain later slices. HTTP is single-session,
-  plain-HTTP, token-only (no TLS, users, or rate limiting in-engine).
+- Temporal/GI/volume streaming and per-vertex velocity remain later
+  slices. HTTP is single-session, plain-HTTP, token-only (no TLS or
+  user accounts); rate limiting is per peer address, so shared-NAT
+  clients share a bucket.
+- Candidate compare measures center-ray subject masks at bounded
+  resolution; it does not solve camera pose from references (#197)
+  or track composition continuity across shots (#196).
 - Plugin records are data-only: no plugin code execution, signing,
   or marketplace. Cost is deterministic work counters, not
   wall-clock or billing.
