@@ -1,0 +1,980 @@
+namespace spatial
+
+// M17 cameras, lenses and cinematography (issue #160).
+//
+// PhysicalCamera is the production camera model agents author against:
+// focal length and sensor/film gate in millimeters, aperture f-stop with
+// thin-lens depth of field (hyperfocal distance, near/far limits, circle
+// of confusion), shutter angle + frame rate + ISO exposure, Brown-Conrady
+// lens distortion (radial k1/k2/k3, tangential p1/p2) with iterative
+// undistortion, vignetting, anamorphic squeeze, tilt-shift (film shift
+// moves the principal point; lens tilt rotates the focus plane,
+// Scheimpflug-style), stereo pairs and equirectangular (360) rays.
+// Projection, rays and the clip-space projection matrix agree
+// analytically; distortion is applied in normalized sensor coordinates
+// (x = X/(depth*squeeze), y = Y/depth) so project/ray round-trip.
+//
+// CameraRig evaluates target/aim, orbit, dolly, crane, handheld-noise
+// and spline-path shots deterministically at a time. Scenes hold
+// append-only multi-camera takes with revision-guarded switching, and
+// Scene.render_physical_camera renders through the M10 path with
+// distortion, thin-lens aperture sampling (depth of field), vignetting
+// and relative exposure applied.
+//
+// Limitations (docs/cameras.md): thin-lens model only (no bokeh shape,
+// chromatic aberration or focus breathing), distortion coefficients are
+// authored not calibrated from images, motion blur is exposure metadata
+// plus shutter fraction (temporal sampling is M16), no rolling shutter,
+// camera assets serialize in authored blood-project/1 documents
+// (project.blood); interchange formats (M27) do not carry them yet.
+
+pub fn camera_max_cameras() -> u64 { 256 }
+
+fn cam_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn cam_range(x: f64, lo: f64, hi: f64) -> bool {
+    x.is_finite() && x >= lo && x <= hi
+}
+
+@derive(Copy)
+pub struct PhysicalCamera {
+    pub eye: Vec3
+    pub target: Vec3
+    pub up: Vec3
+    /// Lens focal length and sensor/film gate, millimeters.
+    pub focal_mm: f64
+    pub sensor_width_mm: f64
+    pub sensor_height_mm: f64
+    /// Film shift (tilt-shift / lens shift), millimeters. Positive x
+    /// shifts the principal point right; positive y shifts it up.
+    pub shift_x_mm: f64
+    pub shift_y_mm: f64
+    /// Aperture f-number and focus distance in meters (eye to subject).
+    pub aperture_fstop: f64
+    pub focus_distance_m: f64
+    /// Acceptable circle-of-confusion diameter on the sensor, mm.
+    pub coc_mm: f64
+    /// Shutter angle in degrees, frame rate, ISO sensitivity.
+    pub shutter_angle_deg: f64
+    pub fps: f64
+    pub iso: f64
+    /// Brown-Conrady distortion in normalized sensor coordinates.
+    pub k1: f64
+    pub k2: f64
+    pub k3: f64
+    pub p1: f64
+    pub p2: f64
+    /// Vignette strength 0..1 and radial falloff exponent.
+    pub vignette_strength: f64
+    pub vignette_falloff: f64
+    /// Anamorphic squeeze factor (1 = spherical, 2 = classic 2x).
+    pub anamorphic_squeeze: f64
+    /// Lens tilt rotating the focus plane, degrees.
+    pub tilt_x_deg: f64
+    pub tilt_y_deg: f64
+    pub near: f64
+    pub far: f64
+}
+
+/// Full-frame 35mm stills/cine default: 35mm lens, f/2.8, focus 5m,
+/// 180-degree shutter at 24fps, ISO 100, no distortion or vignette.
+pub fn PhysicalCamera.default(eye: Vec3, target: Vec3, up: Vec3) -> PhysicalCamera {
+    PhysicalCamera {
+        eye: eye, target: target, up: up
+        focal_mm: 35.0, sensor_width_mm: 36.0, sensor_height_mm: 24.0
+        shift_x_mm: 0.0, shift_y_mm: 0.0
+        aperture_fstop: 2.8, focus_distance_m: 5.0, coc_mm: 0.029
+        shutter_angle_deg: 180.0, fps: 24.0, iso: 100.0
+        k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0
+        vignette_strength: 0.0, vignette_falloff: 2.0
+        anamorphic_squeeze: 1.0, tilt_x_deg: 0.0, tilt_y_deg: 0.0
+        near: 0.1, far: 1000.0
+    }
+}
+
+pub fn PhysicalCamera.valid(c: PhysicalCamera) -> bool {
+    if !cam_finite(c.eye) || !cam_finite(c.target) || !cam_finite(c.up) {
+        return false
+    }
+    if Transform.look_at(c.eye, c.target, c.up).is_none() {
+        return false
+    }
+    if !cam_range(c.focal_mm, 4.0, 2000.0) { return false }
+    if !cam_range(c.sensor_width_mm, 1.0, 200.0) { return false }
+    if !cam_range(c.sensor_height_mm, 1.0, 200.0) { return false }
+    if !cam_range(c.shift_x_mm, -c.sensor_width_mm, c.sensor_width_mm) { return false }
+    if !cam_range(c.shift_y_mm, -c.sensor_height_mm, c.sensor_height_mm) { return false }
+    if !cam_range(c.aperture_fstop, 0.7, 64.0) { return false }
+    // Thin-lens focus must sit beyond the focal length.
+    if !cam_range(c.focus_distance_m, 0.05, 10000.0) { return false }
+    if c.focus_distance_m * 1000.0 <= c.focal_mm { return false }
+    if !cam_range(c.coc_mm, 0.001, 1.0) { return false }
+    if !cam_range(c.shutter_angle_deg, 0.001, 360.0) { return false }
+    if !cam_range(c.fps, 1.0, 1000.0) { return false }
+    if !cam_range(c.iso, 25.0, 409600.0) { return false }
+    if !cam_range(c.k1, -2.0, 2.0) || !cam_range(c.k2, -2.0, 2.0) || !cam_range(c.k3, -2.0, 2.0) { return false }
+    if !cam_range(c.p1, -1.0, 1.0) || !cam_range(c.p2, -1.0, 1.0) { return false }
+    if !cam_range(c.vignette_strength, 0.0, 1.0) { return false }
+    if !cam_range(c.vignette_falloff, 0.1, 8.0) { return false }
+    if !cam_range(c.anamorphic_squeeze, 0.5, 4.0) { return false }
+    if !cam_range(c.tilt_x_deg, -45.0, 45.0) || !cam_range(c.tilt_y_deg, -45.0, 45.0) { return false }
+    c.near.is_finite() && c.far.is_finite() && c.near > 0.0 && c.far > c.near
+}
+
+pub fn PhysicalCamera.pose(c: PhysicalCamera) -> Option<Transform> {
+    if !c.valid() { return .None }
+    Transform.look_at(c.eye, c.target, c.up)
+}
+
+pub fn PhysicalCamera.sensor_diagonal_mm(c: PhysicalCamera) -> f64 {
+    (c.sensor_width_mm * c.sensor_width_mm + c.sensor_height_mm * c.sensor_height_mm).sqrt()
+}
+
+/// Crop factor relative to full frame (36x24mm, diagonal ~43.27mm).
+pub fn PhysicalCamera.crop_factor(c: PhysicalCamera) -> f64 {
+    let diagonal = c.sensor_diagonal_mm()
+    if !(diagonal > 0.0) { return 0.0 }
+    let full_frame: f64 = 1872.0
+    full_frame.sqrt() / diagonal
+}
+
+pub fn PhysicalCamera.equivalent_focal_mm(c: PhysicalCamera) -> f64 {
+    c.focal_mm * c.crop_factor()
+}
+
+/// Horizontal field of view in radians. Anamorphic squeeze widens the
+/// horizontal field captured on the same gate.
+pub fn PhysicalCamera.fov_horizontal(c: PhysicalCamera) -> f64 {
+    if !c.valid() { return 0.0 }
+    2.0 * (c.anamorphic_squeeze * c.sensor_width_mm / (2.0 * c.focal_mm)).atan()
+}
+
+pub fn PhysicalCamera.fov_vertical(c: PhysicalCamera) -> f64 {
+    if !c.valid() { return 0.0 }
+    2.0 * (c.sensor_height_mm / (2.0 * c.focal_mm)).atan()
+}
+
+pub fn PhysicalCamera.fov_diagonal(c: PhysicalCamera) -> f64 {
+    if !c.valid() { return 0.0 }
+    let w = c.anamorphic_squeeze * c.sensor_width_mm
+    2.0 * ((w * w + c.sensor_height_mm * c.sensor_height_mm).sqrt() / (2.0 * c.focal_mm)).atan()
+}
+
+/// Entrance-pupil diameter in millimeters (focal length / f-number).
+pub fn PhysicalCamera.aperture_diameter_mm(c: PhysicalCamera) -> f64 {
+    if !(c.aperture_fstop > 0.0) { return 0.0 }
+    c.focal_mm / c.aperture_fstop
+}
+
+/// Hyperfocal distance in meters: focus here and everything from half
+/// this distance to infinity is within the circle-of-confusion limit.
+pub fn PhysicalCamera.hyperfocal_m(c: PhysicalCamera) -> f64 {
+    if !c.valid() { return 0.0 }
+    (c.focal_mm + c.focal_mm * c.focal_mm / (c.aperture_fstop * c.coc_mm)) / 1000.0
+}
+
+@derive(Copy)
+pub struct DofLimits {
+    pub near_m: f64
+    /// None means the far limit is at infinity.
+    pub far_m: Option<f64>
+}
+
+pub fn PhysicalCamera.dof_limits(c: PhysicalCamera) -> Option<DofLimits> {
+    if !c.valid() { return .None }
+    let f = c.focal_mm
+    let s = c.focus_distance_m * 1000.0
+    let h = c.hyperfocal_m() * 1000.0
+    let near = s * (h - f) / (h + s - 2.0 * f) / 1000.0
+    if s >= h {
+        return .Some(DofLimits { near_m: near, far_m: .None })
+    }
+    .Some(DofLimits { near_m: near, far_m: .Some(s * (h - f) / (h - s) / 1000.0) })
+}
+
+/// Blur-circle diameter on the sensor (mm) for a subject at the given
+/// axial distance. Zero at the focus distance; equals coc_mm at the
+/// depth-of-field limits.
+pub fn PhysicalCamera.coc_mm_at(c: PhysicalCamera, distance_m: f64) -> Option<f64> {
+    if !c.valid() || !distance_m.is_finite() || distance_m <= 0.0 {
+        return .None
+    }
+    let f = c.focal_mm
+    let s = c.focus_distance_m * 1000.0
+    let d = distance_m * 1000.0
+    if d <= f { return .None }
+    .Some(f * f / c.aperture_fstop * (d - s).abs() / (d * (s - f)))
+}
+
+pub fn PhysicalCamera.shutter_seconds(c: PhysicalCamera) -> f64 {
+    if !(c.fps > 0.0) { return 0.0 }
+    c.shutter_angle_deg / 360.0 / c.fps
+}
+
+/// Exposure value at ISO 100: EV = log2(N^2 / t).
+pub fn PhysicalCamera.ev100(c: PhysicalCamera) -> f64 {
+    let t = c.shutter_seconds()
+    if !(t > 0.0) || !(c.aperture_fstop > 0.0) { return 0.0 }
+    (c.aperture_fstop * c.aperture_fstop / t).log2()
+}
+
+/// Linear exposure gain relative to the reference exposure
+/// f/2.8, 1/48s (180 degrees at 24fps), ISO 100, where gain is 1.
+/// One stop (halving the f-number area, doubling shutter time or ISO)
+/// doubles the gain.
+pub fn PhysicalCamera.exposure_gain(c: PhysicalCamera) -> f64 {
+    if !c.valid() { return 0.0 }
+    let reference_t = 180.0 / 360.0 / 24.0
+    (2.8 * 2.8 / (c.aperture_fstop * c.aperture_fstop)) * (c.shutter_seconds() / reference_t) * (c.iso / 100.0)
+}
+
+/// Exposure difference in stops: positive means this camera exposes
+/// brighter than the other.
+pub fn PhysicalCamera.stops_from(c: PhysicalCamera, other: PhysicalCamera) -> Option<f64> {
+    let a = c.exposure_gain()
+    let b = other.exposure_gain()
+    if !(a > 0.0) || !(b > 0.0) { return .None }
+    .Some((a / b).log2())
+}
+
+// --- Lens distortion ------------------------------------------------------
+
+/// Brown-Conrady distortion of normalized sensor coordinates.
+pub fn PhysicalCamera.distort_normalized(c: PhysicalCamera, x: f64, y: f64) -> (f64, f64) {
+    let r2 = x * x + y * y
+    let radial = 1.0 + c.k1 * r2 + c.k2 * r2 * r2 + c.k3 * r2 * r2 * r2
+    let dx = 2.0 * c.p1 * x * y + c.p2 * (r2 + 2.0 * x * x)
+    let dy = c.p1 * (r2 + 2.0 * y * y) + 2.0 * c.p2 * x * y
+    (x * radial + dx, y * radial + dy)
+}
+
+/// Inverse distortion by fixed-point iteration; None when the iteration
+/// does not converge (extreme coefficients fold the image).
+pub fn PhysicalCamera.undistort_normalized(c: PhysicalCamera, x: f64, y: f64) -> Option<(f64, f64)> {
+    if !x.is_finite() || !y.is_finite() { return .None }
+    if c.k1 == 0.0 && c.k2 == 0.0 && c.k3 == 0.0 && c.p1 == 0.0 && c.p2 == 0.0 {
+        return .Some((x, y))
+    }
+    let guess_x = x
+    let guess_y = y
+    for step in 0..64 {
+        let distorted = c.distort_normalized(guess_x, guess_y)
+        let error_x = x - distorted.0
+        let error_y = y - distorted.1
+        if error_x.abs() < 0.000000000001 && error_y.abs() < 0.000000000001 {
+            return .Some((guess_x, guess_y))
+        }
+        guess_x += error_x
+        guess_y += error_y
+        if !guess_x.is_finite() || !guess_y.is_finite() || guess_x.abs() > 16.0 || guess_y.abs() > 16.0 {
+            return .None
+        }
+    }
+    let check = c.distort_normalized(guess_x, guess_y)
+    if (check.0 - x).abs() < 0.000000001 && (check.1 - y).abs() < 0.000000001 {
+        return .Some((guess_x, guess_y))
+    }
+    .None
+}
+
+fn cam_fx_px(c: PhysicalCamera, width: u64) -> f64 {
+    c.focal_mm / c.sensor_width_mm * width.to_f64()
+}
+
+fn cam_fy_px(c: PhysicalCamera, height: u64) -> f64 {
+    c.focal_mm / c.sensor_height_mm * height.to_f64()
+}
+
+fn cam_principal(c: PhysicalCamera, width: u64, height: u64) -> (f64, f64) {
+    let cx = width.to_f64() / 2.0 + c.shift_x_mm / c.sensor_width_mm * width.to_f64()
+    let cy = height.to_f64() / 2.0 - c.shift_y_mm / c.sensor_height_mm * height.to_f64()
+    (cx, cy)
+}
+
+@derive(Copy)
+pub struct CameraProjection {
+    pub u: f64
+    pub v: f64
+    /// Axial depth from the eye plane, meters.
+    pub depth: f64
+    pub ndc_x: f64
+    pub ndc_y: f64
+    pub in_frame: bool
+}
+
+/// Project a world point to pixel coordinates (origin top-left),
+/// applying anamorphic squeeze, film shift and lens distortion.
+pub fn PhysicalCamera.project(c: PhysicalCamera, world: Vec3, width: u64, height: u64) -> Option<CameraProjection> {
+    if width == 0 || height == 0 || !cam_finite(world) { return .None }
+    if c.pose() is .Some(pose) {
+        if pose.inverse() is .Some(inverse) {
+            let local = inverse.point(world)
+            let depth = 0.0 - local.z
+            if depth < c.near || depth > c.far { return .None }
+            let xn = local.x / (depth * c.anamorphic_squeeze)
+            let yn = local.y / depth
+            let distorted = c.distort_normalized(xn, yn)
+            let principal = cam_principal(c, width, height)
+            let u = principal.0 + cam_fx_px(c, width) * distorted.0
+            let v = principal.1 - cam_fy_px(c, height) * distorted.1
+            return .Some(CameraProjection {
+                u: u, v: v, depth: depth
+                ndc_x: 2.0 * u / width.to_f64() - 1.0
+                ndc_y: 1.0 - 2.0 * v / height.to_f64()
+                in_frame: u >= 0.0 && u <= width.to_f64() && v >= 0.0 && v <= height.to_f64()
+            })
+        }
+    }
+    .None
+}
+
+/// Chief ray through pixel coordinates, undistorting the lens model so
+/// ray(project(p)) passes through p.
+pub fn PhysicalCamera.ray(c: PhysicalCamera, width: u64, height: u64, u: f64, v: f64) -> Option<Ray> {
+    if width == 0 || height == 0 || !u.is_finite() || !v.is_finite() { return .None }
+    if c.pose() is .Some(pose) {
+        let principal = cam_principal(c, width, height)
+        let xd = (u - principal.0) / cam_fx_px(c, width)
+        let yd = (principal.1 - v) / cam_fy_px(c, height)
+        if c.undistort_normalized(xd, yd) is .Some(ideal) {
+            let local = Vec3 { x: ideal.0 * c.anamorphic_squeeze, y: ideal.1, z: -1.0 }
+            if pose.vector(local).unit() is .Some(direction) {
+                return .Some(Ray { origin: c.eye, direction: direction })
+            }
+        }
+    }
+    .None
+}
+
+/// Thin-lens ray: the origin moves over the aperture disk
+/// (aperture_u, aperture_v in the unit disk) and the ray passes through
+/// the chief ray's point on the focus plane, so in-focus subjects stay
+/// sharp and out-of-focus subjects blur with the f-stop.
+pub fn PhysicalCamera.lens_ray(c: PhysicalCamera, width: u64, height: u64, u: f64, v: f64, aperture_u: f64, aperture_v: f64) -> Option<Ray> {
+    if !aperture_u.is_finite() || !aperture_v.is_finite() { return .None }
+    if aperture_u * aperture_u + aperture_v * aperture_v > 1.0 { return .None }
+    if c.ray(width, height, u, v) is .Some(chief) {
+        if c.pose() is .Some(pose) {
+            let forward = pose.z.scale(-1.0)
+            let axial = chief.direction.dot(forward)
+            if !(axial > 0.0) { return .None }
+            let focus_point = chief.origin.add(chief.direction.scale(c.focus_distance_m / axial))
+            let radius_m = c.aperture_diameter_mm() / 2000.0
+            let origin = c.eye.add(pose.x.scale(aperture_u * radius_m)).add(pose.y.scale(aperture_v * radius_m))
+            if focus_point.sub(origin).unit() is .Some(direction) {
+                return .Some(Ray { origin: origin, direction: direction })
+            }
+        }
+    }
+    .None
+}
+
+/// Deterministic golden-angle spiral sample in the unit aperture disk.
+pub fn aperture_disk_sample(index: u64, count: u64) -> Option<(f64, f64)> {
+    if count == 0 || index >= count { return .None }
+    if count == 1 { return .Some((0.0, 0.0)) }
+    let golden = 2.399963229728653
+    let radius = ((index.to_f64() + 0.5) / count.to_f64()).sqrt()
+    let angle = index.to_f64() * golden
+    .Some((radius * angle.cos(), radius * angle.sin()))
+}
+
+/// Authored vignette multiplier at a pixel: 1 at the principal point,
+/// 1-strength at the farthest corner.
+pub fn PhysicalCamera.vignette_factor(c: PhysicalCamera, width: u64, height: u64, u: f64, v: f64) -> f64 {
+    if !c.valid() || width == 0 || height == 0 || !u.is_finite() || !v.is_finite() { return 0.0 }
+    let principal = cam_principal(c, width, height)
+    let dx = (u - principal.0) / (width.to_f64() / 2.0)
+    let dy = (v - principal.1) / (height.to_f64() / 2.0)
+    let corner = 2.0
+    let r2 = (dx * dx + dy * dy) / corner
+    let factor = 1.0 - c.vignette_strength * r2.pow(c.vignette_falloff / 2.0)
+    factor.max(0.0).min(1.0)
+}
+
+/// Natural cos^4 illumination falloff at a pixel.
+pub fn PhysicalCamera.natural_vignette(c: PhysicalCamera, width: u64, height: u64, u: f64, v: f64) -> f64 {
+    if c.ray(width, height, u, v) is .Some(ray) {
+        if c.pose() is .Some(pose) {
+            let cosine = ray.direction.dot(pose.z.scale(-1.0)).max(0.0).min(1.0)
+            return cosine * cosine * cosine * cosine
+        }
+    }
+    0.0
+}
+
+// --- Framing guides and safe areas ----------------------------------------
+
+@derive(Copy)
+pub struct GuideRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// Centered guide rectangle covering the given fraction of the frame.
+pub fn PhysicalCamera.guide_rect(c: PhysicalCamera, width: u64, height: u64, fraction: f64) -> Option<GuideRect> {
+    if !c.valid() || width == 0 || height == 0 || !cam_range(fraction, 0.01, 1.0) { return .None }
+    let w = width.to_f64() * fraction
+    let h = height.to_f64() * fraction
+    .Some(GuideRect { x: (width.to_f64() - w) / 2.0, y: (height.to_f64() - h) / 2.0, width: w, height: h })
+}
+
+/// Broadcast safe areas: kind 0 action-safe (93%), 1 title-safe (90%),
+/// 2 graphics-safe (95%).
+pub fn PhysicalCamera.safe_rect(c: PhysicalCamera, width: u64, height: u64, kind: u64) -> Option<GuideRect> {
+    let fraction: f64 = 0.93
+    if kind == 1 { fraction = 0.90 }
+    else if kind == 2 { fraction = 0.95 }
+    else if kind != 0 { return .None }
+    c.guide_rect(width, height, fraction)
+}
+
+/// Largest centered rectangle of the target aspect inside the frame
+/// (letterbox/pillarbox crop guides).
+pub fn PhysicalCamera.crop_rect(c: PhysicalCamera, width: u64, height: u64, aspect: f64) -> Option<GuideRect> {
+    if !c.valid() || width == 0 || height == 0 || !cam_range(aspect, 0.1, 10.0) { return .None }
+    let frame_aspect = width.to_f64() / height.to_f64()
+    let w = width.to_f64()
+    let h = height.to_f64()
+    if frame_aspect > aspect {
+        w = h * aspect
+    } else {
+        h = w / aspect
+    }
+    .Some(GuideRect { x: (width.to_f64() - w) / 2.0, y: (height.to_f64() - h) / 2.0, width: w, height: h })
+}
+
+/// Rule-of-thirds lines as [x1, x2, y1, y2] in pixel coordinates.
+pub fn thirds_lines(width: u64, height: u64) -> Vec<f64> {
+    if width == 0 || height == 0 { return [] }
+    [width.to_f64() / 3.0, 2.0 * width.to_f64() / 3.0, height.to_f64() / 3.0, 2.0 * height.to_f64() / 3.0]
+}
+
+// --- Matrices ---------------------------------------------------------------
+
+/// Row-major 4x4 clip-space projection matrix (OpenGL convention,
+/// clip w = -Z) for the undistorted lens: anamorphic squeeze and film
+/// shift are included, distortion is not (it is not projective).
+/// Applying it to a camera-local point reproduces project() NDC.
+pub fn PhysicalCamera.projection_matrix(c: PhysicalCamera, width: u64, height: u64) -> Option<Vec<f64>> {
+    if !c.valid() || width == 0 || height == 0 { return .None }
+    let principal = cam_principal(c, width, height)
+    let sx = 2.0 * cam_fx_px(c, width) / (c.anamorphic_squeeze * width.to_f64())
+    let sy = 2.0 * cam_fy_px(c, height) / height.to_f64()
+    let ox = 2.0 * principal.0 / width.to_f64() - 1.0
+    let oy = 2.0 * principal.1 / height.to_f64() - 1.0
+    let a = (c.far + c.near) / (c.near - c.far)
+    let b = 2.0 * c.far * c.near / (c.near - c.far)
+    .Some([
+        sx, 0.0, 0.0 - ox, 0.0
+        0.0, sy, oy, 0.0
+        0.0, 0.0, a, b
+        0.0, 0.0, -1.0, 0.0
+    ])
+}
+
+/// Row-major 4x4 world-to-camera view matrix.
+pub fn PhysicalCamera.view_matrix(c: PhysicalCamera) -> Option<Vec<f64>> {
+    if c.pose() is .Some(pose) {
+        if pose.inverse() is .Some(inverse) {
+            return .Some([
+                inverse.x.x, inverse.y.x, inverse.z.x, inverse.origin.x
+                inverse.x.y, inverse.y.y, inverse.z.y, inverse.origin.y
+                inverse.x.z, inverse.y.z, inverse.z.z, inverse.origin.z
+                0.0, 0.0, 0.0, 1.0
+            ])
+        }
+    }
+    .None
+}
+
+/// Apply a row-major 4x4 matrix to a point with perspective divide;
+/// returns (ndc_x, ndc_y, ndc_z).
+pub fn camera_matrix_project(matrix: Vec<f64>, point: Vec3) -> Option<(f64, f64, f64)> {
+    if matrix.len() != 16 || !cam_finite(point) { return .None }
+    for i in 0..16 {
+        if !matrix[i].is_finite() { return .None }
+    }
+    let x = matrix[0] * point.x + matrix[1] * point.y + matrix[2] * point.z + matrix[3]
+    let y = matrix[4] * point.x + matrix[5] * point.y + matrix[6] * point.z + matrix[7]
+    let z = matrix[8] * point.x + matrix[9] * point.y + matrix[10] * point.z + matrix[11]
+    let w = matrix[12] * point.x + matrix[13] * point.y + matrix[14] * point.z + matrix[15]
+    if w == 0.0 { return .None }
+    .Some((x / w, y / w, z / w))
+}
+
+// --- Focus plane (tilt-shift) ----------------------------------------------
+
+@derive(Copy)
+pub struct FocusPlane {
+    /// Unit normal pointing back toward the camera.
+    pub normal: Vec3
+    pub point: Vec3
+}
+
+/// Plane of sharp focus. Lens tilt rotates it around the camera right
+/// axis (tilt_x) and up axis (tilt_y), Scheimpflug-style.
+pub fn PhysicalCamera.focus_plane(c: PhysicalCamera) -> Option<FocusPlane> {
+    if c.pose() is .Some(pose) {
+        let forward = pose.z.scale(-1.0)
+        let tx = c.tilt_x_deg * std.f64.PI / 180.0
+        let ty = c.tilt_y_deg * std.f64.PI / 180.0
+        let tilted = forward.scale(0.0 - tx.cos() * ty.cos())
+            .add(pose.y.scale(tx.sin()))
+            .add(pose.x.scale(ty.sin()))
+        if tilted.unit() is .Some(normal) {
+            return .Some(FocusPlane { normal: normal, point: c.eye.add(forward.scale(c.focus_distance_m)) })
+        }
+    }
+    .None
+}
+
+/// Circle of confusion for a world point, measured against the tilted
+/// focus plane (zero for points lying in the plane).
+pub fn PhysicalCamera.coc_mm_at_point(c: PhysicalCamera, world: Vec3) -> Option<f64> {
+    if !cam_finite(world) { return .None }
+    if c.focus_plane() is .Some(plane) {
+        if c.pose() is .Some(pose) {
+            let forward = pose.z.scale(-1.0)
+            let signed = world.sub(plane.point).dot(plane.normal)
+            let denominator = forward.dot(plane.normal.scale(-1.0))
+            if !(denominator > 0.0) { return .None }
+            return c.coc_mm_at(c.focus_distance_m - signed / denominator)
+        }
+    }
+    .None
+}
+
+/// The equivalent M10 render camera (spherical, undistorted); the
+/// physical render path below keeps distortion/DoF/vignette/exposure.
+pub fn PhysicalCamera.to_render_camera(c: PhysicalCamera) -> Option<RenderCamera> {
+    if !c.valid() { return .None }
+    let camera = RenderCamera.perspective(c.eye, c.target, c.up, c.focal_mm / c.anamorphic_squeeze, c.sensor_width_mm, c.near, c.far)
+    if camera.valid() { .Some(camera) } else { .None }
+}
+
+// --- Stereo and 360 -----------------------------------------------------------
+
+/// Toe-in stereo pair separated by the baseline, converging at the
+/// given distance. Returns (left, right).
+pub fn PhysicalCamera.stereo_pair(c: PhysicalCamera, baseline_m: f64, convergence_m: f64) -> Option<(PhysicalCamera, PhysicalCamera)> {
+    if !cam_range(baseline_m, 0.001, 10.0) || !cam_range(convergence_m, 0.05, 10000.0) { return .None }
+    if c.pose() is .Some(pose) {
+        let forward = pose.z.scale(-1.0)
+        let convergence = c.eye.add(forward.scale(convergence_m))
+        let left = c
+        let right = c
+        left.eye = c.eye.sub(pose.x.scale(baseline_m / 2.0))
+        right.eye = c.eye.add(pose.x.scale(baseline_m / 2.0))
+        left.target = convergence
+        right.target = convergence
+        if left.valid() && right.valid() {
+            return .Some((left, right))
+        }
+    }
+    .None
+}
+
+/// Horizontal disparity in pixels for a subject at the given distance
+/// with parallel cameras separated by the baseline.
+pub fn PhysicalCamera.disparity_px(c: PhysicalCamera, distance_m: f64, width: u64, baseline_m: f64) -> Option<f64> {
+    if !c.valid() || width == 0 || !cam_range(distance_m, 0.01, 100000.0) || !cam_range(baseline_m, 0.0, 10.0) { return .None }
+    .Some(cam_fx_px(c, width) / c.anamorphic_squeeze * baseline_m / distance_m)
+}
+
+/// Equirectangular (360) ray: u spans 360 degrees of longitude around
+/// the camera up axis, v spans 180 degrees of latitude.
+pub fn PhysicalCamera.equirect_ray(c: PhysicalCamera, width: u64, height: u64, u: f64, v: f64) -> Option<Ray> {
+    if width == 0 || height == 0 || !u.is_finite() || !v.is_finite() { return .None }
+    if c.pose() is .Some(pose) {
+        let longitude = (u / width.to_f64() - 0.5) * 2.0 * std.f64.PI
+        let latitude = (0.5 - v / height.to_f64()) * std.f64.PI
+        let local = Vec3 {
+            x: latitude.cos() * longitude.sin()
+            y: latitude.sin()
+            z: 0.0 - latitude.cos() * longitude.cos()
+        }
+        if pose.vector(local).unit() is .Some(direction) {
+            return .Some(Ray { origin: c.eye, direction: direction })
+        }
+    }
+    .None
+}
+
+/// Inverse of equirect_ray for a world point.
+pub fn PhysicalCamera.equirect_project(c: PhysicalCamera, world: Vec3, width: u64, height: u64) -> Option<(f64, f64)> {
+    if width == 0 || height == 0 || !cam_finite(world) { return .None }
+    if c.pose() is .Some(pose) {
+        if pose.inverse() is .Some(inverse) {
+            let local = inverse.point(world)
+            if local.unit() is .Some(direction) {
+                let latitude = direction.y.max(-1.0).min(1.0).asin()
+                let longitude = direction.x.atan2(0.0 - direction.z)
+                let u = (longitude / (2.0 * std.f64.PI) + 0.5) * width.to_f64()
+                let v = (0.5 - latitude / std.f64.PI) * height.to_f64()
+                return .Some((u, v))
+            }
+        }
+    }
+    .None
+}
+
+// --- Camera rigs --------------------------------------------------------------
+
+/// Deterministic cinematography rig. kind: 0 target/aim move,
+/// 1 orbit, 2 dolly, 3 crane, 4 handheld, 5 spline path.
+pub struct CameraRig {
+    pub kind: u64
+    pub camera: PhysicalCamera
+    pub a: Vec3
+    pub b: Vec3
+    pub p0: f64
+    pub p1: f64
+    pub p2: f64
+    pub seed: u64
+    pub points: Vec<Vec3>
+}
+
+fn rig_base(kind: u64, camera: PhysicalCamera) -> CameraRig {
+    CameraRig {
+        kind: kind, camera: camera
+        a: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, b: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        p0: 0.0, p1: 0.0, p2: 0.0, seed: 0, points: []
+    }
+}
+
+/// Eye moves from `from` to `to` over the duration, always aimed at the
+/// fixed target (target/aim rig).
+pub fn CameraRig.target(camera: PhysicalCamera, from: Vec3, to: Vec3, target: Vec3, duration: f64) -> CameraRig {
+    let rig = rig_base(0, camera)
+    rig.a = from
+    rig.b = to
+    rig.camera.target = target
+    rig.p0 = duration
+    rig
+}
+
+/// Orbit around a center at the given radius/height; angular speed in
+/// radians per second, phase is the start angle.
+pub fn CameraRig.orbit(camera: PhysicalCamera, center: Vec3, radius: f64, height: f64, angular_speed: f64, phase: f64) -> CameraRig {
+    let rig = rig_base(1, camera)
+    rig.a = center
+    rig.p0 = radius
+    rig.p1 = height
+    rig.p2 = angular_speed
+    rig.camera.focus_distance_m = camera.focus_distance_m
+    rig.seed = 0
+    rig.b = Vec3 { x: phase, y: 0.0, z: 0.0 }
+    rig
+}
+
+/// Dolly: eye and target translate together from `from` to `to`
+/// (the camera keeps its authored framing direction).
+pub fn CameraRig.dolly(camera: PhysicalCamera, from: Vec3, to: Vec3, duration: f64) -> CameraRig {
+    let rig = rig_base(2, camera)
+    rig.a = from
+    rig.b = to
+    rig.p0 = duration
+    rig
+}
+
+/// Crane: eye rises/moves from `from` to `to` while the target stays
+/// fixed at the authored target.
+pub fn CameraRig.crane(camera: PhysicalCamera, from: Vec3, to: Vec3, duration: f64) -> CameraRig {
+    let rig = rig_base(3, camera)
+    rig.a = from
+    rig.b = to
+    rig.p0 = duration
+    rig
+}
+
+/// Handheld: deterministic seeded noise on eye and target. Amplitude in
+/// meters, frequency in Hz.
+pub fn CameraRig.handheld(camera: PhysicalCamera, amplitude: f64, frequency: f64, seed: u64) -> CameraRig {
+    let rig = rig_base(4, camera)
+    rig.p0 = amplitude
+    rig.p1 = frequency
+    rig.seed = seed
+    rig
+}
+
+/// Spline path: eye follows the points at constant arc-length speed
+/// over the duration, looking `look_ahead_m` ahead along the path
+/// (0 keeps the authored target).
+pub fn CameraRig.path(camera: PhysicalCamera, points: Vec<Vec3>, duration: f64, look_ahead_m: f64) -> CameraRig {
+    let rig = rig_base(5, camera)
+    rig.points = points.clone()
+    rig.p0 = duration
+    rig.p1 = look_ahead_m
+    rig
+}
+
+pub fn CameraRig.valid(rig: CameraRig) -> bool {
+    if rig.kind > 5 || !rig.camera.valid() { return false }
+    if rig.kind == 0 || rig.kind == 2 || rig.kind == 3 {
+        return cam_finite(rig.a) && cam_finite(rig.b) && cam_range(rig.p0, 0.001, 86400.0)
+    }
+    if rig.kind == 1 {
+        return cam_finite(rig.a) && cam_range(rig.p0, 0.01, 10000.0) && rig.p1.is_finite() && rig.p2.is_finite() && rig.b.x.is_finite()
+    }
+    if rig.kind == 4 {
+        return cam_range(rig.p0, 0.0, 10.0) && cam_range(rig.p1, 0.001, 100.0)
+    }
+    if rig.points.len() < 2 || rig.points.len() > 10000 { return false }
+    if !cam_range(rig.p0, 0.001, 86400.0) || !cam_range(rig.p1, 0.0, 10000.0) { return false }
+    for i in 0..rig.points.len() {
+        if !cam_finite(rig.points[i]) { return false }
+    }
+    true
+}
+
+fn rig_smooth(t: f64) -> f64 {
+    let x = t.max(0.0).min(1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn rig_lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    a.add(b.sub(a).scale(t))
+}
+
+fn rig_noise(seed: u64, channel: u64, time: f64, frequency: f64) -> f64 {
+    let phase = (seed % 360).to_f64() * 0.017453292519943295 + channel.to_f64() * 1.7
+    let w = 2.0 * std.f64.PI * frequency * time
+    (w + phase).sin() * 0.6 + (w * 2.33 + phase * 1.3).sin() * 0.3 + (w * 5.71 + phase * 2.1).sin() * 0.1
+}
+
+/// Evaluate the rig at a time in seconds. Deterministic: the same rig
+/// and time always produce the same camera.
+pub fn CameraRig.evaluate(rig: CameraRig, time: f64) -> Option<PhysicalCamera> {
+    if !rig.valid() || !time.is_finite() || time < 0.0 { return .None }
+    let camera = rig.camera
+    if rig.kind == 0 || rig.kind == 3 {
+        let t = rig_smooth(time / rig.p0)
+        camera.eye = rig_lerp(rig.a, rig.b, t)
+    } else if rig.kind == 2 {
+        let t = rig_smooth(time / rig.p0)
+        let offset = rig.camera.target.sub(rig.camera.eye)
+        camera.eye = rig_lerp(rig.a, rig.b, t)
+        camera.target = camera.eye.add(offset)
+    } else if rig.kind == 1 {
+        let angle = rig.b.x + rig.p2 * time
+        camera.eye = Vec3 {
+            x: rig.a.x + rig.p0 * angle.cos()
+            y: rig.a.y + rig.p1
+            z: rig.a.z + rig.p0 * angle.sin()
+        }
+        camera.target = rig.a
+    } else if rig.kind == 4 {
+        let amplitude = rig.p0
+        camera.eye = rig.camera.eye.add(Vec3 {
+            x: amplitude * rig_noise(rig.seed, 0, time, rig.p1)
+            y: amplitude * rig_noise(rig.seed, 1, time, rig.p1)
+            z: amplitude * rig_noise(rig.seed, 2, time, rig.p1)
+        })
+        camera.target = rig.camera.target.add(Vec3 {
+            x: amplitude * 2.0 * rig_noise(rig.seed, 3, time, rig.p1)
+            y: amplitude * 2.0 * rig_noise(rig.seed, 4, time, rig.p1)
+            z: amplitude * 2.0 * rig_noise(rig.seed, 5, time, rig.p1)
+        })
+    } else {
+        let kind: u64 = if rig.points.len() >= 4 { 3 } else { 0 }
+        if Spline.new(rig.points.clone(), kind, false) is .Some(spline) {
+            if spline.arc_table(256) is .Some(table) {
+                let length = table.length()
+                if !(length > 0.0) { return .None }
+                let distance = length * (time / rig.p0).max(0.0).min(1.0)
+                if table.sample(distance) is .Some(eye) {
+                    camera.eye = eye
+                    if rig.p1 > 0.0 {
+                        let ahead = (distance + rig.p1).min(length)
+                        if ahead > distance {
+                            if table.sample(ahead) is .Some(target) {
+                                camera.target = target
+                            } else { return .None }
+                        } else if spline.tangent(1.0) is .Some(tangent) {
+                            camera.target = eye.add(tangent)
+                        } else { return .None }
+                    }
+                } else { return .None }
+            } else { return .None }
+        } else { return .None }
+    }
+    if camera.valid() { .Some(camera) } else { .None }
+}
+
+// --- Scene multi-camera takes -------------------------------------------------
+
+/// Append a camera take; IDs are append-only and stable across take
+/// switching. The first camera becomes active.
+pub fn Scene.add_camera(mut s: Scene, expected: u64, camera: PhysicalCamera) -> Option<u64> {
+    if expected != s.revision || !camera.valid() { return .None }
+    if s.cameras.len() >= camera_max_cameras() { return .None }
+    let id = s.cameras.len()
+    s.cameras.push(camera)
+    if s.active_camera.is_none() {
+        s.active_camera = .Some(id)
+    }
+    s.revision += 1
+    .Some(id)
+}
+
+pub fn Scene.camera_count(s: Scene) -> u64 {
+    s.cameras.len()
+}
+
+pub fn Scene.scene_camera(s: Scene, id: u64) -> Option<PhysicalCamera> {
+    if id >= s.cameras.len() { return .None }
+    .Some(s.cameras[id])
+}
+
+pub fn Scene.update_camera(mut s: Scene, expected: u64, id: u64, camera: PhysicalCamera) -> bool {
+    if expected != s.revision || id >= s.cameras.len() || !camera.valid() { return false }
+    s.cameras[id] = camera
+    s.revision += 1
+    true
+}
+
+/// Switch the active take. Object/camera IDs are preserved; only the
+/// revision advances.
+pub fn Scene.set_active_camera(mut s: Scene, expected: u64, id: u64) -> bool {
+    if expected != s.revision || id >= s.cameras.len() { return false }
+    s.active_camera = .Some(id)
+    s.revision += 1
+    true
+}
+
+pub fn Scene.active_camera_id(s: Scene) -> Option<u64> {
+    s.active_camera
+}
+
+pub fn Scene.active_camera(s: Scene) -> Option<PhysicalCamera> {
+    if s.active_camera is .Some(id) {
+        return s.scene_camera(id)
+    }
+    .None
+}
+
+// --- Physical render path -------------------------------------------------------
+
+fn cam_halton(index: u64, base: u64) -> f64 {
+    let result = 0.0
+    let fraction = 1.0
+    let i = index
+    for step in 0..32 {
+        if i == 0 { break }
+        fraction = fraction / base.to_f64()
+        result += fraction * (i % base).to_f64()
+        i = i / base
+    }
+    result
+}
+
+fn cam_sample_offset(seed: u64, sample: u64, samples: u64) -> (f64, f64) {
+    if samples <= 1 { return (0.5, 0.5) }
+    let index = sample + 1 + (seed % 251) * 64
+    let u = cam_halton(index, 2) + (seed % 97).to_f64() / 97.0
+    let v = cam_halton(index, 3) + (seed % 89).to_f64() / 89.0
+    (u - u.floor(), v - v.floor())
+}
+
+/// Render through the physical camera: lens distortion in ray
+/// generation, thin-lens aperture sampling for depth of field (samples
+/// spread over the aperture disk; a single sample is the chief ray),
+/// vignetting and relative exposure applied to linear RGB. AOVs come
+/// from the pixel-center chief ray, as in Scene.render_image.
+pub fn Scene.render_physical_camera(s: Scene, camera: PhysicalCamera, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
+    s.render_physical_camera_rows(camera, lights, settings, 0, settings.height)
+}
+
+/// Row-chunked physical render for cooperative jobs: rows [y0, y1)
+/// of the full frame, assembling byte-identically to the one-shot
+/// render (rays/samples use full-frame coordinates). Primary,
+/// shadow, environment and reflection rays trace through the
+/// TLAS/BLAS hierarchy built once per call, as in render_image.
+pub fn Scene.render_physical_camera_rows(s: Scene, camera: PhysicalCamera, lights: Vec<RenderLight>, settings: RenderSettings, y0: u64, y1: u64) -> Option<RenderImage> {
+    if y0 > y1 || y1 > settings.height {
+        return .None
+    }
+    if !camera.valid() || !settings.valid() || !s.visible_evaluation_valid() {
+        return .None
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    if camera.to_render_camera() is .Some(render_camera) {
+        let active = render_active_lights(s, lights)
+        let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let pixels: Vec<Pixel> = []
+        let coverage: Vec<f64> = []
+        let strata = if settings.samples >= 16 { 4 } else if settings.samples >= 4 { 2 } else { 1 }
+        let gain = camera.exposure_gain()
+        let tree = s.object_hierarchy()
+        for y in y0..y1 {
+            for x in 0..settings.width {
+                let sum = zero
+                let hits: u64 = 0
+                let lit_total: u64 = 0
+                let shadowed_total: u64 = 0
+                for sample in 0..settings.samples {
+                    let offset = cam_sample_offset(settings.seed, sample, settings.samples)
+                    let ray = camera.ray(settings.width, settings.height, x.to_f64() + offset.0, y.to_f64() + offset.1)
+                    if settings.samples > 1 {
+                        if aperture_disk_sample(sample, settings.samples) is .Some(disk) {
+                            ray = camera.lens_ray(settings.width, settings.height, x.to_f64() + offset.0, y.to_f64() + offset.1, disk.0, disk.1)
+                        }
+                    }
+                    if ray is .Some(found) {
+                        let shade = s.render_shade_ray_tree(tree, found, render_camera, active, settings, strata)
+                        sum = sum.add(shade.0)
+                        if shade.1 { hits += 1 }
+                        lit_total += shade.2
+                        shadowed_total += shade.3
+                    }
+                }
+                let center = Pixel { valid: false, object: 0, face: 0, depth: 0.0, normal: zero, geometric_normal: zero, rgb: zero, material: .None, direct: zero, shadowed: 0, lit: 0 }
+                if camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                    if s.trace_ray_tree(tree, ray, camera.near, camera.far) is .Some(hit) {
+                        if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(unit) {
+                            if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
+                                let normal = unit
+                                if s.mapped_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(mapped) {
+                                    normal = mapped
+                                }
+                                center = Pixel { valid: true, object: hit.object, face: hit.face, depth: hit.hit.t, normal: normal, geometric_normal: geometric, rgb: zero, material: s.face_material_id(hit.object, hit.face), direct: zero, shadowed: 0, lit: 0 }
+                            }
+                        }
+                    }
+                }
+                let vignette = camera.vignette_factor(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5)
+                center.rgb = sum.scale(gain * vignette / settings.samples.to_f64())
+                center.lit = lit_total
+                center.shadowed = shadowed_total
+                pixels.push(center)
+                coverage.push(hits.to_f64() / settings.samples.to_f64())
+            }
+        }
+        return .Some(RenderImage {
+            revision: s.revision()
+            width: settings.width
+            height: y1 - y0
+            samples: settings.samples
+            seed: settings.seed
+            pixels: pixels
+            coverage: coverage
+            display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+        })
+    }
+    .None
+}
+
+/// Render with the scene's active camera take.
+pub fn Scene.render_active_camera(s: Scene, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
+    if s.active_camera() is .Some(camera) {
+        return s.render_physical_camera(camera, lights, settings)
+    }
+    .None
+}

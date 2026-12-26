@@ -80,6 +80,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/mograph.md` — cloners, distributions, effectors and fields (M04)
 - `docs/rigging.md` — skeletons, skin weights, FK/IK and skinning (M07)
 - `docs/rendering.md` — sampled PBR rendering, lights, cameras, AOVs, render/observe protocol ops (M10)
+- `docs/cameras.md` — physical camera, lens distortion, depth of field, exposure, rigs and takes (M17)
 - `docs/dynamics.md` — rigid-body dynamics, colliders, solver and scene binding (M08)
 - `docs/simulation.md` — XPBD cloth, soft bodies and particle emission (M09)
 - `docs/interchange.md` — OBJ/MTL, glTF, STL, PLY and native scene JSON import/export (M13)
