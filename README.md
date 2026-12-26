@@ -88,6 +88,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/materials.md` — shade node graphs, procedural/image textures, presets (M15)
 - `docs/project.md` — authored project save/open, staged reopen, session undo (Gate A, M13)
 - `docs/performance.md` — scale fixtures, transaction-cost budgets and measured actuals (M26)
+- `docs/gate-a-turntable.md` — Gate A product-turntable fixture: branch/reopen/defect-repair evidence and measurements (#172/#169)
 - `docs/agent-alpha.md` — install/connect on-ramp
 - `docs/agent-authoring.md`, `docs/agent-protocol.md` — agent interface design and implemented protocol
 - `docs/animation.md` — curves, tangents, layers, clips and parameter bindings (M06)

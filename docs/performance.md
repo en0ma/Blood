@@ -143,6 +143,20 @@ This is the single largest measured gap in this report. Observe
 buffers (IDs/depth/normals) ride the same rays, so they inherit
 the cost.
 
+## Gate A fixture measurements
+
+`tools/gate_a_turntable.py` runs the Gate A product-turntable
+fixture (#172) through generic protocol ops in two engine
+processes and records phase timings, op counts, revisions,
+document/render sizes and AOV counters in a JSON report; see
+`docs/gate-a-turntable.md` for the evidence record. Shared-VM
+medians of 3 runs: build 26 ops ~251 ms, authored save+inspect
+(8,311 B) ~1.7 ms, reopen/branch/defect-repair/commit/undo/redo/
+final render 30 ops ~509 ms. Render/observe dominate. These are
+recorded actuals with transport overhead included, not budgets;
+the dedicated-hardware raw-trial protocol above still applies
+before any threshold is enforced.
+
 ## Budgets vs targets
 
 | Gate C target | Measured | Status |
