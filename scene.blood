@@ -29,6 +29,8 @@ pub struct SceneObject {
     priv modifiers: Vec<Modifier>
     priv fields: Vec<Option<SpatialField>>
     priv modes: Vec<DeformationMode>
+    priv lattices: Vec<Vec<Vec3>>
+    priv deltas: Vec<Vec<Vec3>>
 }
 
 // One authenticated journal entry: a committed Boolean transaction whose
@@ -106,7 +108,7 @@ pub fn Scene.add(mut s: Scene, move mesh: Mesh, local: Transform, parent: Option
             return .None
         }
     }
-    s.objects.push(SceneObject { face_materials: [], packet_origins: [], packet_origin_revision: 0, source: .None, displacement: .None, displacement_cache: .None, dirty_vertices: [], dirty_base: .None, uv: [], uv_revision: 0, local_cache: .None, mesh_revision: 0, topology_revision: 0, selections: [], base_uv: [], mesh: mesh, generated: Mesh.new(), subdivision: 0, smooth: false, smooth_angle: std.f64.PI, local: local, parent: parent, material: .None, visible: true, deleted: false, modifiers: [], fields: [], modes: [] })
+    s.objects.push(SceneObject { face_materials: [], packet_origins: [], packet_origin_revision: 0, source: .None, displacement: .None, displacement_cache: .None, dirty_vertices: [], dirty_base: .None, uv: [], uv_revision: 0, local_cache: .None, mesh_revision: 0, topology_revision: 0, selections: [], base_uv: [], mesh: mesh, generated: Mesh.new(), subdivision: 0, smooth: false, smooth_angle: std.f64.PI, local: local, parent: parent, material: .None, visible: true, deleted: false, modifiers: [], fields: [], modes: [], lattices: [], deltas: [] })
     s.revision += 1
     s.geometry_revision += 1
     s.placement_revision += 1
@@ -560,10 +562,14 @@ pub fn Scene.duplicate(mut s: Scene, expected: u64, id: u64) -> Option<u64> {
     let modifiers: Vec<Modifier> = []
     let fields: Vec<Option<SpatialField>> = []
     let modes: Vec<DeformationMode> = []
+    let lattices: Vec<Vec<Vec3>> = []
+    let deltas: Vec<Vec<Vec3>> = []
     for i in 0..s.objects[id].modifiers.len() {
         modifiers.push(s.objects[id].modifiers[i])
         fields.push(s.objects[id].fields[i])
         modes.push(s.objects[id].modes[i])
+        lattices.push(s.objects[id].lattices[i].clone())
+        deltas.push(s.objects[id].deltas[i].clone())
     }
     let next = s.objects.len()
     let generated = Mesh.new()
@@ -575,7 +581,7 @@ pub fn Scene.duplicate(mut s: Scene, expected: u64, id: u64) -> Option<u64> {
     }
     let uv = s.objects[id].uv.clone()
     let valid_uv = s.objects[id].uv_revision == s.objects[id].mesh_revision
-    s.objects.push(SceneObject { face_materials: [], packet_origins: [], packet_origin_revision: 0, source: .None, displacement: .None, displacement_cache: .None, dirty_vertices: [], dirty_base: .None, uv: [], uv_revision: 0, local_cache: .None, mesh_revision: 0, topology_revision: 0, selections: [], base_uv: [], mesh: mesh, generated: generated, subdivision: subdivision, smooth: s.objects[id].smooth, smooth_angle: s.objects[id].smooth_angle, local: local, parent: parent, material: material, visible: visible, deleted: false, modifiers: modifiers, fields: fields, modes: modes })
+    s.objects.push(SceneObject { face_materials: [], packet_origins: [], packet_origin_revision: 0, source: .None, displacement: .None, displacement_cache: .None, dirty_vertices: [], dirty_base: .None, uv: [], uv_revision: 0, local_cache: .None, mesh_revision: 0, topology_revision: 0, selections: [], base_uv: [], mesh: mesh, generated: generated, subdivision: subdivision, smooth: s.objects[id].smooth, smooth_angle: s.objects[id].smooth_angle, local: local, parent: parent, material: material, visible: visible, deleted: false, modifiers: modifiers, fields: fields, modes: modes, lattices: lattices, deltas: deltas })
     if valid_uv { s.objects[next].uv = move uv }
     s.objects[next].face_materials = s.objects[id].face_materials.clone()
     s.objects[next].displacement = s.objects[id].displacement
@@ -652,19 +658,72 @@ fn Scene.undeformed_displacement_vertex(s: Scene, object: u64, vertex: u64) -> O
     if object >= s.objects.len() {
         return .None
     }
+    s.evaluated_upto(object, vertex, s.objects[object].modifiers.len())
+}
+
+/// Does following shrinkwrap targets from `from` reach `goal`? Used to
+/// reject cyclic shrinkwrap bindings before they can recurse forever.
+fn Scene.shrinkwrap_reaches(s: Scene, from: u64, goal: u64, depth: u64) -> bool {
+    if depth > 64 || from >= s.objects.len() {
+        return depth > 64
+    }
+    for i in 0..s.objects[from].modes.len() {
+        let mode = s.objects[from].modes[i]
+        if mode.kind == 9 && s.objects[from].modifiers[i].enabled {
+            if mode.target == goal {
+                return true
+            }
+            if s.shrinkwrap_reaches(mode.target, goal, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Closest point on another object's fully evaluated surface, in that
+/// object's local space. Brute force over evaluated faces; callers bound
+/// the target size.
+fn Scene.closest_evaluated_point(s: Scene, target: u64, probe: Vec3) -> Option<Vec3> {
+    let best: Option<Vec3> = .None
+    let best_d = 0.0
+    for f in 0..s.evaluated_face_count(target) {
+        if s.evaluated_triangle(target, f) is .Some(t) {
+            let c = t.closest_point(probe)
+            let d = c.sub(probe).dot(c.sub(probe))
+            if best.is_none() || d < best_d {
+                best = .Some(c)
+                best_d = d
+            }
+        }
+    }
+    best
+}
+
+/// Evaluate one vertex through the first `upto` stack entries. Smooth
+/// entries read neighbor positions at the previous stack depth, so the
+/// stack is a pure function of the source cage: reorder, bypass and
+/// cage edits all re-derive from the same inputs.
+fn Scene.evaluated_upto(s: Scene, object: u64, vertex: u64, upto: u64) -> Option<Vec3> {
     if s.generator_vertex(object, vertex) is .Some(base) {
         let p = base
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return .None
         }
-        for i in 0..s.objects[object].modifiers.len() {
+        let limit = upto
+        if limit > s.objects[object].modifiers.len() {
+            limit = s.objects[object].modifiers.len()
+        }
+        for i in 0..limit {
             let m = s.objects[object].modifiers[i]
             if m.enabled {
                 let q: Option<Vec3> = .None
                 let mode = s.objects[object].modes[i]
                 let d = m.deformation
+                let weight = 1.0
                 if s.objects[object].fields[i] is .Some(field) {
                     if field.weight(p) is .Some(w) {
+                        weight = w
                         d.rate = d.rate * w
                     } else {
                         return .None
@@ -674,6 +733,58 @@ fn Scene.undeformed_displacement_vertex(s: Scene, object: u64, vertex: u64) -> O
                     q = Shear { origin: d.origin, axis: d.axis, direction: mode.direction, rate: d.rate }.point(p)
                 } else if mode.kind == 2 {
                     q = Bend { origin: d.origin, axis: d.axis, direction: mode.direction, rate: d.rate }.point(p)
+                } else if mode.kind == 3 {
+                    q = Bulge { origin: d.origin, axis: d.axis, rate: d.rate, extent: mode.amount }.point(p)
+                } else if mode.kind == 4 {
+                    q = SquashStretch { origin: d.origin, axis: d.axis, rate: d.rate }.point(p)
+                } else if mode.kind == 5 {
+                    q = Wrap { origin: d.origin, axis: d.axis, direction: mode.direction, radius: mode.amount }.point(p)
+                } else if mode.kind == 6 {
+                    let ffd = Ffd { origin: d.origin, extents: mode.aux, nx: mode.grid % 256, ny: (mode.grid / 256) % 256, nz: (mode.grid / 65536) % 256, offsets: s.objects[object].lattices[i].clone() }
+                    if ffd.point(p) is .Some(v) {
+                        q = .Some(p.add(v.sub(p).scale(weight)))
+                    }
+                } else if mode.kind == 7 {
+                    q = WaveDisplace { origin: d.origin, direction: mode.direction, rate: d.rate, frequency: mode.amount }.point(p)
+                } else if mode.kind == 8 {
+                    // Live Laplacian smooth over evaluated-face neighbors
+                    // at the previous stack depth.
+                    let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                    let count: u64 = 0
+                    for f in 0..s.evaluated_face_count(object) {
+                        if s.generator_face(object, f) is .Some(face) {
+                            let others = [face.a, face.b, face.c]
+                            let touches = face.a == vertex || face.b == vertex || face.c == vertex
+                            if touches {
+                                for k in 0..3 {
+                                    if others[k] != vertex {
+                                        if s.evaluated_upto(object, others[k], i) is .Some(np) {
+                                            sum = sum.add(np)
+                                            count += 1
+                                        } else {
+                                            return .None
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if count == 0 {
+                        q = .Some(p)
+                    } else {
+                        let avg = sum.scale(1.0 / count.to_f64())
+                        q = .Some(p.add(avg.sub(p).scale(mode.amount * weight)))
+                    }
+                } else if mode.kind == 9 {
+                    if s.closest_evaluated_point(mode.target, p) is .Some(c) {
+                        q = .Some(p.add(c.sub(p).scale(d.rate)))
+                    }
+                } else if mode.kind == 10 {
+                    let layer = s.objects[object].deltas[i]
+                    if layer.len() != s.evaluated_vertex_count(object) || vertex >= layer.len() {
+                        return .None
+                    }
+                    q = .Some(p.add(layer[vertex].scale(mode.amount * weight)))
                 } else {
                     q = if m.twist { d.twist(p) } else { d.taper(p) }
                 }
@@ -720,7 +831,9 @@ pub fn Scene.add_modifier(mut s: Scene, expected: u64, object: u64, m: Modifier)
     let id = s.objects[object].modifiers.len()
     s.objects[object].modifiers.push(m)
     s.objects[object].fields.push(.None)
-    s.objects[object].modes.push(DeformationMode { kind: 0, direction: m.deformation.axis })
+    s.objects[object].modes.push(DeformationMode { kind: 0, direction: m.deformation.axis, amount: 0.0, aux: m.deformation.axis, grid: 0, target: 0 })
+    s.objects[object].lattices.push([])
+    s.objects[object].deltas.push([])
     s.revision += 1
     s.geometry_revision += 1
     s.advance_positions(object)
@@ -806,6 +919,12 @@ pub fn Scene.swap_modifiers(mut s: Scene, expected: u64, object: u64, a: u64, b:
     let field_b = s.objects[object].fields[b]
     s.objects[object].fields[a] = field_b
     s.objects[object].fields[b] = field_a
+    let lattice_a = s.objects[object].lattices[a].clone()
+    s.objects[object].lattices[a] = s.objects[object].lattices[b].clone()
+    s.objects[object].lattices[b] = move lattice_a
+    let delta_a = s.objects[object].deltas[a].clone()
+    s.objects[object].deltas[a] = s.objects[object].deltas[b].clone()
+    s.objects[object].deltas[b] = move delta_a
     let first = s.objects[object].modifiers[a]
     let second = s.objects[object].modifiers[b]
     s.objects[object].modifiers[a] = second
@@ -1013,10 +1132,26 @@ pub fn Scene.bend_vertices(mut s: Scene, expected: u64, object: u64, selection: 
     true
 }
 
+/// Stack entry kind: 0 twist/taper, 1 shear, 2 bend, 3 bulge
+/// (amount = axial extent), 4 squash/stretch, 5 wrap (amount = radius),
+/// 6 FFD lattice (aux = cage extents, grid = nx|ny<<8|nz<<16, offsets in
+/// the parallel lattice store), 7 wave displacement (amount = frequency),
+/// 8 smooth (amount = lambda in [0,1], live neighbor average),
+/// 9 shrinkwrap (target = object ID, rate = blend in [0,1]),
+/// 10 sculpt layer (per-vertex deltas in the parallel delta store,
+/// amount = strength scale).
 @derive(Copy)
 pub struct DeformationMode {
     pub kind: u64
     pub direction: Vec3
+    pub amount: f64
+    pub aux: Vec3
+    pub grid: u64
+    pub target: u64
+}
+
+pub fn DeformationMode.simple(kind: u64, direction: Vec3) -> DeformationMode {
+    DeformationMode { kind: kind, direction: direction, amount: 0.0, aux: direction, grid: 0, target: 0 }
 }
 
 pub fn Scene.modifier_mode(s: Scene, object: u64, id: u64) -> Option<DeformationMode> {
@@ -1027,14 +1162,13 @@ pub fn Scene.modifier_mode(s: Scene, object: u64, id: u64) -> Option<Deformation
     .None
 }
 
-/// Kind 0 uses legacy twist/taper, 1 shear, 2 bend.
 pub fn Scene.set_modifier_mode(mut s: Scene, expected: u64, object: u64, id: u64, mode: DeformationMode) -> bool {
     if s.geometry_owner(object) != object { return false }
-    if expected != s.revision || mode.kind > 2 {
+    if expected != s.revision || mode.kind > 10 || !mode.amount.is_finite() {
         return false
     }
     if s.modifier(object, id) is .Some(m) {
-        if mode.kind != 0 {
+        if mode.kind == 1 || mode.kind == 2 || mode.kind == 5 {
             if m.deformation.axis.unit() is .Some(n) {
                 if mode.direction.sub(n.scale(mode.direction.dot(n))).unit().is_none() {
                     return false
@@ -1043,6 +1177,23 @@ pub fn Scene.set_modifier_mode(mut s: Scene, expected: u64, object: u64, id: u64
                 return false
             }
         }
+        if mode.kind == 3 && mode.amount <= 0.0 { return false }
+        if mode.kind == 5 && mode.amount <= 0.0 { return false }
+        if mode.kind == 8 && (mode.amount < 0.0 || mode.amount > 1.0) { return false }
+        if mode.kind == 9 {
+            if mode.target >= s.objects.len() || mode.target == object { return false }
+            if m.deformation.rate < 0.0 || m.deformation.rate > 1.0 { return false }
+            if s.shrinkwrap_reaches(mode.target, object, 0) { return false }
+        }
+        if mode.kind == 6 {
+            let nx = mode.grid % 256
+            let ny = (mode.grid / 256) % 256
+            let nz = (mode.grid / 65536) % 256
+            if nx < 2 || ny < 2 || nz < 2 || nx > 5 || ny > 5 || nz > 5 { return false }
+            if mode.aux.x <= 0.0 || mode.aux.y <= 0.0 || mode.aux.z <= 0.0 { return false }
+            if s.objects[object].lattices[id].len() != nx * ny * nz { return false }
+        }
+        if mode.kind == 10 && s.objects[object].deltas[id].len() != s.evaluated_vertex_count(object) { return false }
         s.objects[object].modes[id] = mode
         s.revision += 1
         s.geometry_revision += 1
@@ -1052,6 +1203,436 @@ pub fn Scene.set_modifier_mode(mut s: Scene, expected: u64, object: u64, id: u64
         return true
     }
     false
+}
+
+
+fn identity_transform_local() -> Transform {
+    Transform { x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, z: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+}
+
+fn Scene.touch_stack(mut s: Scene, object: u64) {
+    s.revision += 1
+    s.geometry_revision += 1
+    s.advance_positions(object)
+    s.cached_bvh = .None
+    s.dirty_objects = []
+}
+
+/// Store FFD control offsets for a stack entry. Count must match the
+/// entry's grid when the entry is already an FFD; otherwise any bounded
+/// lattice may be staged before switching the kind.
+pub fn Scene.set_modifier_lattice(mut s: Scene, expected: u64, object: u64, id: u64, move offsets: Vec<Vec3>) -> bool {
+    if s.geometry_owner(object) != object { return false }
+    if expected != s.revision || s.modifier(object, id).is_none() || offsets.len() > 125 {
+        return false
+    }
+    for i in 0..offsets.len() {
+        let p = offsets[i]
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) { return false }
+    }
+    let mode = s.objects[object].modes[id]
+    if mode.kind == 6 {
+        let nx = mode.grid % 256
+        let ny = (mode.grid / 256) % 256
+        let nz = (mode.grid / 65536) % 256
+        if offsets.len() != nx * ny * nz { return false }
+    }
+    s.objects[object].lattices[id] = move offsets
+    s.touch_stack(object)
+    true
+}
+
+pub fn Scene.modifier_lattice(s: Scene, object: u64, id: u64) -> Vec<Vec3> {
+    let object = s.geometry_owner(object)
+    if object < s.objects.len() && id < s.objects[object].lattices.len() {
+        return s.objects[object].lattices[id].clone()
+    }
+    []
+}
+
+pub fn Scene.modifier_deltas(s: Scene, object: u64, id: u64) -> Vec<Vec3> {
+    let object = s.geometry_owner(object)
+    if object < s.objects.len() && id < s.objects[object].deltas.len() {
+        return s.objects[object].deltas[id].clone()
+    }
+    []
+}
+
+/// Remove one stack entry; modifier bindings to later entries shift,
+/// a binding to the removed entry is dropped.
+pub fn Scene.remove_modifier(mut s: Scene, expected: u64, object: u64, id: u64) -> bool {
+    if s.geometry_owner(object) != object { return false }
+    if expected != s.revision || s.modifier(object, id).is_none() {
+        return false
+    }
+    let modifiers: Vec<Modifier> = []
+    let fields: Vec<Option<SpatialField>> = []
+    let modes: Vec<DeformationMode> = []
+    let lattices: Vec<Vec<Vec3>> = []
+    let deltas: Vec<Vec<Vec3>> = []
+    for i in 0..s.objects[object].modifiers.len() {
+        if i != id {
+            modifiers.push(s.objects[object].modifiers[i])
+            fields.push(s.objects[object].fields[i])
+            modes.push(s.objects[object].modes[i])
+            lattices.push(s.objects[object].lattices[i].clone())
+            deltas.push(s.objects[object].deltas[i].clone())
+        }
+    }
+    s.objects[object].modifiers = move modifiers
+    s.objects[object].fields = move fields
+    s.objects[object].modes = move modes
+    s.objects[object].lattices = move lattices
+    s.objects[object].deltas = move deltas
+    let bindings: Vec<ModifierBinding> = []
+    for i in 0..s.bindings.len() {
+        let b = s.bindings[i]
+        if b.object == object && b.modifier == id {
+            continue
+        }
+        if b.object == object && b.modifier > id {
+            b.modifier -= 1
+        }
+        bindings.push(b)
+    }
+    s.bindings = move bindings
+    s.touch_stack(object)
+    true
+}
+
+/// Bake the whole stack into the source cage and clear it. Topology,
+/// UVs, selections and face materials are untouched; only vertex
+/// positions change. Fails unchanged when any evaluated vertex is
+/// invalid or the object is subdivided (bake the cage, not the
+/// refinement).
+pub fn Scene.bake_modifiers(mut s: Scene, expected: u64, object: u64) -> bool {
+    if s.geometry_owner(object) != object { return false }
+    if expected != s.revision || object >= s.objects.len() {
+        return false
+    }
+    if s.objects[object].subdivision != 0 || s.objects[object].modifiers.len() == 0 {
+        return false
+    }
+    let positions: Vec<Vec3> = []
+    for v in 0..s.evaluated_vertex_count(object) {
+        if s.evaluated_vertex(object, v) is .Some(p) {
+            positions.push(p)
+        } else {
+            return false
+        }
+    }
+    for v in 0..positions.len() {
+        if !s.objects[object].mesh.set_vertex(v, positions[v]) {
+            return false
+        }
+    }
+    s.objects[object].modifiers = []
+    s.objects[object].fields = []
+    s.objects[object].modes = []
+    s.objects[object].lattices = []
+    s.objects[object].deltas = []
+    s.objects[object].mesh_revision += 1
+    s.touch_stack(object)
+    true
+}
+
+/// One sculpt brush stroke, stored as a non-destructive sculpt layer
+/// (stack kind 10) of per-vertex deltas computed from the currently
+/// evaluated positions. kind: 0 grab (along direction), 1 inflate
+/// (along evaluated vertex normal), 2 smooth (toward neighbor average),
+/// 3 flatten (toward plane through center with normal direction),
+/// 4 pinch (toward center). Optional symmetry mirrors the brush across
+/// the plane (symmetry_origin, symmetry_normal); each vertex takes the
+/// stronger of the two contributions, so seam vertices are never
+/// double-displaced.
+pub struct SculptBrush {
+    pub kind: u64
+    pub center: Vec3
+    pub direction: Vec3
+    pub radius: f64
+    pub strength: f64
+    pub symmetry: bool
+    pub symmetry_origin: Vec3
+    pub symmetry_normal: Vec3
+}
+
+pub fn Scene.sculpt(mut s: Scene, expected: u64, object: u64, brush: SculptBrush) -> Option<u64> {
+    if s.geometry_owner(object) != object { return .None }
+    if expected != s.revision || object >= s.objects.len() || brush.kind > 4 {
+        return .None
+    }
+    if !brush.radius.is_finite() || brush.radius <= 0.0 || !brush.strength.is_finite() {
+        return .None
+    }
+    if s.objects[object].subdivision != 0 {
+        return .None
+    }
+    let count = s.evaluated_vertex_count(object)
+    if count == 0 || count > 262144 {
+        return .None
+    }
+    let positions: Vec<Vec3> = []
+    for v in 0..count {
+        if s.evaluated_vertex(object, v) is .Some(p) {
+            positions.push(p)
+        } else {
+            return .None
+        }
+    }
+    let dir = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    if brush.direction.unit() is .Some(u) { dir = u } else if brush.kind == 0 || brush.kind == 3 { return .None }
+    let sym_n = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    if brush.symmetry {
+        if brush.symmetry_normal.unit() is .Some(u) { sym_n = u } else { return .None }
+    }
+    let mirrored_center = brush.center.sub(sym_n.scale(2.0 * brush.center.sub(brush.symmetry_origin).dot(sym_n)))
+    let centers = [brush.center, mirrored_center]
+    let dirs = [dir, dir.sub(sym_n.scale(2.0 * dir.dot(sym_n)))]
+    let passes: u64 = if brush.symmetry { 2 } else { 1 }
+    let deltas: Vec<Vec3> = []
+    for v in 0..count {
+        let p = positions[v]
+        let best = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let best_w = 0.0
+        for pass in 0..passes {
+            let center = centers[pass]
+            let offset = p.sub(center)
+            let distance = offset.dot(offset).sqrt()
+            let w = brush_falloff(distance, brush.radius)
+            if w <= best_w {
+                continue
+            }
+            let delta = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            if brush.kind == 0 {
+                delta = dirs[pass].scale(brush.strength * w)
+            } else if brush.kind == 1 {
+                if s.vertex_normal(object, v) is .Some(n) {
+                    delta = n.scale(brush.strength * w)
+                } else {
+                    continue
+                }
+            } else if brush.kind == 2 {
+                let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                let neighbors: u64 = 0
+                for f in 0..s.evaluated_face_count(object) {
+                    if s.generator_face(object, f) is .Some(face) {
+                        if face.a == v || face.b == v || face.c == v {
+                            let others = [face.a, face.b, face.c]
+                            for k in 0..3 {
+                                if others[k] != v {
+                                    sum = sum.add(positions[others[k]])
+                                    neighbors += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                if neighbors == 0 {
+                    continue
+                }
+                delta = sum.scale(1.0 / neighbors.to_f64()).sub(p).scale(brush.strength * w)
+            } else if brush.kind == 3 {
+                let plane_d = p.sub(center).dot(dirs[pass])
+                delta = dirs[pass].scale(-plane_d * brush.strength * w)
+            } else {
+                delta = center.sub(p).scale(brush.strength * w)
+            }
+            best = delta
+            best_w = w
+        }
+        deltas.push(best)
+    }
+    let id = s.objects[object].modifiers.len()
+    s.objects[object].modifiers.push(Modifier { deformation: Deformer { origin: brush.center, axis: dir, rate: brush.strength }, twist: false, enabled: true })
+    s.objects[object].fields.push(.None)
+    s.objects[object].modes.push(DeformationMode { kind: 10, direction: dir, amount: 1.0, aux: brush.center, grid: brush.kind, target: 0 })
+    s.objects[object].lattices.push([])
+    s.objects[object].deltas.push(move deltas)
+    s.touch_stack(object)
+    .Some(id)
+}
+
+/// Generator: merge evaluated copies of a source object on a 3D grid
+/// into one new object (material and face materials replicated).
+/// Coincident vertices weld when weld_epsilon > 0.
+pub fn Scene.array_object(mut s: Scene, expected: u64, source: u64, nx: u64, ny: u64, nz: u64, step: Vec3, weld_epsilon: f64) -> Option<u64> {
+    if expected != s.revision || source >= s.objects.len() {
+        return .None
+    }
+    if nx == 0 || ny == 0 || nz == 0 || nx > 64 || ny > 64 || nz > 64 {
+        return .None
+    }
+    let copies = nx * ny * nz
+    if copies > 4096 || copies * s.evaluated_vertex_count(source) > 1048576 {
+        return .None
+    }
+    if !(step.x.is_finite() && step.y.is_finite() && step.z.is_finite()) || !weld_epsilon.is_finite() || weld_epsilon < 0.0 {
+        return .None
+    }
+    let world = identity_transform_local()
+    if s.world(source) is .Some(t) { world = t } else { return .None }
+    let base = Mesh.new()
+    for v in 0..s.evaluated_vertex_count(source) {
+        if s.evaluated_vertex(source, v) is .Some(p) {
+            base.add_vertex(world.point(p))
+        } else {
+            return .None
+        }
+    }
+    for f in 0..s.evaluated_face_count(source) {
+        if s.evaluated_face(source, f) is .Some(face) {
+            if base.add_face(face).is_none() { return .None }
+        } else {
+            return .None
+        }
+    }
+    let mesh = Mesh.new()
+    let face_materials: Vec<Option<u64>> = []
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let offset = Vec3 { x: step.x * ix.to_f64(), y: step.y * iy.to_f64(), z: step.z * iz.to_f64() }
+                let vertex_base = mesh.vertex_count()
+                for v in 0..base.vertex_count() {
+                    if base.vertex(v) is .Some(p) {
+                        mesh.add_vertex(p.add(offset))
+                    } else {
+                        return .None
+                    }
+                }
+                for f in 0..base.face_count() {
+                    if base.face(f) is .Some(face) {
+                        if mesh.add_face(Face { a: vertex_base + face.a, b: vertex_base + face.b, c: vertex_base + face.c }).is_none() {
+                            return .None
+                        }
+                    } else {
+                        return .None
+                    }
+                }
+                for f in 0..base.face_count() {
+                    if f < s.objects[source].face_materials.len() {
+                        face_materials.push(s.objects[source].face_materials[f])
+                    } else {
+                        face_materials.push(.None)
+                    }
+                }
+            }
+        }
+    }
+    if weld_epsilon > 0.0 {
+        mesh = weld_coincident(mesh, weld_epsilon)
+    }
+    let material = s.objects[source].material
+    if s.add(move mesh, identity_transform_local(), .None) is .Some(id) {
+        s.objects[id].material = material
+        if face_materials.len() == s.objects[id].mesh.face_count() {
+            s.objects[id].face_materials = move face_materials
+        }
+        return .Some(id)
+    }
+    .None
+}
+
+/// Generator: mirror a source object across a plane and merge, welding
+/// seam vertices that coincide within weld_epsilon (mirrored winding is
+/// flipped so orientation is preserved).
+pub fn Scene.symmetry_object(mut s: Scene, expected: u64, source: u64, plane_origin: Vec3, plane_normal: Vec3, weld_epsilon: f64) -> Option<u64> {
+    if expected != s.revision || source >= s.objects.len() {
+        return .None
+    }
+    if !weld_epsilon.is_finite() || weld_epsilon < 0.0 {
+        return .None
+    }
+    let n = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    if plane_normal.unit() is .Some(u) { n = u } else { return .None }
+    let count = s.evaluated_vertex_count(source)
+    if count == 0 || count > 524288 {
+        return .None
+    }
+    let world = identity_transform_local()
+    if s.world(source) is .Some(t) { world = t } else { return .None }
+    let mesh = Mesh.new()
+    for v in 0..count {
+        if s.evaluated_vertex(source, v) is .Some(p) {
+            mesh.add_vertex(world.point(p))
+        } else {
+            return .None
+        }
+    }
+    for v in 0..count {
+        if s.evaluated_vertex(source, v) is .Some(p) {
+            let q = world.point(p)
+            let d = q.sub(plane_origin).dot(n)
+            mesh.add_vertex(q.sub(n.scale(2.0 * d)))
+        } else {
+            return .None
+        }
+    }
+    let face_materials: Vec<Option<u64>> = []
+    for f in 0..s.evaluated_face_count(source) {
+        if s.evaluated_face(source, f) is .Some(face) {
+            if mesh.add_face(face).is_none() { return .None }
+            if mesh.add_face(Face { a: count + face.a, b: count + face.c, c: count + face.b }).is_none() { return .None }
+            let fm: Option<u64> = .None
+            if f < s.objects[source].face_materials.len() {
+                fm = s.objects[source].face_materials[f]
+            }
+            face_materials.push(fm)
+            face_materials.push(fm)
+        } else {
+            return .None
+        }
+    }
+    if weld_epsilon > 0.0 {
+        mesh = weld_coincident(mesh, weld_epsilon)
+    }
+    let material = s.objects[source].material
+    if s.add(move mesh, identity_transform_local(), .None) is .Some(id) {
+        s.objects[id].material = material
+        if face_materials.len() == s.objects[id].mesh.face_count() {
+            s.objects[id].face_materials = move face_materials
+        }
+        return .Some(id)
+    }
+    .None
+}
+
+/// Weld vertices closer than epsilon (first occurrence wins), dropping
+/// faces that degenerate. Deterministic in vertex order.
+fn weld_coincident(mesh: Mesh, epsilon: f64) -> Mesh {
+    let out = Mesh.new()
+    let remap: Vec<u64> = []
+    let kept: Vec<Vec3> = []
+    for v in 0..mesh.vertex_count() {
+        if mesh.vertex(v) is .Some(p) {
+            let found: Option<u64> = .None
+            for k in 0..kept.len() {
+                let d = kept[k].sub(p)
+                if d.dot(d) <= epsilon * epsilon {
+                    found = .Some(k)
+                    break
+                }
+            }
+            if found is .Some(k) {
+                remap.push(k)
+            } else {
+                remap.push(kept.len())
+                kept.push(p)
+                out.add_vertex(p)
+            }
+        }
+    }
+    for f in 0..mesh.face_count() {
+        if mesh.face(f) is .Some(face) {
+            let a = remap[face.a]
+            let b = remap[face.b]
+            let c = remap[face.c]
+            if a != b && b != c && a != c {
+                out.add_face(Face { a: a, b: b, c: c })
+            }
+        }
+    }
+    move out
 }
 
 pub fn Scene.weld_vertices(mut s: Scene, expected: u64, object: u64, source: u64, target: u64) -> bool {
