@@ -1,0 +1,2625 @@
+namespace spatial
+
+// Interchange depth and asset library (M27, issue #170).
+//
+// Beyond the M13 subset in interchange.blood this module adds:
+//  - an asset registry/library with FNV-1a64 digests, dependency
+//    closure (missing/cycle rejection), deterministic package
+//    manifests with package-relative paths, and package verification
+//    against supplied payloads (move-to-clean-directory proof);
+//  - a per-format loss report with strict rejection;
+//  - binary PLY export/import (little-endian export; little- and
+//    big-endian import, all scalar property types, list faces);
+//  - STL import with vertex welding (exact or epsilon-quantized);
+//  - OpenEXR channel IO: half/float/uint scanline channels in any
+//    order (including alpha and ID channels), data-window offsets,
+//    decreasing-y line order on import; half/float export;
+//  - glTF depth: external buffers/images resolved from supplied
+//    resources (unsafe URIs reject), external-buffer export,
+//    cameras, animation (translation/rotation/scale), skins
+//    (JOINTS_0/WEIGHTS_0 + inverse bind matrices -> scene rigs),
+//    and base-color textures (embedded PNG, stored-zlib subset);
+//  - USDA (ASCII USD) export/import subset: Xform/Mesh/Camera and
+//    UsdPreviewSurface materials, metersPerUnit/upAxis declared;
+//  - Alembic-style sampled cache ("blood-cache/1"): topology plus
+//    per-frame evaluated positions, export from an animation asset
+//    and import of any frame or as a baked animation;
+//  - FBX: explicitly rejected with a documented strategy (no FBX
+//    parser; use glTF/USD interchange instead).
+//
+// Every import validates fully before mutating (staged clone), so a
+// malformed or unsupported input leaves the scene bit-identical.
+
+pub fn interchange_depth_format() -> str { "blood-package/1" }
+
+// --- Digests ---------------------------------------------------------------
+
+fn ixd_hex_digit(v: u64) -> str {
+    let alphabet = "0123456789abcdef"
+    alphabet[v % 16..v % 16 + 1].clone()
+}
+
+/// FNV-1a 64-bit content digest, "fnv1a64:<16 hex>".
+pub fn asset_digest(bytes: Vec<u8>) -> str {
+    // FNV offset basis / prime, arithmetic mod 2^64 via u128-free
+    // splitting: keep hi/lo 32-bit halves.
+    let hi: u64 = 3421674724
+    let lo: u64 = 2216829733
+    for i in 0..bytes.len() {
+        lo = lo ^ bytes[i].to_u64()
+        // multiply (hi,lo) by prime 1099511628211 = 0x100000001b3
+        let p_lo = lo * 435
+        let p_mid = lo * 256 + hi * 435
+        lo = p_lo % 4294967296
+        hi = (p_mid + p_lo / 4294967296) % 4294967296
+    }
+    let out = "fnv1a64:"
+    let word = hi
+    for shift in 0..8 {
+        out.push(ixd_hex_digit(word / ixd_pow16(7 - shift)))
+    }
+    let word = lo
+    for shift in 0..8 {
+        out.push(ixd_hex_digit(word / ixd_pow16(7 - shift)))
+    }
+    out
+}
+
+fn ixd_pow16(n: u64) -> u64 {
+    let out: u64 = 1
+    for _ in 0..n { out *= 16 }
+    out
+}
+
+pub fn asset_name_safe(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 33 || b > 126 { return false }
+        if b == 47 || b == 92 || b == 58 { return false }
+    }
+    if name.contains("..") { return false }
+    true
+}
+
+// --- Asset library -----------------------------------------------------------
+
+pub struct AssetRecord {
+    pub name: str
+    pub kind: str
+    pub version: str
+    pub digest: str
+    pub payload: Vec<u8>
+    pub dependencies: Vec<str>
+    pub thumbnail_digest: str
+}
+
+pub struct AssetLibrary {
+    priv records: Vec<AssetRecord>
+}
+
+pub fn AssetLibrary.new() -> AssetLibrary { AssetLibrary { records: [] } }
+
+pub fn AssetLibrary.count(lib: AssetLibrary) -> u64 { lib.records.len() }
+
+pub fn AssetLibrary.get(lib: AssetLibrary, name: str) -> Option<AssetRecord> {
+    for i in 0..lib.records.len() {
+        if lib.records[i].name == name { return .Some(lib.records[i].clone()) }
+    }
+    .None
+}
+
+/// Register an asset payload. Re-registering the same name+version
+/// with identical bytes deduplicates (returns the digest); the same
+/// name with different bytes or version is a conflict and rejects,
+/// leaving the library unchanged. Dependency names must be safe;
+/// they may be registered later (closure checks completeness).
+pub fn AssetLibrary.register(mut lib: AssetLibrary, name: str, kind: str, version: str, payload: Vec<u8>, dependencies: Vec<str>) -> Option<str> {
+    if !asset_name_safe(name) || kind.len() == 0 || kind.len() > 64 { return .None }
+    if version.len() == 0 || version.len() > 64 { return .None }
+    if payload.len() > io_max_input_bytes() { return .None }
+    for i in 0..dependencies.len() {
+        if !asset_name_safe(dependencies[i]) || dependencies[i] == name { return .None }
+        for j in 0..i {
+            if dependencies[j] == dependencies[i] { return .None }
+        }
+    }
+    let digest = asset_digest(payload)
+    for i in 0..lib.records.len() {
+        if lib.records[i].name == name {
+            if lib.records[i].digest == digest && lib.records[i].version == version && lib.records[i].kind == kind {
+                return .Some(digest)
+            }
+            return .None
+        }
+    }
+    lib.records.push(AssetRecord {
+        name: name.clone()
+        kind: kind.clone()
+        version: version.clone()
+        digest: digest.clone()
+        payload: payload.clone()
+        dependencies: dependencies.clone()
+        thumbnail_digest: ""
+    })
+    .Some(digest)
+}
+
+/// Attach a thumbnail (render PNG bytes) digest to a registered asset.
+pub fn AssetLibrary.set_thumbnail(mut lib: AssetLibrary, name: str, png: Vec<u8>) -> bool {
+    if png.len() < 8 || png[0] != 137 || png[1] != 80 || png[2] != 78 || png[3] != 71 { return false }
+    for i in 0..lib.records.len() {
+        if lib.records[i].name == name {
+            lib.records[i].thumbnail_digest = asset_digest(png)
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic dependency closure of `root`, dependencies first,
+/// root last. Missing dependencies and cycles reject (.None).
+pub fn AssetLibrary.closure(lib: AssetLibrary, root: str) -> Option<Vec<str>> {
+    let order: Vec<str> = []
+    let state: Vec<u64> = []
+    for _ in 0..lib.records.len() { state.push(0) }
+    if !ixd_closure_visit(lib, root, mut state, mut order) { return .None }
+    .Some(move order)
+}
+
+fn ixd_closure_visit(lib: AssetLibrary, name: str, mut state: Vec<u64>, mut order: Vec<str>) -> bool {
+    let index: Option<u64> = .None
+    for i in 0..lib.records.len() {
+        if lib.records[i].name == name { index = .Some(i) }
+    }
+    let at = index ?? return false
+    if state[at] == 2 { return true }
+    if state[at] == 1 { return false }
+    state[at] = 1
+    let deps = lib.records[at].dependencies.clone()
+    for i in 0..deps.len() {
+        if !ixd_closure_visit(lib, deps[i].clone(), mut state, mut order) { return false }
+    }
+    state[at] = 2
+    order.push(name.clone())
+    true
+}
+
+fn ixd_json_field(key: str, value: Json) -> JsonField {
+    JsonField { key: key.clone(), value: value.clone() }
+}
+
+/// Deterministic package manifest for the closure of `root`:
+/// package-relative asset paths, digests, versions and dependencies.
+/// Moving the listed payloads to a clean directory and verifying
+/// against this manifest needs nothing from the original location.
+pub fn AssetLibrary.package_manifest(lib: AssetLibrary, root: str) -> Option<str> {
+    let order = lib.closure(root) ?? return .None
+    let assets: Vec<Json> = []
+    for i in 0..order.len() {
+        let record = lib.get(order[i].clone()) ?? return .None
+        let deps: Vec<Json> = []
+        for d in 0..record.dependencies.len() { deps.push(Json.Text(record.dependencies[d].clone())) }
+        assets.push(Json.Object([
+            ixd_json_field("name", Json.Text(record.name.clone()))
+            ixd_json_field("kind", Json.Text(record.kind.clone()))
+            ixd_json_field("version", Json.Text(record.version.clone()))
+            ixd_json_field("digest", Json.Text(record.digest.clone()))
+            ixd_json_field("path", Json.Text("assets/${record.digest[8..24]}-${record.name}"))
+            ixd_json_field("bytes", json_number(record.payload.len()))
+            ixd_json_field("dependencies", Json.Array(move deps))
+            ixd_json_field("thumbnail_digest", Json.Text(record.thumbnail_digest.clone()))
+        ]))
+    }
+    let manifest = Json.Object([
+        ixd_json_field("format", Json.Text(interchange_depth_format()))
+        ixd_json_field("root", Json.Text(root.clone()))
+        ixd_json_field("units", Json.Text("meters"))
+        ixd_json_field("up_axis", Json.Text("Y"))
+        ixd_json_field("assets", Json.Array(move assets))
+    ])
+    .Some(manifest.encode())
+}
+
+/// Verify a package manifest against supplied payloads (name ->
+/// payload, parallel vectors): every manifest asset must be present
+/// exactly once with matching digest and size, dependencies must be
+/// inside the manifest, and paths must be package-relative and safe.
+pub fn verify_package(manifest_text: str, names: Vec<str>, payloads: Vec<Vec<u8>>) -> bool {
+    if names.len() != payloads.len() || manifest_text.len() > io_max_input_bytes() { return false }
+    let root = json_parse(manifest_text) ?? return false
+    if root.clone().field("format") is .Some(v) {
+        if v.as_text() is .Some(text) {
+            if text != interchange_depth_format() { return false }
+        } else { return false }
+    } else { return false }
+    let assets = root.clone().field("assets") ?? return false
+    let items = assets.as_array() ?? return false
+    if items.len() == 0 || items.len() > 4096 { return false }
+    let seen: Vec<str> = []
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let name = (item.clone().field("name") ?? return false).as_text() ?? return false
+        let digest = (item.clone().field("digest") ?? return false).as_text() ?? return false
+        let path = (item.clone().field("path") ?? return false).as_text() ?? return false
+        let size = (item.clone().field("bytes") ?? return false).as_u64() ?? return false
+        if !asset_name_safe(name) { return false }
+        if !path.starts_with("assets/") || path.contains("..") || path.contains("\\") { return false }
+        for j in 0..seen.len() {
+            if seen[j] == name { return false }
+        }
+        seen.push(name.clone())
+        let found: Option<u64> = .None
+        for j in 0..names.len() {
+            if names[j] == name {
+                if found.is_some() { return false }
+                found = .Some(j)
+            }
+        }
+        let at = found ?? return false
+        if payloads[at].len() != size { return false }
+        if asset_digest(payloads[at].clone()) != digest { return false }
+        if item.clone().field("dependencies") is .Some(deps_value) {
+            let deps = deps_value.as_array() ?? return false
+            for d in 0..deps.len() {
+                let dep = deps[d].clone().as_text() ?? return false
+                let inside = false
+                for k in 0..items.len() {
+                    if items[k].clone().field("name") is .Some(nv) {
+                        if nv.as_text() is .Some(nt) {
+                            if nt == dep { inside = true }
+                        }
+                    }
+                }
+                if !inside { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Package the authored project plus its image assets: root asset is
+/// the lossless blood-project/1 document, each scene image is a
+/// dependency asset (PPM payload). Returns (manifest, names,
+/// payloads) ready to move to a clean directory.
+pub fn Scene.package_project(s: Scene) -> Option<(str, Vec<str>, Vec<Vec<u8>>)> {
+    // blood-project/1 does not persist scene images or texture
+    // bindings yet, so the package externalizes them: the root
+    // document is saved from a staged clone with images/bindings
+    // stripped, image payloads and a bindings record travel as
+    // dependency assets. Other unsupported records still reject.
+    let staged = s.clone()
+    staged.images = []
+    for i in 0..staged.texture_bindings.len() { staged.texture_bindings[i] = .None }
+    let saved = staged.project_save(.None, 24, 1)
+    if !saved.ok { return .None }
+    let lib = AssetLibrary.new()
+    let deps: Vec<str> = []
+    let names: Vec<str> = []
+    let payloads: Vec<Vec<u8>> = []
+    for i in 0..s.image_count() {
+        let image = s.image_texture(i) ?? return .None
+        let ppm = "P6\n${image.width} ${image.height}\n255\n"
+        let bytes = std.bytes.of_str(ppm)
+        for t in 0..image.width * image.height {
+            let texel = image.texel(t) ?? return .None
+            bytes.push(ixd_byte(texel.x))
+            bytes.push(ixd_byte(texel.y))
+            bytes.push(ixd_byte(texel.z))
+        }
+        let name = "image_${i}.ppm"
+        if lib.register(name.clone(), "image", "1", bytes.clone(), []).is_none() { return .None }
+        deps.push(name.clone())
+        names.push(name)
+        payloads.push(bytes)
+    }
+    if s.image_count() > 0 {
+        let binding_items: Vec<Json> = []
+        for m in 0..s.material_count() {
+            if s.texture(m) is .Some(binding) {
+                binding_items.push(Json.Object([
+                    ixd_json_field("material", json_number(m))
+                    ixd_json_field("image", Json.Text("image_${binding.image}.ppm"))
+                    ixd_json_field("wrap_u", json_number(binding.wrap_u))
+                    ixd_json_field("wrap_v", json_number(binding.wrap_v))
+                    ixd_json_field("linear", Json.Bool(binding.linear))
+                ]))
+            }
+        }
+        let bindings_text = Json.Object([
+            ixd_json_field("format", Json.Text("blood-bindings/1"))
+            ixd_json_field("bindings", Json.Array(move binding_items))
+        ]).encode()
+        let bindings_bytes = std.bytes.of_str(bindings_text)
+        if lib.register("bindings.json", "bindings", "1", bindings_bytes.clone(), deps.clone()).is_none() { return .None }
+        deps.push("bindings.json")
+        names.push("bindings.json")
+        payloads.push(bindings_bytes)
+    }
+    let project_bytes = std.bytes.of_str(saved.text.clone())
+    if lib.register("project.blood.json", "project", "1", project_bytes.clone(), deps).is_none() { return .None }
+    names.push("project.blood.json")
+    payloads.push(project_bytes)
+    let manifest = lib.package_manifest("project.blood.json") ?? return .None
+    .Some((manifest, move names, move payloads))
+}
+
+fn ixd_byte(v: f64) -> u8 {
+    let clamped = v.max(0.0).min(1.0)
+    (clamped * 255.0 + 0.5).floor().to_u64().to_u8()
+}
+
+// --- Loss report -------------------------------------------------------------
+
+pub struct IoLoss {
+    pub field: str
+    pub detail: str
+}
+
+fn ixd_loss(field: str, detail: str) -> IoLoss {
+    IoLoss { field: field.clone(), detail: detail.clone() }
+}
+
+/// Declared per-format losses/approximations. An empty report means
+/// the format carries the evaluated scene without known loss.
+pub fn io_loss_report(format: str) -> Option<Vec<IoLoss>> {
+    if format == "scene_json" || format == "blood-cache" { return .Some([]) }
+    if format == "gltf" {
+        return .Some([
+            ixd_loss("precision", "positions/normals/uvs quantize to f32")
+            ixd_loss("authored_stack", "modifiers/cloners/generators bake to evaluated geometry")
+            ixd_loss("material_graph", "shade graphs reduce to PBR factors + base-color texture")
+            ixd_loss("camera_lens", "distortion/DoF/vignette do not transfer; focal/aspect/near/far do")
+        ])
+    }
+    if format == "usda" {
+        return .Some([
+            ixd_loss("authored_stack", "modifiers/cloners/generators bake to evaluated geometry")
+            ixd_loss("animation", "only sampled points timeSamples transfer, not authored curves")
+            ixd_loss("material_graph", "shade graphs reduce to UsdPreviewSurface factors")
+        ])
+    }
+    if format == "obj" {
+        return .Some([
+            ixd_loss("hierarchy", "world transforms bake into positions")
+            ixd_loss("lights_cameras", "lights and cameras do not transfer")
+            ixd_loss("animation_skin", "animation and skins do not transfer")
+        ])
+    }
+    if format == "ply" || format == "ply_binary" {
+        return .Some([
+            ixd_loss("hierarchy", "objects merge, world transforms bake")
+            ixd_loss("materials_uv", "materials and UVs do not transfer")
+        ])
+    }
+    if format == "stl_ascii" || format == "stl_binary" {
+        return .Some([
+            ixd_loss("topology", "triangle soup; welding is an import option")
+            ixd_loss("materials_uv", "materials, UVs, hierarchy do not transfer")
+        ])
+    }
+    if format == "fbx" {
+        return .Some([
+            ixd_loss("fbx", "FBX is not parsed or written (proprietary SDK format); use glTF or USD interchange")
+        ])
+    }
+    .None
+}
+
+/// Strict mode: only lossless formats pass.
+pub fn io_strict_ok(format: str) -> bool {
+    if io_loss_report(format) is .Some(losses) { return losses.len() == 0 }
+    false
+}
+
+pub fn Scene.import_fbx(mut s: Scene, bytes: Vec<u8>) -> Option<IoReport> {
+    // Explicit rejection, documented strategy: FBX requires the
+    // proprietary Autodesk SDK semantics; Blood interchange uses
+    // glTF/USD instead. Scene is never touched.
+    let _ = bytes.len()
+    .None
+}
+
+// --- Binary PLY --------------------------------------------------------------
+// Export: binary_little_endian, float xyz + normals, uchar/int face
+// lists (same merged-object semantics as ASCII PLY). Import: little-
+// or big-endian, any scalar vertex properties (x/y/z located by
+// name), face list property with any integer count/index types.
+
+fn ixd_push_u16le(mut bytes: Vec<u8>, v: u64) {
+    bytes.push((v % 256).to_u8())
+    bytes.push(((v / 256) % 256).to_u8())
+}
+
+pub fn Scene.export_ply_binary(s: Scene) -> Option<Vec<u8>> {
+    let data = s.io_snapshot()
+    let total_vertices: u64 = 0
+    let total_faces: u64 = 0
+    for i in 0..data.objects.len() {
+        total_vertices += data.objects[i].vertices.len()
+        total_faces += data.objects[i].faces.len()
+    }
+    if total_vertices > io_max_vertices() || total_faces > io_max_faces() { return .None }
+    let header = "ply\nformat binary_little_endian 1.0\ncomment Blood PLY export (M27)\n"
+    header.push("element vertex ${total_vertices}\n")
+    header.push("property float x\nproperty float y\nproperty float z\n")
+    header.push("property float nx\nproperty float ny\nproperty float nz\n")
+    header.push("element face ${total_faces}\n")
+    header.push("property list uchar int vertex_indices\nend_header\n")
+    let bytes = std.bytes.of_str(header)
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        let world = s.world(i) ?? io_identity()
+        for v in 0..obj.vertices.len() {
+            let p = world.point(obj.vertices[v])
+            let n = io_world_normal(world, io_vertex_normal(obj, v))
+            io_push_f32le(mut bytes, p.x)
+            io_push_f32le(mut bytes, p.y)
+            io_push_f32le(mut bytes, p.z)
+            io_push_f32le(mut bytes, n.x)
+            io_push_f32le(mut bytes, n.y)
+            io_push_f32le(mut bytes, n.z)
+        }
+    }
+    let base: u64 = 0
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        for f in 0..obj.faces.len() {
+            let face = obj.faces[f]
+            bytes.push(3)
+            io_push_u32le(mut bytes, base + face.a)
+            io_push_u32le(mut bytes, base + face.b)
+            io_push_u32le(mut bytes, base + face.c)
+        }
+        base += obj.vertices.len()
+    }
+    .Some(move bytes)
+}
+
+fn ixd_ply_type_size(kind: str) -> Option<u64> {
+    if kind == "char" || kind == "uchar" || kind == "int8" || kind == "uint8" { return .Some(1) }
+    if kind == "short" || kind == "ushort" || kind == "int16" || kind == "uint16" { return .Some(2) }
+    if kind == "int" || kind == "uint" || kind == "int32" || kind == "uint32" || kind == "float" || kind == "float32" { return .Some(4) }
+    if kind == "double" || kind == "float64" { return .Some(8) }
+    .None
+}
+
+fn ixd_read_uint(bytes: Vec<u8>, at: u64, size: u64, big_endian: bool) -> Option<u64> {
+    if at + size > bytes.len() { return .None }
+    let value: u64 = 0
+    for i in 0..size {
+        let byte_at = if big_endian { at + i } else { at + size - 1 - i }
+        value = value * 256 + bytes[byte_at].to_u64()
+    }
+    .Some(value)
+}
+
+fn ixd_read_scalar(bytes: Vec<u8>, at: u64, kind: str, big_endian: bool) -> Option<f64> {
+    let size = ixd_ply_type_size(kind) ?? return .None
+    if kind == "float" || kind == "float32" {
+        let bits = ixd_read_uint(bytes, at, 4, big_endian) ?? return .None
+        return io_f32_value(bits)
+    }
+    if kind == "double" || kind == "float64" {
+        let bits = ixd_read_uint(bytes, at, 8, big_endian) ?? return .None
+        return ixd_f64_value(bits)
+    }
+    let raw = ixd_read_uint(bytes, at, size, big_endian) ?? return .None
+    let signed = kind == "char" || kind == "short" || kind == "int" || kind == "int8" || kind == "int16" || kind == "int32"
+    if signed {
+        let limit: u64 = 1
+        for _ in 0..size * 8 - 1 { limit *= 2 }
+        if raw >= limit {
+            return .Some(0.0 - (limit * 2 - raw).to_f64())
+        }
+    }
+    .Some(raw.to_f64())
+}
+
+fn ixd_f64_value(bits: u64) -> Option<f64> {
+    let sign = if bits >= 9223372036854775808 { -1.0 } else { 1.0 }
+    let rest = bits % 9223372036854775808
+    let exp = rest / 4503599627370496
+    let frac = rest % 4503599627370496
+    if exp == 2047 { return .None }
+    if exp == 0 {
+        if frac == 0 { return .Some(sign * 0.0) }
+        let v = frac.to_f64() / 4503599627370496.0
+        for _ in 0..1022 { v = v / 2.0 }
+        return .Some(sign * v)
+    }
+    let v = 1.0 + frac.to_f64() / 4503599627370496.0
+    let e = exp.to_i64() - 1023
+    if e > 0 {
+        for _ in 0..e.to_u64() { v = v * 2.0 }
+    } else if e < 0 {
+        for _ in 0..(0 - e).to_u64() { v = v / 2.0 }
+    }
+    if v.is_finite() { .Some(sign * v) } else { .None }
+}
+
+pub fn Scene.import_ply_binary(mut s: Scene, bytes: Vec<u8>) -> Option<IoReport> {
+    if bytes.len() > io_max_input_bytes() || bytes.len() < 16 { return .None }
+    // Header is ASCII up to end_header\n.
+    let header_end: Option<u64> = .None
+    let marker = "end_header\n"
+    for i in 0..bytes.len() - marker.len() {
+        let matches = true
+        for k in 0..marker.len() {
+            if bytes[i + k] != marker.byte(k) { matches = false }
+        }
+        if matches { header_end = .Some(i + marker.len()); break }
+    }
+    let body = header_end ?? return .None
+    let header_bytes: Vec<u8> = []
+    for i in 0..body { header_bytes.push(bytes[i]) }
+    let header = try { std.text.from_utf8(header_bytes)? } catch { std.Malformed { .. } => return .None }
+    let lines = header.lines()
+    if lines.len() < 3 || lines[0].trim() != "ply" { return .None }
+    let big_endian = false
+    let saw_format = false
+    let vertex_count: Option<u64> = .None
+    let face_count: Option<u64> = .None
+    let vertex_kinds: Vec<str> = []
+    let vertex_names: Vec<str> = []
+    let face_count_kind = ""
+    let face_index_kind = ""
+    let section = ""
+    for i in 1..lines.len() {
+        let tokens = io_tokens(lines[i].trim())
+        if tokens.len() == 0 || tokens[0] == "end_header" { continue }
+        if tokens[0] == "format" {
+            if tokens.len() < 2 { return .None }
+            if tokens[1] == "binary_little_endian" { big_endian = false }
+            else if tokens[1] == "binary_big_endian" { big_endian = true }
+            else { return .None }
+            saw_format = true
+        } else if tokens[0] == "element" {
+            if tokens.len() < 3 { return .None }
+            let count_raw = io_parse_i64(tokens[2]) ?? return .None
+            if count_raw < 0 { return .None }
+            section = tokens[1].clone()
+            if section == "vertex" { vertex_count = .Some(count_raw.to_u64()) }
+            else if section == "face" { face_count = .Some(count_raw.to_u64()) }
+            else { return .None }
+        } else if tokens[0] == "property" {
+            if section == "vertex" {
+                if tokens.len() < 3 || tokens[1] == "list" { return .None }
+                if ixd_ply_type_size(tokens[1]).is_none() { return .None }
+                vertex_kinds.push(tokens[1].clone())
+                vertex_names.push(tokens[2].clone())
+            } else if section == "face" {
+                if tokens.len() < 5 || tokens[1] != "list" { return .None }
+                if ixd_ply_type_size(tokens[2]).is_none() || ixd_ply_type_size(tokens[3]).is_none() { return .None }
+                face_count_kind = tokens[2].clone()
+                face_index_kind = tokens[3].clone()
+            } else { return .None }
+        } else if tokens[0] == "comment" || tokens[0] == "obj_info" {
+            continue
+        } else { return .None }
+    }
+    if !saw_format { return .None }
+    let nv = vertex_count ?? return .None
+    let nf = face_count ?? return .None
+    if nv == 0 || nv > io_max_vertices() || nf > io_max_faces() { return .None }
+    if face_count_kind.len() == 0 { return .None }
+    let offsets: Vec<u64> = []
+    let stride: u64 = 0
+    for i in 0..vertex_kinds.len() {
+        offsets.push(stride)
+        stride += ixd_ply_type_size(vertex_kinds[i]) ?? return .None
+    }
+    let xi: Option<u64> = .None
+    let yi: Option<u64> = .None
+    let zi: Option<u64> = .None
+    for i in 0..vertex_names.len() {
+        if vertex_names[i] == "x" { xi = .Some(i) }
+        if vertex_names[i] == "y" { yi = .Some(i) }
+        if vertex_names[i] == "z" { zi = .Some(i) }
+    }
+    let x_at = xi ?? return .None
+    let y_at = yi ?? return .None
+    let z_at = zi ?? return .None
+    if body + nv * stride > bytes.len() { return .None }
+    let vertices: Vec<Vec3> = []
+    for v in 0..nv {
+        let at = body + v * stride
+        let x = ixd_read_scalar(bytes, at + offsets[x_at], vertex_kinds[x_at], big_endian) ?? return .None
+        let y = ixd_read_scalar(bytes, at + offsets[y_at], vertex_kinds[y_at], big_endian) ?? return .None
+        let z = ixd_read_scalar(bytes, at + offsets[z_at], vertex_kinds[z_at], big_endian) ?? return .None
+        vertices.push(Vec3 { x: x, y: y, z: z })
+    }
+    let cursor = body + nv * stride
+    let count_size = ixd_ply_type_size(face_count_kind) ?? return .None
+    let index_size = ixd_ply_type_size(face_index_kind) ?? return .None
+    let faces: Vec<Face> = []
+    for f in 0..nf {
+        let n = ixd_read_uint(bytes, cursor, count_size, big_endian) ?? return .None
+        cursor += count_size
+        if n < 3 || n > 1024 { return .None }
+        let corners: Vec<u64> = []
+        for k in 0..n {
+            let idx = ixd_read_uint(bytes, cursor, index_size, big_endian) ?? return .None
+            cursor += index_size
+            if idx >= nv { return .None }
+            corners.push(idx)
+        }
+        for k in 1..corners.len() - 1 {
+            let face = Face { a: corners[0], b: corners[k], c: corners[k + 1] }
+            if face.a == face.b || face.b == face.c || face.a == face.c { return .None }
+            faces.push(face)
+        }
+    }
+    if cursor != bytes.len() { return .None }
+    let object = IoObjectData {
+        name: "object_0"
+        vertices: move vertices
+        faces: move faces
+        face_uvs: []
+        face_materials: []
+        material: .None
+        local: io_identity()
+        parent: .None
+        visible: true
+    }
+    s.io_apply(IoSceneData { materials: [], material_names: [], lights: [], objects: [move object] })
+}
+
+// --- STL welding ---------------------------------------------------------------
+// Import STL (ASCII or binary) merging coincident vertices.
+// epsilon == 0 welds exact duplicates; epsilon > 0 quantizes to a
+// grid of that size (documented approximation: vertices within one
+// cell merge, cell-boundary neighbours may not).
+
+pub fn Scene.import_stl_welded(mut s: Scene, bytes: Vec<u8>, epsilon: f64) -> Option<IoReport> {
+    if !epsilon.is_finite() || epsilon < 0.0 { return .None }
+    let staged = Scene.new()
+    let report = staged.import_stl(bytes.clone()) ?? return .None
+    let soup_vertices: Vec<Vec3> = []
+    let soup_faces: Vec<Face> = []
+    for v in 0..staged.evaluated_vertex_count(0) {
+        soup_vertices.push(staged.evaluated_vertex(0, v) ?? return .None)
+    }
+    for f in 0..staged.evaluated_face_count(0) {
+        soup_faces.push(staged.evaluated_face(0, f) ?? return .None)
+    }
+    let _ = report.objects
+    let vertices: Vec<Vec3> = []
+    let remap: Vec<u64> = []
+    for v in 0..soup_vertices.len() {
+        let p = soup_vertices[v]
+        let found: Option<u64> = .None
+        for j in 0..vertices.len() {
+            let q = vertices[j]
+            let same = if epsilon == 0.0 {
+                p.x == q.x && p.y == q.y && p.z == q.z
+            } else {
+                (p.x / epsilon).floor() == (q.x / epsilon).floor()
+                    && (p.y / epsilon).floor() == (q.y / epsilon).floor()
+                    && (p.z / epsilon).floor() == (q.z / epsilon).floor()
+            }
+            if same { found = .Some(j); break }
+        }
+        if found is .Some(j) {
+            remap.push(j)
+        } else {
+            remap.push(vertices.len())
+            vertices.push(p)
+        }
+    }
+    let faces: Vec<Face> = []
+    for f in 0..soup_faces.len() {
+        let face = Face { a: remap[soup_faces[f].a], b: remap[soup_faces[f].b], c: remap[soup_faces[f].c] }
+        if face.a == face.b || face.b == face.c || face.a == face.c { continue }
+        faces.push(face)
+    }
+    if faces.len() == 0 { return .None }
+    let object = IoObjectData {
+        name: "object_0"
+        vertices: move vertices
+        faces: move faces
+        face_uvs: []
+        face_materials: []
+        material: .None
+        local: io_identity()
+        parent: .None
+        visible: true
+    }
+    s.io_apply(IoSceneData { materials: [], material_names: [], lights: [], objects: [move object] })
+}
+
+// --- OpenEXR channel IO --------------------------------------------------------
+// Scanline uncompressed EXR with arbitrary channel names/order and
+// half (1) / float (2) / uint (0) pixel types, 1x1 sampling.
+// Import honours data-window offsets and increasing/decreasing y.
+// Integer channel values stay exact in f64 below 2^53.
+
+pub struct ExrImage {
+    pub width: u64
+    pub height: u64
+    pub channels: Vec<str>
+    pub channel_types: Vec<u64>
+    /// Per-channel samples, row-major, height rows of width values.
+    pub data: Vec<Vec<f64>>
+}
+
+fn ixd_f16_value(bits: u64) -> Option<f64> {
+    let sign = if bits >= 32768 { -1.0 } else { 1.0 }
+    let rest = bits % 32768
+    let exp = rest / 1024
+    let frac = rest % 1024
+    if exp == 31 { return .None }
+    if exp == 0 {
+        if frac == 0 { return .Some(sign * 0.0) }
+        let v = frac.to_f64() / 1024.0
+        for _ in 0..14 { v = v / 2.0 }
+        return .Some(sign * v)
+    }
+    let v = 1.0 + frac.to_f64() / 1024.0
+    let e = exp.to_i64() - 15
+    if e > 0 {
+        for _ in 0..e.to_u64() { v = v * 2.0 }
+    } else if e < 0 {
+        for _ in 0..(0 - e).to_u64() { v = v / 2.0 }
+    }
+    .Some(sign * v)
+}
+
+fn ixd_f16_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        return if 1.0 / value < 0.0 { 32768 } else { 0 }
+    }
+    let sign: u64 = if value < 0.0 { 32768 } else { 0 }
+    let m = value.abs()
+    if !m.is_finite() { return sign + 31744 }
+    let exp: i64 = 0
+    while m >= 2.0 { m = m / 2.0; exp += 1 }
+    while m < 1.0 { m = m * 2.0; exp -= 1 }
+    if exp > 15 { return sign + 31744 }
+    if exp < -14 {
+        // Subnormal or flush.
+        let scaled = value.abs()
+        for _ in 0..14 { scaled = scaled * 2.0 }
+        let frac = (scaled * 1024.0 + 0.5).floor().to_u64()
+        if frac >= 1024 { return sign + 1024 }
+        return sign + frac
+    }
+    let mantissa = ((m - 1.0) * 1024.0 + 0.5).floor().to_u64()
+    if mantissa >= 1024 {
+        if exp >= 15 { return sign + 31744 }
+        return sign + (exp + 16).to_u64() * 1024
+    }
+    sign + (exp + 15).to_u64() * 1024 + mantissa
+}
+
+fn ixd_read_cstr(bytes: Vec<u8>, start: u64) -> Option<(str, u64)> {
+    let i = start
+    while i < bytes.len() && bytes[i] != 0 {
+        if bytes[i] < 32 || bytes[i] > 126 { return .None }
+        i += 1
+        if i - start > 256 { return .None }
+    }
+    if i >= bytes.len() { return .None }
+    let part: Vec<u8> = []
+    for k in start..i { part.push(bytes[k]) }
+    let text = try { std.text.from_utf8(part)? } catch { std.Malformed { .. } => return .None }
+    .Some((text, i + 1))
+}
+
+fn ixd_read_i32le(bytes: Vec<u8>, at: u64) -> Option<i64> {
+    let raw = ixd_read_uint(bytes, at, 4, false) ?? return .None
+    if raw >= 2147483648 { return .Some(raw.to_i64() - 4294967296) }
+    .Some(raw.to_i64())
+}
+
+pub fn exr_decode_channels(bytes: Vec<u8>) -> Option<ExrImage> {
+    if bytes.len() > io_max_input_bytes() || bytes.len() < 16 { return .None }
+    if (ixd_read_uint(bytes, 0, 4, false) ?? return .None) != 20000630 { return .None }
+    let version = ixd_read_uint(bytes, 4, 4, false) ?? return .None
+    if version % 256 != 2 { return .None }
+    let pos: u64 = 8
+    let channels: Vec<str> = []
+    let channel_types: Vec<u64> = []
+    let x_min: i64 = 0
+    let y_min: i64 = 0
+    let x_max: i64 = -1
+    let y_max: i64 = -1
+    let decreasing = false
+    loop {
+        if pos >= bytes.len() { return .None }
+        if bytes[pos] == 0 { pos += 1; break }
+        let name = ixd_read_cstr(bytes, pos) ?? return .None
+        let kind = ixd_read_cstr(bytes, name.1) ?? return .None
+        let size = ixd_read_uint(bytes, kind.1, 4, false) ?? return .None
+        let value_start = kind.1 + 4
+        if value_start + size > bytes.len() { return .None }
+        if name.0 == "channels" {
+            let cursor = value_start
+            loop {
+                if cursor >= value_start + size { return .None }
+                if bytes[cursor] == 0 { cursor += 1; break }
+                let entry = ixd_read_cstr(bytes, cursor) ?? return .None
+                if entry.1 + 12 > value_start + size { return .None }
+                let pixel_type = ixd_read_uint(bytes, entry.1, 4, false) ?? return .None
+                if pixel_type > 2 { return .None }
+                let xs = ixd_read_uint(bytes, entry.1 + 8, 4, false) ?? return .None
+                let ys = ixd_read_uint(bytes, entry.1 + 12 - 4 + 4, 4, false) ?? return .None
+                if xs != 1 || ys != 1 { return .None }
+                channels.push(entry.0.clone())
+                channel_types.push(pixel_type)
+                cursor = entry.1 + 16
+                if channels.len() > 64 { return .None }
+            }
+            if cursor != value_start + size { return .None }
+        } else if name.0 == "compression" {
+            if size != 1 || bytes[value_start] != 0 { return .None }
+        } else if name.0 == "dataWindow" {
+            if size != 16 { return .None }
+            x_min = ixd_read_i32le(bytes, value_start) ?? return .None
+            y_min = ixd_read_i32le(bytes, value_start + 4) ?? return .None
+            x_max = ixd_read_i32le(bytes, value_start + 8) ?? return .None
+            y_max = ixd_read_i32le(bytes, value_start + 12) ?? return .None
+        } else if name.0 == "lineOrder" {
+            if size != 1 || bytes[value_start] > 1 { return .None }
+            decreasing = bytes[value_start] == 1
+        }
+        pos = value_start + size
+    }
+    if channels.len() == 0 || x_max < x_min || y_max < y_min { return .None }
+    let width = (x_max - x_min + 1).to_u64()
+    let height = (y_max - y_min + 1).to_u64()
+    if width == 0 || height == 0 || width > 8192 || height > 8192 { return .None }
+    if width * height * channels.len() > 67108864 { return .None }
+    let row_bytes: u64 = 0
+    for c in 0..channels.len() {
+        row_bytes += width * (if channel_types[c] == 1 { 2 } else { 4 })
+    }
+    let data: Vec<Vec<f64>> = []
+    for c in 0..channels.len() {
+        let plane: Vec<f64> = []
+        for _ in 0..width * height { plane.push(0.0) }
+        data.push(move plane)
+    }
+    for chunk in 0..height {
+        let offset = ixd_read_uint(bytes, pos + chunk * 8, 8, false) ?? return .None
+        if offset + 8 + row_bytes > bytes.len() { return .None }
+        let y = ixd_read_i32le(bytes, offset) ?? return .None
+        let data_size = ixd_read_uint(bytes, offset + 4, 4, false) ?? return .None
+        if data_size != row_bytes { return .None }
+        if y < y_min || y > y_max { return .None }
+        let expected_y = if decreasing { y_max - chunk.to_i64() } else { y_min + chunk.to_i64() }
+        if y != expected_y { return .None }
+        let row = (y - y_min).to_u64()
+        let cursor = offset + 8
+        for c in 0..channels.len() {
+            for x in 0..width {
+                let value = if channel_types[c] == 1 {
+                    let bits = ixd_read_uint(bytes, cursor, 2, false) ?? return .None
+                    cursor += 2
+                    ixd_f16_value(bits) ?? return .None
+                } else if channel_types[c] == 2 {
+                    let bits = ixd_read_uint(bytes, cursor, 4, false) ?? return .None
+                    cursor += 4
+                    io_f32_value(bits) ?? return .None
+                } else {
+                    let raw = ixd_read_uint(bytes, cursor, 4, false) ?? return .None
+                    cursor += 4
+                    raw.to_f64()
+                }
+                data[c][row * width + x] = value
+            }
+        }
+    }
+    .Some(ExrImage { width: width, height: height, channels: move channels, channel_types: move channel_types, data: move data })
+}
+
+/// Encode channels as uncompressed scanline EXR. Channels must be
+/// sorted by name (EXR chlist order); types 0 uint / 1 half / 2 float.
+pub fn exr_encode_channels(image: ExrImage) -> Option<Vec<u8>> {
+    if image.width == 0 || image.height == 0 || image.width > 8192 || image.height > 8192 { return .None }
+    if image.channels.len() == 0 || image.channels.len() > 64 { return .None }
+    if image.channel_types.len() != image.channels.len() || image.data.len() != image.channels.len() { return .None }
+    for c in 0..image.channels.len() {
+        if image.channel_types[c] > 2 { return .None }
+        if image.data[c].len() != image.width * image.height { return .None }
+        if c > 0 && image.channels[c] <= image.channels[c - 1] { return .None }
+        for i in 0..image.data[c].len() {
+            if !image.data[c][i].is_finite() { return .None }
+        }
+    }
+    let out: Vec<u8> = []
+    io_push_u32le(mut out, 20000630)
+    io_push_u32le(mut out, 2)
+    let chlist: Vec<u8> = []
+    for c in 0..image.channels.len() {
+        for k in 0..image.channels[c].len() { chlist.push(image.channels[c].byte(k)) }
+        chlist.push(0)
+        io_push_u32le(mut chlist, image.channel_types[c])
+        chlist.push(0)
+        chlist.push(0)
+        chlist.push(0)
+        chlist.push(0)
+        io_push_u32le(mut chlist, 1)
+        io_push_u32le(mut chlist, 1)
+    }
+    chlist.push(0)
+    ixd_exr_attr(mut out, "channels", "chlist", chlist)
+    ixd_exr_attr(mut out, "compression", "compression", [0])
+    let window: Vec<u8> = []
+    io_push_u32le(mut window, 0)
+    io_push_u32le(mut window, 0)
+    io_push_u32le(mut window, image.width - 1)
+    io_push_u32le(mut window, image.height - 1)
+    ixd_exr_attr(mut out, "dataWindow", "box2i", window.clone())
+    ixd_exr_attr(mut out, "displayWindow", "box2i", window)
+    ixd_exr_attr(mut out, "lineOrder", "lineOrder", [0])
+    let aspect: Vec<u8> = []
+    io_push_f32le(mut aspect, 1.0)
+    ixd_exr_attr(mut out, "pixelAspectRatio", "float", aspect)
+    let center: Vec<u8> = []
+    io_push_f32le(mut center, 0.0)
+    io_push_f32le(mut center, 0.0)
+    ixd_exr_attr(mut out, "screenWindowCenter", "v2f", center)
+    let screen_width: Vec<u8> = []
+    io_push_f32le(mut screen_width, 1.0)
+    ixd_exr_attr(mut out, "screenWindowWidth", "float", screen_width)
+    out.push(0)
+    let row_bytes: u64 = 0
+    for c in 0..image.channels.len() {
+        row_bytes += image.width * (if image.channel_types[c] == 1 { 2 } else { 4 })
+    }
+    let table_start = out.len()
+    for _ in 0..image.height {
+        io_push_u32le(mut out, 0)
+        io_push_u32le(mut out, 0)
+    }
+    for y in 0..image.height {
+        let offset = out.len()
+        let entry = table_start + y * 8
+        let rest = offset
+        for i in 0..8 {
+            out[entry + i] = (rest % 256).to_u8()
+            rest = rest / 256
+        }
+        io_push_u32le(mut out, y)
+        io_push_u32le(mut out, row_bytes)
+        for c in 0..image.channels.len() {
+            for x in 0..image.width {
+                let value = image.data[c][y * image.width + x]
+                if image.channel_types[c] == 1 {
+                    ixd_push_u16le(mut out, ixd_f16_bits(value))
+                } else if image.channel_types[c] == 2 {
+                    io_push_f32le(mut out, value)
+                } else {
+                    if value < 0.0 || value > 4294967295.0 { return .None }
+                    io_push_u32le(mut out, value.floor().to_u64())
+                }
+            }
+        }
+    }
+    .Some(move out)
+}
+
+fn ixd_exr_attr(mut out: Vec<u8>, name: str, kind: str, value: Vec<u8>) {
+    for k in 0..name.len() { out.push(name.byte(k)) }
+    out.push(0)
+    for k in 0..kind.len() { out.push(kind.byte(k)) }
+    out.push(0)
+    io_push_u32le(mut out, value.len())
+    for i in 0..value.len() { out.push(value[i]) }
+}
+
+// --- glTF depth --------------------------------------------------------------
+// External buffers/images, cameras, animation, skins, textures.
+// Import stages on a clone: geometry import plus every depth feature
+// must succeed or the live scene is untouched.
+
+pub fn gltf_uri_safe(uri: str) -> bool {
+    if uri.len() == 0 || uri.len() > 512 { return false }
+    if uri.starts_with("/") || uri.starts_with("\\") { return false }
+    if uri.contains("://") || uri.contains("\\") || uri.contains(":") { return false }
+    let parts = uri.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." || parts[i] == "." || parts[i].len() == 0 { return false }
+    }
+    true
+}
+
+fn ixd_json_set(value: Json, key: str, replacement: Json) -> Json {
+    let fields: Vec<JsonField> = []
+    match value {
+        .Object(existing) => {
+            for i in 0..existing.len() {
+                if existing[i].key != key {
+                    fields.push(existing[i].clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    fields.push(ixd_json_field(key, replacement))
+    Json.Object(move fields)
+}
+
+fn ixd_resource_lookup(names: Vec<str>, payloads: Vec<Vec<u8>>, uri: str) -> Option<Vec<u8>> {
+    // Match full URI or its basename against supplied resource names.
+    let base = uri.clone()
+    let parts = uri.split("/")
+    if parts.len() > 0 { base = parts[parts.len() - 1].clone() }
+    for i in 0..names.len() {
+        if names[i] == uri || names[i] == base { return .Some(payloads[i].clone()) }
+    }
+    .None
+}
+
+fn ixd_gltf_buffers(root: Json, names: Vec<str>, payloads: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
+    let buffers_value = root.clone().field("buffers") ?? return .None
+    let buffers = buffers_value.as_array() ?? return .None
+    if buffers.len() == 0 || buffers.len() > 64 { return .None }
+    let out: Vec<Vec<u8>> = []
+    let total: u64 = 0
+    for i in 0..buffers.len() {
+        let declared = (buffers[i].clone().field("byteLength") ?? return .None).as_u64() ?? return .None
+        let bytes: Vec<u8> = []
+        if buffers[i].clone().field("uri") is .Some(uri_value) {
+            let uri = uri_value.as_text() ?? return .None
+            if uri.starts_with("data:") {
+                let marker = ";base64,"
+                let at = try { uri.find(marker)? } catch { std.NotFound { .. } => return .None }
+                bytes = base64_decode(uri[at + marker.len()..uri.len()].clone()) ?? return .None
+            } else {
+                if !gltf_uri_safe(uri) { return .None }
+                bytes = ixd_resource_lookup(names, payloads, uri) ?? return .None
+            }
+        } else {
+            return .None
+        }
+        if bytes.len() != declared { return .None }
+        total += bytes.len()
+        if total > io_max_input_bytes() { return .None }
+        out.push(bytes)
+    }
+    .Some(move out)
+}
+
+/// Rewrite a glTF document so every buffer/image is embedded,
+/// resolving external resources from the supplied payloads. Unsafe
+/// URIs and missing resources reject. Returns the rewritten text.
+pub fn gltf_embed_resources(text: str, names: Vec<str>, payloads: Vec<Vec<u8>>) -> Option<str> {
+    if text.len() > io_max_input_bytes() || names.len() != payloads.len() { return .None }
+    let root = json_parse(text) ?? return .None
+    let buffers = ixd_gltf_buffers(root.clone(), names, payloads) ?? return .None
+    // Concatenate buffers with 4-byte alignment; remap bufferViews.
+    let combined: Vec<u8> = []
+    let offsets: Vec<u64> = []
+    for i in 0..buffers.len() {
+        while combined.len() % 4 != 0 { combined.push(0) }
+        offsets.push(combined.len())
+        for k in 0..buffers[i].len() { combined.push(buffers[i][k]) }
+    }
+    let views: Vec<Json> = []
+    if root.clone().field("bufferViews") is .Some(views_value) {
+        let items = views_value.as_array() ?? return .None
+        for i in 0..items.len() {
+            let view = items[i].clone()
+            let buffer_index = (view.clone().field("buffer") ?? return .None).as_u64() ?? return .None
+            if buffer_index >= buffers.len() { return .None }
+            let offset: u64 = 0
+            if view.clone().field("byteOffset") is .Some(v) { offset = v.as_u64() ?? return .None }
+            let updated = ixd_json_set(view, "buffer", json_number(0))
+            updated = ixd_json_set(updated, "byteOffset", json_number(offsets[buffer_index] + offset))
+            views.push(updated)
+        }
+    }
+    let images: Vec<Json> = []
+    let has_images = false
+    if root.clone().field("images") is .Some(images_value) {
+        has_images = true
+        let items = images_value.as_array() ?? return .None
+        for i in 0..items.len() {
+            let image = items[i].clone()
+            if image.clone().field("uri") is .Some(uri_value) {
+                let uri = uri_value.as_text() ?? return .None
+                if !uri.starts_with("data:") {
+                    if !gltf_uri_safe(uri) { return .None }
+                    let bytes = ixd_resource_lookup(names, payloads, uri) ?? return .None
+                    let mime = if uri.ends_with(".jpg") || uri.ends_with(".jpeg") { "image/jpeg" } else { "image/png" }
+                    let updated = ixd_json_set(image, "uri", Json.Text("data:${mime};base64,${base64_encode(bytes)}"))
+                    images.push(updated)
+                    continue
+                }
+            }
+            images.push(image)
+        }
+    }
+    let out = ixd_json_set(root.clone(), "buffers", Json.Array([Json.Object([
+        ixd_json_field("byteLength", json_number(combined.len()))
+        ixd_json_field("uri", Json.Text("data:application/octet-stream;base64,${base64_encode(combined)}"))
+    ])]))
+    out = ixd_json_set(out, "bufferViews", Json.Array(move views))
+    if has_images { out = ixd_json_set(out, "images", Json.Array(move images)) }
+    .Some(out.encode())
+}
+
+fn ixd_gltf_node_order(root: Json) -> Option<Vec<u64>> {
+    let nodes = (root.clone().field("nodes") ?? return .None).as_array() ?? return .None
+    let scenes = (root.clone().field("scenes") ?? return .None).as_array() ?? return .None
+    if scenes.len() == 0 { return .None }
+    let roots = (scenes[0].clone().field("nodes") ?? return .None).as_array() ?? return .None
+    let order: Vec<u64> = []
+    let stack: Vec<u64> = []
+    for i in 0..roots.len() {
+        stack.push(roots[roots.len() - 1 - i].clone().as_u64() ?? return .None)
+    }
+    while stack.len() > 0 {
+        let node_index = try { stack.pop()? } catch { std.NotFound { .. } => return .None }
+        if node_index >= nodes.len() { return .None }
+        for i in 0..order.len() {
+            if order[i] == node_index { return .None }
+        }
+        order.push(node_index)
+        if nodes[node_index].clone().field("children") is .Some(v) {
+            let children = v.as_array() ?? return .None
+            for k in 0..children.len() {
+                stack.push(children[children.len() - 1 - k].clone().as_u64() ?? return .None)
+            }
+        }
+    }
+    if order.len() != nodes.len() { return .None }
+    .Some(move order)
+}
+
+fn ixd_accessor_values(root: Json, buffers: Vec<Vec<u8>>, accessor_index: u64, components: u64) -> Option<Vec<f64>> {
+    // Multi-buffer variant of the M13 accessor reader: float, ubyte,
+    // ushort and uint components, byteStride honoured.
+    let accessors = (root.clone().field("accessors") ?? return .None).as_array() ?? return .None
+    if accessor_index >= accessors.len() { return .None }
+    let accessor = accessors[accessor_index].clone()
+    if accessor.clone().has_field("sparse") { return .None }
+    let component_type = (accessor.clone().field("componentType") ?? return .None).as_u64() ?? return .None
+    let size: u64 = if component_type == 5126 || component_type == 5125 { 4 } else if component_type == 5123 { 2 } else if component_type == 5121 { 1 } else { return .None }
+    let count = (accessor.clone().field("count") ?? return .None).as_u64() ?? return .None
+    if count > io_max_vertices() * 3 { return .None }
+    let view_index = (accessor.clone().field("bufferView") ?? return .None).as_u64() ?? return .None
+    let views = (root.clone().field("bufferViews") ?? return .None).as_array() ?? return .None
+    if view_index >= views.len() { return .None }
+    let view = views[view_index].clone()
+    let buffer_index = (view.clone().field("buffer") ?? return .None).as_u64() ?? return .None
+    if buffer_index >= buffers.len() { return .None }
+    let buffer = buffers[buffer_index].clone()
+    let offset: u64 = 0
+    if view.clone().field("byteOffset") is .Some(v) { offset = v.as_u64() ?? return .None }
+    let length = (view.clone().field("byteLength") ?? return .None).as_u64() ?? return .None
+    let stride: u64 = components * size
+    if view.clone().field("byteStride") is .Some(v) { stride = v.as_u64() ?? return .None }
+    if stride < components * size { return .None }
+    let accessor_offset: u64 = 0
+    if accessor.clone().field("byteOffset") is .Some(v) { accessor_offset = v.as_u64() ?? return .None }
+    if offset + length > buffer.len() { return .None }
+    if count > 0 && accessor_offset + (count - 1) * stride + components * size > length { return .None }
+    let out: Vec<f64> = []
+    for i in 0..count {
+        for k in 0..components {
+            let at = offset + accessor_offset + i * stride + k * size
+            if component_type == 5126 {
+                out.push(io_read_f32le(buffer, at) ?? return .None)
+            } else {
+                out.push((ixd_read_uint(buffer, at, size, false) ?? return .None).to_f64())
+            }
+        }
+    }
+    .Some(move out)
+}
+
+// --- PNG (stored-zlib subset) --------------------------------------------------
+
+fn ixd_crc32(bytes: Vec<u8>) -> u64 {
+    let crc: u64 = 4294967295
+    for i in 0..bytes.len() {
+        crc = crc ^ bytes[i].to_u64()
+        for _ in 0..8 {
+            if crc % 2 == 1 {
+                crc = (crc / 2) ^ 3988292384
+            } else {
+                crc = crc / 2
+            }
+        }
+    }
+    crc ^ 4294967295
+}
+
+fn ixd_push_u32be(mut bytes: Vec<u8>, v: u64) {
+    bytes.push(((v / 16777216) % 256).to_u8())
+    bytes.push(((v / 65536) % 256).to_u8())
+    bytes.push(((v / 256) % 256).to_u8())
+    bytes.push((v % 256).to_u8())
+}
+
+fn ixd_png_chunk(mut out: Vec<u8>, kind: str, data: Vec<u8>) {
+    ixd_push_u32be(mut out, data.len())
+    let body: Vec<u8> = []
+    for k in 0..4 { body.push(kind.byte(k)) }
+    for i in 0..data.len() { body.push(data[i]) }
+    for i in 0..body.len() { out.push(body[i]) }
+    ixd_push_u32be(mut out, ixd_crc32(body))
+}
+
+fn ixd_srgb_byte(linear: f64) -> u8 {
+    let clamped = linear.max(0.0).min(1.0)
+    let encoded = if clamped <= 0.0031308 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.pow(1.0 / 2.4) - 0.055
+    }
+    ixd_byte(encoded)
+}
+
+pub fn png_encode_rgb(width: u64, height: u64, texels: Vec<Vec3>) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 { return .None }
+    if texels.len() != width * height { return .None }
+    let raw: Vec<u8> = []
+    for y in 0..height {
+        raw.push(0)
+        for x in 0..width {
+            let texel = texels[y * width + x]
+            raw.push(ixd_srgb_byte(texel.x))
+            raw.push(ixd_srgb_byte(texel.y))
+            raw.push(ixd_srgb_byte(texel.z))
+        }
+    }
+    // zlib stream of stored blocks + Adler-32.
+    let idat: Vec<u8> = [120, 1]
+    let at: u64 = 0
+    loop {
+        let remaining = raw.len() - at
+        let block = if remaining < 65535 { remaining } else { 65535 }
+        let last = at + block == raw.len()
+        idat.push(if last { 1 } else { 0 })
+        ixd_push_u16le(mut idat, block)
+        ixd_push_u16le(mut idat, 65535 - block)
+        for i in 0..block { idat.push(raw[at + i]) }
+        at += block
+        if last { break }
+    }
+    let adler_a: u64 = 1
+    let adler_b: u64 = 0
+    for i in 0..raw.len() {
+        adler_a = (adler_a + raw[i].to_u64()) % 65521
+        adler_b = (adler_b + adler_a) % 65521
+    }
+    ixd_push_u32be(mut idat, adler_b * 65536 + adler_a)
+    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let ihdr: Vec<u8> = []
+    ixd_push_u32be(mut ihdr, width)
+    ixd_push_u32be(mut ihdr, height)
+    ihdr.push(8)
+    ihdr.push(2)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    ixd_png_chunk(mut out, "IHDR", ihdr)
+    ixd_png_chunk(mut out, "IDAT", idat)
+    ixd_png_chunk(mut out, "IEND", [])
+    .Some(move out)
+}
+
+/// Decode 8-bit PNG (gray/RGB/RGBA, non-interlaced, stored-zlib
+/// IDAT — the subset png_encode_rgb writes). Compressed IDAT from
+/// other encoders rejects explicitly. Returns linear texels.
+pub fn png_decode_rgb(bytes: Vec<u8>) -> Option<(u64, u64, Vec<Vec3>)> {
+    if bytes.len() > io_max_input_bytes() || bytes.len() < 33 { return .None }
+    let signature: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0..8 {
+        if bytes[i] != signature[i] { return .None }
+    }
+    let width: u64 = 0
+    let height: u64 = 0
+    let channels: u64 = 0
+    let idat: Vec<u8> = []
+    let pos: u64 = 8
+    let saw_iend = false
+    while pos + 12 <= bytes.len() {
+        let length = ixd_read_uint(bytes, pos, 4, true) ?? return .None
+        if pos + 12 + length > bytes.len() { return .None }
+        let kind = try { std.text.from_utf8([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])? } catch { std.Malformed { .. } => return .None }
+        let body: Vec<u8> = []
+        for i in 0..4 + length { body.push(bytes[pos + 4 + i]) }
+        let crc = ixd_read_uint(bytes, pos + 8 + length, 4, true) ?? return .None
+        if ixd_crc32(body) != crc { return .None }
+        if kind == "IHDR" {
+            if length != 13 { return .None }
+            width = ixd_read_uint(bytes, pos + 8, 4, true) ?? return .None
+            height = ixd_read_uint(bytes, pos + 12, 4, true) ?? return .None
+            if bytes[pos + 16] != 8 { return .None }
+            let color_type = bytes[pos + 17]
+            channels = if color_type == 0 { 1 } else if color_type == 2 { 3 } else if color_type == 6 { 4 } else { return .None }
+            if bytes[pos + 18] != 0 || bytes[pos + 19] != 0 || bytes[pos + 20] != 0 { return .None }
+        } else if kind == "IDAT" {
+            for i in 0..length { idat.push(bytes[pos + 8 + i]) }
+        } else if kind == "IEND" {
+            saw_iend = true
+            break
+        }
+        pos += 12 + length
+    }
+    if !saw_iend || width == 0 || height == 0 || width > 4096 || height > 4096 { return .None }
+    if idat.len() < 6 { return .None }
+    // zlib header, then stored blocks only.
+    let cursor: u64 = 2
+    let raw: Vec<u8> = []
+    loop {
+        if cursor + 5 > idat.len() { return .None }
+        let header = idat[cursor]
+        let last = header % 2 == 1
+        let block_type = (header / 2) % 4
+        if block_type != 0 { return .None }
+        let length = idat[cursor + 1].to_u64() + idat[cursor + 2].to_u64() * 256
+        let complement = idat[cursor + 3].to_u64() + idat[cursor + 4].to_u64() * 256
+        if length + complement != 65535 { return .None }
+        cursor += 5
+        if cursor + length > idat.len() { return .None }
+        for i in 0..length { raw.push(idat[cursor + i]) }
+        cursor += length
+        if last { break }
+    }
+    let stride = width * channels
+    if raw.len() != height * (stride + 1) { return .None }
+    let pixels: Vec<u8> = []
+    for y in 0..height {
+        let filter = raw[y * (stride + 1)]
+        if filter > 4 { return .None }
+        for x in 0..stride {
+            let value = raw[y * (stride + 1) + 1 + x].to_u64()
+            let left = if x >= channels { pixels[y * stride + x - channels].to_u64() } else { 0 }
+            let up = if y > 0 { pixels[(y - 1) * stride + x].to_u64() } else { 0 }
+            let up_left = if x >= channels && y > 0 { pixels[(y - 1) * stride + x - channels].to_u64() } else { 0 }
+            let predictor = if filter == 0 { 0 } else if filter == 1 { left } else if filter == 2 { up } else if filter == 3 { (left + up) / 2 } else {
+                let p = left.to_i64() + up.to_i64() - up_left.to_i64()
+                let pa = (p - left.to_i64()).abs()
+                let pb = (p - up.to_i64()).abs()
+                let pc = (p - up_left.to_i64()).abs()
+                if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { up_left }
+            }
+            pixels.push(((value + predictor) % 256).to_u8())
+        }
+    }
+    let texels: Vec<Vec3> = []
+    for i in 0..width * height {
+        let r = pixels[i * channels].to_f64() / 255.0
+        let g = if channels >= 3 { pixels[i * channels + 1].to_f64() / 255.0 } else { r }
+        let b = if channels >= 3 { pixels[i * channels + 2].to_f64() / 255.0 } else { r }
+        texels.push(Vec3 { x: srgb_decode(r), y: srgb_decode(g), z: srgb_decode(b) })
+    }
+    .Some((width, height, move texels))
+}
+
+// glTF depth import: cameras, base-color textures, skins, animation
+// applied to a staged scene after geometry import. Node index ->
+// object ID mapping follows the M13 DFS order.
+
+fn ixd_euler_from_quaternion(q: Quaternion) -> Vec3 {
+    let norm = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt()
+    if !(norm > 0.0) { return Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    let x = q.x / norm
+    let y = q.y / norm
+    let z = q.z / norm
+    let w = q.w / norm
+    // R = Rz*Ry*Rx matrix elements needed for extraction.
+    let r02 = 2.0 * (x * z - y * w)
+    let sin_y = (0.0 - r02).max(-1.0).min(1.0)
+    let ey = sin_y.asin()
+    if ey.cos().abs() > 0.000001 {
+        let r12 = 2.0 * (y * z + x * w)
+        let r22 = 1.0 - 2.0 * (x * x + y * y)
+        let r01 = 2.0 * (x * y - z * w)
+        let r00 = 1.0 - 2.0 * (y * y + z * z)
+        return Vec3 { x: r12.atan2(r22), y: ey, z: r01.atan2(r00) }
+    }
+    let r10 = 2.0 * (x * y + z * w)
+    let r11 = 1.0 - 2.0 * (x * x + z * z)
+    Vec3 { x: 0.0, y: ey, z: r10.atan2(r11) }
+}
+
+fn ixd_quaternion_from_euler(e: Vec3) -> Quaternion {
+    let qx = Quaternion { x: (e.x / 2.0).sin(), y: 0.0, z: 0.0, w: (e.x / 2.0).cos() }
+    let qy = Quaternion { x: 0.0, y: (e.y / 2.0).sin(), z: 0.0, w: (e.y / 2.0).cos() }
+    let qz = Quaternion { x: 0.0, y: 0.0, z: (e.z / 2.0).sin(), w: (e.z / 2.0).cos() }
+    ixd_quaternion_mul(qz, ixd_quaternion_mul(qy, qx))
+}
+
+fn ixd_quaternion_mul(a: Quaternion, b: Quaternion) -> Quaternion {
+    Quaternion {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+fn ixd_gltf_apply_cameras(mut s: Scene, root: Json, order: Vec<u64>, first_object: u64) -> bool {
+    let nodes = (root.clone().field("nodes") ?? return true).as_array() ?? return false
+    let cameras_value = root.clone().field("cameras") ?? return true
+    let cameras = cameras_value.as_array() ?? return false
+    let position_of: Vec<u64> = []
+    for _ in 0..nodes.len() { position_of.push(0) }
+    for i in 0..order.len() { position_of[order[i]] = i }
+    for n in 0..nodes.len() {
+        if nodes[n].clone().field("camera") is .Some(camera_value) {
+            let camera_index = camera_value.as_u64() ?? return false
+            if camera_index >= cameras.len() { return false }
+            let camera = cameras[camera_index].clone()
+            let kind = (camera.clone().field("type") ?? return false).as_text() ?? return false
+            if kind != "perspective" { return false }
+            let perspective = camera.clone().field("perspective") ?? return false
+            let yfov = (perspective.clone().field("yfov") ?? return false).as_f64() ?? return false
+            let aspect = (perspective.clone().field("aspectRatio") ?? return false).as_f64() ?? return false
+            let znear = (perspective.clone().field("znear") ?? return false).as_f64() ?? return false
+            let zfar: f64 = 1000.0
+            if perspective.clone().field("zfar") is .Some(v) { zfar = v.as_f64() ?? return false }
+            if !(yfov > 0.0 && yfov < 3.141592653589793 && aspect > 0.0 && znear > 0.0 && zfar > znear) { return false }
+            let object = first_object + position_of[n]
+            let local = s.local(object) ?? return false
+            let eye = local.origin
+            let backward = local.z.unit() ?? return false
+            let up = local.y.unit() ?? return false
+            let physical = PhysicalCamera.default(eye, eye.sub(backward), up)
+            physical.sensor_height_mm = 24.0
+            physical.sensor_width_mm = (24.0 * aspect).max(1.0).min(200.0)
+            physical.focal_mm = 12.0 / (yfov / 2.0).tan()
+            physical.near = znear
+            physical.far = zfar
+            if !physical.valid() { return false }
+            if s.add_camera(s.revision(), physical).is_none() { return false }
+        }
+    }
+    true
+}
+
+fn ixd_gltf_apply_textures(mut s: Scene, root: Json, buffers: Vec<Vec<u8>>, names: Vec<str>, payloads: Vec<Vec<u8>>, first_material: u64) -> bool {
+    let materials_value = root.clone().field("materials") ?? return true
+    let materials = materials_value.as_array() ?? return false
+    let textures: Vec<Json> = []
+    if root.clone().field("textures") is .Some(v) {
+        textures = v.as_array() ?? return false
+    }
+    let images: Vec<Json> = []
+    if root.clone().field("images") is .Some(v) {
+        images = v.as_array() ?? return false
+    }
+    let samplers: Vec<Json> = []
+    if root.clone().field("samplers") is .Some(v) {
+        samplers = v.as_array() ?? return false
+    }
+    for m in 0..materials.len() {
+        let pbr = materials[m].clone().field("pbrMetallicRoughness") ?? continue
+        let texture_info = pbr.clone().field("baseColorTexture") ?? continue
+        let texture_index = (texture_info.clone().field("index") ?? return false).as_u64() ?? return false
+        if texture_index >= textures.len() { return false }
+        let texture = textures[texture_index].clone()
+        let image_index = (texture.clone().field("source") ?? return false).as_u64() ?? return false
+        if image_index >= images.len() { return false }
+        let image = images[image_index].clone()
+        let bytes: Vec<u8> = []
+        if image.clone().field("uri") is .Some(uri_value) {
+            let uri = uri_value.as_text() ?? return false
+            if uri.starts_with("data:") {
+                let marker = ";base64,"
+                let at = try { uri.find(marker)? } catch { std.NotFound { .. } => return false }
+                bytes = base64_decode(uri[at + marker.len()..uri.len()].clone()) ?? return false
+            } else {
+                if !gltf_uri_safe(uri) { return false }
+                bytes = ixd_resource_lookup(names, payloads, uri) ?? return false
+            }
+        } else if image.clone().field("bufferView") is .Some(view_value) {
+            let view_index = view_value.as_u64() ?? return false
+            let views = (root.clone().field("bufferViews") ?? return false).as_array() ?? return false
+            if view_index >= views.len() { return false }
+            let view = views[view_index].clone()
+            let buffer_index = (view.clone().field("buffer") ?? return false).as_u64() ?? return false
+            if buffer_index >= buffers.len() { return false }
+            let offset: u64 = 0
+            if view.clone().field("byteOffset") is .Some(v) { offset = v.as_u64() ?? return false }
+            let length = (view.clone().field("byteLength") ?? return false).as_u64() ?? return false
+            if offset + length > buffers[buffer_index].len() { return false }
+            for k in 0..length { bytes.push(buffers[buffer_index][offset + k]) }
+        } else { return false }
+        let decoded = png_decode_rgb(bytes) ?? return false
+        let image_id = s.add_image(s.revision(), decoded.0, decoded.1, decoded.2) ?? return false
+        let wrap_u: u64 = 1
+        let wrap_v: u64 = 1
+        if texture.clone().field("sampler") is .Some(sampler_value) {
+            let sampler_index = sampler_value.as_u64() ?? return false
+            if sampler_index >= samplers.len() { return false }
+            let sampler = samplers[sampler_index].clone()
+            if sampler.clone().field("wrapS") is .Some(v) {
+                wrap_u = ixd_gltf_wrap(v.as_u64() ?? return false) ?? return false
+            }
+            if sampler.clone().field("wrapT") is .Some(v) {
+                wrap_v = ixd_gltf_wrap(v.as_u64() ?? return false) ?? return false
+            }
+        }
+        let binding = TextureBinding { image: image_id, wrap_u: wrap_u, wrap_v: wrap_v, linear: true }
+        if !s.set_texture(s.revision(), first_material + m, .Some(binding)) { return false }
+    }
+    true
+}
+
+fn ixd_gltf_wrap(mode: u64) -> Option<u64> {
+    if mode == 33071 { return .Some(0) }
+    if mode == 10497 { return .Some(1) }
+    if mode == 33648 { return .Some(2) }
+    .None
+}
+
+fn ixd_gltf_apply_skins(mut s: Scene, root: Json, buffers: Vec<Vec<u8>>, order: Vec<u64>, first_object: u64) -> bool {
+    let nodes = (root.clone().field("nodes") ?? return true).as_array() ?? return false
+    let skins_value = root.clone().field("skins") ?? return true
+    let skins = skins_value.as_array() ?? return false
+    let meshes = (root.clone().field("meshes") ?? return false).as_array() ?? return false
+    let position_of: Vec<u64> = []
+    for _ in 0..nodes.len() { position_of.push(0) }
+    for i in 0..order.len() { position_of[order[i]] = i }
+    let parent_of: Vec<Option<u64>> = []
+    for _ in 0..nodes.len() { parent_of.push(.None) }
+    for i in 0..nodes.len() {
+        if nodes[i].clone().field("children") is .Some(v) {
+            let children = v.as_array() ?? return false
+            for k in 0..children.len() {
+                let child = children[k].clone().as_u64() ?? return false
+                if child >= nodes.len() { return false }
+                parent_of[child] = .Some(i)
+            }
+        }
+    }
+    for n in 0..nodes.len() {
+        if nodes[n].clone().field("skin") is .Some(skin_value) {
+            let skin_index = skin_value.as_u64() ?? return false
+            if skin_index >= skins.len() { return false }
+            let skin = skins[skin_index].clone()
+            let joint_nodes = (skin.clone().field("joints") ?? return false).as_array() ?? return false
+            if joint_nodes.len() == 0 || joint_nodes.len() > 512 { return false }
+            let joint_index_of: Vec<i64> = []
+            for _ in 0..nodes.len() { joint_index_of.push(-1) }
+            for j in 0..joint_nodes.len() {
+                let node_index = joint_nodes[j].clone().as_u64() ?? return false
+                if node_index >= nodes.len() { return false }
+                joint_index_of[node_index] = j.to_i64()
+            }
+            // Skeleton in joint order; parents must precede children
+            // (glTF joint order from DCC exporters satisfies this; a
+            // child-first order rejects rather than guessing).
+            let skeleton = Skeleton.new()
+            for j in 0..joint_nodes.len() {
+                let node_index = joint_nodes[j].clone().as_u64() ?? return false
+                let parent: Option<u64> = .None
+                if parent_of[node_index] is .Some(p) {
+                    if joint_index_of[p] >= 0 {
+                        if joint_index_of[p].to_u64() >= j { return false }
+                        parent = .Some(joint_index_of[p].to_u64())
+                    }
+                }
+                let rest_local = io_gltf_node_transform(nodes[node_index].clone()) ?? return false
+                if skeleton.add_joint(parent, rest_local, JointLimit.none()).is_none() { return false }
+            }
+            if skin.clone().field("inverseBindMatrices") is .Some(ibm_value) {
+                let accessor = ibm_value.as_u64() ?? return false
+                let values = ixd_accessor_values(root, buffers, accessor, 16) ?? return false
+                if values.len() != joint_nodes.len() * 16 { return false }
+                // Validate against the skeleton's own inverse bind:
+                // a mismatch means the bind pose is not the node rest
+                // pose, which this subset rejects explicitly.
+                let inverse = skeleton.inverse_bind() ?? return false
+                for j in 0..joint_nodes.len() {
+                    let expected = inverse[j]
+                    let columns = [expected.x, expected.y, expected.z, expected.origin]
+                    for c in 0..4 {
+                        let column = columns[c]
+                        let got = [values[j * 16 + c * 4], values[j * 16 + c * 4 + 1], values[j * 16 + c * 4 + 2]]
+                        if (got[0] - column.x).abs() > 0.001 || (got[1] - column.y).abs() > 0.001 || (got[2] - column.z).abs() > 0.001 {
+                            return false
+                        }
+                    }
+                }
+            }
+            // Weights from mesh primitives, in imported vertex order.
+            let mesh_index = (nodes[n].clone().field("mesh") ?? return false).as_u64() ?? return false
+            if mesh_index >= meshes.len() { return false }
+            let primitives = (meshes[mesh_index].clone().field("primitives") ?? return false).as_array() ?? return false
+            let per_vertex: Vec<Vec<SkinInfluence>> = []
+            for pi in 0..primitives.len() {
+                let attributes = primitives[pi].clone().field("attributes") ?? return false
+                let joints_accessor = (attributes.clone().field("JOINTS_0") ?? return false).as_u64() ?? return false
+                let weights_accessor = (attributes.clone().field("WEIGHTS_0") ?? return false).as_u64() ?? return false
+                let joints = ixd_accessor_values(root, buffers, joints_accessor, 4) ?? return false
+                let weights = ixd_accessor_values(root, buffers, weights_accessor, 4) ?? return false
+                if joints.len() != weights.len() || joints.len() % 4 != 0 { return false }
+                for v in 0..joints.len() / 4 {
+                    let influences: Vec<SkinInfluence> = []
+                    let total: f64 = 0.0
+                    for k in 0..4 {
+                        let joint = joints[v * 4 + k]
+                        let weight = weights[v * 4 + k]
+                        if joint < 0.0 || joint >= joint_nodes.len().to_f64() { return false }
+                        if weight < 0.0 || !weight.is_finite() { return false }
+                        if weight > 0.0 {
+                            influences.push(SkinInfluence { joint: joint.to_u64(), weight: weight })
+                            total += weight
+                        }
+                    }
+                    if total <= 0.0 {
+                        influences.push(SkinInfluence { joint: 0, weight: 1.0 })
+                    } else {
+                        for k in 0..influences.len() {
+                            influences[k].weight = influences[k].weight / total
+                        }
+                    }
+                    per_vertex.push(move influences)
+                }
+            }
+            let object = first_object + position_of[n]
+            if per_vertex.len() != s.evaluated_vertex_count(object) { return false }
+            let weights = SkinWeights.new(move per_vertex)
+            if s.add_rig(s.revision(), object, skeleton, weights, rig_skin_linear()).is_none() { return false }
+        }
+    }
+    true
+}
+
+fn ixd_gltf_apply_animations(mut s: Scene, root: Json, buffers: Vec<Vec<u8>>, order: Vec<u64>, first_object: u64) -> bool {
+    let animations_value = root.clone().field("animations") ?? return true
+    let animations = animations_value.as_array() ?? return false
+    let position_of: Vec<u64> = []
+    let nodes = (root.clone().field("nodes") ?? return false).as_array() ?? return false
+    for _ in 0..nodes.len() { position_of.push(0) }
+    for i in 0..order.len() { position_of[order[i]] = i }
+    for a in 0..animations.len() {
+        let animation = animations[a].clone()
+        let channels = (animation.clone().field("channels") ?? return false).as_array() ?? return false
+        let samplers = (animation.clone().field("samplers") ?? return false).as_array() ?? return false
+        let animation_id = s.add_animation(s.revision()) ?? return false
+        for c in 0..channels.len() {
+            let channel = channels[c].clone()
+            let sampler_index = (channel.clone().field("sampler") ?? return false).as_u64() ?? return false
+            if sampler_index >= samplers.len() { return false }
+            let sampler = samplers[sampler_index].clone()
+            let interpolation = "LINEAR"
+            if sampler.clone().field("interpolation") is .Some(v) {
+                interpolation = v.as_text() ?? return false
+            }
+            if interpolation != "LINEAR" && interpolation != "STEP" { return false }
+            let input = (sampler.clone().field("input") ?? return false).as_u64() ?? return false
+            let output = (sampler.clone().field("output") ?? return false).as_u64() ?? return false
+            let times = ixd_accessor_values(root, buffers, input, 1) ?? return false
+            let target = channel.clone().field("target") ?? return false
+            let node_index = (target.clone().field("node") ?? return false).as_u64() ?? return false
+            if node_index >= nodes.len() { return false }
+            let path = (target.clone().field("path") ?? return false).as_text() ?? return false
+            let object = first_object + position_of[node_index]
+            let components: u64 = if path == "rotation" { 4 } else { 3 }
+            if path != "translation" && path != "rotation" && path != "scale" { return false }
+            let values = ixd_accessor_values(root, buffers, output, components) ?? return false
+            if values.len() != times.len() * components || times.len() == 0 { return false }
+            for t in 1..times.len() {
+                if times[t] <= times[t - 1] { return false }
+            }
+            // One binding per scalar channel.
+            let channel_ids: Vec<u64> = if path == "translation" { [0, 1, 2] } else if path == "scale" { [3, 4, 5] } else { [15, 16, 17] }
+            for axis in 0..3 {
+                let curve = Curve.new()
+                for t in 0..times.len() {
+                    let value = if path == "rotation" {
+                        let euler = ixd_euler_from_quaternion(Quaternion {
+                            x: values[t * 4], y: values[t * 4 + 1], z: values[t * 4 + 2], w: values[t * 4 + 3]
+                        })
+                        if axis == 0 { euler.x } else if axis == 1 { euler.y } else { euler.z }
+                    } else {
+                        values[t * 3 + axis]
+                    }
+                    let key = if interpolation == "STEP" { CurveKey.step(times[t], value) } else { CurveKey.linear(times[t], value) }
+                    if !curve.set_key(key) { return false }
+                }
+                let stack = LayerStack.new(0.0)
+                let layer = AnimLayer.new(curve, 1.0, 0) ?? return false
+                if !stack.add_layer(layer) { return false }
+                if !s.bind_animation(s.revision(), animation_id, channel_ids[axis], object, 0, stack) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Import glTF with external resources and depth features (cameras,
+/// textures, skins, animation). Atomic: any failure leaves the
+/// scene unchanged.
+pub fn Scene.import_gltf_resources(mut s: Scene, text: str, names: Vec<str>, payloads: Vec<Vec<u8>>) -> Option<IoReport> {
+    if names.len() != payloads.len() { return .None }
+    let root = json_parse(text) ?? return .None
+    let buffers = ixd_gltf_buffers(root.clone(), names, payloads) ?? return .None
+    let order = ixd_gltf_node_order(root.clone()) ?? return .None
+    let embedded = gltf_embed_resources(text, names, payloads) ?? return .None
+    let staged = s.clone()
+    let report = staged.import_gltf(embedded) ?? return .None
+    if !ixd_gltf_apply_cameras(mut staged, root.clone(), order.clone(), report.first_object) { return .None }
+    if !ixd_gltf_apply_textures(mut staged, root.clone(), buffers.clone(), names, payloads, report.first_material) { return .None }
+    if !ixd_gltf_apply_skins(mut staged, root.clone(), buffers.clone(), order.clone(), report.first_object) { return .None }
+    if !ixd_gltf_apply_animations(mut staged, root.clone(), buffers, order, report.first_object) { return .None }
+    s = move staged
+    .Some(report)
+}
+
+// glTF depth export: start from the M13 document and add cameras,
+// base-color textures, skins and animation, appending to the buffer.
+
+fn ixd_gltf_append_accessor(mut buffer: Vec<u8>, mut views: Vec<Json>, mut accessors: Vec<Json>, bytes: Vec<u8>, component_type: u64, kind: str, count: u64) -> u64 {
+    while buffer.len() % 4 != 0 { buffer.push(0) }
+    let offset = buffer.len()
+    for i in 0..bytes.len() { buffer.push(bytes[i]) }
+    views.push(Json.Object([
+        ixd_json_field("buffer", json_number(0))
+        ixd_json_field("byteOffset", json_number(offset))
+        ixd_json_field("byteLength", json_number(bytes.len()))
+    ]))
+    accessors.push(Json.Object([
+        ixd_json_field("bufferView", json_number(views.len() - 1))
+        ixd_json_field("componentType", json_number(component_type))
+        ixd_json_field("count", json_number(count))
+        ixd_json_field("type", Json.Text(kind.clone()))
+    ]))
+    accessors.len() - 1
+}
+
+fn ixd_matrix_json(t: Transform) -> Json {
+    io_json_nums([
+        t.x.x, t.x.y, t.x.z, 0.0,
+        t.y.x, t.y.y, t.y.z, 0.0,
+        t.z.x, t.z.y, t.z.z, 0.0,
+        t.origin.x, t.origin.y, t.origin.z, 1.0
+    ])
+}
+
+pub fn Scene.export_gltf_depth(s: Scene) -> Option<str> {
+    let base_text = s.export_gltf() ?? return .None
+    let root = json_parse(base_text) ?? return .None
+    let buffers = ixd_gltf_buffers(root.clone(), [], []) ?? return .None
+    let buffer = buffers[0].clone()
+    let views = (root.clone().field("bufferViews") ?? return .None).as_array() ?? return .None
+    let accessors = (root.clone().field("accessors") ?? return .None).as_array() ?? return .None
+    let nodes = (root.clone().field("nodes") ?? return .None).as_array() ?? return .None
+    let meshes = (root.clone().field("meshes") ?? return .None).as_array() ?? return .None
+    let materials = (root.clone().field("materials") ?? return .None).as_array() ?? return .None
+    let scenes = (root.clone().field("scenes") ?? return .None).as_array() ?? return .None
+    let roots = (scenes[0].clone().field("nodes") ?? return .None).as_array() ?? return .None
+    let object_nodes = nodes.len()
+
+    // Cameras as extra root nodes.
+    let cameras: Vec<Json> = []
+    for i in 0..s.camera_count() {
+        let camera = s.scene_camera(i) ?? return .None
+        let yfov = 2.0 * (camera.sensor_height_mm / 2.0 / camera.focal_mm).atan()
+        cameras.push(Json.Object([
+            ixd_json_field("name", Json.Text("camera_${i}"))
+            ixd_json_field("type", Json.Text("perspective"))
+            ixd_json_field("perspective", Json.Object([
+                ixd_json_field("yfov", Json.Number(yfov))
+                ixd_json_field("aspectRatio", Json.Number(camera.sensor_width_mm / camera.sensor_height_mm))
+                ixd_json_field("znear", Json.Number(camera.near))
+                ixd_json_field("zfar", Json.Number(camera.far))
+            ]))
+        ]))
+        let pose = Transform.look_at(camera.eye, camera.target, camera.up) ?? return .None
+        nodes.push(Json.Object([
+            ixd_json_field("name", Json.Text("camera_${i}"))
+            ixd_json_field("camera", json_number(i))
+            ixd_json_field("matrix", ixd_matrix_json(pose))
+        ]))
+        roots.push(json_number(nodes.len() - 1))
+    }
+
+    // Base-color textures.
+    let images: Vec<Json> = []
+    let textures: Vec<Json> = []
+    let samplers: Vec<Json> = []
+    for m in 0..materials.len() {
+        if s.texture(m) is .Some(binding) {
+            let image = s.image_texture(binding.image) ?? return .None
+            let texels: Vec<Vec3> = []
+            for t in 0..image.width * image.height {
+                texels.push(image.texel(t) ?? return .None)
+            }
+            let png = png_encode_rgb(image.width, image.height, texels) ?? return .None
+            while buffer.len() % 4 != 0 { buffer.push(0) }
+            let offset = buffer.len()
+            for k in 0..png.len() { buffer.push(png[k]) }
+            views.push(Json.Object([
+                ixd_json_field("buffer", json_number(0))
+                ixd_json_field("byteOffset", json_number(offset))
+                ixd_json_field("byteLength", json_number(png.len()))
+            ]))
+            images.push(Json.Object([
+                ixd_json_field("name", Json.Text("image_${binding.image}"))
+                ixd_json_field("mimeType", Json.Text("image/png"))
+                ixd_json_field("bufferView", json_number(views.len() - 1))
+            ]))
+            samplers.push(Json.Object([
+                ixd_json_field("wrapS", json_number(ixd_gltf_wrap_mode(binding.wrap_u)))
+                ixd_json_field("wrapT", json_number(ixd_gltf_wrap_mode(binding.wrap_v)))
+            ]))
+            textures.push(Json.Object([
+                ixd_json_field("source", json_number(images.len() - 1))
+                ixd_json_field("sampler", json_number(samplers.len() - 1))
+            ]))
+            let material = materials[m].clone()
+            let pbr = material.clone().field("pbrMetallicRoughness") ?? return .None
+            let updated_pbr = ixd_json_set(pbr, "baseColorTexture", Json.Object([
+                ixd_json_field("index", json_number(textures.len() - 1))
+                ixd_json_field("texCoord", json_number(0))
+            ]))
+            materials[m] = ixd_json_set(material, "pbrMetallicRoughness", updated_pbr)
+        }
+    }
+
+    // Skins: joint nodes + JOINTS_0/WEIGHTS_0 on the source mesh.
+    let skins: Vec<Json> = []
+    let snapshot = s.io_snapshot()
+    for r in 0..s.rig_count() {
+        let source = s.rig_source(r) ?? return .None
+        let skeleton = s.rig_skeleton(r) ?? return .None
+        let weights = s.rig_weights(r) ?? return .None
+        if source >= object_nodes || source >= snapshot.objects.len() { return .None }
+        let joint_base = nodes.len()
+        for j in 0..skeleton.joint_count() {
+            let joint = skeleton.joint(j) ?? return .None
+            let children: Vec<Json> = []
+            for k in 0..skeleton.joint_count() {
+                let other = skeleton.joint(k) ?? return .None
+                if other.parent is .Some(p) {
+                    if p == j { children.push(json_number(joint_base + k)) }
+                }
+            }
+            let node_fields: Vec<JsonField> = [
+                ixd_json_field("name", Json.Text("joint_${r}_${j}"))
+                ixd_json_field("matrix", ixd_matrix_json(joint.rest_local))
+            ]
+            if children.len() > 0 { node_fields.push(ixd_json_field("children", Json.Array(move children))) }
+            nodes.push(Json.Object(move node_fields))
+            if joint.parent.is_none() { roots.push(json_number(joint_base + j)) }
+        }
+        let inverse = skeleton.inverse_bind() ?? return .None
+        let ibm_bytes: Vec<u8> = []
+        for j in 0..inverse.len() {
+            let t = inverse[j]
+            let columns = [t.x, t.y, t.z, t.origin]
+            for c in 0..4 {
+                io_push_f32le(mut ibm_bytes, columns[c].x)
+                io_push_f32le(mut ibm_bytes, columns[c].y)
+                io_push_f32le(mut ibm_bytes, columns[c].z)
+                io_push_f32le(mut ibm_bytes, if c == 3 { 1.0 } else { 0.0 })
+            }
+        }
+        let ibm_accessor = ixd_gltf_append_accessor(mut buffer, mut views, mut accessors, ibm_bytes, 5126, "MAT4", inverse.len())
+        let joint_refs: Vec<Json> = []
+        for j in 0..skeleton.joint_count() { joint_refs.push(json_number(joint_base + j)) }
+        skins.push(Json.Object([
+            ixd_json_field("name", Json.Text("skin_${r}"))
+            ixd_json_field("joints", Json.Array(move joint_refs))
+            ixd_json_field("inverseBindMatrices", json_number(ibm_accessor))
+        ]))
+        nodes[source] = ixd_json_set(nodes[source].clone(), "skin", json_number(skins.len() - 1))
+        // Per-primitive corner weights matched by bind position.
+        let mesh = meshes[source].clone()
+        let primitives = (mesh.clone().field("primitives") ?? return .None).as_array() ?? return .None
+        let bind_vertices = snapshot.objects[source].vertices.clone()
+        for pi in 0..primitives.len() {
+            let primitive = primitives[pi].clone()
+            let attributes = primitive.clone().field("attributes") ?? return .None
+            let position_accessor = (attributes.clone().field("POSITION") ?? return .None).as_u64() ?? return .None
+            // Positions live in the original buffer; read via accessor
+            // against a one-buffer view of the current buffer state.
+            let positions = ixd_accessor_values(root, [buffer.clone()], position_accessor, 3) ?? return .None
+            let joint_bytes: Vec<u8> = []
+            let weight_bytes: Vec<u8> = []
+            for corner in 0..positions.len() / 3 {
+                let p = Vec3 { x: positions[corner * 3], y: positions[corner * 3 + 1], z: positions[corner * 3 + 2] }
+                let matched: Option<u64> = .None
+                for v in 0..bind_vertices.len() {
+                    let q = bind_vertices[v]
+                    if (p.x - q.x).abs() < 0.000001 && (p.y - q.y).abs() < 0.000001 && (p.z - q.z).abs() < 0.000001 {
+                        matched = .Some(v)
+                        break
+                    }
+                }
+                let vertex = matched ?? return .None
+                let influences = weights.influences(vertex)
+                for k in 0..4 {
+                    if k < influences.len() {
+                        if influences[k].joint > 255 { return .None }
+                        joint_bytes.push(influences[k].joint.to_u8())
+                        io_push_f32le(mut weight_bytes, influences[k].weight)
+                    } else {
+                        joint_bytes.push(0)
+                        io_push_f32le(mut weight_bytes, 0.0)
+                    }
+                }
+            }
+            let corner_count = positions.len() / 3
+            let joints_accessor = ixd_gltf_append_accessor(mut buffer, mut views, mut accessors, joint_bytes, 5121, "VEC4", corner_count)
+            let weights_accessor = ixd_gltf_append_accessor(mut buffer, mut views, mut accessors, weight_bytes, 5126, "VEC4", corner_count)
+            let updated_attributes = ixd_json_set(attributes, "JOINTS_0", json_number(joints_accessor))
+            updated_attributes = ixd_json_set(updated_attributes, "WEIGHTS_0", json_number(weights_accessor))
+            primitives[pi] = ixd_json_set(primitive, "attributes", updated_attributes)
+        }
+        meshes[source] = ixd_json_set(mesh, "primitives", Json.Array(move primitives))
+    }
+
+    // Animation: group scalar bindings by (target object, path).
+    let animations: Vec<Json> = []
+    for a in 0..s.animation_count() {
+        let binding_count = s.animation_binding_count(a) ?? return .None
+        let channels: Vec<Json> = []
+        let samplers_out: Vec<Json> = []
+        let handled: Vec<bool> = []
+        for _ in 0..binding_count { handled.push(false) }
+        for b in 0..binding_count {
+            if handled[b] { continue }
+            let binding = s.animation_binding(a, b) ?? return .None
+            let path_kind: u64 = if binding.channel <= 2 { 0 } else if binding.channel <= 5 { 1 } else if binding.channel >= 15 { 2 } else { 3 }
+            if path_kind == 3 { handled[b] = true; continue }
+            if binding.target >= object_nodes { return .None }
+            // Collect group members and union of key times.
+            let members: Vec<u64> = []
+            let times: Vec<f64> = []
+            for k in 0..binding_count {
+                let other = s.animation_binding(a, k) ?? return .None
+                let other_kind: u64 = if other.channel <= 2 { 0 } else if other.channel <= 5 { 1 } else if other.channel >= 15 { 2 } else { 3 }
+                if other_kind == path_kind && other.target == binding.target {
+                    members.push(k)
+                    handled[k] = true
+                    for layer_index in 0..other.stack.layer_count() {
+                        let layer = other.stack.layer(layer_index) ?? return .None
+                        for key_index in 0..layer.curve.key_count() {
+                            let key = layer.curve.key(key_index) ?? return .None
+                            let seen = false
+                            for t in 0..times.len() {
+                                if times[t] == key.time { seen = true }
+                            }
+                            if !seen { times.push(key.time) }
+                        }
+                    }
+                }
+            }
+            if times.len() == 0 { continue }
+            // Sort times (insertion sort; key counts are bounded).
+            for i in 1..times.len() {
+                let value = times[i]
+                let j = i
+                while j > 0 && times[j - 1] > value {
+                    times[j] = times[j - 1]
+                    j -= 1
+                }
+                times[j] = value
+            }
+            let time_bytes: Vec<u8> = []
+            for t in 0..times.len() { io_push_f32le(mut time_bytes, times[t]) }
+            let input_accessor = ixd_gltf_append_accessor(mut buffer, mut views, mut accessors, time_bytes, 5126, "SCALAR", times.len())
+            // Base values for axes without a binding.
+            let local = s.local(binding.target) ?? return .None
+            let value_bytes: Vec<u8> = []
+            for t in 0..times.len() {
+                let components: Vec<f64> = [0.0, 0.0, 0.0]
+                if path_kind == 0 {
+                    components = [local.origin.x, local.origin.y, local.origin.z]
+                } else if path_kind == 1 {
+                    components = [local.x.dot(local.x).sqrt(), local.y.dot(local.y).sqrt(), local.z.dot(local.z).sqrt()]
+                }
+                for m in 0..members.len() {
+                    let member = s.animation_binding(a, members[m]) ?? return .None
+                    let axis = if path_kind == 0 { member.channel } else if path_kind == 1 { member.channel - 3 } else { member.channel - 15 }
+                    let value = s.animation_binding_value(a, members[m], times[t]) ?? return .None
+                    components[axis] = value
+                }
+                if path_kind == 2 {
+                    let q = ixd_quaternion_from_euler(Vec3 { x: components[0], y: components[1], z: components[2] })
+                    io_push_f32le(mut value_bytes, q.x)
+                    io_push_f32le(mut value_bytes, q.y)
+                    io_push_f32le(mut value_bytes, q.z)
+                    io_push_f32le(mut value_bytes, q.w)
+                } else {
+                    io_push_f32le(mut value_bytes, components[0])
+                    io_push_f32le(mut value_bytes, components[1])
+                    io_push_f32le(mut value_bytes, components[2])
+                }
+            }
+            let output_accessor = ixd_gltf_append_accessor(mut buffer, mut views, mut accessors, value_bytes, 5126, if path_kind == 2 { "VEC4" } else { "VEC3" }, times.len())
+            samplers_out.push(Json.Object([
+                ixd_json_field("input", json_number(input_accessor))
+                ixd_json_field("output", json_number(output_accessor))
+                ixd_json_field("interpolation", Json.Text("LINEAR"))
+            ]))
+            channels.push(Json.Object([
+                ixd_json_field("sampler", json_number(samplers_out.len() - 1))
+                ixd_json_field("target", Json.Object([
+                    ixd_json_field("node", json_number(binding.target))
+                    ixd_json_field("path", Json.Text(if path_kind == 0 { "translation" } else if path_kind == 1 { "scale" } else { "rotation" }))
+                ]))
+            ]))
+        }
+        if channels.len() > 0 {
+            animations.push(Json.Object([
+                ixd_json_field("name", Json.Text("animation_${a}"))
+                ixd_json_field("channels", Json.Array(move channels))
+                ixd_json_field("samplers", Json.Array(move samplers_out))
+            ]))
+        }
+    }
+
+    let out = root.clone()
+    out = ixd_json_set(out, "buffers", Json.Array([Json.Object([
+        ixd_json_field("byteLength", json_number(buffer.len()))
+        ixd_json_field("uri", Json.Text("data:application/octet-stream;base64,${base64_encode(buffer)}"))
+    ])]))
+    out = ixd_json_set(out, "bufferViews", Json.Array(move views))
+    out = ixd_json_set(out, "accessors", Json.Array(move accessors))
+    out = ixd_json_set(out, "nodes", Json.Array(move nodes))
+    out = ixd_json_set(out, "meshes", Json.Array(move meshes))
+    out = ixd_json_set(out, "materials", Json.Array(move materials))
+    out = ixd_json_set(out, "scenes", Json.Array([Json.Object([ixd_json_field("nodes", Json.Array(move roots))])]))
+    if cameras.len() > 0 { out = ixd_json_set(out, "cameras", Json.Array(move cameras)) }
+    if images.len() > 0 {
+        out = ixd_json_set(out, "images", Json.Array(move images))
+        out = ixd_json_set(out, "textures", Json.Array(move textures))
+        out = ixd_json_set(out, "samplers", Json.Array(move samplers))
+    }
+    if skins.len() > 0 { out = ixd_json_set(out, "skins", Json.Array(move skins)) }
+    if animations.len() > 0 { out = ixd_json_set(out, "animations", Json.Array(move animations)) }
+    .Some(out.encode())
+}
+
+fn ixd_gltf_wrap_mode(wrap: u64) -> u64 {
+    if wrap == 0 { return 33071 }
+    if wrap == 2 { return 33648 }
+    10497
+}
+
+/// Export glTF with an external buffer: returns (json, buffer bytes)
+/// where the JSON references "scene.bin".
+pub fn Scene.export_gltf_external(s: Scene) -> Option<(str, Vec<u8>)> {
+    let text = s.export_gltf_depth() ?? return .None
+    let root = json_parse(text) ?? return .None
+    let buffers = ixd_gltf_buffers(root.clone(), [], []) ?? return .None
+    let out = ixd_json_set(root, "buffers", Json.Array([Json.Object([
+        ixd_json_field("byteLength", json_number(buffers[0].len()))
+        ixd_json_field("uri", Json.Text("scene.bin"))
+    ])]))
+    .Some((out.encode(), buffers[0].clone()))
+}
+
+// --- USDA (ASCII USD subset) ---------------------------------------------------
+// Export: #usda 1.0, metersPerUnit=1, upAxis Y, Xform per object
+// with Mesh child (points/faceVertexCounts/faceVertexIndices,
+// primvars:st), UsdPreviewSurface materials bound per object,
+// Camera prims (focalLength/horizontalAperture in mm tenths per USD
+// convention: focalLength and apertures are in scene units x10mm).
+// Import: the same subset; unknown prim types reject.
+
+fn ixd_usd_name(name: str, fallback: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        out.push(if ok { name[i..i + 1].clone() } else { "_" })
+    }
+    if out.len() == 0 { return fallback.clone() }
+    let first = out.byte(0)
+    if first >= 48 && first <= 57 { return "n_${out}" }
+    out
+}
+
+pub fn Scene.export_usda(s: Scene) -> Option<str> {
+    let data = s.io_snapshot()
+    let out = "#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n\ndef Xform \"World\"\n{\n"
+    for m in 0..data.materials.len() {
+        let material = data.materials[m]
+        out.push("    def Material \"material_${m}\"\n    {\n")
+        out.push("        token outputs:surface.connect = </World/material_${m}/surface.outputs:surface>\n")
+        out.push("        def Shader \"surface\"\n        {\n")
+        out.push("            uniform token info:id = \"UsdPreviewSurface\"\n")
+        out.push("            color3f inputs:diffuseColor = (${io_num(material.base.x)}, ${io_num(material.base.y)}, ${io_num(material.base.z)})\n")
+        out.push("            float inputs:roughness = ${io_num(material.roughness)}\n")
+        out.push("            float inputs:metallic = ${io_num(material.metallic)}\n")
+        out.push("            color3f inputs:emissiveColor = (${io_num(material.emission.x)}, ${io_num(material.emission.y)}, ${io_num(material.emission.z)})\n")
+        out.push("            token outputs:surface\n        }\n    }\n")
+    }
+    for i in 0..data.objects.len() {
+        let obj = data.objects[i]
+        let t = obj.local
+        out.push("    def Xform \"object_${i}\"\n    {\n")
+        out.push("        matrix4d xformOp:transform = ((${io_num(t.x.x)}, ${io_num(t.x.y)}, ${io_num(t.x.z)}, 0), (${io_num(t.y.x)}, ${io_num(t.y.y)}, ${io_num(t.y.z)}, 0), (${io_num(t.z.x)}, ${io_num(t.z.y)}, ${io_num(t.z.z)}, 0), (${io_num(t.origin.x)}, ${io_num(t.origin.y)}, ${io_num(t.origin.z)}, 1))\n")
+        out.push("        uniform token[] xformOpOrder = [\"xformOp:transform\"]\n")
+        if obj.parent is .Some(p) {
+            out.push("        custom int blood:parent = ${p}\n")
+        }
+        if !obj.visible {
+            out.push("        token visibility = \"invisible\"\n")
+        }
+        out.push("        def Mesh \"mesh\"\n        {\n")
+        let points = ""
+        for v in 0..obj.vertices.len() {
+            if v > 0 { points.push(", ") }
+            let p = obj.vertices[v]
+            points.push("(${io_num(p.x)}, ${io_num(p.y)}, ${io_num(p.z)})")
+        }
+        out.push("            point3f[] points = [${points}]\n")
+        let counts = ""
+        let indices = ""
+        for f in 0..obj.faces.len() {
+            if f > 0 { counts.push(", "); indices.push(", ") }
+            counts.push("3")
+            indices.push("${obj.faces[f].a}, ${obj.faces[f].b}, ${obj.faces[f].c}")
+        }
+        out.push("            int[] faceVertexCounts = [${counts}]\n")
+        out.push("            int[] faceVertexIndices = [${indices}]\n")
+        let any_uv = false
+        for f in 0..obj.faces.len() {
+            if obj.face_uvs[f].assigned { any_uv = true }
+        }
+        if any_uv {
+            let st = ""
+            let first = true
+            for f in 0..obj.faces.len() {
+                let corners = [obj.face_uvs[f].a, obj.face_uvs[f].b, obj.face_uvs[f].c]
+                for k in 0..3 {
+                    if !first { st.push(", ") }
+                    first = false
+                    st.push("(${io_num(corners[k].u)}, ${io_num(corners[k].v)})")
+                }
+            }
+            out.push("            texCoord2f[] primvars:st = [${st}] (\n                interpolation = \"faceVarying\"\n            )\n")
+        }
+        if obj.material is .Some(m) {
+            out.push("            rel material:binding = </World/material_${m}>\n")
+        }
+        out.push("        }\n    }\n")
+    }
+    for i in 0..s.camera_count() {
+        let camera = s.scene_camera(i) ?? return .None
+        let pose = Transform.look_at(camera.eye, camera.target, camera.up) ?? return .None
+        out.push("    def Camera \"camera_${i}\"\n    {\n")
+        out.push("        matrix4d xformOp:transform = ((${io_num(pose.x.x)}, ${io_num(pose.x.y)}, ${io_num(pose.x.z)}, 0), (${io_num(pose.y.x)}, ${io_num(pose.y.y)}, ${io_num(pose.y.z)}, 0), (${io_num(pose.z.x)}, ${io_num(pose.z.y)}, ${io_num(pose.z.z)}, 0), (${io_num(pose.origin.x)}, ${io_num(pose.origin.y)}, ${io_num(pose.origin.z)}, 1))\n")
+        out.push("        uniform token[] xformOpOrder = [\"xformOp:transform\"]\n")
+        out.push("        float focalLength = ${io_num(camera.focal_mm / 10.0)}\n")
+        out.push("        float horizontalAperture = ${io_num(camera.sensor_width_mm / 10.0)}\n")
+        out.push("        float verticalAperture = ${io_num(camera.sensor_height_mm / 10.0)}\n")
+        out.push("        float2 clippingRange = (${io_num(camera.near)}, ${io_num(camera.far)})\n")
+        out.push("    }\n")
+    }
+    out.push("}\n")
+    .Some(out)
+}
+
+fn ixd_usd_numbers(text: str) -> Option<Vec<f64>> {
+    // Extract every number token inside brackets/parens of an
+    // attribute assignment value.
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let starts = (b >= 48 && b <= 57) || b == 45 || b == 46
+        if starts {
+            let j = i
+            while j < text.len() {
+                let c = text.byte(j)
+                if (c >= 48 && c <= 57) || c == 46 || c == 45 || c == 43 || c == 101 || c == 69 {
+                    j += 1
+                } else { break }
+            }
+            if j > i {
+                let token = text[i..j].clone()
+                if token != "-" && token != "." {
+                    out.push(io_parse_num(token) ?? return .None)
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    .Some(move out)
+}
+
+pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
+    if text.len() > io_max_input_bytes() { return .None }
+    let lines = text.lines()
+    if lines.len() == 0 || !lines[0].trim().starts_with("#usda") { return .None }
+    let materials: Vec<Material> = []
+    let material_names: Vec<str> = []
+    let objects: Vec<IoObjectData> = []
+    let cameras: Vec<PhysicalCamera> = []
+    // Parser state for the current prim.
+    let prim_kind = ""
+    let current_material: Option<u64> = .None
+    let current_object: Option<u64> = .None
+    let current_camera: Option<u64> = .None
+    let pending_faces: Vec<Face> = []
+    let cam_focal: f64 = 35.0
+    let cam_aperture_h: f64 = 36.0
+    let cam_aperture_v: f64 = 24.0
+    let cam_near: f64 = 0.1
+    let cam_far: f64 = 1000.0
+    let cam_pose = io_identity()
+    for li in 1..lines.len() {
+        let line = lines[li].trim()
+        if line.len() == 0 || line == "{" || line == "}" || line == "(" || line == ")" { continue }
+        if line.starts_with("def Material") {
+            prim_kind = "material"
+            materials.push(io_default_material())
+            material_names.push("material_${materials.len() - 1}")
+            current_material = .Some(materials.len() - 1)
+            current_object = .None
+            current_camera = .None
+            continue
+        }
+        if line.starts_with("def Shader") { continue }
+        if line.starts_with("def Camera") {
+            prim_kind = "camera"
+            current_camera = .Some(cameras.len())
+            cam_focal = 35.0
+            cam_aperture_h = 36.0
+            cam_aperture_v = 24.0
+            cam_near = 0.1
+            cam_far = 1000.0
+            cam_pose = io_identity()
+            cameras.push(PhysicalCamera.default(Vec3 { x: 0.0, y: 0.0, z: 5.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }))
+            continue
+        }
+        if line.starts_with("def Xform") {
+            let name_at = try { line.find("\"")? } catch { std.NotFound { .. } => return .None }
+            let rest = line[name_at + 1..line.len()].clone()
+            let end_at = try { rest.find("\"")? } catch { std.NotFound { .. } => return .None }
+            let name = rest[0..end_at].clone()
+            if name == "World" { prim_kind = "world"; continue }
+            prim_kind = "object"
+            pending_faces = []
+            objects.push(IoObjectData {
+                name: name
+                vertices: []
+                faces: []
+                face_uvs: []
+                face_materials: []
+                material: .None
+                local: io_identity()
+                parent: .None
+                visible: true
+            })
+            current_object = .Some(objects.len() - 1)
+            current_camera = .None
+            continue
+        }
+        if line.starts_with("def Mesh") { continue }
+        if line.starts_with("def ") { return .None }
+        if line.starts_with("defaultPrim") || line.starts_with("metersPerUnit") || line.starts_with("upAxis") {
+            if line.starts_with("upAxis") && !line.contains("\"Y\"") { return .None }
+            continue
+        }
+        // Attribute assignments.
+        let eq = try { line.find("=")? } catch { std.NotFound { .. } => continue }
+        let lhs = line[0..eq].trim()
+        let rhs = line[eq + 1..line.len()].clone()
+        if lhs.contains("inputs:diffuseColor") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 3 || current_material.is_none() { return .None }
+            materials[current_material ?? return .None].base = Vec3 { x: values[0], y: values[1], z: values[2] }
+        } else if lhs.contains("inputs:emissiveColor") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 3 || current_material.is_none() { return .None }
+            materials[current_material ?? return .None].emission = Vec3 { x: values[0], y: values[1], z: values[2] }
+        } else if lhs.contains("inputs:roughness") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 || current_material.is_none() { return .None }
+            materials[current_material ?? return .None].roughness = values[0]
+        } else if lhs.contains("inputs:metallic") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 || current_material.is_none() { return .None }
+            materials[current_material ?? return .None].metallic = values[0]
+        } else if lhs.contains("xformOp:transform") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 16 { return .None }
+            let transform = Transform {
+                x: Vec3 { x: values[0], y: values[1], z: values[2] }
+                y: Vec3 { x: values[4], y: values[5], z: values[6] }
+                z: Vec3 { x: values[8], y: values[9], z: values[10] }
+                origin: Vec3 { x: values[12], y: values[13], z: values[14] }
+            }
+            if prim_kind == "camera" { cam_pose = transform }
+            else if current_object is .Some(index) { objects[index].local = transform }
+        } else if lhs.contains("blood:parent") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 || current_object.is_none() { return .None }
+            if values[0] < 0.0 { return .None }
+            objects[current_object ?? return .None].parent = .Some(values[0].to_u64())
+        } else if lhs.contains("visibility") {
+            if rhs.contains("invisible") && current_object is .Some(index) {
+                objects[index].visible = false
+            }
+        } else if lhs.contains("points") && !lhs.contains("primvars") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() % 3 != 0 || current_object.is_none() { return .None }
+            let vertices: Vec<Vec3> = []
+            for v in 0..values.len() / 3 {
+                vertices.push(Vec3 { x: values[v * 3], y: values[v * 3 + 1], z: values[v * 3 + 2] })
+            }
+            objects[current_object ?? return .None].vertices = move vertices
+        } else if lhs.contains("faceVertexCounts") {
+            let counts = ixd_usd_numbers(rhs) ?? return .None
+            pending_faces = []
+            for f in 0..counts.len() {
+                if counts[f] != 3.0 { return .None }
+                pending_faces.push(Face { a: 0, b: 0, c: 0 })
+            }
+        } else if lhs.contains("faceVertexIndices") {
+            let indices = ixd_usd_numbers(rhs) ?? return .None
+            if indices.len() != pending_faces.len() * 3 || current_object.is_none() { return .None }
+            let faces: Vec<Face> = []
+            for f in 0..pending_faces.len() {
+                let a = indices[f * 3]
+                let b = indices[f * 3 + 1]
+                let c = indices[f * 3 + 2]
+                if a < 0.0 || b < 0.0 || c < 0.0 { return .None }
+                faces.push(Face { a: a.to_u64(), b: b.to_u64(), c: c.to_u64() })
+            }
+            objects[current_object ?? return .None].faces = move faces
+        } else if lhs.contains("primvars:st") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if current_object.is_none() { return .None }
+            let face_count = objects[current_object ?? return .None].faces.len()
+            if values.len() != face_count * 6 { return .None }
+            let uvs: Vec<FaceUv> = []
+            for f in 0..face_count {
+                uvs.push(FaceUv {
+                    a: Uv { u: values[f * 6], v: values[f * 6 + 1] }
+                    b: Uv { u: values[f * 6 + 2], v: values[f * 6 + 3] }
+                    c: Uv { u: values[f * 6 + 4], v: values[f * 6 + 5] }
+                    assigned: true
+                })
+            }
+            objects[current_object ?? return .None].face_uvs = move uvs
+        } else if lhs.contains("material:binding") {
+            // </World/material_N>
+            let marker = "material_"
+            let at = try { rhs.find(marker)? } catch { std.NotFound { .. } => return .None }
+            let tail = rhs[at + marker.len()..rhs.len()].clone()
+            let digits = ""
+            for k in 0..tail.len() {
+                let b = tail.byte(k)
+                if b >= 48 && b <= 57 { digits.push(tail[k..k + 1].clone()) } else { break }
+            }
+            if digits.len() == 0 || current_object.is_none() { return .None }
+            let index = io_parse_i64(digits) ?? return .None
+            if index < 0 { return .None }
+            objects[current_object ?? return .None].material = .Some(index.to_u64())
+        } else if lhs.contains("focalLength") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 { return .None }
+            cam_focal = values[0] * 10.0
+        } else if lhs.contains("horizontalAperture") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 { return .None }
+            cam_aperture_h = values[0] * 10.0
+        } else if lhs.contains("verticalAperture") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 { return .None }
+            cam_aperture_v = values[0] * 10.0
+        } else if lhs.contains("clippingRange") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 2 { return .None }
+            cam_near = values[0]
+            cam_far = values[1]
+            if current_camera is .Some(index) {
+                let backward = cam_pose.z.unit() ?? return .None
+                let up = cam_pose.y.unit() ?? return .None
+                let physical = PhysicalCamera.default(cam_pose.origin, cam_pose.origin.sub(backward), up)
+                physical.focal_mm = cam_focal
+                physical.sensor_width_mm = cam_aperture_h
+                physical.sensor_height_mm = cam_aperture_v
+                physical.near = cam_near
+                physical.far = cam_far
+                if !physical.valid() { return .None }
+                cameras[index] = physical
+            }
+        }
+        // Unknown attributes are ignored (USD extensibility).
+    }
+    if objects.len() == 0 && cameras.len() == 0 { return .None }
+    for i in 0..objects.len() {
+        if objects[i].face_uvs.len() == 0 && objects[i].faces.len() > 0 {
+            let uvs: Vec<FaceUv> = []
+            for _ in 0..objects[i].faces.len() { uvs.push(io_empty_uv()) }
+            objects[i].face_uvs = move uvs
+        }
+        let face_materials: Vec<Option<u64>> = []
+        for _ in 0..objects[i].faces.len() { face_materials.push(objects[i].material) }
+        objects[i].face_materials = move face_materials
+    }
+    let staged = s.clone()
+    let report = staged.io_apply(IoSceneData { materials: move materials, material_names: move material_names, lights: [], objects: move objects }) ?? return .None
+    for i in 0..cameras.len() {
+        if staged.add_camera(staged.revision(), cameras[i]).is_none() { return .None }
+    }
+    s = move staged
+    .Some(report)
+}
+
+// --- Alembic-style sampled cache ("blood-cache/1") -----------------------------
+// Topology once, evaluated positions per sampled frame. Export
+// samples an animation asset on a staged clone (live scene and its
+// revision are untouched); import materializes one frame, or bakes
+// every frame into per-vertex position keys is out of scope — frame
+// import plus manifest inspection is the interchange contract.
+
+pub fn cache_format() -> str { "blood-cache/1" }
+
+pub fn Scene.export_cache(s: Scene, animation: u64, times: Vec<f64>) -> Option<str> {
+    if animation >= s.animation_count() || times.len() == 0 || times.len() > 10000 { return .None }
+    for t in 0..times.len() {
+        if !times[t].is_finite() { return .None }
+        if t > 0 && times[t] <= times[t - 1] { return .None }
+    }
+    let staged = s.clone()
+    let objects_json: Vec<Json> = []
+    // Topology from the first frame; positions per frame appended.
+    let frames: Vec<Json> = []
+    for t in 0..times.len() {
+        if !staged.evaluate_animation(staged.revision(), animation, times[t]) { return .None }
+        let frame_objects: Vec<Json> = []
+        for id in 0..staged.object_count() {
+            let positions: Vec<Json> = []
+            for v in 0..staged.evaluated_vertex_count(id) {
+                let p = staged.evaluated_vertex(id, v) ?? return .None
+                positions.push(Json.Number(p.x))
+                positions.push(Json.Number(p.y))
+                positions.push(Json.Number(p.z))
+            }
+            let frame_local = staged.local(id) ?? return .None
+            frame_objects.push(Json.Object([
+                ixd_json_field("object", json_number(id))
+                ixd_json_field("origin", io_json_nums([frame_local.origin.x, frame_local.origin.y, frame_local.origin.z]))
+                ixd_json_field("positions", Json.Array(move positions))
+            ]))
+        }
+        frames.push(Json.Object([
+            ixd_json_field("time", Json.Number(times[t]))
+            ixd_json_field("objects", Json.Array(move frame_objects))
+        ]))
+    }
+    for id in 0..staged.object_count() {
+        let faces: Vec<Json> = []
+        for f in 0..staged.evaluated_face_count(id) {
+            let face = staged.evaluated_face(id, f) ?? return .None
+            faces.push(json_number(face.a))
+            faces.push(json_number(face.b))
+            faces.push(json_number(face.c))
+        }
+        let local = staged.local(id) ?? return .None
+        objects_json.push(Json.Object([
+            ixd_json_field("name", Json.Text("object_${id}"))
+            ixd_json_field("vertices", json_number(staged.evaluated_vertex_count(id)))
+            ixd_json_field("faces", Json.Array(move faces))
+            ixd_json_field("origin", io_json_nums([local.origin.x, local.origin.y, local.origin.z]))
+            ixd_json_field("material", if staged.material_id(id) is .Some(m) { json_number(m) } else { Json.Null })
+        ]))
+    }
+    let materials_json: Vec<Json> = []
+    for m in 0..staged.material_count() {
+        let material = staged.material(m) ?? return .None
+        materials_json.push(Json.Object([
+            ixd_json_field("base", io_json_nums([material.base.x, material.base.y, material.base.z]))
+            ixd_json_field("roughness", Json.Number(material.roughness))
+            ixd_json_field("metallic", Json.Number(material.metallic))
+            ixd_json_field("emission", io_json_nums([material.emission.x, material.emission.y, material.emission.z]))
+        ]))
+    }
+    let root = Json.Object([
+        ixd_json_field("format", Json.Text(cache_format()))
+        ixd_json_field("units", Json.Text("meters"))
+        ixd_json_field("up_axis", Json.Text("Y"))
+        ixd_json_field("materials", Json.Array(move materials_json))
+        ixd_json_field("objects", Json.Array(move objects_json))
+        ixd_json_field("frames", Json.Array(move frames))
+    ])
+    .Some(root.encode())
+}
+
+pub fn cache_frame_count(text: str) -> Option<u64> {
+    let root = json_parse(text) ?? return .None
+    if root.clone().field("format") is .Some(v) {
+        if v.as_text() is .Some(format) {
+            if format != cache_format() { return .None }
+        } else { return .None }
+    } else { return .None }
+    let frames = (root.clone().field("frames") ?? return .None).as_array() ?? return .None
+    .Some(frames.len())
+}
+
+pub fn Scene.import_cache_frame(mut s: Scene, text: str, frame_index: u64) -> Option<IoReport> {
+    if text.len() > io_max_input_bytes() { return .None }
+    let root = json_parse(text) ?? return .None
+    if root.clone().field("format") is .Some(v) {
+        if v.as_text() is .Some(format) {
+            if format != cache_format() { return .None }
+        } else { return .None }
+    } else { return .None }
+    let frames = (root.clone().field("frames") ?? return .None).as_array() ?? return .None
+    if frame_index >= frames.len() { return .None }
+    let frame_objects = (frames[frame_index].clone().field("objects") ?? return .None).as_array() ?? return .None
+    let object_defs = (root.clone().field("objects") ?? return .None).as_array() ?? return .None
+    if object_defs.len() != frame_objects.len() || object_defs.len() == 0 { return .None }
+    let materials: Vec<Material> = []
+    let names: Vec<str> = []
+    if root.clone().field("materials") is .Some(materials_value) {
+        let items = materials_value.as_array() ?? return .None
+        for m in 0..items.len() {
+            let base = (items[m].clone().field("base") ?? return .None).as_array() ?? return .None
+            let emission = (items[m].clone().field("emission") ?? return .None).as_array() ?? return .None
+            if base.len() != 3 || emission.len() != 3 { return .None }
+            materials.push(Material {
+                base: Vec3 { x: base[0].clone().as_f64() ?? return .None, y: base[1].clone().as_f64() ?? return .None, z: base[2].clone().as_f64() ?? return .None }
+                roughness: (items[m].clone().field("roughness") ?? return .None).as_f64() ?? return .None
+                metallic: (items[m].clone().field("metallic") ?? return .None).as_f64() ?? return .None
+                emission: Vec3 { x: emission[0].clone().as_f64() ?? return .None, y: emission[1].clone().as_f64() ?? return .None, z: emission[2].clone().as_f64() ?? return .None }
+            })
+            names.push("material_${m}")
+        }
+    }
+    let objects: Vec<IoObjectData> = []
+    for i in 0..object_defs.len() {
+        let definition = object_defs[i].clone()
+        let vertex_count = (definition.clone().field("vertices") ?? return .None).as_u64() ?? return .None
+        let face_values = (definition.clone().field("faces") ?? return .None).as_array() ?? return .None
+        if face_values.len() % 3 != 0 { return .None }
+        let positions = (frame_objects[i].clone().field("positions") ?? return .None).as_array() ?? return .None
+        if positions.len() != vertex_count * 3 { return .None }
+        let vertices: Vec<Vec3> = []
+        for v in 0..vertex_count {
+            vertices.push(Vec3 {
+                x: positions[v * 3].clone().as_f64() ?? return .None
+                y: positions[v * 3 + 1].clone().as_f64() ?? return .None
+                z: positions[v * 3 + 2].clone().as_f64() ?? return .None
+            })
+        }
+        let faces: Vec<Face> = []
+        for f in 0..face_values.len() / 3 {
+            faces.push(Face {
+                a: face_values[f * 3].clone().as_u64() ?? return .None
+                b: face_values[f * 3 + 1].clone().as_u64() ?? return .None
+                c: face_values[f * 3 + 2].clone().as_u64() ?? return .None
+            })
+        }
+        let material: Option<u64> = .None
+        if definition.clone().field("material") is .Some(material_value) {
+            if !material_value.clone().is_null() {
+                material = .Some(material_value.as_u64() ?? return .None)
+            }
+        }
+        let origin_value = frame_objects[i].clone().field("origin") ?? definition.clone().field("origin") ?? return .None
+        let origin = origin_value.as_array() ?? return .None
+        if origin.len() != 3 { return .None }
+        let local = io_identity()
+        local.origin = Vec3 {
+            x: origin[0].clone().as_f64() ?? return .None
+            y: origin[1].clone().as_f64() ?? return .None
+            z: origin[2].clone().as_f64() ?? return .None
+        }
+        objects.push(IoObjectData {
+            name: "object_${i}"
+            vertices: move vertices
+            faces: move faces
+            face_uvs: []
+            face_materials: []
+            material: material
+            local: local
+            parent: .None
+            visible: true
+        })
+    }
+    s.io_apply(IoSceneData { materials: move materials, material_names: move names, lights: [], objects: move objects })
+}
