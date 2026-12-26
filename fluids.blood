@@ -1,0 +1,2187 @@
+namespace spatial
+
+// M23 fluids, volumetrics and pyro (issue #166).
+//
+// Smoke/fire: MAC grid — face-centered velocities (u/v/w staggered),
+// cell-centered density, temperature, fuel, pressure and solid SDF.
+// Tick order is exact: CFL substeps chosen from max face speed; per
+// substep sources + combustion, buoyancy/vorticity/wind forces,
+// semi-Lagrangian advection of velocities then scalars, dissipation
+// and cooling, solid/boundary enforcement, then pressure projection
+// (Jacobi Poisson, Neumann at walls/solids) reporting max divergence
+// and solver residual. A failed (non-finite) tick restores the
+// previous committed state and rejects.
+//
+// Liquid: PIC/FLIP particles on the same MAC layout — trilinear
+// particle-to-grid transfer, gravity, projection, blended
+// grid-to-particle update (flip_blend 0 = PIC, 1 = FLIP), advection
+// and solid/bounds collision. The surface is reconstructed as a
+// kernel-density signed field and meshed with marching tetrahedra
+// (edge-key welded vertices, consistent outward winding).
+//
+// SDF volumes: analytic sphere/box, union (min), subtraction
+// (max(a,-b)), polynomial smooth-union with bounded blend, mesh-to-
+// volume (closest-triangle distance, normal sign) and volume-to-mesh.
+// Volume rendering ray-marches density with Beer-Lambert absorption,
+// single-scatter ambient/light terms and temperature emission, and
+// composites over the M10 render (Scene.render_image_volumes).
+//
+// Determinism: fixed dt, no randomness; cache frames hold full
+// restart state and seek = cache/reset + replay, bit-identical to
+// uninterrupted stepping. Editing sources/solids invalidates cache.
+
+pub fn fluid_max_cells() -> u64 { 262144 }
+pub fn fluid_max_axis() -> u64 { 64 }
+pub fn fluid_max_sources() -> u64 { 64 }
+pub fn fluid_max_solids() -> u64 { 64 }
+pub fn fluid_max_liquid_particles() -> u64 { 65536 }
+pub fn fluid_max_cache_frames() -> u64 { 4096 }
+pub fn fluid_solver_version() -> u64 { 1 }
+
+fn fl_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn fl_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn fl_clamp(x: f64, lo: f64, hi: f64) -> f64 { x.max(lo).min(hi) }
+fn fl_lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+fn fl_umin(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn fl_umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+fn fl_dims_valid(nx: u64, ny: u64, nz: u64) -> bool {
+    nx >= 2 && ny >= 2 && nz >= 2
+        && nx <= fluid_max_axis() && ny <= fluid_max_axis() && nz <= fluid_max_axis()
+        && nx * ny * nz <= fluid_max_cells()
+}
+
+/// Authored emission source: sphere region adding density /
+/// temperature / fuel per second with smooth falloff, plus a target
+/// velocity the local faces are driven toward.
+@derive(Copy)
+pub struct FluidSource {
+    pub center: Vec3
+    pub radius: f64
+    pub density_rate: f64
+    pub temperature_rate: f64
+    pub fuel_rate: f64
+    pub velocity: Vec3
+    pub enabled: bool
+}
+
+pub fn FluidSource.new(center: Vec3, radius: f64, density_rate: f64, temperature_rate: f64, fuel_rate: f64, velocity: Vec3) -> FluidSource {
+    FluidSource { center: center, radius: radius, density_rate: density_rate, temperature_rate: temperature_rate, fuel_rate: fuel_rate, velocity: velocity, enabled: true }
+}
+
+pub fn FluidSource.valid(s: FluidSource) -> bool {
+    fl_finite(s.center) && fl_finite(s.velocity)
+        && s.radius > 0.0 && s.radius.is_finite()
+        && s.density_rate >= 0.0 && s.density_rate.is_finite()
+        && s.temperature_rate.is_finite() && s.fuel_rate >= 0.0 && s.fuel_rate.is_finite()
+}
+
+/// Rasterized solid boundary: kind 0 sphere, 1 axis-aligned box.
+/// `velocity` is the solid velocity imposed on adjacent faces and
+/// used when re-rasterizing a moved solid (source edit).
+@derive(Copy)
+pub struct FluidSolid {
+    pub kind: u64
+    pub center: Vec3
+    pub radius: f64
+    pub half: Vec3
+    pub velocity: Vec3
+}
+
+pub fn FluidSolid.sphere(center: Vec3, radius: f64) -> FluidSolid {
+    FluidSolid { kind: 0, center: center, radius: radius, half: fl_zero(), velocity: fl_zero() }
+}
+
+pub fn FluidSolid.box(center: Vec3, half: Vec3) -> FluidSolid {
+    FluidSolid { kind: 1, center: center, radius: 0.0, half: half, velocity: fl_zero() }
+}
+
+pub fn FluidSolid.valid(s: FluidSolid) -> bool {
+    if s.kind > 1 || !fl_finite(s.center) || !fl_finite(s.velocity) { return false }
+    if s.kind == 0 { return s.radius > 0.0 && s.radius.is_finite() }
+    fl_finite(s.half) && s.half.x > 0.0 && s.half.y > 0.0 && s.half.z > 0.0
+}
+
+/// Signed distance to a solid (negative inside).
+pub fn FluidSolid.sdf(s: FluidSolid, p: Vec3) -> f64 {
+    if s.kind == 0 {
+        return ss_len(p.sub(s.center)) - s.radius
+    }
+    let d = Vec3 { x: (p.x - s.center.x).abs() - s.half.x, y: (p.y - s.center.y).abs() - s.half.y, z: (p.z - s.center.z).abs() - s.half.z }
+    let outside = ss_len(Vec3 { x: d.x.max(0.0), y: d.y.max(0.0), z: d.z.max(0.0) })
+    outside + d.x.max(d.y.max(d.z)).min(0.0)
+}
+
+fn fl_solid_sdf(solids: Vec<FluidSolid>, p: Vec3) -> f64 {
+    let best = 1.0e30
+    for i in 0..solids.len() {
+        let d = solids[i].sdf(p)
+        if d < best { best = d }
+    }
+    best
+}
+
+// ------------------------------------------------------------ MAC core
+
+fn fl_cell(nx: u64, ny: u64, i: u64, j: u64, k: u64) -> u64 { i + nx * (j + ny * k) }
+fn fl_u(nx: u64, ny: u64, i: u64, j: u64, k: u64) -> u64 { i + (nx + 1) * (j + ny * k) }
+fn fl_v(nx: u64, ny: u64, i: u64, j: u64, k: u64) -> u64 { i + nx * (j + (ny + 1) * k) }
+fn fl_w(nx: u64, ny: u64, i: u64, j: u64, k: u64) -> u64 { i + nx * (j + ny * k) }
+
+/// Trilinear sample of a staggered/cell field. `offset` is the field
+/// sample position in cell units (cell centers 0.5,0.5,0.5; u faces
+/// 0,0.5,0.5; v faces 0.5,0,0.5; w faces 0.5,0.5,0). Coordinates
+/// clamp at the domain edge (closed-boundary extension).
+fn fl_sample(field: Vec<f64>, dx: u64, dy: u64, dz: u64, origin: Vec3, cell: f64, offset: Vec3, p: Vec3) -> f64 {
+    let gx = fl_clamp((p.x - origin.x) / cell - offset.x, 0.0, (dx - 1).to_f64())
+    let gy = fl_clamp((p.y - origin.y) / cell - offset.y, 0.0, (dy - 1).to_f64())
+    let gz = fl_clamp((p.z - origin.z) / cell - offset.z, 0.0, (dz - 1).to_f64())
+    let x0 = gx.floor().to_u64()
+    let y0 = gy.floor().to_u64()
+    let z0 = gz.floor().to_u64()
+    let x1 = fl_umin(x0 + 1, dx - 1)
+    let y1 = fl_umin(y0 + 1, dy - 1)
+    let z1 = fl_umin(z0 + 1, dz - 1)
+    let tx = gx - x0.to_f64()
+    let ty = gy - y0.to_f64()
+    let tz = gz - z0.to_f64()
+    let c000 = field[fl_cell(dx, dy, x0, y0, z0)]
+    let c100 = field[fl_cell(dx, dy, x1, y0, z0)]
+    let c010 = field[fl_cell(dx, dy, x0, y1, z0)]
+    let c110 = field[fl_cell(dx, dy, x1, y1, z0)]
+    let c001 = field[fl_cell(dx, dy, x0, y0, z1)]
+    let c101 = field[fl_cell(dx, dy, x1, y0, z1)]
+    let c011 = field[fl_cell(dx, dy, x0, y1, z1)]
+    let c111 = field[fl_cell(dx, dy, x1, y1, z1)]
+    fl_lerp(
+        fl_lerp(fl_lerp(c000, c100, tx), fl_lerp(c010, c110, tx), ty),
+        fl_lerp(fl_lerp(c001, c101, tx), fl_lerp(c011, c111, tx), ty),
+        tz)
+}
+
+fn fl_velocity_at(u: Vec<f64>, v: Vec<f64>, w: Vec<f64>, nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, p: Vec3) -> Vec3 {
+    Vec3 {
+        x: fl_sample(u, nx + 1, ny, nz, origin, cell, Vec3 { x: 0.0, y: 0.5, z: 0.5 }, p)
+        y: fl_sample(v, nx, ny + 1, nz, origin, cell, Vec3 { x: 0.5, y: 0.0, z: 0.5 }, p)
+        z: fl_sample(w, nx, ny, nz + 1, origin, cell, Vec3 { x: 0.5, y: 0.5, z: 0.0 }, p)
+    }
+}
+
+/// Zero domain-boundary faces and faces touching solid cells
+/// (imposing the solid velocity component there).
+fn fl_enforce_boundaries(mut u: Vec<f64>, mut v: Vec<f64>, mut w: Vec<f64>, solid: Vec<f64>, solids: Vec<FluidSolid>, nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64) {
+    for k in 0..nz {
+        for j in 0..ny {
+            u[fl_u(nx, ny, 0, j, k)] = 0.0
+            u[fl_u(nx, ny, nx, j, k)] = 0.0
+        }
+    }
+    for k in 0..nz {
+        for i in 0..nx {
+            v[fl_v(nx, ny, i, 0, k)] = 0.0
+            v[fl_v(nx, ny, i, ny, k)] = 0.0
+        }
+    }
+    for j in 0..ny {
+        for i in 0..nx {
+            w[fl_w(nx, ny, i, j, 0)] = 0.0
+            w[fl_w(nx, ny, i, j, nz)] = 0.0
+        }
+    }
+    if solids.len() == 0 { return }
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                if solid[fl_cell(nx, ny, i, j, k)] < 0.0 {
+                    let center = Vec3 { x: origin.x + (i.to_f64() + 0.5) * cell, y: origin.y + (j.to_f64() + 0.5) * cell, z: origin.z + (k.to_f64() + 0.5) * cell }
+                    let vel = fl_solid_velocity(solids, center)
+                    u[fl_u(nx, ny, i, j, k)] = vel.x
+                    u[fl_u(nx, ny, i + 1, j, k)] = vel.x
+                    v[fl_v(nx, ny, i, j, k)] = vel.y
+                    v[fl_v(nx, ny, i, j + 1, k)] = vel.y
+                    w[fl_w(nx, ny, i, j, k)] = vel.z
+                    w[fl_w(nx, ny, i, j, k + 1)] = vel.z
+                }
+            }
+        }
+    }
+}
+
+fn fl_solid_velocity(solids: Vec<FluidSolid>, p: Vec3) -> Vec3 {
+    let best = 1.0e30
+    let vel = fl_zero()
+    for i in 0..solids.len() {
+        let d = solids[i].sdf(p)
+        if d < best { best = d; vel = solids[i].velocity }
+    }
+    vel
+}
+
+/// Max |divergence| over fluid cells (1/s).
+fn fl_max_divergence(u: Vec<f64>, v: Vec<f64>, w: Vec<f64>, solid: Vec<f64>, nx: u64, ny: u64, nz: u64, cell: f64) -> f64 {
+    let worst = 0.0
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                if solid[fl_cell(nx, ny, i, j, k)] < 0.0 { continue }
+                let div = (u[fl_u(nx, ny, i + 1, j, k)] - u[fl_u(nx, ny, i, j, k)]
+                    + v[fl_v(nx, ny, i, j + 1, k)] - v[fl_v(nx, ny, i, j, k)]
+                    + w[fl_w(nx, ny, i, j, k + 1)] - w[fl_w(nx, ny, i, j, k)]) / cell
+                if div.abs() > worst { worst = div.abs() }
+            }
+        }
+    }
+    worst
+}
+
+/// Pressure projection: Jacobi Poisson solve lap(q) = div with
+/// Neumann conditions at walls/solids, then u -= grad(q). Returns
+/// (max |divergence| after, max |lap(q) - div| residual).
+fn fl_project(mut u: Vec<f64>, mut v: Vec<f64>, mut w: Vec<f64>, mut q: Vec<f64>, solid: Vec<f64>, solids: Vec<FluidSolid>, nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, iterations: u64) -> (f64, f64) {
+    let div: Vec<f64> = []
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                div.push((u[fl_u(nx, ny, i + 1, j, k)] - u[fl_u(nx, ny, i, j, k)]
+                    + v[fl_v(nx, ny, i, j + 1, k)] - v[fl_v(nx, ny, i, j, k)]
+                    + w[fl_w(nx, ny, i, j, k + 1)] - w[fl_w(nx, ny, i, j, k)]) / cell)
+            }
+        }
+    }
+    for _ in 0..iterations {
+        let next = q.clone()
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let c = fl_cell(nx, ny, i, j, k)
+                    if solid[c] < 0.0 { next[c] = 0.0; continue }
+                    let center = q[c]
+                    let xm = if i > 0 && solid[fl_cell(nx, ny, i - 1, j, k)] >= 0.0 { q[fl_cell(nx, ny, i - 1, j, k)] } else { center }
+                    let xp = if i + 1 < nx && solid[fl_cell(nx, ny, i + 1, j, k)] >= 0.0 { q[fl_cell(nx, ny, i + 1, j, k)] } else { center }
+                    let ym = if j > 0 && solid[fl_cell(nx, ny, i, j - 1, k)] >= 0.0 { q[fl_cell(nx, ny, i, j - 1, k)] } else { center }
+                    let yp = if j + 1 < ny && solid[fl_cell(nx, ny, i, j + 1, k)] >= 0.0 { q[fl_cell(nx, ny, i, j + 1, k)] } else { center }
+                    let zm = if k > 0 && solid[fl_cell(nx, ny, i, j, k - 1)] >= 0.0 { q[fl_cell(nx, ny, i, j, k - 1)] } else { center }
+                    let zp = if k + 1 < nz && solid[fl_cell(nx, ny, i, j, k + 1)] >= 0.0 { q[fl_cell(nx, ny, i, j, k + 1)] } else { center }
+                    next[c] = (xm + xp + ym + yp + zm + zp - cell * cell * div[c]) / 6.0
+                }
+            }
+        }
+        q = next
+    }
+    let residual = 0.0
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = fl_cell(nx, ny, i, j, k)
+                if solid[c] < 0.0 { continue }
+                let center = q[c]
+                let xm = if i > 0 && solid[fl_cell(nx, ny, i - 1, j, k)] >= 0.0 { q[fl_cell(nx, ny, i - 1, j, k)] } else { center }
+                let xp = if i + 1 < nx && solid[fl_cell(nx, ny, i + 1, j, k)] >= 0.0 { q[fl_cell(nx, ny, i + 1, j, k)] } else { center }
+                let ym = if j > 0 && solid[fl_cell(nx, ny, i, j - 1, k)] >= 0.0 { q[fl_cell(nx, ny, i, j - 1, k)] } else { center }
+                let yp = if j + 1 < ny && solid[fl_cell(nx, ny, i, j + 1, k)] >= 0.0 { q[fl_cell(nx, ny, i, j + 1, k)] } else { center }
+                let zm = if k > 0 && solid[fl_cell(nx, ny, i, j, k - 1)] >= 0.0 { q[fl_cell(nx, ny, i, j, k - 1)] } else { center }
+                let zp = if k + 1 < nz && solid[fl_cell(nx, ny, i, j, k + 1)] >= 0.0 { q[fl_cell(nx, ny, i, j, k + 1)] } else { center }
+                let lap = (xm + xp + ym + yp + zm + zp - 6.0 * center) / (cell * cell)
+                let err = (lap - div[c]).abs()
+                if err > residual { residual = err }
+            }
+        }
+    }
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 1..nx {
+                let left = fl_cell(nx, ny, i - 1, j, k)
+                let right = fl_cell(nx, ny, i, j, k)
+                if solid[left] >= 0.0 && solid[right] >= 0.0 {
+                    u[fl_u(nx, ny, i, j, k)] -= (q[right] - q[left]) / cell
+                }
+            }
+        }
+    }
+    for k in 0..nz {
+        for j in 1..ny {
+            for i in 0..nx {
+                let down = fl_cell(nx, ny, i, j - 1, k)
+                let up = fl_cell(nx, ny, i, j, k)
+                if solid[down] >= 0.0 && solid[up] >= 0.0 {
+                    v[fl_v(nx, ny, i, j, k)] -= (q[up] - q[down]) / cell
+                }
+            }
+        }
+    }
+    for k in 1..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let back = fl_cell(nx, ny, i, j, k - 1)
+                let front = fl_cell(nx, ny, i, j, k)
+                if solid[back] >= 0.0 && solid[front] >= 0.0 {
+                    w[fl_w(nx, ny, i, j, k)] -= (q[front] - q[back]) / cell
+                }
+            }
+        }
+    }
+    fl_enforce_boundaries(mut u, mut v, mut w, solid, solids, nx, ny, nz, origin, cell)
+    (fl_max_divergence(u, v, w, solid, nx, ny, nz, cell), residual)
+}
+
+fn fl_rasterize_solids(solids: Vec<FluidSolid>, nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let center = Vec3 { x: origin.x + (i.to_f64() + 0.5) * cell, y: origin.y + (j.to_f64() + 0.5) * cell, z: origin.z + (k.to_f64() + 0.5) * cell }
+                out.push(fl_solid_sdf(solids, center))
+            }
+        }
+    }
+    out
+}
+
+fn fl_digest_fields(tick: u64, fields: Vec<Vec<f64>>) -> u64 {
+    let hash: u64 = 1469598103934665603
+    hash = (hash ^ tick).wrapping_mul(1099511628211)
+    for f in 0..fields.len() {
+        for i in 0..fields[f].len() {
+            let quantized = (fields[f][i] * 1000000.0).floor().to_i64()
+            hash = (hash ^ quantized.to_u64()).wrapping_mul(1099511628211)
+        }
+    }
+    hash
+}
+
+// ------------------------------------------------------------- smoke
+
+pub struct SmokeCacheFrame {
+    pub tick: u64
+    pub u: Vec<f64>
+    pub v: Vec<f64>
+    pub w: Vec<f64>
+    pub density: Vec<f64>
+    pub temperature: Vec<f64>
+    pub fuel: Vec<f64>
+    pub pressure: Vec<f64>
+    pub emitted_density: f64
+    pub burned_fuel: f64
+    pub last_divergence: f64
+    pub last_residual: f64
+    pub last_substeps: u64
+}
+
+pub struct SmokeGrid {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub origin: Vec3
+    pub cell: f64
+    pub dt: f64
+    pub buoyancy: f64
+    pub smoke_weight: f64
+    pub vorticity: f64
+    pub dissipation: f64
+    pub cooling: f64
+    pub ambient: f64
+    pub ignition: f64
+    pub burn_rate: f64
+    pub heat_release: f64
+    pub smoke_yield: f64
+    pub wind: Vec3
+    pub drag: f64
+    pub pressure_iterations: u64
+    pub tick: u64
+    pub u: Vec<f64>
+    pub v: Vec<f64>
+    pub w: Vec<f64>
+    pub density: Vec<f64>
+    pub temperature: Vec<f64>
+    pub fuel: Vec<f64>
+    pub solid: Vec<f64>
+    pub pressure: Vec<f64>
+    pub sources: Vec<FluidSource>
+    pub solids: Vec<FluidSolid>
+    pub cache: Vec<SmokeCacheFrame>
+    pub emitted_density: f64
+    pub burned_fuel: f64
+    pub last_divergence: f64
+    pub last_residual: f64
+    pub last_substeps: u64
+}
+
+pub fn SmokeGrid.new(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, dt: f64) -> Option<SmokeGrid> {
+    if !fl_dims_valid(nx, ny, nz) || !fl_finite(origin) { return .None }
+    if !(cell > 0.0 && cell.is_finite()) || !(dt > 0.0 && dt.is_finite() && dt <= 1.0) { return .None }
+    let cells = nx * ny * nz
+    let u: Vec<f64> = []
+    for _ in 0..(nx + 1) * ny * nz { u.push(0.0) }
+    let v: Vec<f64> = []
+    for _ in 0..nx * (ny + 1) * nz { v.push(0.0) }
+    let w: Vec<f64> = []
+    for _ in 0..nx * ny * (nz + 1) { w.push(0.0) }
+    let density: Vec<f64> = []
+    let temperature: Vec<f64> = []
+    let fuel: Vec<f64> = []
+    let pressure: Vec<f64> = []
+    for _ in 0..cells { density.push(0.0); temperature.push(0.0); fuel.push(0.0); pressure.push(0.0) }
+    .Some(SmokeGrid {
+        nx: nx, ny: ny, nz: nz, origin: origin, cell: cell, dt: dt,
+        buoyancy: 1.0, smoke_weight: 0.0, vorticity: 0.0, dissipation: 0.0,
+        cooling: 0.0, ambient: 0.0, ignition: 0.5, burn_rate: 0.0,
+        heat_release: 0.0, smoke_yield: 0.0, wind: fl_zero(), drag: 0.0,
+        pressure_iterations: 60, tick: 0,
+        u: u, v: v, w: w, density: density, temperature: temperature,
+        fuel: fuel, solid: fl_rasterize_solids([], nx, ny, nz, origin, cell),
+        pressure: pressure, sources: [], solids: [], cache: [],
+        emitted_density: 0.0, burned_fuel: 0.0,
+        last_divergence: 0.0, last_residual: 0.0, last_substeps: 0
+    })
+}
+
+pub fn SmokeGrid.valid(g: SmokeGrid) -> bool {
+    if !fl_dims_valid(g.nx, g.ny, g.nz) || !fl_finite(g.origin) || !fl_finite(g.wind) { return false }
+    if !(g.cell > 0.0 && g.cell.is_finite()) || !(g.dt > 0.0 && g.dt.is_finite() && g.dt <= 1.0) { return false }
+    if g.u.len() != (g.nx + 1) * g.ny * g.nz || g.v.len() != g.nx * (g.ny + 1) * g.nz || g.w.len() != g.nx * g.ny * (g.nz + 1) { return false }
+    let cells = g.nx * g.ny * g.nz
+    if g.density.len() != cells || g.temperature.len() != cells || g.fuel.len() != cells || g.solid.len() != cells || g.pressure.len() != cells { return false }
+    if g.sources.len() > fluid_max_sources() || g.solids.len() > fluid_max_solids() { return false }
+    if g.pressure_iterations == 0 || g.pressure_iterations > 1000 { return false }
+    let params = [g.buoyancy, g.smoke_weight, g.vorticity, g.dissipation, g.cooling, g.ambient, g.ignition, g.burn_rate, g.heat_release, g.smoke_yield, g.drag]
+    for i in 0..params.len() {
+        if !params[i].is_finite() { return false }
+    }
+    if g.dissipation < 0.0 || g.cooling < 0.0 || g.burn_rate < 0.0 || g.drag < 0.0 || g.vorticity < 0.0 { return false }
+    for i in 0..g.sources.len() {
+        if !g.sources[i].valid() { return false }
+    }
+    for i in 0..g.solids.len() {
+        if !g.solids[i].valid() { return false }
+    }
+    true
+}
+
+pub fn SmokeGrid.time(g: SmokeGrid) -> f64 { g.tick.to_f64() * g.dt }
+pub fn SmokeGrid.cell_count(g: SmokeGrid) -> u64 { g.nx * g.ny * g.nz }
+pub fn SmokeGrid.bounds_max(g: SmokeGrid) -> Vec3 {
+    Vec3 { x: g.origin.x + g.nx.to_f64() * g.cell, y: g.origin.y + g.ny.to_f64() * g.cell, z: g.origin.z + g.nz.to_f64() * g.cell }
+}
+
+/// Estimated resident bytes of fields + cache (budget reporting).
+pub fn SmokeGrid.memory_bytes(g: SmokeGrid) -> u64 {
+    let floats = g.u.len() + g.v.len() + g.w.len() + g.density.len() + g.temperature.len() + g.fuel.len() + g.solid.len() + g.pressure.len()
+    let cached: u64 = 0
+    for i in 0..g.cache.len() {
+        cached += g.cache[i].u.len() + g.cache[i].v.len() + g.cache[i].w.len() + g.cache[i].density.len() + g.cache[i].temperature.len() + g.cache[i].fuel.len()
+    }
+    (floats + cached) * 8
+}
+
+pub fn SmokeGrid.add_source(mut g: SmokeGrid, source: FluidSource) -> Option<u64> {
+    if !source.valid() || g.sources.len() >= fluid_max_sources() { return .None }
+    let id = g.sources.len()
+    g.sources.push(source)
+    g.cache = []
+    .Some(id)
+}
+
+/// Edit a source in place (source-edit workflow); invalidates cache.
+pub fn SmokeGrid.set_source(mut g: SmokeGrid, id: u64, source: FluidSource) -> bool {
+    if id >= g.sources.len() || !source.valid() { return false }
+    g.sources[id] = source
+    g.cache = []
+    true
+}
+
+pub fn SmokeGrid.add_solid(mut g: SmokeGrid, solid: FluidSolid) -> Option<u64> {
+    if !solid.valid() || g.solids.len() >= fluid_max_solids() { return .None }
+    let id = g.solids.len()
+    g.solids.push(solid)
+    g.solid = fl_rasterize_solids(g.solids.clone(), g.nx, g.ny, g.nz, g.origin, g.cell)
+    g.cache = []
+    .Some(id)
+}
+
+/// Move/edit a solid and re-rasterize its boundary mask.
+pub fn SmokeGrid.set_solid(mut g: SmokeGrid, id: u64, solid: FluidSolid) -> bool {
+    if id >= g.solids.len() || !solid.valid() { return false }
+    g.solids[id] = solid
+    g.solid = fl_rasterize_solids(g.solids.clone(), g.nx, g.ny, g.nz, g.origin, g.cell)
+    g.cache = []
+    true
+}
+
+pub fn SmokeGrid.set_physics(mut g: SmokeGrid, buoyancy: f64, smoke_weight: f64, vorticity: f64, dissipation: f64, cooling: f64) -> bool {
+    if !buoyancy.is_finite() || !smoke_weight.is_finite() || !(vorticity >= 0.0 && vorticity.is_finite()) { return false }
+    if !(dissipation >= 0.0 && dissipation.is_finite()) || !(cooling >= 0.0 && cooling.is_finite()) { return false }
+    g.buoyancy = buoyancy
+    g.smoke_weight = smoke_weight
+    g.vorticity = vorticity
+    g.dissipation = dissipation
+    g.cooling = cooling
+    g.cache = []
+    true
+}
+
+pub fn SmokeGrid.set_combustion(mut g: SmokeGrid, ambient: f64, ignition: f64, burn_rate: f64, heat_release: f64, smoke_yield: f64) -> bool {
+    if !ambient.is_finite() || !ignition.is_finite() || !heat_release.is_finite() || !smoke_yield.is_finite() { return false }
+    if !(burn_rate >= 0.0 && burn_rate.is_finite()) { return false }
+    g.ambient = ambient
+    g.ignition = ignition
+    g.burn_rate = burn_rate
+    g.heat_release = heat_release
+    g.smoke_yield = smoke_yield
+    g.cache = []
+    true
+}
+
+pub fn SmokeGrid.set_wind(mut g: SmokeGrid, wind: Vec3, drag: f64) -> bool {
+    if !fl_finite(wind) || !(drag >= 0.0 && drag.is_finite()) { return false }
+    g.wind = wind
+    g.drag = drag
+    g.cache = []
+    true
+}
+
+pub fn SmokeGrid.set_pressure_iterations(mut g: SmokeGrid, iterations: u64) -> bool {
+    if iterations == 0 || iterations > 1000 { return false }
+    g.pressure_iterations = iterations
+    true
+}
+
+/// Directly seed a cell (fixtures / authored initial conditions).
+pub fn SmokeGrid.set_cell(mut g: SmokeGrid, i: u64, j: u64, k: u64, density: f64, temperature: f64, fuel: f64) -> bool {
+    if i >= g.nx || j >= g.ny || k >= g.nz { return false }
+    if !(density >= 0.0 && density.is_finite()) || !temperature.is_finite() || !(fuel >= 0.0 && fuel.is_finite()) { return false }
+    let c = fl_cell(g.nx, g.ny, i, j, k)
+    if g.solid[c] < 0.0 { return false }
+    g.density[c] = density
+    g.temperature[c] = temperature
+    g.fuel[c] = fuel
+    true
+}
+
+pub fn SmokeGrid.cell_density(g: SmokeGrid, i: u64, j: u64, k: u64) -> Option<f64> {
+    if i >= g.nx || j >= g.ny || k >= g.nz { return .None }
+    .Some(g.density[fl_cell(g.nx, g.ny, i, j, k)])
+}
+
+pub fn SmokeGrid.sample_density(g: SmokeGrid, p: Vec3) -> f64 {
+    fl_sample(g.density, g.nx, g.ny, g.nz, g.origin, g.cell, Vec3 { x: 0.5, y: 0.5, z: 0.5 }, p)
+}
+
+pub fn SmokeGrid.sample_temperature(g: SmokeGrid, p: Vec3) -> f64 {
+    fl_sample(g.temperature, g.nx, g.ny, g.nz, g.origin, g.cell, Vec3 { x: 0.5, y: 0.5, z: 0.5 }, p)
+}
+
+pub fn SmokeGrid.sample_velocity(g: SmokeGrid, p: Vec3) -> Vec3 {
+    fl_velocity_at(g.u, g.v, g.w, g.nx, g.ny, g.nz, g.origin, g.cell, p)
+}
+
+@derive(Copy)
+pub struct FluidDiagnostics {
+    pub tick: u64
+    pub time: f64
+    pub total_density: f64
+    pub total_temperature: f64
+    pub total_fuel: f64
+    pub max_density: f64
+    pub max_temperature: f64
+    pub max_speed: f64
+    pub kinetic_energy: f64
+    pub center_of_mass: Vec3
+    pub emitted_density: f64
+    pub burned_fuel: f64
+    pub divergence: f64
+    pub residual: f64
+    pub substeps: u64
+    pub active_cells: u64
+}
+
+pub fn SmokeGrid.diagnostics(g: SmokeGrid) -> FluidDiagnostics {
+    let vol = g.cell * g.cell * g.cell
+    let total_density = 0.0
+    let total_temperature = 0.0
+    let total_fuel = 0.0
+    let max_density = 0.0
+    let max_temperature = 0.0
+    let kinetic = 0.0
+    let com = fl_zero()
+    let active: u64 = 0
+    for k in 0..g.nz {
+        for j in 0..g.ny {
+            for i in 0..g.nx {
+                let c = fl_cell(g.nx, g.ny, i, j, k)
+                total_density += g.density[c] * vol
+                total_temperature += g.temperature[c] * vol
+                total_fuel += g.fuel[c] * vol
+                if g.density[c] > max_density { max_density = g.density[c] }
+                if g.temperature[c] > max_temperature { max_temperature = g.temperature[c] }
+                if g.density[c] > 0.000001 { active += 1 }
+                let center = Vec3 { x: g.origin.x + (i.to_f64() + 0.5) * g.cell, y: g.origin.y + (j.to_f64() + 0.5) * g.cell, z: g.origin.z + (k.to_f64() + 0.5) * g.cell }
+                com = com.add(center.scale(g.density[c] * vol))
+                let vel = fl_velocity_at(g.u, g.v, g.w, g.nx, g.ny, g.nz, g.origin, g.cell, center)
+                kinetic += 0.5 * vel.dot(vel) * vol
+            }
+        }
+    }
+    let max_speed = 0.0
+    for i in 0..g.u.len() { if g.u[i].abs() > max_speed { max_speed = g.u[i].abs() } }
+    for i in 0..g.v.len() { if g.v[i].abs() > max_speed { max_speed = g.v[i].abs() } }
+    for i in 0..g.w.len() { if g.w[i].abs() > max_speed { max_speed = g.w[i].abs() } }
+    let center_of_mass = if total_density > 0.0 { com.scale(1.0 / total_density) } else { fl_zero() }
+    FluidDiagnostics {
+        tick: g.tick, time: g.time(), total_density: total_density,
+        total_temperature: total_temperature, total_fuel: total_fuel,
+        max_density: max_density, max_temperature: max_temperature,
+        max_speed: max_speed, kinetic_energy: kinetic,
+        center_of_mass: center_of_mass, emitted_density: g.emitted_density,
+        burned_fuel: g.burned_fuel, divergence: g.last_divergence,
+        residual: g.last_residual, substeps: g.last_substeps, active_cells: active
+    }
+}
+
+pub fn SmokeGrid.digest(g: SmokeGrid) -> u64 {
+    fl_digest_fields(g.tick, [g.u.clone(), g.v.clone(), g.w.clone(), g.density.clone(), g.temperature.clone(), g.fuel.clone()])
+}
+
+fn fl_smoke_frame(g: SmokeGrid) -> SmokeCacheFrame {
+    SmokeCacheFrame {
+        tick: g.tick, u: g.u.clone(), v: g.v.clone(), w: g.w.clone(),
+        density: g.density.clone(), temperature: g.temperature.clone(), fuel: g.fuel.clone(), pressure: g.pressure.clone(),
+        emitted_density: g.emitted_density, burned_fuel: g.burned_fuel,
+        last_divergence: g.last_divergence, last_residual: g.last_residual, last_substeps: g.last_substeps
+    }
+}
+
+fn fl_smoke_restore(mut g: SmokeGrid, move frame: SmokeCacheFrame) -> bool {
+    if frame.u.len() != g.u.len() || frame.v.len() != g.v.len() || frame.w.len() != g.w.len() { return false }
+    if frame.density.len() != g.density.len() || frame.temperature.len() != g.temperature.len() || frame.fuel.len() != g.fuel.len() || frame.pressure.len() != g.pressure.len() { return false }
+    g.tick = frame.tick
+    g.u = frame.u
+    g.v = frame.v
+    g.w = frame.w
+    g.density = frame.density
+    g.temperature = frame.temperature
+    g.fuel = frame.fuel
+    g.pressure = frame.pressure
+    g.emitted_density = frame.emitted_density
+    g.burned_fuel = frame.burned_fuel
+    g.last_divergence = frame.last_divergence
+    g.last_residual = frame.last_residual
+    g.last_substeps = frame.last_substeps
+    true
+}
+
+pub fn SmokeGrid.cache_bake(mut g: SmokeGrid) -> bool {
+    for i in 0..g.cache.len() {
+        if g.cache[i].tick == g.tick {
+            g.cache[i] = fl_smoke_frame(g)
+            return true
+        }
+    }
+    if g.cache.len() >= fluid_max_cache_frames() { return false }
+    g.cache.push(fl_smoke_frame(g))
+    true
+}
+
+pub fn SmokeGrid.cache_restore(mut g: SmokeGrid, tick: u64) -> bool {
+    for i in 0..g.cache.len() {
+        if g.cache[i].tick == tick {
+            return fl_smoke_restore(mut g, move g.cache[i].clone())
+        }
+    }
+    false
+}
+
+pub fn SmokeGrid.cache_frames(g: SmokeGrid) -> u64 { g.cache.len() }
+
+pub fn SmokeGrid.reset(mut g: SmokeGrid) {
+    for i in 0..g.u.len() { g.u[i] = 0.0 }
+    for i in 0..g.v.len() { g.v[i] = 0.0 }
+    for i in 0..g.w.len() { g.w[i] = 0.0 }
+    for i in 0..g.density.len() { g.density[i] = 0.0; g.temperature[i] = g.ambient; g.fuel[i] = 0.0; g.pressure[i] = 0.0 }
+    g.tick = 0
+    g.emitted_density = 0.0
+    g.burned_fuel = 0.0
+    g.last_divergence = 0.0
+    g.last_residual = 0.0
+    g.last_substeps = 0
+}
+
+fn fl_smoke_substep(mut g: SmokeGrid, h: f64) {
+    let nx = g.nx
+    let ny = g.ny
+    let nz = g.nz
+    let vol = g.cell * g.cell * g.cell
+    // Sources + combustion.
+    for s in 0..g.sources.len() {
+        let source = g.sources[s]
+        if !source.enabled { continue }
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let c = fl_cell(nx, ny, i, j, k)
+                    if g.solid[c] < 0.0 { continue }
+                    let center = Vec3 { x: g.origin.x + (i.to_f64() + 0.5) * g.cell, y: g.origin.y + (j.to_f64() + 0.5) * g.cell, z: g.origin.z + (k.to_f64() + 0.5) * g.cell }
+                    let d = ss_len(center.sub(source.center))
+                    if d < source.radius {
+                        let falloff = 1.0 - d / source.radius
+                        let weight = falloff * falloff
+                        let added = source.density_rate * h * weight
+                        g.density[c] += added
+                        g.emitted_density += added * vol
+                        g.temperature[c] += source.temperature_rate * h * weight
+                        g.fuel[c] += source.fuel_rate * h * weight
+                    }
+                }
+            }
+        }
+        // Drive faces inside the source toward its velocity.
+        let blend = fl_clamp(h * 4.0, 0.0, 1.0)
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx + 1 {
+                    let p = Vec3 { x: g.origin.x + i.to_f64() * g.cell, y: g.origin.y + (j.to_f64() + 0.5) * g.cell, z: g.origin.z + (k.to_f64() + 0.5) * g.cell }
+                    if ss_len(p.sub(source.center)) < source.radius {
+                        let idx = fl_u(nx, ny, i, j, k)
+                        g.u[idx] = fl_lerp(g.u[idx], source.velocity.x, blend)
+                    }
+                }
+            }
+        }
+        for k in 0..nz {
+            for j in 0..ny + 1 {
+                for i in 0..nx {
+                    let p = Vec3 { x: g.origin.x + (i.to_f64() + 0.5) * g.cell, y: g.origin.y + j.to_f64() * g.cell, z: g.origin.z + (k.to_f64() + 0.5) * g.cell }
+                    if ss_len(p.sub(source.center)) < source.radius {
+                        let idx = fl_v(nx, ny, i, j, k)
+                        g.v[idx] = fl_lerp(g.v[idx], source.velocity.y, blend)
+                    }
+                }
+            }
+        }
+        for k in 0..nz + 1 {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let p = Vec3 { x: g.origin.x + (i.to_f64() + 0.5) * g.cell, y: g.origin.y + (j.to_f64() + 0.5) * g.cell, z: g.origin.z + k.to_f64() * g.cell }
+                    if ss_len(p.sub(source.center)) < source.radius {
+                        let idx = fl_w(nx, ny, i, j, k)
+                        g.w[idx] = fl_lerp(g.w[idx], source.velocity.z, blend)
+                    }
+                }
+            }
+        }
+    }
+    if g.burn_rate > 0.0 {
+        for c in 0..g.density.len() {
+            if g.solid[c] < 0.0 { continue }
+            if g.fuel[c] > 0.0 && g.temperature[c] > g.ignition {
+                let burn = g.fuel[c].min(g.burn_rate * h * (1.0 + g.temperature[c] - g.ignition))
+                g.fuel[c] -= burn
+                g.temperature[c] += g.heat_release * burn
+                g.density[c] += g.smoke_yield * burn
+                g.burned_fuel += burn * vol
+            }
+        }
+    }
+    // Buoyancy + smoke weight on v faces.
+    for k in 0..nz {
+        for j in 1..ny {
+            for i in 0..nx {
+                let down = fl_cell(nx, ny, i, j - 1, k)
+                let up = fl_cell(nx, ny, i, j, k)
+                let temp = 0.5 * (g.temperature[down] + g.temperature[up])
+                let dens = 0.5 * (g.density[down] + g.density[up])
+                g.v[fl_v(nx, ny, i, j, k)] += h * (g.buoyancy * (temp - g.ambient) - g.smoke_weight * dens)
+            }
+        }
+    }
+    // Vorticity confinement (cell curl, eta x omega force).
+    if g.vorticity > 0.0 {
+        let curl: Vec<Vec3> = []
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let center = Vec3 { x: g.origin.x + (i.to_f64() + 0.5) * g.cell, y: g.origin.y + (j.to_f64() + 0.5) * g.cell, z: g.origin.z + (k.to_f64() + 0.5) * g.cell }
+                    let e = g.cell
+                    let vx_p = fl_velocity_at(g.u, g.v, g.w, nx, ny, nz, g.origin, g.cell, center.add(Vec3 { x: e, y: 0.0, z: 0.0 }))
+                    let vx_m = fl_velocity_at(g.u, g.v, g.w, nx, ny, nz, g.origin, g.cell, center.sub(Vec3 { x: e, y: 0.0, z: 0.0 }))
+                    let vy_p = fl_velocity_at(g.u, g.v, g.w, nx, ny, nz, g.origin, g.cell, center.add(Vec3 { x: 0.0, y: e, z: 0.0 }))
+                    let vy_m = fl_velocity_at(g.u, g.v, g.w, nx, ny, nz, g.origin, g.cell, center.sub(Vec3 { x: 0.0, y: e, z: 0.0 }))
+                    let vz_p = fl_velocity_at(g.u, g.v, g.w, nx, ny, nz, g.origin, g.cell, center.add(Vec3 { x: 0.0, y: 0.0, z: e }))
+                    let vz_m = fl_velocity_at(g.u, g.v, g.w, nx, ny, nz, g.origin, g.cell, center.sub(Vec3 { x: 0.0, y: 0.0, z: e }))
+                    curl.push(Vec3 {
+                        x: ((vy_p.z - vy_m.z) - (vz_p.y - vz_m.y)) / (2.0 * e)
+                        y: ((vz_p.x - vz_m.x) - (vx_p.z - vx_m.z)) / (2.0 * e)
+                        z: ((vx_p.y - vx_m.y) - (vy_p.x - vy_m.x)) / (2.0 * e)
+                    })
+                }
+            }
+        }
+        let force: Vec<Vec3> = []
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let xm = if i > 0 { ss_len(curl[fl_cell(nx, ny, i - 1, j, k)]) } else { ss_len(curl[fl_cell(nx, ny, i, j, k)]) }
+                    let xp = if i + 1 < nx { ss_len(curl[fl_cell(nx, ny, i + 1, j, k)]) } else { ss_len(curl[fl_cell(nx, ny, i, j, k)]) }
+                    let ym = if j > 0 { ss_len(curl[fl_cell(nx, ny, i, j - 1, k)]) } else { ss_len(curl[fl_cell(nx, ny, i, j, k)]) }
+                    let yp = if j + 1 < ny { ss_len(curl[fl_cell(nx, ny, i, j + 1, k)]) } else { ss_len(curl[fl_cell(nx, ny, i, j, k)]) }
+                    let zm = if k > 0 { ss_len(curl[fl_cell(nx, ny, i, j, k - 1)]) } else { ss_len(curl[fl_cell(nx, ny, i, j, k)]) }
+                    let zp = if k + 1 < nz { ss_len(curl[fl_cell(nx, ny, i, j, k + 1)]) } else { ss_len(curl[fl_cell(nx, ny, i, j, k)]) }
+                    let eta = Vec3 { x: (xp - xm) / (2.0 * g.cell), y: (yp - ym) / (2.0 * g.cell), z: (zp - zm) / (2.0 * g.cell) }
+                    let eta_len = ss_len(eta)
+                    if eta_len > 0.000000001 {
+                        force.push(eta.scale(1.0 / eta_len).cross(curl[fl_cell(nx, ny, i, j, k)]).scale(g.vorticity * g.cell))
+                    } else {
+                        force.push(fl_zero())
+                    }
+                }
+            }
+        }
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 1..nx {
+                    let f = force[fl_cell(nx, ny, i - 1, j, k)].add(force[fl_cell(nx, ny, i, j, k)]).scale(0.5)
+                    g.u[fl_u(nx, ny, i, j, k)] += h * f.x
+                }
+            }
+        }
+        for k in 0..nz {
+            for j in 1..ny {
+                for i in 0..nx {
+                    let f = force[fl_cell(nx, ny, i, j - 1, k)].add(force[fl_cell(nx, ny, i, j, k)]).scale(0.5)
+                    g.v[fl_v(nx, ny, i, j, k)] += h * f.y
+                }
+            }
+        }
+        for k in 1..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let f = force[fl_cell(nx, ny, i, j, k - 1)].add(force[fl_cell(nx, ny, i, j, k)]).scale(0.5)
+                    g.w[fl_w(nx, ny, i, j, k)] += h * f.z
+                }
+            }
+        }
+    }
+    // Wind drag.
+    if g.drag > 0.0 {
+        let blend = fl_clamp(h * g.drag, 0.0, 1.0)
+        for i in 0..g.u.len() { g.u[i] = fl_lerp(g.u[i], g.wind.x, blend) }
+        for i in 0..g.v.len() { g.v[i] = fl_lerp(g.v[i], g.wind.y, blend) }
+        for i in 0..g.w.len() { g.w[i] = fl_lerp(g.w[i], g.wind.z, blend) }
+    }
+    fl_enforce_boundaries(mut g.u, mut g.v, mut g.w, g.solid.clone(), g.solids.clone(), nx, ny, nz, g.origin, g.cell)
+    // Semi-Lagrangian velocity advection.
+    let old_u = g.u.clone()
+    let old_v = g.v.clone()
+    let old_w = g.w.clone()
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx + 1 {
+                let p = Vec3 { x: g.origin.x + i.to_f64() * g.cell, y: g.origin.y + (j.to_f64() + 0.5) * g.cell, z: g.origin.z + (k.to_f64() + 0.5) * g.cell }
+                let vel = fl_velocity_at(old_u, old_v, old_w, nx, ny, nz, g.origin, g.cell, p)
+                g.u[fl_u(nx, ny, i, j, k)] = fl_velocity_at(old_u, old_v, old_w, nx, ny, nz, g.origin, g.cell, p.sub(vel.scale(h))).x
+            }
+        }
+    }
+    for k in 0..nz {
+        for j in 0..ny + 1 {
+            for i in 0..nx {
+                let p = Vec3 { x: g.origin.x + (i.to_f64() + 0.5) * g.cell, y: g.origin.y + j.to_f64() * g.cell, z: g.origin.z + (k.to_f64() + 0.5) * g.cell }
+                let vel = fl_velocity_at(old_u, old_v, old_w, nx, ny, nz, g.origin, g.cell, p)
+                g.v[fl_v(nx, ny, i, j, k)] = fl_velocity_at(old_u, old_v, old_w, nx, ny, nz, g.origin, g.cell, p.sub(vel.scale(h))).y
+            }
+        }
+    }
+    for k in 0..nz + 1 {
+        for j in 0..ny {
+            for i in 0..nx {
+                let p = Vec3 { x: g.origin.x + (i.to_f64() + 0.5) * g.cell, y: g.origin.y + (j.to_f64() + 0.5) * g.cell, z: g.origin.z + k.to_f64() * g.cell }
+                let vel = fl_velocity_at(old_u, old_v, old_w, nx, ny, nz, g.origin, g.cell, p)
+                g.w[fl_w(nx, ny, i, j, k)] = fl_velocity_at(old_u, old_v, old_w, nx, ny, nz, g.origin, g.cell, p.sub(vel.scale(h))).z
+            }
+        }
+    }
+    // Scalar advection with the advected velocity field.
+    let old_density = g.density.clone()
+    let old_temperature = g.temperature.clone()
+    let old_fuel = g.fuel.clone()
+    let center_offset = Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = fl_cell(nx, ny, i, j, k)
+                if g.solid[c] < 0.0 {
+                    g.density[c] = 0.0
+                    g.temperature[c] = g.ambient
+                    g.fuel[c] = 0.0
+                    continue
+                }
+                let p = Vec3 { x: g.origin.x + (i.to_f64() + 0.5) * g.cell, y: g.origin.y + (j.to_f64() + 0.5) * g.cell, z: g.origin.z + (k.to_f64() + 0.5) * g.cell }
+                let vel = fl_velocity_at(g.u, g.v, g.w, nx, ny, nz, g.origin, g.cell, p)
+                let back = p.sub(vel.scale(h))
+                g.density[c] = fl_sample(old_density, nx, ny, nz, g.origin, g.cell, center_offset, back).max(0.0)
+                g.temperature[c] = fl_sample(old_temperature, nx, ny, nz, g.origin, g.cell, center_offset, back)
+                g.fuel[c] = fl_sample(old_fuel, nx, ny, nz, g.origin, g.cell, center_offset, back).max(0.0)
+            }
+        }
+    }
+    // Dissipation + cooling.
+    let density_factor = 1.0 / (1.0 + g.dissipation * h)
+    let cool_factor = 1.0 / (1.0 + g.cooling * h)
+    for c in 0..g.density.len() {
+        g.density[c] *= density_factor
+        g.fuel[c] *= density_factor
+        g.temperature[c] = g.ambient + (g.temperature[c] - g.ambient) * cool_factor
+    }
+    fl_enforce_boundaries(mut g.u, mut g.v, mut g.w, g.solid.clone(), g.solids.clone(), nx, ny, nz, g.origin, g.cell)
+    let projected = fl_project(mut g.u, mut g.v, mut g.w, mut g.pressure, g.solid.clone(), g.solids.clone(), nx, ny, nz, g.origin, g.cell, g.pressure_iterations)
+    g.last_divergence = projected.0
+    g.last_residual = projected.1
+}
+
+pub fn SmokeGrid.step(mut g: SmokeGrid) -> bool {
+    if !g.valid() { return false }
+    let backup = fl_smoke_frame(g)
+    let max_speed = g.diagnostics().max_speed
+    let source_speed = 0.0
+    for i in 0..g.sources.len() {
+        let s = ss_len(g.sources[i].velocity)
+        if s > source_speed { source_speed = s }
+    }
+    let speed = max_speed.max(source_speed)
+    let needed = (speed * g.dt / (0.5 * g.cell)).ceil().to_u64()
+    let substeps = fl_umin(fl_umax(needed, 1), 16)
+    g.last_substeps = substeps
+    let h = g.dt / substeps.to_f64()
+    for _ in 0..substeps {
+        fl_smoke_substep(mut g, h)
+    }
+    // Non-finite guard: preserve the previous committed tick.
+    for i in 0..g.density.len() {
+        if !g.density[i].is_finite() || !g.temperature[i].is_finite() || !g.fuel[i].is_finite() {
+            fl_smoke_restore(mut g, move backup.clone())
+            return false
+        }
+    }
+    for i in 0..g.u.len() { if !g.u[i].is_finite() { fl_smoke_restore(mut g, move backup.clone()); return false } }
+    for i in 0..g.v.len() { if !g.v[i].is_finite() { fl_smoke_restore(mut g, move backup.clone()); return false } }
+    for i in 0..g.w.len() { if !g.w[i].is_finite() { fl_smoke_restore(mut g, move backup.clone()); return false } }
+    g.tick += 1
+    true
+}
+
+pub fn SmokeGrid.step_n(mut g: SmokeGrid, steps: u64) -> bool {
+    if steps == 0 || steps > 100000 { return false }
+    for _ in 0..steps {
+        if !g.step() { return false }
+    }
+    true
+}
+
+/// Seek to absolute time: nearest cache frame at or before the
+/// target, else reset, then deterministic replay.
+pub fn SmokeGrid.seek(mut g: SmokeGrid, time: f64) -> bool {
+    if !(time >= 0.0 && time.is_finite()) { return false }
+    let target = (time / g.dt).round().to_u64()
+    if target == g.tick { return true }
+    let best: Option<u64> = .None
+    for i in 0..g.cache.len() {
+        if g.cache[i].tick <= target {
+            if best is .Some(found) {
+                if g.cache[i].tick > g.cache[found].tick { best = .Some(i) }
+            } else {
+                best = .Some(i)
+            }
+        }
+    }
+    if best is .Some(index) {
+        if g.cache[index].tick > g.tick || target < g.tick {
+            if !fl_smoke_restore(mut g, move g.cache[index].clone()) { return false }
+        }
+    } else if target < g.tick {
+        g.reset()
+    }
+    if target > g.tick {
+        return g.step_n(target - g.tick)
+    }
+    true
+}
+
+// ---------------------------------------------------------- SDF volume
+
+/// Signed-distance volume on a node grid (values at grid nodes,
+/// negative inside). Node counts are nx,ny,nz.
+pub struct SdfVolume {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub origin: Vec3
+    pub cell: f64
+    pub values: Vec<f64>
+}
+
+pub fn SdfVolume.new(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, fill: f64) -> Option<SdfVolume> {
+    if !fl_dims_valid(nx, ny, nz) || !fl_finite(origin) { return .None }
+    if !(cell > 0.0 && cell.is_finite()) || !fill.is_finite() { return .None }
+    let values: Vec<f64> = []
+    for _ in 0..nx * ny * nz { values.push(fill) }
+    .Some(SdfVolume { nx: nx, ny: ny, nz: nz, origin: origin, cell: cell, values: values })
+}
+
+pub fn SdfVolume.valid(v: SdfVolume) -> bool {
+    fl_dims_valid(v.nx, v.ny, v.nz) && fl_finite(v.origin)
+        && v.cell > 0.0 && v.cell.is_finite() && v.values.len() == v.nx * v.ny * v.nz
+}
+
+fn fl_sdf_from_fn(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, solids: Vec<FluidSolid>) -> Option<SdfVolume> {
+    if SdfVolume.new(nx, ny, nz, origin, cell, 0.0) is .Some(volume) {
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let p = Vec3 { x: origin.x + i.to_f64() * cell, y: origin.y + j.to_f64() * cell, z: origin.z + k.to_f64() * cell }
+                    volume.values[fl_cell(nx, ny, i, j, k)] = fl_solid_sdf(solids, p)
+                }
+            }
+        }
+        return .Some(volume)
+    }
+    .None
+}
+
+pub fn SdfVolume.sphere(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, center: Vec3, radius: f64) -> Option<SdfVolume> {
+    if !(radius > 0.0 && radius.is_finite()) || !fl_finite(center) { return .None }
+    fl_sdf_from_fn(nx, ny, nz, origin, cell, [FluidSolid.sphere(center, radius)])
+}
+
+pub fn SdfVolume.box(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, center: Vec3, half: Vec3) -> Option<SdfVolume> {
+    let solid = FluidSolid.box(center, half)
+    if !solid.valid() { return .None }
+    fl_sdf_from_fn(nx, ny, nz, origin, cell, [solid])
+}
+
+fn fl_sdf_compatible(a: SdfVolume, b: SdfVolume) -> bool {
+    a.valid() && b.valid() && a.nx == b.nx && a.ny == b.ny && a.nz == b.nz
+        && a.cell == b.cell && a.origin.x == b.origin.x && a.origin.y == b.origin.y && a.origin.z == b.origin.z
+}
+
+/// Union: pointwise min.
+pub fn SdfVolume.union(a: SdfVolume, b: SdfVolume) -> Option<SdfVolume> {
+    if !fl_sdf_compatible(a, b) { return .None }
+    let out = a.clone()
+    for i in 0..out.values.len() {
+        out.values[i] = out.values[i].min(b.values[i])
+    }
+    .Some(out)
+}
+
+/// Subtraction a - b: pointwise max(a, -b).
+pub fn SdfVolume.subtract(a: SdfVolume, b: SdfVolume) -> Option<SdfVolume> {
+    if !fl_sdf_compatible(a, b) { return .None }
+    let out = a.clone()
+    for i in 0..out.values.len() {
+        out.values[i] = out.values[i].max(-b.values[i])
+    }
+    .Some(out)
+}
+
+/// Intersection: pointwise max.
+pub fn SdfVolume.intersect(a: SdfVolume, b: SdfVolume) -> Option<SdfVolume> {
+    if !fl_sdf_compatible(a, b) { return .None }
+    let out = a.clone()
+    for i in 0..out.values.len() {
+        out.values[i] = out.values[i].max(b.values[i])
+    }
+    .Some(out)
+}
+
+/// Polynomial smooth union; blend radius k > 0. The result is
+/// bounded: min(a,b) - k/4 <= smin <= min(a,b).
+pub fn SdfVolume.smooth_union(a: SdfVolume, b: SdfVolume, k: f64) -> Option<SdfVolume> {
+    if !fl_sdf_compatible(a, b) || !(k > 0.0 && k.is_finite()) { return .None }
+    let out = a.clone()
+    for i in 0..out.values.len() {
+        let x = out.values[i]
+        let y = b.values[i]
+        let h = fl_clamp(0.5 + 0.5 * (y - x) / k, 0.0, 1.0)
+        out.values[i] = fl_lerp(y, x, h) - k * h * (1.0 - h)
+    }
+    .Some(out)
+}
+
+pub fn SdfVolume.sample(v: SdfVolume, p: Vec3) -> f64 {
+    fl_sample(v.values, v.nx, v.ny, v.nz, v.origin, v.cell, fl_zero(), p)
+}
+
+/// Approximate enclosed volume: inside-node fraction x domain volume
+/// with a linear ramp across the zero crossing band.
+pub fn SdfVolume.enclosed_volume(v: SdfVolume) -> f64 {
+    let total = 0.0
+    for i in 0..v.values.len() {
+        total += fl_clamp(0.5 - v.values[i] / v.cell, 0.0, 1.0)
+    }
+    total * v.cell * v.cell * v.cell
+}
+
+fn fl_closest_on_triangle(p: Vec3, t: Triangle) -> Vec3 {
+    // Barycentric region test (Ericson, Real-Time Collision Detection).
+    let ab = t.b.sub(t.a)
+    let ac = t.c.sub(t.a)
+    let ap = p.sub(t.a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return t.a }
+    let bp = p.sub(t.b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return t.b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let s = d1 / (d1 - d3)
+        return t.a.add(ab.scale(s))
+    }
+    let cp = p.sub(t.c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return t.c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let s = d2 / (d2 - d6)
+        return t.a.add(ac.scale(s))
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let s = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return t.b.add(t.c.sub(t.b).scale(s))
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let s = vb * denom
+    let w = vc * denom
+    t.a.add(ab.scale(s)).add(ac.scale(w))
+}
+
+/// Mesh-to-volume: signed distance at grid nodes; sign from the
+/// closest triangle's geometric normal (closed, consistently wound
+/// meshes). Triangles are world-space.
+pub fn SdfVolume.from_triangles(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, triangles: Vec<Triangle>) -> Option<SdfVolume> {
+    if triangles.len() == 0 || triangles.len() > 262144 { return .None }
+    if SdfVolume.new(nx, ny, nz, origin, cell, 0.0) is .Some(volume) {
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let p = Vec3 { x: origin.x + i.to_f64() * cell, y: origin.y + j.to_f64() * cell, z: origin.z + k.to_f64() * cell }
+                    let best = 1.0e30
+                    let sign: f64 = 1.0
+                    for f in 0..triangles.len() {
+                        let t = triangles[f]
+                        let closest = fl_closest_on_triangle(p, t)
+                        let d = ss_len(p.sub(closest))
+                        if d < best {
+                            best = d
+                            let normal = t.b.sub(t.a).cross(t.c.sub(t.a))
+                            sign = if normal.dot(p.sub(closest)) >= 0.0 { 1.0 } else { -1.0 }
+                        }
+                    }
+                    volume.values[fl_cell(nx, ny, i, j, k)] = sign * best
+                }
+            }
+        }
+        return .Some(volume)
+    }
+    .None
+}
+
+// Marching tetrahedra with edge-key vertex welding. `inside` selects
+// values below iso (SDF) or above iso (density fields).
+struct FlWeld {
+    keys: Vec<u64>
+    vals: Vec<u64>
+    mask: u64
+}
+
+fn fl_weld_new(capacity: u64) -> FlWeld {
+    let size: u64 = 1024
+    while size < capacity * 4 { size *= 2 }
+    let keys: Vec<u64> = []
+    let vals: Vec<u64> = []
+    for _ in 0..size { keys.push(18446744073709551615u64); vals.push(0) }
+    FlWeld { keys: keys, vals: vals, mask: size - 1 }
+}
+
+fn fl_weld_get(mut weld: FlWeld, key: u64) -> Option<u64> {
+    let slot = (key.wrapping_mul(11400714819323198485u64) >> 32) & weld.mask
+    while true {
+        if weld.keys[slot] == 18446744073709551615u64 { return .None }
+        if weld.keys[slot] == key { return .Some(weld.vals[slot]) }
+        slot = (slot + 1) & weld.mask
+    }
+    .None
+}
+
+fn fl_weld_put(mut weld: FlWeld, key: u64, value: u64) {
+    let slot = (key.wrapping_mul(11400714819323198485u64) >> 32) & weld.mask
+    while weld.keys[slot] != 18446744073709551615u64 && weld.keys[slot] != key {
+        slot = (slot + 1) & weld.mask
+    }
+    weld.keys[slot] = key
+    weld.vals[slot] = value
+}
+
+fn fl_iso_vertex(mut mesh: Mesh, mut weld: FlWeld, a_node: u64, b_node: u64, a_pos: Vec3, b_pos: Vec3, a_val: f64, b_val: f64, iso: f64) -> u64 {
+    let denom = b_val - a_val
+    let t = if denom == 0.0 { 0.5 } else { fl_clamp((iso - a_val) / denom, 0.0, 1.0) }
+    // Vertices landing exactly on a grid node weld by node, not by
+    // edge, so exact iso hits cannot split the surface.
+    let key = if t <= 0.0 {
+        a_node + 9223372036854775808u64
+    } else if t >= 1.0 {
+        b_node + 9223372036854775808u64
+    } else {
+        fl_umin(a_node, b_node) * 4294967296 + fl_umax(a_node, b_node)
+    }
+    if fl_weld_get(mut weld, key) is .Some(found) { return found }
+    let pos = a_pos.add(b_pos.sub(a_pos).scale(t))
+    let id = mesh.add_vertex(pos)
+    fl_weld_put(mut weld, key, id)
+    id
+}
+
+fn fl_iso_triangle(mut mesh: Mesh, va: u64, vb: u64, vc: u64, outward: Vec3) {
+    if va == vb || vb == vc || va == vc { return }
+    if mesh.vertex(va) is .Some(qa) {
+        if mesh.vertex(vb) is .Some(qb) {
+            if mesh.vertex(vc) is .Some(qc) {
+                let normal = qb.sub(qa).cross(qc.sub(qa))
+                if normal.dot(outward) < 0.0 {
+                    let _added = mesh.add_face(Face { a: va, b: vc, c: vb })
+                } else {
+                    let _added = mesh.add_face(Face { a: va, b: vb, c: vc })
+                }
+            }
+        }
+    }
+}
+
+/// Extract an iso-surface mesh from a node field. Consistent
+/// outward winding; vertices welded by grid-edge key so the result
+/// is manifold for closed fields away from the domain boundary.
+pub fn fl_iso_mesh(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, values: Vec<f64>, iso: f64, inside_below: bool) -> Option<Mesh> {
+    if !fl_dims_valid(nx, ny, nz) || values.len() != nx * ny * nz || !iso.is_finite() { return .None }
+    let mesh = Mesh.new()
+    let weld = fl_weld_new(nx * ny * nz)
+    // Cube corner offsets; six tetrahedra around the 0-7 diagonal.
+    let corners: Vec<Vec3> = [
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }, Vec3 { x: 1.0, y: 1.0, z: 0.0 },
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }, Vec3 { x: 1.0, y: 0.0, z: 1.0 },
+        Vec3 { x: 0.0, y: 1.0, z: 1.0 }, Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    ]
+    let tets: Vec<Vec<u64>> = [
+        [0, 1, 3, 7], [0, 1, 5, 7], [0, 5, 4, 7],
+        [0, 4, 6, 7], [0, 6, 2, 7], [0, 2, 3, 7]
+    ]
+    for k in 0..nz - 1 {
+        for j in 0..ny - 1 {
+            for i in 0..nx - 1 {
+                let nodes: Vec<u64> = []
+                let positions: Vec<Vec3> = []
+                let vals: Vec<f64> = []
+                for c in 0..8 {
+                    let ci = i + corners[c].x.to_u64()
+                    let cj = j + corners[c].y.to_u64()
+                    let ck = k + corners[c].z.to_u64()
+                    nodes.push(fl_cell(nx, ny, ci, cj, ck))
+                    positions.push(Vec3 { x: origin.x + ci.to_f64() * cell, y: origin.y + cj.to_f64() * cell, z: origin.z + ck.to_f64() * cell })
+                    vals.push(values[fl_cell(nx, ny, ci, cj, ck)])
+                }
+                for t in 0..6 {
+                    let tet = tets[t]
+                    let inside: Vec<u64> = []
+                    let outside: Vec<u64> = []
+                    for m in 0..4 {
+                        let idx = tet[m]
+                        let is_inside = if inside_below { vals[idx] < iso } else { vals[idx] > iso }
+                        if is_inside { inside.push(idx) } else { outside.push(idx) }
+                    }
+                    if inside.len() == 0 || inside.len() == 4 { continue }
+                    let inside_center = fl_zero()
+                    for m in 0..inside.len() {
+                        inside_center = inside_center.add(positions[inside[m]])
+                    }
+                    inside_center = inside_center.scale(1.0 / inside.len().to_f64())
+                    let outside_center = fl_zero()
+                    for m in 0..outside.len() {
+                        outside_center = outside_center.add(positions[outside[m]])
+                    }
+                    outside_center = outside_center.scale(1.0 / outside.len().to_f64())
+                    let outward = outside_center.sub(inside_center)
+                    if inside.len() == 1 || inside.len() == 3 {
+                        let apex = if inside.len() == 1 { inside[0] } else { outside[0] }
+                        let others = if inside.len() == 1 { outside } else { inside }
+                        let v0 = fl_iso_vertex(mut mesh, mut weld, nodes[apex], nodes[others[0]], positions[apex], positions[others[0]], vals[apex], vals[others[0]], iso)
+                        let v1 = fl_iso_vertex(mut mesh, mut weld, nodes[apex], nodes[others[1]], positions[apex], positions[others[1]], vals[apex], vals[others[1]], iso)
+                        let v2 = fl_iso_vertex(mut mesh, mut weld, nodes[apex], nodes[others[2]], positions[apex], positions[others[2]], vals[apex], vals[others[2]], iso)
+                        fl_iso_triangle(mut mesh, v0, v1, v2, outward)
+                    } else {
+                        // Two inside, two outside: quad split on the
+                        // inside-pair / outside-pair diagonal.
+                        let a0 = fl_iso_vertex(mut mesh, mut weld, nodes[inside[0]], nodes[outside[0]], positions[inside[0]], positions[outside[0]], vals[inside[0]], vals[outside[0]], iso)
+                        let a1 = fl_iso_vertex(mut mesh, mut weld, nodes[inside[0]], nodes[outside[1]], positions[inside[0]], positions[outside[1]], vals[inside[0]], vals[outside[1]], iso)
+                        let b0 = fl_iso_vertex(mut mesh, mut weld, nodes[inside[1]], nodes[outside[0]], positions[inside[1]], positions[outside[0]], vals[inside[1]], vals[outside[0]], iso)
+                        let b1 = fl_iso_vertex(mut mesh, mut weld, nodes[inside[1]], nodes[outside[1]], positions[inside[1]], positions[outside[1]], vals[inside[1]], vals[outside[1]], iso)
+                        fl_iso_triangle(mut mesh, a0, b0, b1, outward)
+                        fl_iso_triangle(mut mesh, a0, b1, a1, outward)
+                    }
+                }
+            }
+        }
+    }
+    .Some(move mesh)
+}
+
+/// Volume-to-mesh at the zero level set.
+pub fn SdfVolume.to_mesh(v: SdfVolume) -> Option<Mesh> {
+    if !v.valid() { return .None }
+    fl_iso_mesh(v.nx, v.ny, v.nz, v.origin, v.cell, v.values.clone(), 0.0, true)
+}
+
+// -------------------------------------------------------------- liquid
+
+@derive(Copy)
+pub struct LiquidParticle {
+    pub position: Vec3
+    pub velocity: Vec3
+}
+
+pub struct LiquidCacheFrame {
+    pub tick: u64
+    pub particles: Vec<LiquidParticle>
+    pub last_divergence: f64
+    pub last_residual: f64
+    pub last_substeps: u64
+}
+
+/// PIC/FLIP liquid on a MAC grid sharing the smoke projection core.
+pub struct LiquidSim {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub origin: Vec3
+    pub cell: f64
+    pub dt: f64
+    pub gravity: Vec3
+    pub flip_blend: f64
+    pub particle_radius: f64
+    pub pressure_iterations: u64
+    pub tick: u64
+    pub particles: Vec<LiquidParticle>
+    pub initial_particles: Vec<LiquidParticle>
+    pub solids: Vec<FluidSolid>
+    pub solid: Vec<f64>
+    pub cache: Vec<LiquidCacheFrame>
+    pub last_divergence: f64
+    pub last_residual: f64
+    pub last_substeps: u64
+    pub initial_volume: f64
+}
+
+pub fn LiquidSim.new(nx: u64, ny: u64, nz: u64, origin: Vec3, cell: f64, dt: f64) -> Option<LiquidSim> {
+    if !fl_dims_valid(nx, ny, nz) || !fl_finite(origin) { return .None }
+    if !(cell > 0.0 && cell.is_finite()) || !(dt > 0.0 && dt.is_finite() && dt <= 1.0) { return .None }
+    .Some(LiquidSim {
+        nx: nx, ny: ny, nz: nz, origin: origin, cell: cell, dt: dt,
+        gravity: Vec3 { x: 0.0, y: -9.81, z: 0.0 }, flip_blend: 0.95,
+        particle_radius: cell * 0.4, pressure_iterations: 60, tick: 0,
+        particles: [], initial_particles: [], solids: [],
+        solid: fl_rasterize_solids([], nx, ny, nz, origin, cell),
+        cache: [], last_divergence: 0.0, last_residual: 0.0,
+        last_substeps: 0, initial_volume: 0.0
+    })
+}
+
+pub fn LiquidSim.valid(s: LiquidSim) -> bool {
+    fl_dims_valid(s.nx, s.ny, s.nz) && fl_finite(s.origin) && fl_finite(s.gravity)
+        && s.cell > 0.0 && s.cell.is_finite() && s.dt > 0.0 && s.dt.is_finite() && s.dt <= 1.0
+        && s.flip_blend >= 0.0 && s.flip_blend <= 1.0
+        && s.particle_radius > 0.0 && s.particle_radius.is_finite()
+        && s.pressure_iterations > 0 && s.pressure_iterations <= 1000
+        && s.particles.len() <= fluid_max_liquid_particles()
+        && s.solid.len() == s.nx * s.ny * s.nz
+        && s.solids.len() <= fluid_max_solids()
+}
+
+pub fn LiquidSim.time(s: LiquidSim) -> f64 { s.tick.to_f64() * s.dt }
+pub fn LiquidSim.particle_count(s: LiquidSim) -> u64 { s.particles.len() }
+
+pub fn LiquidSim.add_solid(mut s: LiquidSim, solid: FluidSolid) -> Option<u64> {
+    if !solid.valid() || s.solids.len() >= fluid_max_solids() { return .None }
+    let id = s.solids.len()
+    s.solids.push(solid)
+    s.solid = fl_rasterize_solids(s.solids.clone(), s.nx, s.ny, s.nz, s.origin, s.cell)
+    s.cache = []
+    .Some(id)
+}
+
+pub fn LiquidSim.set_solid(mut s: LiquidSim, id: u64, solid: FluidSolid) -> bool {
+    if id >= s.solids.len() || !solid.valid() { return false }
+    s.solids[id] = solid
+    s.solid = fl_rasterize_solids(s.solids.clone(), s.nx, s.ny, s.nz, s.origin, s.cell)
+    s.cache = []
+    true
+}
+
+pub fn LiquidSim.set_flip_blend(mut s: LiquidSim, blend: f64) -> bool {
+    if !(blend >= 0.0 && blend <= 1.0) { return false }
+    s.flip_blend = blend
+    s.cache = []
+    true
+}
+
+/// Deterministic lattice fill of an axis-aligned box (initial
+/// condition; also becomes the reset/seek origin state).
+pub fn LiquidSim.fill_box(mut s: LiquidSim, min: Vec3, max: Vec3, spacing: f64, velocity: Vec3) -> Option<u64> {
+    if !fl_finite(min) || !fl_finite(max) || !fl_finite(velocity) { return .None }
+    if !(spacing > 0.0 && spacing.is_finite()) { return .None }
+    if min.x >= max.x || min.y >= max.y || min.z >= max.z { return .None }
+    let bounds = Vec3 { x: s.origin.x + s.nx.to_f64() * s.cell, y: s.origin.y + s.ny.to_f64() * s.cell, z: s.origin.z + s.nz.to_f64() * s.cell }
+    if min.x < s.origin.x || min.y < s.origin.y || min.z < s.origin.z { return .None }
+    if max.x > bounds.x || max.y > bounds.y || max.z > bounds.z { return .None }
+    let added: Vec<LiquidParticle> = []
+    let y = min.y + spacing * 0.5
+    while y < max.y {
+        let z = min.z + spacing * 0.5
+        while z < max.z {
+            let x = min.x + spacing * 0.5
+            while x < max.x {
+                let p = Vec3 { x: x, y: y, z: z }
+                if fl_solid_sdf(s.solids, p) >= 0.0 {
+                    added.push(LiquidParticle { position: p, velocity: velocity })
+                    if s.particles.len() + added.len() > fluid_max_liquid_particles() { return .None }
+                }
+                x += spacing
+            }
+            z += spacing
+        }
+        y += spacing
+    }
+    if added.len() == 0 { return .None }
+    for i in 0..added.len() {
+        s.particles.push(added[i])
+        s.initial_particles.push(added[i])
+    }
+    s.initial_volume = s.volume_estimate()
+    s.cache = []
+    .Some(added.len())
+}
+
+pub fn LiquidSim.add_particle(mut s: LiquidSim, position: Vec3, velocity: Vec3) -> bool {
+    if !fl_finite(position) || !fl_finite(velocity) { return false }
+    if s.particles.len() >= fluid_max_liquid_particles() { return false }
+    let bounds = Vec3 { x: s.origin.x + s.nx.to_f64() * s.cell, y: s.origin.y + s.ny.to_f64() * s.cell, z: s.origin.z + s.nz.to_f64() * s.cell }
+    if position.x < s.origin.x || position.y < s.origin.y || position.z < s.origin.z { return false }
+    if position.x > bounds.x || position.y > bounds.y || position.z > bounds.z { return false }
+    let particle = LiquidParticle { position: position, velocity: velocity }
+    s.particles.push(particle)
+    s.initial_particles.push(particle)
+    s.initial_volume = s.volume_estimate()
+    true
+}
+
+/// Kernel-density field at grid nodes (radius 2 cells, quadratic
+/// falloff), the liquid surface reconstruction input.
+pub fn LiquidSim.density_field(s: LiquidSim) -> Vec<f64> {
+    let nx = s.nx + 1
+    let ny = s.ny + 1
+    let nz = s.nz + 1
+    let values: Vec<f64> = []
+    for _ in 0..nx * ny * nz { values.push(0.0) }
+    let radius = 2.0 * s.cell
+    for p in 0..s.particles.len() {
+        let pos = s.particles[p].position
+        let i0 = fl_clamp(((pos.x - radius - s.origin.x) / s.cell).floor(), 0.0, (nx - 1).to_f64()).to_u64()
+        let i1 = fl_clamp(((pos.x + radius - s.origin.x) / s.cell).ceil(), 0.0, (nx - 1).to_f64()).to_u64()
+        let j0 = fl_clamp(((pos.y - radius - s.origin.y) / s.cell).floor(), 0.0, (ny - 1).to_f64()).to_u64()
+        let j1 = fl_clamp(((pos.y + radius - s.origin.y) / s.cell).ceil(), 0.0, (ny - 1).to_f64()).to_u64()
+        let k0 = fl_clamp(((pos.z - radius - s.origin.z) / s.cell).floor(), 0.0, (nz - 1).to_f64()).to_u64()
+        let k1 = fl_clamp(((pos.z + radius - s.origin.z) / s.cell).ceil(), 0.0, (nz - 1).to_f64()).to_u64()
+        for k in k0..k1 + 1 {
+            for j in j0..j1 + 1 {
+                for i in i0..i1 + 1 {
+                    let node = Vec3 { x: s.origin.x + i.to_f64() * s.cell, y: s.origin.y + j.to_f64() * s.cell, z: s.origin.z + k.to_f64() * s.cell }
+                    let d = ss_len(pos.sub(node)) / radius
+                    if d < 1.0 {
+                        values[fl_cell(nx, ny, i, j, k)] += (1.0 - d * d) * (1.0 - d * d)
+                    }
+                }
+            }
+        }
+    }
+    values
+}
+
+/// Density iso level for surface extraction, calibrated so a
+/// resting lattice at spacing = cell sits near the free surface.
+pub fn liquid_iso_level() -> f64 { 1.2 }
+
+pub fn LiquidSim.volume_estimate(s: LiquidSim) -> f64 {
+    let field = s.density_field()
+    let iso = liquid_iso_level()
+    let total = 0.0
+    for i in 0..field.len() {
+        total += fl_clamp(field[i] / iso, 0.0, 1.0)
+    }
+    total * s.cell * s.cell * s.cell
+}
+
+/// Reconstructed surface mesh (marching tetrahedra, welded).
+pub fn LiquidSim.surface_mesh(s: LiquidSim) -> Option<Mesh> {
+    if s.particles.len() == 0 { return .None }
+    fl_iso_mesh(s.nx + 1, s.ny + 1, s.nz + 1, s.origin, s.cell, s.density_field(), liquid_iso_level(), false)
+}
+
+@derive(Copy)
+pub struct LiquidDiagnostics {
+    pub tick: u64
+    pub time: f64
+    pub particles: u64
+    pub volume: f64
+    pub volume_drift: f64
+    pub max_speed: f64
+    pub kinetic_energy: f64
+    pub center_of_mass: Vec3
+    pub divergence: f64
+    pub residual: f64
+    pub substeps: u64
+}
+
+pub fn LiquidSim.diagnostics(s: LiquidSim) -> LiquidDiagnostics {
+    let max_speed = 0.0
+    let kinetic = 0.0
+    let com = fl_zero()
+    for i in 0..s.particles.len() {
+        let speed = ss_len(s.particles[i].velocity)
+        if speed > max_speed { max_speed = speed }
+        kinetic += 0.5 * s.particles[i].velocity.dot(s.particles[i].velocity)
+        com = com.add(s.particles[i].position)
+    }
+    let volume = s.volume_estimate()
+    let drift = if s.initial_volume > 0.0 { (volume - s.initial_volume) / s.initial_volume } else { 0.0 }
+    let center = if s.particles.len() > 0 { com.scale(1.0 / s.particles.len().to_f64()) } else { fl_zero() }
+    LiquidDiagnostics {
+        tick: s.tick, time: s.time(), particles: s.particles.len(),
+        volume: volume, volume_drift: drift, max_speed: max_speed,
+        kinetic_energy: kinetic, center_of_mass: center,
+        divergence: s.last_divergence, residual: s.last_residual, substeps: s.last_substeps
+    }
+}
+
+pub fn LiquidSim.digest(s: LiquidSim) -> u64 {
+    let flat: Vec<f64> = []
+    for i in 0..s.particles.len() {
+        flat.push(s.particles[i].position.x)
+        flat.push(s.particles[i].position.y)
+        flat.push(s.particles[i].position.z)
+        flat.push(s.particles[i].velocity.x)
+        flat.push(s.particles[i].velocity.y)
+        flat.push(s.particles[i].velocity.z)
+    }
+    fl_digest_fields(s.tick, [flat])
+}
+
+fn fl_liquid_frame(s: LiquidSim) -> LiquidCacheFrame {
+    LiquidCacheFrame { tick: s.tick, particles: s.particles.clone(), last_divergence: s.last_divergence, last_residual: s.last_residual, last_substeps: s.last_substeps }
+}
+
+pub fn LiquidSim.cache_bake(mut s: LiquidSim) -> bool {
+    for i in 0..s.cache.len() {
+        if s.cache[i].tick == s.tick {
+            s.cache[i] = fl_liquid_frame(s)
+            return true
+        }
+    }
+    if s.cache.len() >= fluid_max_cache_frames() { return false }
+    s.cache.push(fl_liquid_frame(s))
+    true
+}
+
+pub fn LiquidSim.cache_restore(mut s: LiquidSim, tick: u64) -> bool {
+    for i in 0..s.cache.len() {
+        if s.cache[i].tick == tick {
+            let frame = s.cache[i].clone()
+            s.tick = frame.tick
+            s.particles = frame.particles
+            s.last_divergence = frame.last_divergence
+            s.last_residual = frame.last_residual
+            s.last_substeps = frame.last_substeps
+            return true
+        }
+    }
+    false
+}
+
+pub fn LiquidSim.cache_frames(s: LiquidSim) -> u64 { s.cache.len() }
+
+pub fn LiquidSim.reset(mut s: LiquidSim) {
+    s.particles = s.initial_particles.clone()
+    s.tick = 0
+    s.last_divergence = 0.0
+    s.last_residual = 0.0
+    s.last_substeps = 0
+}
+
+fn fl_liquid_substep(mut s: LiquidSim, h: f64) {
+    let nx = s.nx
+    let ny = s.ny
+    let nz = s.nz
+    let u: Vec<f64> = []
+    let uw: Vec<f64> = []
+    for _ in 0..(nx + 1) * ny * nz { u.push(0.0); uw.push(0.0) }
+    let v: Vec<f64> = []
+    let vw: Vec<f64> = []
+    for _ in 0..nx * (ny + 1) * nz { v.push(0.0); vw.push(0.0) }
+    let w: Vec<f64> = []
+    let ww: Vec<f64> = []
+    for _ in 0..nx * ny * (nz + 1) { w.push(0.0); ww.push(0.0) }
+    // Particle-to-grid trilinear transfer per staggered component.
+    for p in 0..s.particles.len() {
+        let pos = s.particles[p].position
+        let vel = s.particles[p].velocity
+        // u faces at (i, j+0.5, k+0.5) cell units.
+        let gx = fl_clamp((pos.x - s.origin.x) / s.cell, 0.0, nx.to_f64())
+        let gy = fl_clamp((pos.y - s.origin.y) / s.cell - 0.5, 0.0, (ny - 1).to_f64())
+        let gz = fl_clamp((pos.z - s.origin.z) / s.cell - 0.5, 0.0, (nz - 1).to_f64())
+        let i0 = fl_umin(gx.floor().to_u64(), nx - 1)
+        let j0 = fl_umin(gy.floor().to_u64(), ny - 2)
+        let k0 = fl_umin(gz.floor().to_u64(), nz - 2)
+        for dk in 0..2 {
+            for dj in 0..2 {
+                for di in 0..2 {
+                    let weight = (1.0 - (gx - (i0 + di).to_f64()).abs()).max(0.0)
+                        * (1.0 - (gy - (j0 + dj).to_f64()).abs()).max(0.0)
+                        * (1.0 - (gz - (k0 + dk).to_f64()).abs()).max(0.0)
+                    if weight > 0.0 {
+                        let idx = fl_u(nx, ny, i0 + di, j0 + dj, k0 + dk)
+                        u[idx] += weight * vel.x
+                        uw[idx] += weight
+                    }
+                }
+            }
+        }
+        let gx2 = fl_clamp((pos.x - s.origin.x) / s.cell - 0.5, 0.0, (nx - 1).to_f64())
+        let gy2 = fl_clamp((pos.y - s.origin.y) / s.cell, 0.0, ny.to_f64())
+        let gz2 = fl_clamp((pos.z - s.origin.z) / s.cell - 0.5, 0.0, (nz - 1).to_f64())
+        let i0b = fl_umin(gx2.floor().to_u64(), nx - 2)
+        let j0b = fl_umin(gy2.floor().to_u64(), ny - 1)
+        let k0b = fl_umin(gz2.floor().to_u64(), nz - 2)
+        for dk in 0..2 {
+            for dj in 0..2 {
+                for di in 0..2 {
+                    let weight = (1.0 - (gx2 - (i0b + di).to_f64()).abs()).max(0.0)
+                        * (1.0 - (gy2 - (j0b + dj).to_f64()).abs()).max(0.0)
+                        * (1.0 - (gz2 - (k0b + dk).to_f64()).abs()).max(0.0)
+                    if weight > 0.0 {
+                        let idx = fl_v(nx, ny, i0b + di, j0b + dj, k0b + dk)
+                        v[idx] += weight * vel.y
+                        vw[idx] += weight
+                    }
+                }
+            }
+        }
+        let gx3 = fl_clamp((pos.x - s.origin.x) / s.cell - 0.5, 0.0, (nx - 1).to_f64())
+        let gy3 = fl_clamp((pos.y - s.origin.y) / s.cell - 0.5, 0.0, (ny - 1).to_f64())
+        let gz3 = fl_clamp((pos.z - s.origin.z) / s.cell, 0.0, nz.to_f64())
+        let i0c = fl_umin(gx3.floor().to_u64(), nx - 2)
+        let j0c = fl_umin(gy3.floor().to_u64(), ny - 2)
+        let k0c = fl_umin(gz3.floor().to_u64(), nz - 1)
+        for dk in 0..2 {
+            for dj in 0..2 {
+                for di in 0..2 {
+                    let weight = (1.0 - (gx3 - (i0c + di).to_f64()).abs()).max(0.0)
+                        * (1.0 - (gy3 - (j0c + dj).to_f64()).abs()).max(0.0)
+                        * (1.0 - (gz3 - (k0c + dk).to_f64()).abs()).max(0.0)
+                    if weight > 0.0 {
+                        let idx = fl_w(nx, ny, i0c + di, j0c + dj, k0c + dk)
+                        w[idx] += weight * vel.z
+                        ww[idx] += weight
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..u.len() { if uw[i] > 0.0 { u[i] /= uw[i] } }
+    for i in 0..v.len() { if vw[i] > 0.0 { v[i] /= vw[i] } }
+    for i in 0..w.len() { if ww[i] > 0.0 { w[i] /= ww[i] } }
+    let old_u = u.clone()
+    let old_v = v.clone()
+    let old_w = w.clone()
+    // Gravity on occupied faces, then projection.
+    for i in 0..u.len() { if uw[i] > 0.0 { u[i] += h * s.gravity.x } }
+    for i in 0..v.len() { if vw[i] > 0.0 { v[i] += h * s.gravity.y } }
+    for i in 0..w.len() { if ww[i] > 0.0 { w[i] += h * s.gravity.z } }
+    fl_enforce_boundaries(mut u, mut v, mut w, s.solid.clone(), s.solids.clone(), nx, ny, nz, s.origin, s.cell)
+    let q: Vec<f64> = []
+    for _ in 0..nx * ny * nz { q.push(0.0) }
+    let projected = fl_project(mut u, mut v, mut w, mut q, s.solid.clone(), s.solids.clone(), nx, ny, nz, s.origin, s.cell, s.pressure_iterations)
+    s.last_divergence = projected.0
+    s.last_residual = projected.1
+    // Grid-to-particle PIC/FLIP blend, advect, collide.
+    let bounds = Vec3 { x: s.origin.x + nx.to_f64() * s.cell, y: s.origin.y + ny.to_f64() * s.cell, z: s.origin.z + nz.to_f64() * s.cell }
+    let r = s.particle_radius
+    for p in 0..s.particles.len() {
+        let pos = s.particles[p].position
+        let pic = fl_velocity_at(u, v, w, nx, ny, nz, s.origin, s.cell, pos)
+        let old = fl_velocity_at(old_u, old_v, old_w, nx, ny, nz, s.origin, s.cell, pos)
+        let flip = s.particles[p].velocity.add(pic.sub(old))
+        let vel = flip.scale(s.flip_blend).add(pic.scale(1.0 - s.flip_blend))
+        let next = pos.add(vel.scale(h))
+        let clamped = Vec3 {
+            x: fl_clamp(next.x, s.origin.x + r, bounds.x - r)
+            y: fl_clamp(next.y, s.origin.y + r, bounds.y - r)
+            z: fl_clamp(next.z, s.origin.z + r, bounds.z - r)
+        }
+        if clamped.x != next.x { vel.x = 0.0 }
+        if clamped.y != next.y { vel.y = 0.0 }
+        if clamped.z != next.z { vel.z = 0.0 }
+        next = clamped
+        // Solid push-out along the SDF gradient.
+        if s.solids.len() > 0 {
+            let d = fl_solid_sdf(s.solids.clone(), next)
+            if d < r {
+                let e = s.cell * 0.25
+                let grad = Vec3 {
+                    x: fl_solid_sdf(s.solids.clone(), next.add(Vec3 { x: e, y: 0.0, z: 0.0 })) - fl_solid_sdf(s.solids.clone(), next.sub(Vec3 { x: e, y: 0.0, z: 0.0 }))
+                    y: fl_solid_sdf(s.solids.clone(), next.add(Vec3 { x: 0.0, y: e, z: 0.0 })) - fl_solid_sdf(s.solids.clone(), next.sub(Vec3 { x: 0.0, y: e, z: 0.0 }))
+                    z: fl_solid_sdf(s.solids.clone(), next.add(Vec3 { x: 0.0, y: 0.0, z: e })) - fl_solid_sdf(s.solids.clone(), next.sub(Vec3 { x: 0.0, y: 0.0, z: e }))
+                }
+                if grad.unit() is .Some(normal) {
+                    next = next.add(normal.scale(r - d))
+                    let vn = vel.dot(normal)
+                    if vn < 0.0 { vel = vel.sub(normal.scale(vn)) }
+                }
+            }
+        }
+        s.particles[p] = LiquidParticle { position: next, velocity: vel }
+    }
+}
+
+pub fn LiquidSim.step(mut s: LiquidSim) -> bool {
+    if !s.valid() || s.particles.len() == 0 { return false }
+    let backup = fl_liquid_frame(s)
+    let max_speed = 0.0
+    for i in 0..s.particles.len() {
+        let speed = ss_len(s.particles[i].velocity)
+        if speed > max_speed { max_speed = speed }
+    }
+    let gravity_speed = ss_len(s.gravity) * s.dt
+    let needed = ((max_speed + gravity_speed) * s.dt / (0.5 * s.cell)).ceil().to_u64()
+    let substeps = fl_umin(fl_umax(needed, 1), 16)
+    s.last_substeps = substeps
+    let h = s.dt / substeps.to_f64()
+    for _ in 0..substeps {
+        fl_liquid_substep(mut s, h)
+    }
+    for i in 0..s.particles.len() {
+        if !fl_finite(s.particles[i].position) || !fl_finite(s.particles[i].velocity) {
+            s.tick = backup.tick
+            s.particles = backup.particles
+            return false
+        }
+    }
+    s.tick += 1
+    true
+}
+
+pub fn LiquidSim.step_n(mut s: LiquidSim, steps: u64) -> bool {
+    if steps == 0 || steps > 100000 { return false }
+    for _ in 0..steps {
+        if !s.step() { return false }
+    }
+    true
+}
+
+pub fn LiquidSim.seek(mut s: LiquidSim, time: f64) -> bool {
+    if !(time >= 0.0 && time.is_finite()) { return false }
+    let target = (time / s.dt).round().to_u64()
+    if target == s.tick { return true }
+    let best: Option<u64> = .None
+    for i in 0..s.cache.len() {
+        if s.cache[i].tick <= target {
+            if best is .Some(found) {
+                if s.cache[i].tick > s.cache[found].tick { best = .Some(i) }
+            } else {
+                best = .Some(i)
+            }
+        }
+    }
+    if best is .Some(index) {
+        if s.cache[index].tick > s.tick || target < s.tick {
+            let tick = s.cache[index].tick
+            if !s.cache_restore(tick) { return false }
+        }
+    } else if target < s.tick {
+        s.reset()
+    }
+    if target > s.tick {
+        return s.step_n(target - s.tick)
+    }
+    true
+}
+
+// ------------------------------------------------------ volume render
+
+@derive(Copy)
+pub struct VolumeRenderSettings {
+    pub absorption: f64
+    pub scatter: f64
+    pub ambient: Vec3
+    pub light_direction: Vec3
+    pub light_color: Vec3
+    pub emission_strength: f64
+    pub step_scale: f64
+}
+
+pub fn VolumeRenderSettings.default() -> VolumeRenderSettings {
+    VolumeRenderSettings {
+        absorption: 2.0, scatter: 1.0,
+        ambient: Vec3 { x: 0.25, y: 0.28, z: 0.35 },
+        light_direction: Vec3 { x: 0.4, y: 0.8, z: 0.45 },
+        light_color: Vec3 { x: 1.0, y: 0.95, z: 0.9 },
+        emission_strength: 1.0, step_scale: 0.5
+    }
+}
+
+pub fn VolumeRenderSettings.valid(s: VolumeRenderSettings) -> bool {
+    s.absorption >= 0.0 && s.absorption.is_finite()
+        && s.scatter >= 0.0 && s.scatter.is_finite()
+        && fl_finite(s.ambient) && fl_finite(s.light_direction) && fl_finite(s.light_color)
+        && s.emission_strength >= 0.0 && s.emission_strength.is_finite()
+        && s.step_scale > 0.0 && s.step_scale <= 2.0
+}
+
+@derive(Copy)
+pub struct VolumeSample {
+    pub color: Vec3
+    pub transmittance: f64
+    pub optical_depth: f64
+    pub steps: u64
+}
+
+fn fl_blackbody(temperature: f64) -> Vec3 {
+    // Temperature is in solver units; map 0..3 to a fire ramp.
+    let t = fl_clamp(temperature / 3.0, 0.0, 1.0)
+    Vec3 {
+        x: fl_clamp(t * 3.0, 0.0, 1.0)
+        y: fl_clamp(t * 3.0 - 1.0, 0.0, 1.0) * 0.85
+        z: fl_clamp(t * 3.0 - 2.0, 0.0, 1.0) * 0.7
+    }.scale(t * t * 4.0)
+}
+
+/// Ray-march one smoke volume: Beer-Lambert absorption, ambient +
+/// directional single scatter (density-gradient shading), and
+/// temperature emission. Marching stops at max_distance (surface
+/// depth) so volumes composite correctly over opaque geometry.
+pub fn SmokeGrid.render_ray(g: SmokeGrid, ray_origin: Vec3, ray_direction: Vec3, max_distance: f64, settings: VolumeRenderSettings) -> Option<VolumeSample> {
+    if !settings.valid() || !fl_finite(ray_origin) || !(max_distance > 0.0 && max_distance.is_finite()) { return .None }
+    let direction = ray_direction.unit() ?? return .None
+    let bounds_max = g.bounds_max()
+    // Slab intersection with the grid domain.
+    let t_enter: f64 = 0.0
+    let t_exit = max_distance
+    let axes_origin = [ray_origin.x, ray_origin.y, ray_origin.z]
+    let axes_dir = [direction.x, direction.y, direction.z]
+    let axes_min = [g.origin.x, g.origin.y, g.origin.z]
+    let axes_max = [bounds_max.x, bounds_max.y, bounds_max.z]
+    for axis in 0..3 {
+        if axes_dir[axis].abs() < 0.000000001 {
+            if axes_origin[axis] < axes_min[axis] || axes_origin[axis] > axes_max[axis] {
+                return .Some(VolumeSample { color: fl_zero(), transmittance: 1.0, optical_depth: 0.0, steps: 0 })
+            }
+        } else {
+            let t0 = (axes_min[axis] - axes_origin[axis]) / axes_dir[axis]
+            let t1 = (axes_max[axis] - axes_origin[axis]) / axes_dir[axis]
+            let near = t0.min(t1)
+            let far = t0.max(t1)
+            if near > t_enter { t_enter = near }
+            if far < t_exit { t_exit = far }
+        }
+    }
+    if t_exit <= t_enter {
+        return .Some(VolumeSample { color: fl_zero(), transmittance: 1.0, optical_depth: 0.0, steps: 0 })
+    }
+    let step = g.cell * settings.step_scale
+    let light_dir = settings.light_direction.unit() ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let transmittance: f64 = 1.0
+    let optical_depth = 0.0
+    let color = fl_zero()
+    let steps: u64 = 0
+    let t: f64 = t_enter + step * 0.5
+    while t < t_exit && transmittance > 0.001 {
+        let p = ray_origin.add(direction.scale(t))
+        let density = g.sample_density(p)
+        if density > 0.000001 {
+            let sigma = settings.absorption * density
+            let segment = (-sigma * step).exp()
+            let alpha = 1.0 - segment
+            // Density-gradient normal for directional shading.
+            let e = g.cell
+            let grad = Vec3 {
+                x: g.sample_density(p.add(Vec3 { x: e, y: 0.0, z: 0.0 })) - g.sample_density(p.sub(Vec3 { x: e, y: 0.0, z: 0.0 }))
+                y: g.sample_density(p.add(Vec3 { x: 0.0, y: e, z: 0.0 })) - g.sample_density(p.sub(Vec3 { x: 0.0, y: e, z: 0.0 }))
+                z: g.sample_density(p.add(Vec3 { x: 0.0, y: 0.0, z: e })) - g.sample_density(p.sub(Vec3 { x: 0.0, y: 0.0, z: e }))
+            }
+            let shade = 0.5
+            if grad.unit() is .Some(normal) {
+                shade = fl_clamp(0.5 - 0.5 * normal.dot(light_dir), 0.0, 1.0)
+            }
+            let scatter_color = settings.ambient.add(settings.light_color.scale(shade))
+            let emission = fl_blackbody(g.sample_temperature(p) - g.ambient).scale(settings.emission_strength)
+            let source = scatter_color.scale(settings.scatter).add(emission)
+            color = color.add(source.scale(transmittance * alpha))
+            optical_depth += sigma * step
+            transmittance *= segment
+        }
+        steps += 1
+        t += step
+        if steps > 4096 { break }
+    }
+    .Some(VolumeSample { color: color, transmittance: transmittance, optical_depth: optical_depth, steps: steps })
+}
+
+// -------------------------------------------------------- scene assets
+
+pub struct SmokeAsset {
+    priv grid: SmokeGrid
+    priv volume: VolumeRenderSettings
+}
+
+pub struct LiquidAsset {
+    priv sim: LiquidSim
+    priv surface_object: Option<u64>
+}
+
+fn fl_sync_liquid_surface(mut s: Scene, id: u64) -> bool {
+    if id >= s.liquid_sims.len() { return false }
+    if s.liquid_sims[id].surface_object is .Some(object) {
+        if object >= s.objects.len() { return false }
+        let mesh = Mesh.new()
+        if s.liquid_sims[id].sim.surface_mesh() is .Some(surface) {
+            mesh = move surface
+        }
+        s.objects[object].mesh = move mesh
+        s.objects[object].generated = Mesh.new()
+        s.objects[object].face_materials = []
+        s.objects[object].uv = []
+        s.objects[object].base_uv = []
+        s.objects[object].selections = []
+        s.objects[object].packet_origins = []
+        s.objects[object].packet_origin_revision = 0
+        s.objects[object].local_cache = .None
+        s.objects[object].displacement_cache = .None
+        s.objects[object].mesh_revision += 1
+        s.objects[object].topology_revision += 1
+        s.cached_bvh = .None
+        s.cached_tlas = .None
+        s.dirty_objects = []
+    }
+    true
+}
+
+pub fn Scene.add_smoke(mut s: Scene, expected: u64, move grid: SmokeGrid) -> Option<u64> {
+    if expected != s.revision || !grid.valid() { return .None }
+    let staged = s.clone()
+    let id = staged.smoke_grids.len()
+    staged.smoke_grids.push(SmokeAsset { grid: move grid, volume: VolumeRenderSettings.default() })
+    staged.revision += 1
+    s = move staged
+    .Some(id)
+}
+
+pub fn Scene.smoke_count(s: Scene) -> u64 { s.smoke_grids.len() }
+
+pub fn Scene.smoke_diagnostics(s: Scene, id: u64) -> Option<FluidDiagnostics> {
+    if id >= s.smoke_grids.len() { return .None }
+    .Some(s.smoke_grids[id].grid.diagnostics())
+}
+
+pub fn Scene.smoke_digest(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.smoke_grids.len() { return .None }
+    .Some(s.smoke_grids[id].grid.digest())
+}
+
+pub fn Scene.smoke_time(s: Scene, id: u64) -> Option<f64> {
+    if id >= s.smoke_grids.len() { return .None }
+    .Some(s.smoke_grids[id].grid.time())
+}
+
+pub fn Scene.smoke_step(mut s: Scene, expected: u64, id: u64, steps: u64) -> bool {
+    if expected != s.revision || id >= s.smoke_grids.len() { return false }
+    let staged = s.clone()
+    if !staged.smoke_grids[id].grid.step_n(steps) { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.smoke_seek(mut s: Scene, expected: u64, id: u64, time: f64) -> bool {
+    if expected != s.revision || id >= s.smoke_grids.len() { return false }
+    let staged = s.clone()
+    if !staged.smoke_grids[id].grid.seek(time) { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.smoke_cache(mut s: Scene, expected: u64, id: u64, restore: bool, tick: u64) -> bool {
+    if expected != s.revision || id >= s.smoke_grids.len() { return false }
+    let staged = s.clone()
+    let ok = if restore { staged.smoke_grids[id].grid.cache_restore(tick) } else { staged.smoke_grids[id].grid.cache_bake() }
+    if !ok { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.smoke_add_source(mut s: Scene, expected: u64, id: u64, source: FluidSource) -> Option<u64> {
+    if expected != s.revision || id >= s.smoke_grids.len() { return .None }
+    let staged = s.clone()
+    let source_id = staged.smoke_grids[id].grid.add_source(source) ?? return .None
+    staged.revision += 1
+    s = move staged
+    .Some(source_id)
+}
+
+pub fn Scene.smoke_set_source(mut s: Scene, expected: u64, id: u64, source_id: u64, source: FluidSource) -> bool {
+    if expected != s.revision || id >= s.smoke_grids.len() { return false }
+    let staged = s.clone()
+    if !staged.smoke_grids[id].grid.set_source(source_id, source) { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.smoke_add_solid(mut s: Scene, expected: u64, id: u64, solid: FluidSolid) -> Option<u64> {
+    if expected != s.revision || id >= s.smoke_grids.len() { return .None }
+    let staged = s.clone()
+    let solid_id = staged.smoke_grids[id].grid.add_solid(solid) ?? return .None
+    staged.revision += 1
+    s = move staged
+    .Some(solid_id)
+}
+
+pub fn Scene.smoke_set_volume(mut s: Scene, expected: u64, id: u64, volume: VolumeRenderSettings) -> bool {
+    if expected != s.revision || id >= s.smoke_grids.len() || !volume.valid() { return false }
+    let staged = s.clone()
+    staged.smoke_grids[id].volume = volume
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+/// Add a liquid as a scene asset bound to a surface-mesh object
+/// (identity transform; particles are world space). Stepping and
+/// seeking rewrite the surface mesh on the same object ID.
+pub fn Scene.add_liquid(mut s: Scene, expected: u64, move sim: LiquidSim) -> Option<u64> {
+    if expected != s.revision || !sim.valid() { return .None }
+    let staged = s.clone()
+    let mesh = Mesh.new()
+    if sim.surface_mesh() is .Some(surface) {
+        mesh = move surface
+    }
+    if staged.add(move mesh, ss_identity(), .None) is .Some(object) {
+        let id = staged.liquid_sims.len()
+        staged.liquid_sims.push(LiquidAsset { sim: move sim, surface_object: .Some(object) })
+        staged.revision += 1
+        s = move staged
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn Scene.liquid_count(s: Scene) -> u64 { s.liquid_sims.len() }
+
+pub fn Scene.liquid_object(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.liquid_sims.len() { return .None }
+    s.liquid_sims[id].surface_object
+}
+
+pub fn Scene.liquid_diagnostics(s: Scene, id: u64) -> Option<LiquidDiagnostics> {
+    if id >= s.liquid_sims.len() { return .None }
+    .Some(s.liquid_sims[id].sim.diagnostics())
+}
+
+pub fn Scene.liquid_digest(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.liquid_sims.len() { return .None }
+    .Some(s.liquid_sims[id].sim.digest())
+}
+
+pub fn Scene.liquid_time(s: Scene, id: u64) -> Option<f64> {
+    if id >= s.liquid_sims.len() { return .None }
+    .Some(s.liquid_sims[id].sim.time())
+}
+
+pub fn Scene.liquid_step(mut s: Scene, expected: u64, id: u64, steps: u64) -> bool {
+    if expected != s.revision || id >= s.liquid_sims.len() { return false }
+    let staged = s.clone()
+    if !staged.liquid_sims[id].sim.step_n(steps) { return false }
+    if !fl_sync_liquid_surface(mut staged, id) { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.liquid_seek(mut s: Scene, expected: u64, id: u64, time: f64) -> bool {
+    if expected != s.revision || id >= s.liquid_sims.len() { return false }
+    let staged = s.clone()
+    if !staged.liquid_sims[id].sim.seek(time) { return false }
+    if !fl_sync_liquid_surface(mut staged, id) { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.liquid_cache(mut s: Scene, expected: u64, id: u64, restore: bool, tick: u64) -> bool {
+    if expected != s.revision || id >= s.liquid_sims.len() { return false }
+    let staged = s.clone()
+    let ok = if restore { staged.liquid_sims[id].sim.cache_restore(tick) } else { staged.liquid_sims[id].sim.cache_bake() }
+    if !ok { return false }
+    if restore && !fl_sync_liquid_surface(mut staged, id) { return false }
+    staged.revision += 1
+    if restore { staged.geometry_revision += 1 }
+    s = move staged
+    true
+}
+
+pub fn Scene.liquid_add_solid(mut s: Scene, expected: u64, id: u64, solid: FluidSolid) -> Option<u64> {
+    if expected != s.revision || id >= s.liquid_sims.len() { return .None }
+    let staged = s.clone()
+    let solid_id = staged.liquid_sims[id].sim.add_solid(solid) ?? return .None
+    staged.revision += 1
+    s = move staged
+    .Some(solid_id)
+}
+
+/// M10 render with smoke volumes composited over opaque geometry:
+/// each pixel ray marches every smoke grid up to the surface depth
+/// (or camera far), applying Beer-Lambert transmittance to the
+/// shaded radiance. AOVs remain the surface AOVs.
+pub fn Scene.render_image_volumes(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
+    let image = s.render_image(camera, lights, settings) ?? return .None
+    if s.smoke_grids.len() == 0 { return .Some(image) }
+    for y in 0..settings.height {
+        for x in 0..settings.width {
+            let index = y * settings.width + x
+            if camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                let limit = if image.pixels[index].valid { image.pixels[index].depth } else { camera.far }
+                let color = fl_zero()
+                let transmittance: f64 = 1.0
+                for g in 0..s.smoke_grids.len() {
+                    if s.smoke_grids[g].grid.render_ray(ray.origin, ray.direction, limit, s.smoke_grids[g].volume) is .Some(sample) {
+                        color = color.add(sample.color.scale(transmittance))
+                        transmittance *= sample.transmittance
+                    }
+                }
+                image.pixels[index].rgb = color.add(image.pixels[index].rgb.scale(transmittance))
+            }
+        }
+    }
+    .Some(image)
+}
