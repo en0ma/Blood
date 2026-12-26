@@ -246,6 +246,46 @@ class CliModes(unittest.TestCase):
                 self.assertEqual(fh.read(2), b"#?")
 
 
+    def test_character_short_fixture(self):
+        # M29 character short (#172): 48-frame walk, rig/garment/
+        # hair, mid-sequence save/reopen, defect/repair, foot lock.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = os.path.join(tmp, "report.json")
+            render = os.path.join(tmp, "final.png")
+            proc = subprocess.run(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", "character_short.py"),
+                 "--engine", ENGINE, "--report", report,
+                 "--render", render],
+                capture_output=True, text=True, timeout=300)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(report) as fh:
+                data = json.load(fh)
+            self.assertEqual(data["schema"], "character-short/1")
+            self.assertEqual(data["status"], "pass")
+            self.assertGreater(data["assertions"], 200)
+            self.assertEqual(data["frames"], 48)
+            self.assertEqual(len(data["manifest"]), 48)
+            digests = [m["digest"] for m in data["manifest"]]
+            self.assertEqual(len(set(digests)), 48)
+            self.assertEqual(data["evidence"]["object_ids"],
+                             list(range(6)))
+            self.assertEqual(data["evidence"]["defect"]["object"], 5)
+            self.assertLess(
+                data["evidence"]["foot_lock"]
+                ["drift_after_root_move"], 1e-6)
+            self.assertLess(
+                data["evidence"]["ik_fk"]["error_blend_1"],
+                data["evidence"]["ik_fk"]["error_blend_0_5"])
+            for phase in ("build", "first_half_and_save",
+                          "second_half_and_proofs", "defect_and_repair",
+                          "contact_and_ik_proofs"):
+                self.assertIn(phase, data["phases"])
+                self.assertGreater(data["phases"][phase]["ops"], 0)
+            with open(render, "rb") as fh:
+                self.assertEqual(fh.read(8), b"\x89PNG\r\n\x1a\n")
+
+
 class ProjectFileTransport(unittest.TestCase):
     """Gate A #116: authored project files across fresh processes."""
 
