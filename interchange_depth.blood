@@ -284,6 +284,13 @@ pub fn verify_package(manifest_text: str, names: Vec<str>, payloads: Vec<Vec<u8>
 /// dependency asset (PPM payload). Returns (manifest, names,
 /// payloads) ready to move to a clean directory.
 pub fn Scene.package_project(s: Scene) -> Option<(str, Vec<str>, Vec<Vec<u8>>)> {
+    s.package_project_thumbnail(0, 0)
+}
+
+/// Package with a render-generated thumbnail asset (thumbnail.png,
+/// also recorded as the root asset thumbnail digest). Width/height
+/// 0 means no thumbnail.
+pub fn Scene.package_project_thumbnail(s: Scene, thumb_width: u64, thumb_height: u64) -> Option<(str, Vec<str>, Vec<Vec<u8>>)> {
     // blood-project/1 does not persist scene images or texture
     // bindings yet, so the package externalizes them: the root
     // document is saved from a staged clone with images/bindings
@@ -337,8 +344,21 @@ pub fn Scene.package_project(s: Scene) -> Option<(str, Vec<str>, Vec<Vec<u8>>)> 
         names.push("bindings.json")
         payloads.push(bindings_bytes)
     }
+    let thumbnail: Option<Vec<u8>> = .None
+    if thumb_width > 0 && thumb_height > 0 {
+        thumbnail = s.render_thumbnail(thumb_width, thumb_height)
+        if thumbnail is .Some(png) {
+            if lib.register("thumbnail.png", "thumbnail", "1", png.clone(), []).is_none() { return .None }
+            deps.push("thumbnail.png")
+            names.push("thumbnail.png")
+            payloads.push(png.clone())
+        } else { return .None }
+    }
     let project_bytes = std.bytes.of_str(saved.text.clone())
     if lib.register("project.blood.json", "project", "1", project_bytes.clone(), deps).is_none() { return .None }
+    if thumbnail is .Some(png) {
+        if !lib.set_thumbnail("project.blood.json", png) { return .None }
+    }
     names.push("project.blood.json")
     payloads.push(project_bytes)
     let manifest = lib.package_manifest("project.blood.json") ?? return .None
@@ -371,6 +391,7 @@ pub fn io_loss_report(format: str) -> Option<Vec<IoLoss>> {
             ixd_loss("authored_stack", "modifiers/cloners/generators bake to evaluated geometry")
             ixd_loss("material_graph", "shade graphs reduce to PBR factors + base-color texture")
             ixd_loss("camera_lens", "distortion/DoF/vignette do not transfer; focal/aspect/near/far do")
+            ixd_loss("animation_layers", "layered/clip/driver animation bakes to sampled channels; CUBICSPLINE tangents approximate Euler rotation")
         ])
     }
     if format == "usda" {
@@ -397,6 +418,11 @@ pub fn io_loss_report(format: str) -> Option<Vec<IoLoss>> {
         return .Some([
             ixd_loss("topology", "triangle soup; welding is an import option")
             ixd_loss("materials_uv", "materials, UVs, hierarchy do not transfer")
+        ])
+    }
+    if format == "package" {
+        return .Some([
+            ixd_loss("images", "scene images travel as 8-bit PPM payloads; HDR texels quantize")
         ])
     }
     if format == "fbx" {
@@ -826,6 +852,7 @@ pub fn exr_decode_channels(bytes: Vec<u8>) -> Option<ExrImage> {
     let x_max: i64 = -1
     let y_max: i64 = -1
     let decreasing = false
+    let compression: u64 = 0
     loop {
         if pos >= bytes.len() { return .None }
         if bytes[pos] == 0 { pos += 1; break }
@@ -853,7 +880,9 @@ pub fn exr_decode_channels(bytes: Vec<u8>) -> Option<ExrImage> {
             }
             if cursor != value_start + size { return .None }
         } else if name.0 == "compression" {
-            if size != 1 || bytes[value_start] != 0 { return .None }
+            // 0 none, 3 ZIP (16 lines/chunk), 4 ZIPS (1 line/chunk).
+            if size != 1 || (bytes[value_start] != 0 && bytes[value_start] != 3 && bytes[value_start] != 4) { return .None }
+            compression = bytes[value_start].to_u64()
         } else if name.0 == "dataWindow" {
             if size != 16 { return .None }
             x_min = ixd_read_i32le(bytes, value_start) ?? return .None
@@ -881,35 +910,54 @@ pub fn exr_decode_channels(bytes: Vec<u8>) -> Option<ExrImage> {
         for _ in 0..width * height { plane.push(0.0) }
         data.push(move plane)
     }
-    for chunk in 0..height {
+    let lines_per_chunk: u64 = if compression == 3 { 16 } else { 1 }
+    let chunk_count = (height + lines_per_chunk - 1) / lines_per_chunk
+    for chunk in 0..chunk_count {
         let offset = ixd_read_uint(bytes, pos + chunk * 8, 8, false) ?? return .None
-        if offset + 8 + row_bytes > bytes.len() { return .None }
         let y = ixd_read_i32le(bytes, offset) ?? return .None
         let data_size = ixd_read_uint(bytes, offset + 4, 4, false) ?? return .None
-        if data_size != row_bytes { return .None }
-        if y < y_min || y > y_max { return .None }
-        let expected_y = if decreasing { y_max - chunk.to_i64() } else { y_min + chunk.to_i64() }
+        if offset + 8 + data_size > bytes.len() { return .None }
+        let expected_y = if decreasing { y_max - (chunk * lines_per_chunk).to_i64() } else { y_min + (chunk * lines_per_chunk).to_i64() }
         if y != expected_y { return .None }
-        let row = (y - y_min).to_u64()
-        let cursor = offset + 8
-        for c in 0..channels.len() {
-            for x in 0..width {
-                let value = if channel_types[c] == 1 {
-                    let bits = ixd_read_uint(bytes, cursor, 2, false) ?? return .None
-                    cursor += 2
-                    ixd_f16_value(bits) ?? return .None
-                } else if channel_types[c] == 2 {
-                    let bits = ixd_read_uint(bytes, cursor, 4, false) ?? return .None
-                    cursor += 4
-                    io_f32_value(bits) ?? return .None
-                } else {
-                    let raw = ixd_read_uint(bytes, cursor, 4, false) ?? return .None
-                    cursor += 4
-                    raw.to_f64()
+        let lines = if chunk * lines_per_chunk + lines_per_chunk <= height { lines_per_chunk } else { height - chunk * lines_per_chunk }
+        let raw_len = row_bytes * lines
+        let payload: Vec<u8> = []
+        for k in 0..data_size { payload.push(bytes[offset + 8 + k]) }
+        let raw_chunk: Vec<u8> = []
+        if compression == 0 {
+            if data_size != raw_len { return .None }
+            raw_chunk = payload
+        } else if data_size == raw_len {
+            // Spec-allowed raw chunk when compression would not shrink.
+            raw_chunk = payload
+        } else {
+            raw_chunk = exr_zip_unpack(payload, raw_len) ?? return .None
+        }
+        let cursor: u64 = 0
+        for line in 0..lines {
+            let row_y = if decreasing { y - line.to_i64() } else { y + line.to_i64() }
+            if row_y < y_min || row_y > y_max { return .None }
+            let row = (row_y - y_min).to_u64()
+            for c in 0..channels.len() {
+                for x in 0..width {
+                    let value = if channel_types[c] == 1 {
+                        let bits = ixd_read_uint(raw_chunk, cursor, 2, false) ?? return .None
+                        cursor += 2
+                        ixd_f16_value(bits) ?? return .None
+                    } else if channel_types[c] == 2 {
+                        let bits = ixd_read_uint(raw_chunk, cursor, 4, false) ?? return .None
+                        cursor += 4
+                        io_f32_value(bits) ?? return .None
+                    } else {
+                        let raw_value = ixd_read_uint(raw_chunk, cursor, 4, false) ?? return .None
+                        cursor += 4
+                        raw_value.to_f64()
+                    }
+                    data[c][row * width + x] = value
                 }
-                data[c][row * width + x] = value
             }
         }
+        if cursor != raw_len { return .None }
     }
     .Some(ExrImage { width: width, height: height, channels: move channels, channel_types: move channel_types, data: move data })
 }
@@ -1304,9 +1352,9 @@ pub fn png_encode_rgb(width: u64, height: u64, texels: Vec<Vec3>) -> Option<Vec<
     .Some(move out)
 }
 
-/// Decode 8-bit PNG (gray/RGB/RGBA, non-interlaced, stored-zlib
-/// IDAT — the subset png_encode_rgb writes). Compressed IDAT from
-/// other encoders rejects explicitly. Returns linear texels.
+/// Decode 8-bit PNG (gray/RGB/RGBA, non-interlaced, compressed or
+/// stored IDAT). Returns linear texels. png_decode_any additionally
+/// accepts palette, gray+alpha and 16-bit.
 pub fn png_decode_rgb(bytes: Vec<u8>) -> Option<(u64, u64, Vec<Vec3>)> {
     if bytes.len() > io_max_input_bytes() || bytes.len() < 33 { return .None }
     let signature: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
@@ -1345,24 +1393,9 @@ pub fn png_decode_rgb(bytes: Vec<u8>) -> Option<(u64, u64, Vec<Vec3>)> {
     }
     if !saw_iend || width == 0 || height == 0 || width > 4096 || height > 4096 { return .None }
     if idat.len() < 6 { return .None }
-    // zlib header, then stored blocks only.
-    let cursor: u64 = 2
-    let raw: Vec<u8> = []
-    loop {
-        if cursor + 5 > idat.len() { return .None }
-        let header = idat[cursor]
-        let last = header % 2 == 1
-        let block_type = (header / 2) % 4
-        if block_type != 0 { return .None }
-        let length = idat[cursor + 1].to_u64() + idat[cursor + 2].to_u64() * 256
-        let complement = idat[cursor + 3].to_u64() + idat[cursor + 4].to_u64() * 256
-        if length + complement != 65535 { return .None }
-        cursor += 5
-        if cursor + length > idat.len() { return .None }
-        for i in 0..length { raw.push(idat[cursor + i]) }
-        cursor += length
-        if last { break }
-    }
+    // Compressed or stored IDAT (M27 slice 2): full DEFLATE inflate
+    // with the exact expected output bound.
+    let raw = zlib_decompress(idat, height * (width * channels + 1)) ?? return .None
     let stride = width * channels
     if raw.len() != height * (stride + 1) { return .None }
     let pixels: Vec<u8> = []
@@ -1666,13 +1699,96 @@ fn ixd_gltf_apply_skins(mut s: Scene, root: Json, buffers: Vec<Vec<u8>>, order: 
     true
 }
 
-fn ixd_gltf_apply_animations(mut s: Scene, root: Json, buffers: Vec<Vec<u8>>, order: Vec<u64>, first_object: u64) -> bool {
+// Parse a KHR_animation_pointer pointer into (channel_ids, target)
+// against imported material/light offsets. Supported: material
+// roughness/metallic/baseColor/emissive and punctual light
+// intensity. Anything else rejects (atomic import).
+fn ixd_gltf_pointer_target(pointer: str, first_material: u64, material_count: u64, first_light: u64, light_count: u64) -> Option<(Vec<u64>, u64, u64)> {
+    let parts = pointer.split("/")
+    if parts.len() >= 4 && parts[1] == "materials" {
+        let index = io_parse_i64(parts[2].clone()) ?? return .None
+        if index < 0 || index.to_u64() >= material_count { return .None }
+        let target = first_material + index.to_u64()
+        if pointer.ends_with("/pbrMetallicRoughness/roughnessFactor") { return .Some(([6], target, 1)) }
+        if pointer.ends_with("/pbrMetallicRoughness/metallicFactor") { return .Some(([7], target, 1)) }
+        if pointer.ends_with("/pbrMetallicRoughness/baseColorFactor") { return .Some(([8, 9, 10], target, 4)) }
+        if pointer.ends_with("/emissiveFactor") { return .Some(([11, 12, 13], target, 3)) }
+        return .None
+    }
+    if parts.len() == 6 && parts[1] == "extensions" && parts[2] == "KHR_lights_punctual" && parts[3] == "lights" && parts[5] == "intensity" {
+        let index = io_parse_i64(parts[4].clone()) ?? return .None
+        if index < 0 || index.to_u64() >= light_count { return .None }
+        return .Some(([14], first_light + index.to_u64(), 1))
+    }
+    .None
+}
+
+fn ixd_gltf_apply_lights(mut s: Scene, root: Json, order: Vec<u64>, first_object: u64) -> Option<u64> {
+    // Returns the number of punctual lights appended (0 when the
+    // extension is absent); .None rejects the whole import.
+    let extensions = root.clone().field("extensions") ?? return .Some(0)
+    let punctual = extensions.clone().field("KHR_lights_punctual") ?? return .Some(0)
+    let lights = (punctual.clone().field("lights") ?? return .None).as_array() ?? return .None
+    let nodes = (root.clone().field("nodes") ?? return .None).as_array() ?? return .None
+    let position_of: Vec<u64> = []
+    for _ in 0..nodes.len() { position_of.push(0) }
+    for i in 0..order.len() { position_of[order[i]] = i }
+    let appended: Vec<bool> = []
+    for _ in 0..lights.len() { appended.push(false) }
+    for n in 0..nodes.len() {
+        let node_extensions = nodes[n].clone().field("extensions") ?? continue
+        let node_punctual = node_extensions.clone().field("KHR_lights_punctual") ?? continue
+        let light_index = (node_punctual.clone().field("light") ?? return .None).as_u64() ?? return .None
+        if light_index >= lights.len() || appended[light_index] { return .None }
+        let definition = lights[light_index].clone()
+        let kind = (definition.clone().field("type") ?? return .None).as_text() ?? return .None
+        if kind != "directional" && kind != "point" && kind != "spot" { return .None }
+        let color = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        if definition.clone().field("color") is .Some(v) {
+            let items = v.as_array() ?? return .None
+            if items.len() != 3 { return .None }
+            color = Vec3 {
+                x: items[0].clone().as_f64() ?? return .None
+                y: items[1].clone().as_f64() ?? return .None
+                z: items[2].clone().as_f64() ?? return .None
+            }
+        }
+        let intensity: f64 = 1.0
+        if definition.clone().field("intensity") is .Some(v) {
+            intensity = v.as_f64() ?? return .None
+        }
+        let object = first_object + position_of[n]
+        let local = s.local(object) ?? return .None
+        // glTF lights shine along the node -Z axis; Blood directional
+        // lights store the direction toward the source (+Z here).
+        // Spot cones have no legacy Light form: imported as point.
+        let light = if kind == "directional" {
+            let toward = local.z.unit() ?? return .None
+            Light { point: false, vector: toward, color: color, intensity: intensity }
+        } else {
+            Light { point: true, vector: local.origin, color: color, intensity: intensity }
+        }
+        if s.add_light(light).is_none() { return .None }
+        appended[light_index] = true
+    }
+    for i in 0..lights.len() {
+        if !appended[i] { return .None }
+    }
+    .Some(lights.len())
+}
+
+fn ixd_gltf_apply_animations(mut s: Scene, root: Json, buffers: Vec<Vec<u8>>, order: Vec<u64>, first_object: u64, first_material: u64, first_light: u64, light_count: u64) -> bool {
     let animations_value = root.clone().field("animations") ?? return true
     let animations = animations_value.as_array() ?? return false
     let position_of: Vec<u64> = []
     let nodes = (root.clone().field("nodes") ?? return false).as_array() ?? return false
     for _ in 0..nodes.len() { position_of.push(0) }
     for i in 0..order.len() { position_of[order[i]] = i }
+    let material_count: u64 = 0
+    if root.clone().field("materials") is .Some(v) {
+        let items = v.as_array() ?? return false
+        material_count = items.len()
+    }
     for a in 0..animations.len() {
         let animation = animations[a].clone()
         let channels = (animation.clone().field("channels") ?? return false).as_array() ?? return false
@@ -1687,42 +1803,99 @@ fn ixd_gltf_apply_animations(mut s: Scene, root: Json, buffers: Vec<Vec<u8>>, or
             if sampler.clone().field("interpolation") is .Some(v) {
                 interpolation = v.as_text() ?? return false
             }
-            if interpolation != "LINEAR" && interpolation != "STEP" { return false }
+            if interpolation != "LINEAR" && interpolation != "STEP" && interpolation != "CUBICSPLINE" { return false }
             let input = (sampler.clone().field("input") ?? return false).as_u64() ?? return false
             let output = (sampler.clone().field("output") ?? return false).as_u64() ?? return false
             let times = ixd_accessor_values(root, buffers, input, 1) ?? return false
-            let target = channel.clone().field("target") ?? return false
-            let node_index = (target.clone().field("node") ?? return false).as_u64() ?? return false
-            if node_index >= nodes.len() { return false }
-            let path = (target.clone().field("path") ?? return false).as_text() ?? return false
-            let object = first_object + position_of[node_index]
-            let components: u64 = if path == "rotation" { 4 } else { 3 }
-            if path != "translation" && path != "rotation" && path != "scale" { return false }
-            let values = ixd_accessor_values(root, buffers, output, components) ?? return false
-            if values.len() != times.len() * components || times.len() == 0 { return false }
+            if times.len() == 0 { return false }
             for t in 1..times.len() {
                 if times[t] <= times[t - 1] { return false }
             }
-            // One binding per scalar channel.
-            let channel_ids: Vec<u64> = if path == "translation" { [0, 1, 2] } else if path == "scale" { [3, 4, 5] } else { [15, 16, 17] }
-            for axis in 0..3 {
+            let target = channel.clone().field("target") ?? return false
+            // Resolve to scalar binding channels + target + sampler
+            // component count, via node path or animation pointer.
+            let channel_ids: Vec<u64> = []
+            let binding_target: u64 = 0
+            let components: u64 = 0
+            let rotation = false
+            if target.clone().field("extensions") is .Some(target_extensions) {
+                let pointer_ext = target_extensions.clone().field("KHR_animation_pointer") ?? return false
+                let pointer = (pointer_ext.clone().field("pointer") ?? return false).as_text() ?? return false
+                let resolved = ixd_gltf_pointer_target(pointer, first_material, material_count, first_light, light_count) ?? return false
+                channel_ids = resolved.0
+                binding_target = resolved.1
+                components = resolved.2
+            } else {
+                let node_index = (target.clone().field("node") ?? return false).as_u64() ?? return false
+                if node_index >= nodes.len() { return false }
+                let path = (target.clone().field("path") ?? return false).as_text() ?? return false
+                if path != "translation" && path != "rotation" && path != "scale" { return false }
+                binding_target = first_object + position_of[node_index]
+                rotation = path == "rotation"
+                components = if rotation { 4 } else { 3 }
+                channel_ids = if path == "translation" { [0, 1, 2] } else if path == "scale" { [3, 4, 5] } else { [15, 16, 17] }
+            }
+            let cubic = interpolation == "CUBICSPLINE"
+            let stride = if cubic { components * 3 } else { components }
+            let values = ixd_accessor_values(root, buffers, output, components) ?? return false
+            if values.len() != times.len() * stride { return false }
+            // One binding per scalar channel. CUBICSPLINE triplets are
+            // (in-tangent, value, out-tangent) per key; tangents are
+            // derivatives with respect to time and map onto cubic
+            // Hermite curve keys (Euler tangents for rotation are the
+            // numeric derivative of the Euler extraction).
+            for axis in 0..channel_ids.len() {
                 let curve = Curve.new()
                 for t in 0..times.len() {
-                    let value = if path == "rotation" {
-                        let euler = ixd_euler_from_quaternion(Quaternion {
-                            x: values[t * 4], y: values[t * 4 + 1], z: values[t * 4 + 2], w: values[t * 4 + 3]
-                        })
-                        if axis == 0 { euler.x } else if axis == 1 { euler.y } else { euler.z }
+                    let base = t * stride
+                    let value: f64 = 0.0
+                    let in_tangent: f64 = 0.0
+                    let out_tangent: f64 = 0.0
+                    if rotation {
+                        let value_at = base + if cubic { components } else { 0 }
+                        let q = Quaternion {
+                            x: values[value_at], y: values[value_at + 1]
+                            z: values[value_at + 2], w: values[value_at + 3]
+                        }
+                        let euler = ixd_euler_from_quaternion(q)
+                        value = if axis == 0 { euler.x } else if axis == 1 { euler.y } else { euler.z }
+                        if cubic {
+                            let eps = 0.0001
+                            let dq_in = Quaternion { x: values[base], y: values[base + 1], z: values[base + 2], w: values[base + 3] }
+                            let dq_out = Quaternion { x: values[base + 8], y: values[base + 9], z: values[base + 10], w: values[base + 11] }
+                            let before = ixd_euler_from_quaternion(Quaternion {
+                                x: q.x - dq_in.x * eps, y: q.y - dq_in.y * eps
+                                z: q.z - dq_in.z * eps, w: q.w - dq_in.w * eps
+                            })
+                            let after = ixd_euler_from_quaternion(Quaternion {
+                                x: q.x + dq_out.x * eps, y: q.y + dq_out.y * eps
+                                z: q.z + dq_out.z * eps, w: q.w + dq_out.w * eps
+                            })
+                            let before_value = if axis == 0 { before.x } else if axis == 1 { before.y } else { before.z }
+                            let after_value = if axis == 0 { after.x } else if axis == 1 { after.y } else { after.z }
+                            in_tangent = (value - before_value) / eps
+                            out_tangent = (after_value - value) / eps
+                        }
+                    } else if cubic {
+                        in_tangent = values[base + axis]
+                        value = values[base + components + axis]
+                        out_tangent = values[base + 2 * components + axis]
                     } else {
-                        values[t * 3 + axis]
+                        value = values[base + axis]
                     }
-                    let key = if interpolation == "STEP" { CurveKey.step(times[t], value) } else { CurveKey.linear(times[t], value) }
+                    let key = if interpolation == "STEP" {
+                        CurveKey.step(times[t], value)
+                    } else if cubic {
+                        CurveKey.bezier(times[t], value, in_tangent, out_tangent)
+                    } else {
+                        CurveKey.linear(times[t], value)
+                    }
                     if !curve.set_key(key) { return false }
                 }
                 let stack = LayerStack.new(0.0)
                 let layer = AnimLayer.new(curve, 1.0, 0) ?? return false
                 if !stack.add_layer(layer) { return false }
-                if !s.bind_animation(s.revision(), animation_id, channel_ids[axis], object, 0, stack) { return false }
+                if !s.bind_animation(s.revision(), animation_id, channel_ids[axis], binding_target, 0, stack) { return false }
             }
         }
     }
@@ -1743,7 +1916,9 @@ pub fn Scene.import_gltf_resources(mut s: Scene, text: str, names: Vec<str>, pay
     if !ixd_gltf_apply_cameras(mut staged, root.clone(), order.clone(), report.first_object) { return .None }
     if !ixd_gltf_apply_textures(mut staged, root.clone(), buffers.clone(), names, payloads, report.first_material) { return .None }
     if !ixd_gltf_apply_skins(mut staged, root.clone(), buffers.clone(), order.clone(), report.first_object) { return .None }
-    if !ixd_gltf_apply_animations(mut staged, root.clone(), buffers, order, report.first_object) { return .None }
+    let first_light = staged.light_count()
+    let light_count = ixd_gltf_apply_lights(mut staged, root.clone(), order.clone(), report.first_object) ?? return .None
+    if !ixd_gltf_apply_animations(mut staged, root.clone(), buffers, order, report.first_object, report.first_material, first_light, light_count) { return .None }
     s = move staged
     .Some(report)
 }
@@ -1776,6 +1951,52 @@ fn ixd_matrix_json(t: Transform) -> Json {
         t.z.x, t.z.y, t.z.z, 0.0,
         t.origin.x, t.origin.y, t.origin.z, 1.0
     ])
+}
+
+fn ixd_gltf_path_kind(channel: u64) -> u64 {
+    if channel <= 2 { return 0 }
+    if channel <= 5 { return 1 }
+    if channel >= 15 && channel <= 17 { return 2 }
+    if channel == 6 { return 3 }
+    if channel == 7 { return 4 }
+    if channel <= 10 { return 5 }
+    if channel <= 13 { return 6 }
+    if channel == 14 { return 7 }
+    8
+}
+
+fn ixd_gltf_components(s: Scene, animation: u64, members: Vec<u64>, path_kind: u64, target: u64, time: f64) -> Option<Vec<f64>> {
+    let components: Vec<f64> = []
+    if path_kind == 0 || path_kind == 1 || path_kind == 2 {
+        let local = s.local(target) ?? return .None
+        if path_kind == 0 {
+            components = [local.origin.x, local.origin.y, local.origin.z]
+        } else if path_kind == 1 {
+            components = [local.x.dot(local.x).sqrt(), local.y.dot(local.y).sqrt(), local.z.dot(local.z).sqrt()]
+        } else {
+            components = [0.0, 0.0, 0.0]
+        }
+    } else if path_kind == 7 {
+        let light = s.light(target) ?? return .None
+        components = [light.intensity]
+    } else {
+        let material = s.material(target) ?? return .None
+        if path_kind == 3 { components = [material.roughness] }
+        else if path_kind == 4 { components = [material.metallic] }
+        else if path_kind == 5 { components = [material.base.x, material.base.y, material.base.z, 1.0] }
+        else { components = [material.emission.x, material.emission.y, material.emission.z] }
+    }
+    for m in 0..members.len() {
+        let member = s.animation_binding(animation, members[m]) ?? return .None
+        let axis = if path_kind == 0 { member.channel }
+            else if path_kind == 1 { member.channel - 3 }
+            else if path_kind == 2 { member.channel - 15 }
+            else if path_kind == 5 { member.channel - 8 }
+            else if path_kind == 6 { member.channel - 11 }
+            else { 0 }
+        components[axis] = s.animation_binding_value(animation, members[m], time) ?? return .None
+    }
+    .Some(move components)
 }
 
 pub fn Scene.export_gltf_depth(s: Scene) -> Option<str> {
@@ -1952,8 +2173,43 @@ pub fn Scene.export_gltf_depth(s: Scene) -> Option<str> {
         meshes[source] = ixd_json_set(mesh, "primitives", Json.Array(move primitives))
     }
 
-    // Animation: group scalar bindings by (target object, path).
+    // Punctual lights (KHR_lights_punctual): extra root nodes shine
+    // along -Z, so directional node +Z points toward the source.
+    let punctual_lights: Vec<Json> = []
+    for i in 0..s.light_count() {
+        let light = s.light(i) ?? return .None
+        punctual_lights.push(Json.Object([
+            ixd_json_field("name", Json.Text("light_${i}"))
+            ixd_json_field("type", Json.Text(if light.point { "point" } else { "directional" }))
+            ixd_json_field("color", io_json_nums([light.color.x, light.color.y, light.color.z]))
+            ixd_json_field("intensity", Json.Number(light.intensity))
+        ]))
+        let z_axis = if light.point { Vec3 { x: 0.0, y: 0.0, z: 1.0 } } else { light.vector.unit() ?? return .None }
+        let helper_up = if z_axis.y.abs() > 0.9 { Vec3 { x: 1.0, y: 0.0, z: 0.0 } } else { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+        let x_axis = helper_up.cross(z_axis).unit() ?? return .None
+        let y_axis = z_axis.cross(x_axis)
+        let pose = Transform {
+            x: x_axis, y: y_axis, z: z_axis
+            origin: if light.point { light.vector } else { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+        }
+        nodes.push(Json.Object([
+            ixd_json_field("name", Json.Text("light_${i}"))
+            ixd_json_field("matrix", ixd_matrix_json(pose))
+            ixd_json_field("extensions", Json.Object([
+                ixd_json_field("KHR_lights_punctual", Json.Object([
+                    ixd_json_field("light", json_number(i))
+                ]))
+            ]))
+        ]))
+        roots.push(json_number(nodes.len() - 1))
+    }
+
+    // Animation: group scalar bindings by (target, path). Object
+    // paths use node targets; material/light channels use
+    // KHR_animation_pointer. Cubic authored keys export as
+    // CUBICSPLINE with finite-difference tangents.
     let animations: Vec<Json> = []
+    let uses_pointer = false
     for a in 0..s.animation_count() {
         let binding_count = s.animation_binding_count(a) ?? return .None
         let channels: Vec<Json> = []
@@ -1963,22 +2219,22 @@ pub fn Scene.export_gltf_depth(s: Scene) -> Option<str> {
         for b in 0..binding_count {
             if handled[b] { continue }
             let binding = s.animation_binding(a, b) ?? return .None
-            let path_kind: u64 = if binding.channel <= 2 { 0 } else if binding.channel <= 5 { 1 } else if binding.channel >= 15 && binding.channel <= 17 { 2 } else { 3 }
-            if path_kind == 3 { handled[b] = true; continue }
-            if binding.target >= object_nodes { return .None }
-            // Collect group members and union of key times.
+            let path_kind = ixd_gltf_path_kind(binding.channel)
+            if path_kind == 8 { handled[b] = true; continue }
+            if path_kind <= 2 && binding.target >= object_nodes { return .None }
             let members: Vec<u64> = []
             let times: Vec<f64> = []
+            let cubic = false
             for k in 0..binding_count {
                 let other = s.animation_binding(a, k) ?? return .None
-                let other_kind: u64 = if other.channel <= 2 { 0 } else if other.channel <= 5 { 1 } else if other.channel >= 15 && other.channel <= 17 { 2 } else { 3 }
-                if other_kind == path_kind && other.target == binding.target {
+                if ixd_gltf_path_kind(other.channel) == path_kind && other.target == binding.target {
                     members.push(k)
                     handled[k] = true
                     for layer_index in 0..other.stack.layer_count() {
                         let layer = other.stack.layer(layer_index) ?? return .None
                         for key_index in 0..layer.curve.key_count() {
                             let key = layer.curve.key(key_index) ?? return .None
+                            if key.interp == 2 || key.interp == 3 { cubic = true }
                             let seen = false
                             for t in 0..times.len() {
                                 if times[t] == key.time { seen = true }
@@ -1989,7 +2245,6 @@ pub fn Scene.export_gltf_depth(s: Scene) -> Option<str> {
                 }
             }
             if times.len() == 0 { continue }
-            // Sort times (insertion sort; key counts are bounded).
             for i in 1..times.len() {
                 let value = times[i]
                 let j = i
@@ -2002,46 +2257,81 @@ pub fn Scene.export_gltf_depth(s: Scene) -> Option<str> {
             let time_bytes: Vec<u8> = []
             for t in 0..times.len() { io_push_f32le(mut time_bytes, times[t]) }
             let input_accessor = ixd_gltf_append_accessor(mut buffer, mut views, mut accessors, time_bytes, 5126, "SCALAR", times.len())
-            // Base values for axes without a binding.
-            let local = s.local(binding.target) ?? return .None
+            let component_count: u64 = if path_kind == 2 || path_kind == 5 { 4 } else if path_kind == 3 || path_kind == 4 || path_kind == 7 { 1 } else { 3 }
             let value_bytes: Vec<u8> = []
             for t in 0..times.len() {
-                let components: Vec<f64> = [0.0, 0.0, 0.0]
-                if path_kind == 0 {
-                    components = [local.origin.x, local.origin.y, local.origin.z]
-                } else if path_kind == 1 {
-                    components = [local.x.dot(local.x).sqrt(), local.y.dot(local.y).sqrt(), local.z.dot(local.z).sqrt()]
-                }
-                for m in 0..members.len() {
-                    let member = s.animation_binding(a, members[m]) ?? return .None
-                    let axis = if path_kind == 0 { member.channel } else if path_kind == 1 { member.channel - 3 } else { member.channel - 15 }
-                    let value = s.animation_binding_value(a, members[m], times[t]) ?? return .None
-                    components[axis] = value
-                }
-                if path_kind == 2 {
-                    let q = ixd_quaternion_from_euler(Vec3 { x: components[0], y: components[1], z: components[2] })
-                    io_push_f32le(mut value_bytes, q.x)
-                    io_push_f32le(mut value_bytes, q.y)
-                    io_push_f32le(mut value_bytes, q.z)
-                    io_push_f32le(mut value_bytes, q.w)
+                let triples: Vec<Vec<f64>> = []
+                if cubic {
+                    let h = 0.0001
+                    let before = ixd_gltf_components(s, a, members.clone(), path_kind, binding.target, times[t] - h) ?? return .None
+                    let center = ixd_gltf_components(s, a, members.clone(), path_kind, binding.target, times[t]) ?? return .None
+                    let after = ixd_gltf_components(s, a, members.clone(), path_kind, binding.target, times[t] + h) ?? return .None
+                    if path_kind == 2 {
+                        let qb = ixd_quaternion_from_euler(Vec3 { x: before[0], y: before[1], z: before[2] })
+                        let qc = ixd_quaternion_from_euler(Vec3 { x: center[0], y: center[1], z: center[2] })
+                        let qa = ixd_quaternion_from_euler(Vec3 { x: after[0], y: after[1], z: after[2] })
+                        let sign_b = if qb.x * qc.x + qb.y * qc.y + qb.z * qc.z + qb.w * qc.w < 0.0 { -1.0 } else { 1.0 }
+                        let sign_a = if qa.x * qc.x + qa.y * qc.y + qa.z * qc.z + qa.w * qc.w < 0.0 { -1.0 } else { 1.0 }
+                        triples.push([(qc.x - sign_b * qb.x) / h, (qc.y - sign_b * qb.y) / h, (qc.z - sign_b * qb.z) / h, (qc.w - sign_b * qb.w) / h])
+                        triples.push([qc.x, qc.y, qc.z, qc.w])
+                        triples.push([(sign_a * qa.x - qc.x) / h, (sign_a * qa.y - qc.y) / h, (sign_a * qa.z - qc.z) / h, (sign_a * qa.w - qc.w) / h])
+                    } else {
+                        let in_tangent: Vec<f64> = []
+                        let out_tangent: Vec<f64> = []
+                        for axis in 0..component_count {
+                            in_tangent.push((center[axis] - before[axis]) / h)
+                            out_tangent.push((after[axis] - center[axis]) / h)
+                        }
+                        triples.push(move in_tangent)
+                        triples.push(center)
+                        triples.push(move out_tangent)
+                    }
                 } else {
-                    io_push_f32le(mut value_bytes, components[0])
-                    io_push_f32le(mut value_bytes, components[1])
-                    io_push_f32le(mut value_bytes, components[2])
+                    let center = ixd_gltf_components(s, a, members.clone(), path_kind, binding.target, times[t]) ?? return .None
+                    if path_kind == 2 {
+                        let q = ixd_quaternion_from_euler(Vec3 { x: center[0], y: center[1], z: center[2] })
+                        triples.push([q.x, q.y, q.z, q.w])
+                    } else {
+                        triples.push(center)
+                    }
+                }
+                for triple in triples {
+                    for axis in 0..component_count {
+                        io_push_f32le(mut value_bytes, triple[axis])
+                    }
                 }
             }
-            let output_accessor = ixd_gltf_append_accessor(mut buffer, mut views, mut accessors, value_bytes, 5126, if path_kind == 2 { "VEC4" } else { "VEC3" }, times.len())
+            let accessor_kind = if component_count == 1 { "SCALAR" } else if component_count == 3 { "VEC3" } else { "VEC4" }
+            let output_count = if cubic { times.len() * 3 } else { times.len() }
+            let output_accessor = ixd_gltf_append_accessor(mut buffer, mut views, mut accessors, value_bytes, 5126, accessor_kind, output_count)
             samplers_out.push(Json.Object([
                 ixd_json_field("input", json_number(input_accessor))
                 ixd_json_field("output", json_number(output_accessor))
-                ixd_json_field("interpolation", Json.Text("LINEAR"))
+                ixd_json_field("interpolation", Json.Text(if cubic { "CUBICSPLINE" } else { "LINEAR" }))
             ]))
-            channels.push(Json.Object([
-                ixd_json_field("sampler", json_number(samplers_out.len() - 1))
-                ixd_json_field("target", Json.Object([
+            let target_json = if path_kind <= 2 {
+                Json.Object([
                     ixd_json_field("node", json_number(binding.target))
                     ixd_json_field("path", Json.Text(if path_kind == 0 { "translation" } else if path_kind == 1 { "scale" } else { "rotation" }))
-                ]))
+                ])
+            } else {
+                uses_pointer = true
+                let pointer = if path_kind == 3 { "/materials/${binding.target}/pbrMetallicRoughness/roughnessFactor" }
+                    else if path_kind == 4 { "/materials/${binding.target}/pbrMetallicRoughness/metallicFactor" }
+                    else if path_kind == 5 { "/materials/${binding.target}/pbrMetallicRoughness/baseColorFactor" }
+                    else if path_kind == 6 { "/materials/${binding.target}/emissiveFactor" }
+                    else { "/extensions/KHR_lights_punctual/lights/${binding.target}/intensity" }
+                Json.Object([
+                    ixd_json_field("extensions", Json.Object([
+                        ixd_json_field("KHR_animation_pointer", Json.Object([
+                            ixd_json_field("pointer", Json.Text(pointer))
+                        ]))
+                    ]))
+                ])
+            }
+            channels.push(Json.Object([
+                ixd_json_field("sampler", json_number(samplers_out.len() - 1))
+                ixd_json_field("target", target_json)
             ]))
         }
         if channels.len() > 0 {
@@ -2072,6 +2362,19 @@ pub fn Scene.export_gltf_depth(s: Scene) -> Option<str> {
     }
     if skins.len() > 0 { out = ixd_json_set(out, "skins", Json.Array(move skins)) }
     if animations.len() > 0 { out = ixd_json_set(out, "animations", Json.Array(move animations)) }
+    if punctual_lights.len() > 0 {
+        out = ixd_json_set(out, "extensions", Json.Object([
+            ixd_json_field("KHR_lights_punctual", Json.Object([
+                ixd_json_field("lights", Json.Array(move punctual_lights))
+            ]))
+        ]))
+    }
+    let extensions_used: Vec<Json> = []
+    if s.light_count() > 0 { extensions_used.push(Json.Text("KHR_lights_punctual")) }
+    if uses_pointer { extensions_used.push(Json.Text("KHR_animation_pointer")) }
+    if extensions_used.len() > 0 {
+        out = ixd_json_set(out, "extensionsUsed", Json.Array(move extensions_used))
+    }
     .Some(out.encode())
 }
 
@@ -2227,10 +2530,77 @@ fn ixd_usd_numbers(text: str) -> Option<Vec<f64>> {
     .Some(move out)
 }
 
+// Parse a USDA timeSamples value "{code: value, code: value}" into
+// parallel (codes, value-texts). Values may nest brackets/parens.
+fn ixd_usd_time_samples(rhs: str) -> Option<(Vec<f64>, Vec<str>)> {
+    let codes: Vec<f64> = []
+    let values: Vec<str> = []
+    let pos: u64 = 0
+    while pos < rhs.len() && rhs.byte(pos) != 123 { pos += 1 }
+    if pos >= rhs.len() { return .None }
+    pos += 1
+    loop {
+        while pos < rhs.len() && (rhs.byte(pos) == 32 || rhs.byte(pos) == 9 || rhs.byte(pos) == 10 || rhs.byte(pos) == 13) { pos += 1 }
+        if pos >= rhs.len() { return .None }
+        if rhs.byte(pos) == 125 { break }
+        let code_start = pos
+        while pos < rhs.len() && rhs.byte(pos) != 58 { pos += 1 }
+        if pos >= rhs.len() { return .None }
+        let code = io_parse_num(rhs[code_start..pos].trim().clone()) ?? return .None
+        if codes.len() > 0 && code <= codes[codes.len() - 1] { return .None }
+        codes.push(code)
+        pos += 1
+        let value_start = pos
+        let depth: i64 = 0
+        while pos < rhs.len() {
+            let b = rhs.byte(pos)
+            if b == 40 || b == 91 { depth += 1 }
+            if b == 41 || b == 93 { depth -= 1 }
+            if depth == 0 && (b == 44 || b == 125) { break }
+            if depth < 0 { return .None }
+            pos += 1
+        }
+        if pos >= rhs.len() { return .None }
+        values.push(rhs[value_start..pos].trim().clone())
+        if rhs.byte(pos) == 44 { pos += 1; continue }
+        break
+    }
+    if codes.len() == 0 { return .None }
+    .Some((move codes, move values))
+}
+
 pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
     if text.len() > io_max_input_bytes() { return .None }
-    let lines = text.lines()
-    if lines.len() == 0 || !lines[0].trim().starts_with("#usda") { return .None }
+    let raw_lines = text.lines()
+    if raw_lines.len() == 0 || !raw_lines[0].trim().starts_with("#usda") { return .None }
+    // Join multi-line timeSamples statements into one logical line.
+    let lines: Vec<str> = []
+    let pending = ""
+    for raw in raw_lines {
+        if pending.len() > 0 {
+            pending.push(" ")
+            pending.push(raw.trim().clone())
+            let depth: i64 = 0
+            for k in 0..pending.len() {
+                if pending.byte(k) == 123 { depth += 1 }
+                if pending.byte(k) == 125 { depth -= 1 }
+            }
+            if depth <= 0 {
+                lines.push(pending.clone())
+                pending = ""
+            }
+        } else if raw.contains(".timeSamples") {
+            let depth: i64 = 0
+            for k in 0..raw.len() {
+                if raw.byte(k) == 123 { depth += 1 }
+                if raw.byte(k) == 125 { depth -= 1 }
+            }
+            if depth > 0 { pending = raw.trim().clone() } else { lines.push(raw.clone()) }
+        } else {
+            lines.push(raw.clone())
+        }
+    }
+    if pending.len() > 0 { return .None }
     let materials: Vec<Material> = []
     let material_names: Vec<str> = []
     let objects: Vec<IoObjectData> = []
@@ -2247,6 +2617,17 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
     let cam_near: f64 = 0.1
     let cam_far: f64 = 1000.0
     let cam_pose = io_identity()
+    // timeSamples state (M27 slice 2): scalar binding samples as
+    // parallel vectors (kind 0 object / 1 material), points samples
+    // per object for the baked cache asset.
+    let usd_fps: f64 = 24.0
+    let sample_kinds: Vec<u64> = []
+    let sample_targets: Vec<u64> = []
+    let sample_channels: Vec<u64> = []
+    let sample_times: Vec<f64> = []
+    let sample_values: Vec<f64> = []
+    let points_times: Vec<Vec<f64>> = []
+    let points_data: Vec<Vec<Vec<Vec3>>> = []
     for li in 1..lines.len() {
         let line = lines[li].trim()
         if line.len() == 0 || line == "{" || line == "}" || line == "(" || line == ")" { continue }
@@ -2293,6 +2674,8 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
             })
             current_object = .Some(objects.len() - 1)
             current_camera = .None
+            points_times.push([])
+            points_data.push([])
             continue
         }
         if line.starts_with("def Mesh") { continue }
@@ -2305,6 +2688,79 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
         let eq = try { line.find("=")? } catch { std.NotFound { .. } => continue }
         let lhs = line[0..eq].trim()
         let rhs = line[eq + 1..line.len()].clone()
+        if lhs.contains("timeCodesPerSecond") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 || values[0] <= 0.0 || values[0] > 1000.0 { return .None }
+            usd_fps = values[0]
+            continue
+        }
+        if lhs.contains(".timeSamples") {
+            let parsed = ixd_usd_time_samples(rhs) ?? return .None
+            let codes = parsed.0
+            let texts = parsed.1
+            if lhs.contains("points.timeSamples") {
+                let index = current_object ?? return .None
+                if points_times[index].len() > 0 { return .None }
+                for k in 0..codes.len() {
+                    let numbers = ixd_usd_numbers(texts[k].clone()) ?? return .None
+                    if numbers.len() % 3 != 0 || numbers.len() == 0 { return .None }
+                    let vertices: Vec<Vec3> = []
+                    for v in 0..numbers.len() / 3 {
+                        vertices.push(Vec3 { x: numbers[v * 3], y: numbers[v * 3 + 1], z: numbers[v * 3 + 2] })
+                    }
+                    points_times[index].push(codes[k] / usd_fps)
+                    points_data[index].push(move vertices)
+                }
+            } else if lhs.contains("xformOp:transform.timeSamples") {
+                let index = current_object ?? return .None
+                for k in 0..codes.len() {
+                    let values = ixd_usd_numbers(texts[k].clone()) ?? return .None
+                    if values.len() != 16 { return .None }
+                    let transform = Transform {
+                        x: Vec3 { x: values[0], y: values[1], z: values[2] }
+                        y: Vec3 { x: values[4], y: values[5], z: values[6] }
+                        z: Vec3 { x: values[8], y: values[9], z: values[10] }
+                        origin: Vec3 { x: values[12], y: values[13], z: values[14] }
+                    }
+                    if transform.inverse().is_none() { return .None }
+                    let euler = anim_euler(transform)
+                    let channel_values: Vec<(u64, f64)> = [
+                        (0, transform.origin.x), (1, transform.origin.y), (2, transform.origin.z),
+                        (3, transform.x.dot(transform.x).sqrt()), (4, transform.y.dot(transform.y).sqrt()), (5, transform.z.dot(transform.z).sqrt()),
+                        (15, euler.x), (16, euler.y), (17, euler.z)
+                    ]
+                    for pair in channel_values {
+                        sample_kinds.push(0)
+                        sample_targets.push(index)
+                        sample_channels.push(pair.0)
+                        sample_times.push(codes[k] / usd_fps)
+                        sample_values.push(pair.1)
+                    }
+                }
+            } else if lhs.contains("inputs:") {
+                let index = current_material ?? return .None
+                let channels: Vec<u64> = []
+                if lhs.contains("inputs:diffuseColor.timeSamples") { channels = [8, 9, 10] }
+                else if lhs.contains("inputs:emissiveColor.timeSamples") { channels = [11, 12, 13] }
+                else if lhs.contains("inputs:roughness.timeSamples") { channels = [6] }
+                else if lhs.contains("inputs:metallic.timeSamples") { channels = [7] }
+                else { return .None }
+                for k in 0..codes.len() {
+                    let values = ixd_usd_numbers(texts[k].clone()) ?? return .None
+                    if values.len() != channels.len() { return .None }
+                    for axis in 0..channels.len() {
+                        sample_kinds.push(1)
+                        sample_targets.push(index)
+                        sample_channels.push(channels[axis])
+                        sample_times.push(codes[k] / usd_fps)
+                        sample_values.push(values[axis])
+                    }
+                }
+            } else {
+                return .None
+            }
+            continue
+        }
         if lhs.contains("inputs:diffuseColor") {
             let values = ixd_usd_numbers(rhs) ?? return .None
             if values.len() != 3 || current_material.is_none() { return .None }
@@ -2440,10 +2896,119 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
         for _ in 0..objects[i].faces.len() { face_materials.push(objects[i].material) }
         objects[i].face_materials = move face_materials
     }
+    let cache_topology = objects.clone()
+    let cache_materials = materials.clone()
     let staged = s.clone()
     let report = staged.io_apply(IoSceneData { materials: move materials, material_names: move material_names, lights: [], objects: move objects }) ?? return .None
     for i in 0..cameras.len() {
         if staged.add_camera(staged.revision(), cameras[i]).is_none() { return .None }
+    }
+    // Transform/material timeSamples -> animation bindings.
+    if sample_values.len() > 0 {
+        let animation_id = staged.add_animation(staged.revision()) ?? return .None
+        let done: Vec<bool> = []
+        for _ in 0..sample_values.len() { done.push(false) }
+        for i in 0..sample_values.len() {
+            if done[i] { continue }
+            let curve = Curve.new()
+            for k in 0..sample_values.len() {
+                if sample_kinds[k] == sample_kinds[i] && sample_targets[k] == sample_targets[i] && sample_channels[k] == sample_channels[i] {
+                    done[k] = true
+                    if !curve.set_key(CurveKey.linear(sample_times[k], sample_values[k])) { return .None }
+                }
+            }
+            let stack = LayerStack.new(0.0)
+            let layer = AnimLayer.new(curve, 1.0, 0) ?? return .None
+            if !stack.add_layer(layer) { return .None }
+            let target = if sample_kinds[i] == 0 { report.first_object + sample_targets[i] } else { report.first_material + sample_targets[i] }
+            if !staged.bind_animation(staged.revision(), animation_id, sample_channels[i], target, 0, stack) { return .None }
+        }
+    }
+    // Points timeSamples -> baked cache asset (all sampled objects
+    // must share frame times; unsampled objects repeat statically).
+    let cache_times: Vec<f64> = []
+    for i in 0..points_times.len() {
+        if points_times[i].len() > 0 {
+            if cache_times.len() == 0 {
+                cache_times = points_times[i].clone()
+            } else {
+                if points_times[i].len() != cache_times.len() { return .None }
+                for k in 0..cache_times.len() {
+                    if points_times[i][k] != cache_times[k] { return .None }
+                }
+            }
+        }
+    }
+    if cache_times.len() > 0 {
+        let objects_json: Vec<Json> = []
+        for i in 0..cache_topology.len() {
+            let faces: Vec<Json> = []
+            for f in 0..cache_topology[i].faces.len() {
+                faces.push(json_number(cache_topology[i].faces[f].a))
+                faces.push(json_number(cache_topology[i].faces[f].b))
+                faces.push(json_number(cache_topology[i].faces[f].c))
+            }
+            let origin = cache_topology[i].local.origin
+            objects_json.push(Json.Object([
+                ixd_json_field("name", Json.Text("object_${i}"))
+                ixd_json_field("vertices", json_number(cache_topology[i].vertices.len()))
+                ixd_json_field("faces", Json.Array(move faces))
+                ixd_json_field("origin", io_json_nums([origin.x, origin.y, origin.z]))
+                ixd_json_field("material", if cache_topology[i].material is .Some(m) { json_number(m) } else { Json.Null })
+            ]))
+        }
+        let materials_json: Vec<Json> = []
+        for m in 0..cache_materials.len() {
+            let material = cache_materials[m]
+            materials_json.push(Json.Object([
+                ixd_json_field("base", io_json_nums([material.base.x, material.base.y, material.base.z]))
+                ixd_json_field("roughness", Json.Number(material.roughness))
+                ixd_json_field("metallic", Json.Number(material.metallic))
+                ixd_json_field("emission", io_json_nums([material.emission.x, material.emission.y, material.emission.z]))
+            ]))
+        }
+        let frames_json: Vec<Json> = []
+        for k in 0..cache_times.len() {
+            let frame_objects: Vec<Json> = []
+            for i in 0..cache_topology.len() {
+                let vertices = if points_data[i].len() > 0 { points_data[i][k].clone() } else { cache_topology[i].vertices.clone() }
+                if vertices.len() != cache_topology[i].vertices.len() { return .None }
+                let positions: Vec<Json> = []
+                for v in 0..vertices.len() {
+                    positions.push(Json.Number(vertices[v].x))
+                    positions.push(Json.Number(vertices[v].y))
+                    positions.push(Json.Number(vertices[v].z))
+                }
+                let origin = cache_topology[i].local.origin
+                frame_objects.push(Json.Object([
+                    ixd_json_field("object", json_number(i))
+                    ixd_json_field("origin", io_json_nums([origin.x, origin.y, origin.z]))
+                    ixd_json_field("positions", Json.Array(move positions))
+                ]))
+            }
+            frames_json.push(Json.Object([
+                ixd_json_field("time", Json.Number(cache_times[k]))
+                ixd_json_field("objects", Json.Array(move frame_objects))
+            ]))
+        }
+        let cache_text = Json.Object([
+            ixd_json_field("format", Json.Text(cache_format()))
+            ixd_json_field("units", Json.Text("meters"))
+            ixd_json_field("up_axis", Json.Text("Y"))
+            ixd_json_field("materials", Json.Array(move materials_json))
+            ixd_json_field("objects", Json.Array(move objects_json))
+            ixd_json_field("frames", Json.Array(move frames_json))
+        ]).encode()
+        let cache_name = ""
+        for attempt in 0..16 {
+            let candidate = if attempt == 0 { "usda_points" } else { "usda_points_${attempt + 1}" }
+            if staged.cache_asset_id(candidate.clone()).is_none() {
+                cache_name = candidate
+                break
+            }
+        }
+        let registered = cache_name.len() > 0 && staged.add_cache_asset(staged.revision(), cache_name, cache_text).is_some()
+        if !registered { return .None }
     }
     s = move staged
     .Some(report)
