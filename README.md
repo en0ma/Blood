@@ -90,6 +90,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/project.md` — authored project save/open, staged reopen, session undo (Gate A, M13)
 - `docs/performance.md` — scale fixtures, transaction-cost budgets and measured actuals (M26)
 - `docs/gate-a-turntable.md` — Gate A product-turntable fixture: branch/reopen/defect-repair evidence and measurements (#172/#169)
+- `docs/gate-b-title.md` — Gate B 120-frame title fixture: deterministic frame sequences, per-frame AOV manifests, chunked sequence jobs (#172/#168)
 - `docs/agent-alpha.md` — install/connect on-ramp
 - `docs/agent-authoring.md`, `docs/agent-protocol.md` — agent interface, implemented protocol, branches/idempotency and cooperative background jobs with cost reporting (Gate A, M12/M28)
 - `docs/animation.md` — curves, tangents, layers, clips and parameter bindings (M06)
