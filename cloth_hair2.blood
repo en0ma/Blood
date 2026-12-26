@@ -159,7 +159,12 @@ pub fn ccd_vertex_face(p0: Vec3, p1: Vec3, t0: Triangle, t1: Triangle) -> Option
         // Reject coplanar sliding (no plane crossing): the vertex must
         // actually move through the face plane.
         let normal = tri.b.sub(tri.a).cross(tri.c.sub(tri.a))
-        let rel = p1.sub(p0).sub(t1.a.sub(t0.a))
+        // Face velocity at the contact point (barycentric), so a
+        // rotating/deforming face crossing a fixed vertex counts.
+        let face_velocity = t1.a.sub(t0.a).scale(bary.0)
+            .add(t1.b.sub(t0.b).scale(bary.1))
+            .add(t1.c.sub(t0.c).scale(bary.2))
+        let rel = p1.sub(p0).sub(face_velocity)
         if rel.dot(normal).abs() < 0.000000000001 { continue }
         return .Some(CcdHit { time: t, kind: 0, u: bary.1, v: bary.2 })
     }
@@ -273,15 +278,15 @@ fn ch2_ccd_pass_padded(mut g: GarmentCloth, before: Vec<Vec3>) -> (u64, f64) {
     let earliest: f64 = 1.0
     let vertex_toi: Vec<f64> = []
     for i in 0..g.net.particles.len() { vertex_toi.push(1.0) }
+    // Immutable predicted endpoints: every TOI and rollback
+    // interpolation is against the original trajectory, so contact
+    // order cannot compound shortenings.
+    let predicted = g.net.positions()
     for fi in 0..g.faces.len() {
         let f = g.faces[fi]
         let ids = [f.a, f.b, f.c]
         let start = Triangle { a: before[f.a], b: before[f.b], c: before[f.c] }
-        let end = Triangle {
-            a: g.net.particles[f.a].position
-            b: g.net.particles[f.b].position
-            c: g.net.particles[f.c].position
-        }
+        let end = Triangle { a: predicted[f.a], b: predicted[f.b], c: predicted[f.c] }
         for k in 0..g.mesh_colliders.len() {
             let collider = g.mesh_colliders[k]
             for ti in 0..collider.triangles.len() {
@@ -297,8 +302,8 @@ fn ch2_ccd_pass_padded(mut g: GarmentCloth, before: Vec<Vec3>) -> (u64, f64) {
                             if g.net.pins[id].is_some() { continue }
                             if hit.time >= vertex_toi[id] { continue }
                             vertex_toi[id] = hit.time
-                            let at_hit = ch2_lerp(before[id], g.net.particles[id].position, hit.time)
-                            let depth = g.net.particles[id].position.sub(at_hit).dot(normal.scale(side))
+                            let at_hit = ch2_lerp(before[id], predicted[id], hit.time)
+                            let depth = predicted[id].sub(at_hit).dot(normal.scale(side))
                             if depth < 0.0 { prevented = prevented.max(-depth) }
                             g.net.particles[id].position = at_hit.add(normal.scale(side * g.ccd_thickness))
                             let vn = g.net.particles[id].velocity.dot(normal.scale(side))
@@ -311,6 +316,91 @@ fn ch2_ccd_pass_padded(mut g: GarmentCloth, before: Vec<Vec3>) -> (u64, f64) {
                     }
                 }
             }
+        }
+    }
+    // Swept rigid bodies: particle paths against box faces
+    // (vertex-face CCD) and capsule axes (path/axis closest
+    // approach), so fast cloth cannot tunnel through a thin body
+    // whose endpoint penetration test sees nothing.
+    for bi in 0..g.rigid_boxes.len() {
+        let body = g.rigid_boxes[bi]
+        let corners: Vec<Vec3> = []
+        for ci in 0..8 {
+            let local = Vec3 {
+                x: if ci % 2 == 0 { -body.half.x } else { body.half.x }
+                y: if (ci / 2) % 2 == 0 { -body.half.y } else { body.half.y }
+                z: if ci / 4 == 0 { -body.half.z } else { body.half.z }
+            }
+            corners.push(body.center.add(ch_rotate(local, body.rotation)))
+        }
+        let tris: Vec<(u64, u64, u64)> = [
+            (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7)
+            (0, 1, 5), (0, 5, 4), (3, 7, 6), (3, 6, 2)
+            (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5)
+        ]
+        for i in 0..g.net.particles.len() {
+            if g.net.pins[i].is_some() { continue }
+            for ti in 0..12 {
+                let ct = Triangle { a: corners[tris[ti].0], b: corners[tris[ti].1], c: corners[tris[ti].2] }
+                if ccd_vertex_face(before[i], predicted[i], ct, ct) is .Some(hit) {
+                    if hit.time >= 0.999999 || hit.time >= vertex_toi[i] { continue }
+                    let normal = ch2_unit(ct.b.sub(ct.a).cross(ct.c.sub(ct.a)))
+                    if ch2_len(normal) == 0.0 { continue }
+                    let side = if before[i].sub(ct.a).dot(normal) >= 0.0 { 1.0 } else { -1.0 }
+                    vertex_toi[i] = hit.time
+                    let at_hit = ch2_lerp(before[i], predicted[i], hit.time)
+                    prevented = prevented.max(ch2_len(predicted[i].sub(at_hit)))
+                    g.net.particles[i].position = at_hit.add(normal.scale(side * g.ccd_thickness))
+                    let vn = g.net.particles[i].velocity.dot(normal.scale(side))
+                    if vn < 0.0 {
+                        g.net.particles[i].velocity = g.net.particles[i].velocity.sub(normal.scale(side * vn))
+                    }
+                    contacts += 1
+                    earliest = earliest.min(hit.time)
+                }
+            }
+        }
+    }
+    for bi in 0..g.rigid_capsules.len() {
+        let body = g.rigid_capsules[bi]
+        let axis_a = body.center.sub(body.axis.scale(body.half_length))
+        let axis_b = body.center.add(body.axis.scale(body.half_length))
+        for i in 0..g.net.particles.len() {
+            if g.net.pins[i].is_some() { continue }
+            // Closest approach between particle path and capsule axis.
+            let u = predicted[i].sub(before[i])
+            let v = axis_b.sub(axis_a)
+            let w = before[i].sub(axis_a)
+            let uu = u.dot(u)
+            if uu < 0.000000000001 { continue }
+            let vv = v.dot(v)
+            let uv = u.dot(v)
+            let denom = uu * vv - uv * uv
+            let s_path = if denom > 0.000000000001 {
+                ch2_clamp((uv * v.dot(w) - vv * u.dot(w)) / denom, 0.0, 1.0)
+            } else { 0.0 }
+            let on_path = before[i].add(u.scale(s_path))
+            let t_axis = if vv > 0.0 { ch2_clamp(on_path.sub(axis_a).dot(v) / vv, 0.0, 1.0) } else { 0.5 }
+            let on_axis = axis_a.add(v.scale(t_axis))
+            let dist = ch2_len(on_path.sub(on_axis))
+            if dist >= body.radius + g.ccd_thickness { continue }
+            // Only a crossing (path enters and would exit / ends
+            // beyond the closest approach) counts as tunneling.
+            if s_path >= 0.999999 || s_path >= vertex_toi[i] { continue }
+            let start_dist = ch2_len(before[i].sub(on_axis))
+            if start_dist < body.radius { continue }
+            vertex_toi[i] = s_path
+            let normal = if dist > 0.000000001 {
+                on_path.sub(on_axis).scale(1.0 / dist)
+            } else { ch2_unit(u.scale(-1.0)) }
+            prevented = prevented.max(ch2_len(predicted[i].sub(on_path)))
+            g.net.particles[i].position = on_path.add(normal.scale(body.radius + g.ccd_thickness - dist))
+            let vn = g.net.particles[i].velocity.dot(normal)
+            if vn < 0.0 {
+                g.net.particles[i].velocity = g.net.particles[i].velocity.sub(normal.scale(vn))
+            }
+            contacts += 1
+            earliest = earliest.min(s_path)
         }
     }
     // Self edge-edge: non-adjacent structural edges sweeping through
@@ -328,10 +418,10 @@ fn ch2_ccd_pass_padded(mut g: GarmentCloth, before: Vec<Vec3>) -> (u64, f64) {
                 let e2 = edges[j]
                 if e1.0 == e2.0 || e1.0 == e2.1 || e1.1 == e2.0 || e1.1 == e2.1 { continue }
                 if ccd_edge_edge(
-                    before[e1.0], g.net.particles[e1.0].position
-                    before[e1.1], g.net.particles[e1.1].position
-                    before[e2.0], g.net.particles[e2.0].position
-                    before[e2.1], g.net.particles[e2.1].position
+                    before[e1.0], predicted[e1.0]
+                    before[e1.1], predicted[e1.1]
+                    before[e2.0], predicted[e2.0]
+                    before[e2.1], predicted[e2.1]
                 ) is .Some(hit) {
                     if hit.time >= 0.999999 { continue }
                     let ids = [e1.0, e1.1, e2.0, e2.1]
@@ -340,7 +430,7 @@ fn ch2_ccd_pass_padded(mut g: GarmentCloth, before: Vec<Vec3>) -> (u64, f64) {
                         if g.net.pins[id].is_some() { continue }
                         if hit.time >= vertex_toi[id] { continue }
                         vertex_toi[id] = hit.time
-                        g.net.particles[id].position = ch2_lerp(before[id], g.net.particles[id].position, hit.time)
+                        g.net.particles[id].position = ch2_lerp(before[id], predicted[id], hit.time)
                     }
                     contacts += 1
                     earliest = earliest.min(hit.time)
