@@ -1,0 +1,221 @@
+namespace spatial
+
+// M26 slice 3 (#169): LOD/proxy planning basics.
+//
+// A deterministic planning pass, not a renderer change: given an eye
+// position and a focal length in pixels, every visible object is
+// classified by its projected bounding-sphere diameter into full /
+// reduced / proxy / culled, with a face budget per level. Agents use
+// the report to decide what a preview must actually evaluate or
+// stream; authored state is never mutated and nothing is hidden by
+// this pass. Bounds are computed once per geometry owner and reused
+// by every linked instance, so the pass is linear in objects plus
+// owner vertices, not objects times owner vertices.
+
+@derive(Copy)
+pub struct LodPolicy {
+    pub full_px: f64
+    pub reduced_px: f64
+    pub proxy_px: f64
+}
+
+pub fn LodPolicy.default() -> LodPolicy {
+    LodPolicy { full_px: 128.0, reduced_px: 32.0, proxy_px: 8.0 }
+}
+
+pub fn LodPolicy.valid(p: LodPolicy) -> bool {
+    p.full_px.is_finite() && p.reduced_px.is_finite() && p.proxy_px.is_finite()
+        && p.proxy_px > 0.0 && p.reduced_px > p.proxy_px && p.full_px > p.reduced_px
+        && p.full_px <= 1000000.0
+}
+
+pub fn lod_level_full() -> u64 { 0 }
+pub fn lod_level_reduced() -> u64 { 1 }
+pub fn lod_level_proxy() -> u64 { 2 }
+pub fn lod_level_culled() -> u64 { 3 }
+pub fn lod_proxy_faces() -> u64 { 12 }
+
+/// Projected diameter in pixels of a bounding sphere. An eye inside
+/// the sphere projects to full size (a large finite sentinel, so
+/// classification stays total and deterministic).
+pub fn lod_projected_diameter_px(radius: f64, distance: f64, focal_px: f64) -> Option<f64> {
+    if !radius.is_finite() || !distance.is_finite() || !focal_px.is_finite() { return .None }
+    if radius < 0.0 || distance < 0.0 || focal_px <= 0.0 || focal_px > 10000000.0 { return .None }
+    if radius == 0.0 { return .Some(0.0) }
+    if distance <= radius { return .Some(1000000.0) }
+    .Some(2.0 * radius * focal_px / distance)
+}
+
+pub fn lod_level_for(projected_px: f64, policy: LodPolicy) -> Option<u64> {
+    if !projected_px.is_finite() || projected_px < 0.0 || !policy.valid() { return .None }
+    if projected_px >= policy.full_px { return .Some(lod_level_full()) }
+    if projected_px >= policy.reduced_px { return .Some(lod_level_reduced()) }
+    if projected_px >= policy.proxy_px { return .Some(lod_level_proxy()) }
+    .Some(lod_level_culled())
+}
+
+/// Face budget for a level: full evaluates everything, reduced a
+/// quarter (rounded up, never below the proxy or above full), proxy
+/// is the 12-face bounding box, culled evaluates nothing in preview.
+pub fn lod_face_budget(level: u64, full_faces: u64) -> Option<u64> {
+    if level == lod_level_full() { return .Some(full_faces) }
+    if level == lod_level_culled() { return .Some(0) }
+    if level == lod_level_proxy() {
+        if full_faces < lod_proxy_faces() { return .Some(full_faces) }
+        return .Some(lod_proxy_faces())
+    }
+    if level == lod_level_reduced() {
+        let quarter = (full_faces + 3) / 4
+        if quarter < lod_proxy_faces() && full_faces > lod_proxy_faces() {
+            return .Some(lod_proxy_faces())
+        }
+        if quarter > full_faces { return .Some(full_faces) }
+        return .Some(quarter)
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct LodReport {
+    pub objects: u64
+    pub full: u64
+    pub reduced: u64
+    pub proxy: u64
+    pub culled: u64
+    pub skipped: u64
+    pub owners_scanned: u64
+    pub full_faces: u64
+    pub budgeted_faces: u64
+}
+
+pub fn LodReport.saved_faces(r: LodReport) -> u64 {
+    if r.full_faces > r.budgeted_faces { return r.full_faces - r.budgeted_faces }
+    0
+}
+
+fn lod_owner_bounds(s: Scene, owner: u64) -> Option<Bounds> {
+    let count = s.evaluated_vertex_count(owner)
+    if count == 0 { return .None }
+    if s.evaluated_vertex(owner, 0) is .Some(first) {
+        let lo = first
+        let hi = first
+        for i in 1..count {
+            if s.evaluated_vertex(owner, i) is .Some(p) {
+                lo = Vec3 { x: lo.x.min(p.x), y: lo.y.min(p.y), z: lo.z.min(p.z) }
+                hi = Vec3 { x: hi.x.max(p.x), y: hi.y.max(p.y), z: hi.z.max(p.z) }
+            } else { return .None }
+        }
+        return .Some(Bounds { min: lo, max: hi })
+    }
+    .None
+}
+
+fn lod_object_sphere(s: Scene, id: u64, local: Bounds) -> Option<(Vec3, f64)> {
+    if s.world(id) is .Some(world) {
+        let center_local = local.min.add(local.max).scale(0.5)
+        let size = local.max.sub(local.min)
+        let radius_local = size.dot(size).sqrt() * 0.5
+        let sx = world.x.dot(world.x).sqrt()
+        let sy = world.y.dot(world.y).sqrt()
+        let sz = world.z.dot(world.z).sqrt()
+        let scale = sx.max(sy.max(sz))
+        if !scale.is_finite() { return .None }
+        return .Some((world.point(center_local), radius_local * scale))
+    }
+    .None
+}
+
+/// Classify one visible object. Hidden/deleted/unknown objects and
+/// invalid inputs reject instead of guessing a level.
+pub fn Scene.lod_level_for_object(s: Scene, id: u64, eye: Vec3, focal_px: f64, policy: LodPolicy) -> Option<u64> {
+    if !s.visible(id) || !policy.valid() { return .None }
+    if !eye.x.is_finite() || !eye.y.is_finite() || !eye.z.is_finite() { return .None }
+    let owner = id
+    if s.instance_source(id) is .Some(source) { owner = source }
+    let local = lod_owner_bounds(s, owner) ?? return .None
+    let sphere = lod_object_sphere(s, id, local) ?? return .None
+    let delta = sphere.0.sub(eye)
+    let distance = delta.dot(delta).sqrt()
+    let projected = lod_projected_diameter_px(sphere.1, distance, focal_px) ?? return .None
+    lod_level_for(projected, policy)
+}
+
+/// Whole-scene LOD plan. Hidden/deleted objects count as skipped;
+/// visible objects without evaluated bounds also count as skipped
+/// (never silently culled). Deterministic in object order.
+pub fn Scene.lod_report(s: Scene, eye: Vec3, focal_px: f64, policy: LodPolicy) -> Option<LodReport> {
+    if !policy.valid() { return .None }
+    if !eye.x.is_finite() || !eye.y.is_finite() || !eye.z.is_finite() { return .None }
+    if !focal_px.is_finite() || focal_px <= 0.0 || focal_px > 10000000.0 { return .None }
+    let report = LodReport {
+        objects: s.object_count(), full: 0, reduced: 0, proxy: 0,
+        culled: 0, skipped: 0, owners_scanned: 0,
+        full_faces: 0, budgeted_faces: 0
+    }
+    let owner_bounds: Vec<Option<Bounds>> = []
+    let owner_done: Vec<bool> = []
+    for i in 0..s.object_count() {
+        owner_bounds.push(.None)
+        owner_done.push(false)
+    }
+    for id in 0..s.object_count() {
+        if !s.visible(id) {
+            report.skipped += 1
+            continue
+        }
+        let owner = id
+        if s.instance_source(id) is .Some(source) { owner = source }
+        if owner >= s.object_count() {
+            report.skipped += 1
+            continue
+        }
+        if !owner_done[owner] {
+            owner_done[owner] = true
+            owner_bounds[owner] = lod_owner_bounds(s, owner)
+            if owner_bounds[owner].is_some() { report.owners_scanned += 1 }
+        }
+        if owner_bounds[owner] is .Some(local) {
+            if lod_object_sphere(s, id, local) is .Some(sphere) {
+                let delta = sphere.0.sub(eye)
+                let distance = delta.dot(delta).sqrt()
+                if lod_projected_diameter_px(sphere.1, distance, focal_px) is .Some(projected) {
+                    if lod_level_for(projected, policy) is .Some(level) {
+                        let faces = s.evaluated_face_count(id)
+                        report.full_faces += faces
+                        if lod_face_budget(level, faces) is .Some(budget) {
+                            report.budgeted_faces += budget
+                        }
+                        if level == lod_level_full() { report.full += 1 }
+                        else if level == lod_level_reduced() { report.reduced += 1 }
+                        else if level == lod_level_proxy() { report.proxy += 1 }
+                        else { report.culled += 1 }
+                        continue
+                    }
+                }
+            }
+        }
+        report.skipped += 1
+    }
+    .Some(report)
+}
+
+/// The 12-face bounding-box proxy mesh for an object, in world
+/// coordinates, plus its bounds. This is the geometry a preview
+/// evaluates at proxy level; authored geometry is untouched.
+pub fn Scene.proxy_mesh(s: Scene, id: u64) -> Option<(Mesh, Bounds)> {
+    if !s.visible(id) { return .None }
+    let bounds = s.bounds(id) ?? return .None
+    let size = bounds.max.sub(bounds.min)
+    if !(size.x > 0.0) || !(size.y > 0.0) || !(size.z > 0.0) { return .None }
+    if Mesh.box(size.x, size.y, size.z) is .Some(mesh) {
+        let center = bounds.min.add(bounds.max).scale(0.5)
+        for v in 0..mesh.vertex_count() {
+            if mesh.vertex(v) is .Some(p) {
+                if !mesh.set_vertex(v, p.add(center)) { return .None }
+            } else { return .None }
+        }
+        if mesh.face_count() != lod_proxy_faces() { return .None }
+        return .Some((move mesh, bounds))
+    }
+    .None
+}
