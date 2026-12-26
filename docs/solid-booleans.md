@@ -284,3 +284,50 @@ they conflict. Remaining before unrestricted production claims:
 exact-predicate integration into arrangement/corefinement, pinched
 multi-shell contract decision, large-mesh scaling evidence, and the CI
 benchmark smoke step.
+
+## Foundation depth: exact arrangement signs and pinched multi-shell contract
+
+Exact Shewchuk predicates are now integrated into arrangement
+classification. `Triangle.exact_side_signs` reports the exact sign of
+each vertex against the other triangle's plane plus a classification
+(0 disjoint-by-plane, 1 transverse straddle, 2 exactly coplanar,
+3 one-sided straddle/touching, 4 on-plane vertex only), decided by
+`orient3d_sign` with no epsilon. `Triangle.contact` and the
+intersection-segment construction consult exact signs when coordinate
+scale makes the absolute epsilon unreliable (scale > 1e4) and a vertex
+is near the other plane — exact on-plane vertices become segment
+endpoints and exact straddles count as crossings — while ordinary-scale
+pairs keep the fast epsilon path (exact expansion arithmetic on every
+flush pair measured ~100x slower on concave Booleans).
+`Mesh.corefinement_report` runs the BVH candidate search and censuses
+candidate pairs by exact class (transverse / coplanar / touching /
+unresolved / unknown faces), which is the auditable input to Boolean
+dispatch decisions.
+
+Pinched (point-touching) multi-shell solids are a supported contract,
+not a rejection. `Mesh.shells()` splits a mesh into face components
+across shared edges (not vertices), reporting per-shell faces,
+vertices, signed volume, area, closed/manifold state, pinch vertices
+(shared with another shell) and Euler characteristic.
+`Mesh.multi_shell_valid(epsilon)` is the contract: every edge in
+exactly two faces, each shell closed, vertex-manifold and nonzero
+volume, containment-depth orientation alternation (outer shells
+positive, cavity shells negative, probed geometrically), and distinct
+shells contacting only at pinch points (transverse contacts must be
+points, coplanar overlap at most a point). Edge-pinched and
+face-contacting shells still reject. `GeometryPacket.split_shells()`
+materializes shells as packets preserving UVs and face origins, and
+`GeometryPacket.boolean_solid_multi` runs union/intersection/
+difference over shell decompositions: union absorbs only shells that
+actually interact (exact-contact census or containment) and appends
+disjoint/pinch-touching shells unchanged, intersection distributes
+over shell pairs, difference subtracts shell by shell. Scene
+`preview_boolean`/`create_boolean` use the multi-shell path, so
+pinched operands and results work through the protocol. Remaining
+limits: the arrangement fragmentation itself still uses floating-point
+segment construction (exact signs decide classification, not vertex
+placement), edge-pinched results reject, and large-mesh Boolean
+scaling is bounded by the BVH candidate search rather than a
+published curve; see `foundation_benchmarks.blood` for the
+near-linear hot-path fixtures (seam edges, distortion overlap,
+duplicate faces, shells, conformal unwrap).

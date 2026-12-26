@@ -785,6 +785,63 @@ class Character2(unittest.TestCase):
         self.assertEqual(out3[1]["result"]["frames"], 2)
 
 
+    def test_foundation_slice2_ops(self):
+        # M01/M02/M03 foundation depth (#104/#105/#106): shells
+        # census, named attributes with authored persistence,
+        # conformal unwrap with angle seam cutting.
+        def serve(lines):
+            proc = run_engine(["serve"], "\n".join(
+                json.dumps(x) for x in lines) + "\n")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return [json.loads(x) for x in proc.stdout.splitlines()]
+        out = serve([
+            {"jsonrpc": "2.0", "id": 1, "method": "object.create_box",
+             "params": {"expected_revision": 0, "size": [2, 2, 2]}},
+            {"jsonrpc": "2.0", "id": 2, "method": "modeling.shells",
+             "params": {"object": 0}},
+            {"jsonrpc": "2.0", "id": 3, "method": "attribute.set_scalar",
+             "params": {"expected_revision": 1, "object": 0,
+                        "name": "wear", "domain": 2,
+                        "values": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, None]}},
+            {"jsonrpc": "2.0", "id": 4, "method": "attribute.inspect",
+             "params": {"object": 0}},
+            {"jsonrpc": "2.0", "id": 5, "method": "uv.unwrap_conformal",
+             "params": {"expected_revision": 2, "object": 0,
+                        "angle_threshold": 1.0}},
+            {"jsonrpc": "2.0", "id": 6, "method": "uv.report",
+             "params": {"object": 0}},
+            {"jsonrpc": "2.0", "id": 7, "method": "project.save",
+             "params": {}},
+        ])
+        for item in out:
+            self.assertIn("result", item, item)
+        shells = out[1]["result"]
+        self.assertTrue(shells["multi_shell_valid"])
+        self.assertEqual(len(shells["shells"]), 1)
+        self.assertEqual(shells["shells"][0]["euler"], 2)
+        attrs = out[3]["result"]["attributes"]
+        self.assertEqual(attrs[0]["name"], "wear")
+        self.assertEqual(attrs[0]["authored"], 11)
+        self.assertEqual(attrs[0]["total"], 12)
+        unwrap = out[4]["result"]
+        self.assertEqual(unwrap["islands"], 6)
+        self.assertEqual(unwrap["seams"], 12)
+        self.assertEqual(unwrap["flipped_faces"], 0)
+        self.assertEqual(out[5]["result"]["mirrored"], 0)
+        document = out[6]["result"]["document"]
+        self.assertIn('"attributes"', document)
+        # Fresh process: attributes survive authored reopen.
+        out2 = serve([
+            {"jsonrpc": "2.0", "id": 1, "method": "project.open",
+             "params": {"expected_revision": 0, "data": document}},
+            {"jsonrpc": "2.0", "id": 2, "method": "attribute.inspect",
+             "params": {"object": 0}},
+        ])
+        for item in out2:
+            self.assertIn("result", item, item)
+        self.assertEqual(out2[1]["result"]["attributes"][0]["authored"], 11)
+
+
     def test_camera_slice2_ops(self):
         # M17 slice 2 (#160): slice-2 optics in camera.describe,
         # camera.calibrate, stereo/equirect/rolling camera_output.
