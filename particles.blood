@@ -1,0 +1,1294 @@
+namespace spatial
+
+// M21 particles depth (issue #164), extending the M09 emitter in
+// softsim.blood. Contract:
+//
+// - Identity: a particle's ID is its birth ordinal. IDs never change
+//   or recycle; live-array compaction preserves them. Random draws
+//   derive from a splitmix64 hash of (seed, emitter ID, birth
+//   ordinal, draw index), never from a sequential stream, so cap
+//   drops, restart, cache restore and random-access seek cannot
+//   shift another particle's attributes.
+// - Tick order is exact: (1) births — burst schedule first, then the
+//   fractional rate accumulator; requested/admitted/dropped are
+//   counted, never silently dropped; (2) substeps integrate forces
+//   (gravity, wind/drag, vortex, attractor, turbulence, M20 fields),
+//   neighbor repulsion over a spatial hash with stable pair order,
+//   and swept collision against analytic + scene-mesh colliders;
+//   (3) age advances by dt, rotation integrates, radius/color follow
+//   the age fraction, particles with age >= lifetime die and are
+//   counted; (4) trails append the post-step position (the death
+//   position for particles that died this tick).
+// - Emitters: point, surface (area-weighted triangle sampling of a
+//   scene object, baked at configure time), volume (uniform in a
+//   validated box), spline (arc-length sampling of a baked polyline,
+//   direction along the tangent). Invalid source geometry rejects.
+// - Restart state is complete: emitter config, rate remainder, burst
+//   cursor, seed, next ID, live particles, trails and counters
+//   persist in blood-project/1 (project.blood) and in cache frames.
+//   Editing emitter/force configuration invalidates the cache.
+// - Rendering: particles materialize as linked instances of a source
+//   object (shared geometry, pool slots reused, surplus hidden) with
+//   per-instance color tint, mirroring the M20 cloner pool.
+
+pub fn particle_emitter_point() -> u64 { 0 }
+pub fn particle_emitter_surface() -> u64 { 1 }
+pub fn particle_emitter_volume() -> u64 { 2 }
+pub fn particle_emitter_spline() -> u64 { 3 }
+
+pub fn particle_force_vortex() -> u64 { 0 }
+pub fn particle_force_attractor() -> u64 { 1 }
+pub fn particle_force_turbulence() -> u64 { 2 }
+pub fn particle_force_field() -> u64 { 3 }
+
+pub fn particle_max_forces() -> u64 { 64 }
+pub fn particle_max_mesh_colliders() -> u64 { 64 }
+pub fn particle_max_collider_triangles() -> u64 { 65536 }
+pub fn particle_max_surface_triangles() -> u64 { 65536 }
+pub fn particle_max_spline_points() -> u64 { 8192 }
+pub fn particle_max_trail_length() -> u64 { 256 }
+pub fn particle_max_trail_points() -> u64 { 1048576 }
+pub fn particle_max_cache_frames() -> u64 { 4096 }
+pub fn particle_max_burst() -> u64 { 1000000 }
+pub fn particle_max_substeps() -> u64 { 64 }
+
+/// One authored force. `radius` 0 means unbounded falloff for
+/// vortex/attractor. Turbulence uses `scale` (spatial frequency)
+/// and `seed`; field forces sample an M20 MoField weight and push
+/// along its direction (or +Y when the field has none).
+@derive(Copy)
+pub struct ParticleForce {
+    pub kind: u64
+    pub center: Vec3
+    pub axis: Vec3
+    pub strength: f64
+    pub radius: f64
+    pub scale: f64
+    pub seed: u64
+    pub field: MoField
+}
+
+pub fn ParticleForce.vortex(center: Vec3, axis: Vec3, strength: f64, radius: f64) -> ParticleForce {
+    ParticleForce { kind: 0, center: center, axis: axis, strength: strength, radius: radius, scale: 1.0, seed: 0, field: MoField.none() }
+}
+
+pub fn ParticleForce.attractor(center: Vec3, strength: f64, radius: f64) -> ParticleForce {
+    ParticleForce { kind: 1, center: center, axis: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, strength: strength, radius: radius, scale: 1.0, seed: 0, field: MoField.none() }
+}
+
+pub fn ParticleForce.turbulence(strength: f64, scale: f64, seed: u64) -> ParticleForce {
+    ParticleForce { kind: 2, center: ss_zero(), axis: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, strength: strength, radius: 0.0, scale: scale, seed: seed, field: MoField.none() }
+}
+
+pub fn ParticleForce.field(field: MoField, strength: f64) -> ParticleForce {
+    ParticleForce { kind: 3, center: field.center, axis: field.direction, strength: strength, radius: 0.0, scale: 1.0, seed: field.seed, field: field }
+}
+
+pub fn ParticleForce.valid(f: ParticleForce) -> bool {
+    if f.kind > 3 { return false }
+    if !ss_finite(f.center) || !ss_finite(f.axis) { return false }
+    if !f.strength.is_finite() { return false }
+    if !(f.radius >= 0.0 && f.radius.is_finite()) { return false }
+    if f.kind == 0 && ss_len(f.axis) == 0.0 { return false }
+    if f.kind == 2 && !(f.scale > 0.0 && f.scale.is_finite()) { return false }
+    if f.kind == 3 && f.field.weight(f.center).is_none() { return false }
+    true
+}
+
+/// Scene-mesh collider: world triangles baked from a scene object.
+/// Scene stepping re-bakes triangles from the object each call, so a
+/// moving object sweeps against particles; `velocity` is the object
+/// origin delta over the stepped interval (rigid translation part).
+pub struct ParticleMeshCollider {
+    pub object: Option<u64>
+    pub triangles: Vec<Triangle>
+    pub friction: f64
+    pub restitution: f64
+    pub thickness: f64
+    pub velocity: Vec3
+    pub last_origin: Vec3
+}
+
+/// Per-ID trail history, oldest first, capped at trail_length.
+pub struct ParticleTrail {
+    pub id: u64
+    pub points: Vec<Vec3>
+}
+
+/// Full restart state at one tick (cache bake / snapshot).
+pub struct ParticleCacheFrame {
+    pub tick: u64
+    pub particles: Vec<EmittedParticle>
+    pub trails: Vec<ParticleTrail>
+    pub accumulator: f64
+    pub next_id: u64
+    pub emitted_total: u64
+    pub requested_total: u64
+    pub dropped_total: u64
+    pub deaths_total: u64
+    pub burst_cursor: u64
+    pub last_contacts: u64
+}
+
+/// Snapshot/restore compatibility surface (M09 name, M21 state).
+pub struct ParticleSnapshot {
+    priv frame: ParticleCacheFrame
+}
+
+/// Deterministic work + conservation counters. Conservation law per
+/// tick: alive' = alive + births - deaths, and
+/// requested = admitted + dropped over any interval.
+@derive(Copy)
+pub struct ParticleCounters {
+    pub ticks: u64
+    pub alive: u64
+    pub emitted_total: u64
+    pub requested_total: u64
+    pub dropped_total: u64
+    pub deaths_total: u64
+    pub last_births: u64
+    pub last_deaths: u64
+    pub last_requested: u64
+    pub last_dropped: u64
+    pub last_contacts: u64
+    pub neighbor_pairs: u64
+    pub next_id: u64
+    pub burst_cursor: u64
+}
+
+fn pt_hash_unit(seed: u64, emitter: u64, ordinal: u64, draw: u64) -> f64 {
+    let z = seed
+        .wrapping_add(emitter.wrapping_mul(11400714819323198485u64))
+        .wrapping_add(ordinal.wrapping_mul(13787848793156543929u64))
+        .wrapping_add(draw.wrapping_mul(10723151780598845931u64))
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931u64)
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+
+fn pt_draw(s: ParticleSystem, ordinal: u64, draw: u64) -> f64 {
+    pt_hash_unit(s.seed, s.emitter_id, ordinal, draw)
+}
+
+fn pt_basis(direction: Vec3) -> (Vec3, Vec3) {
+    let helper = if direction.y.abs() < 0.9 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    let tangent = direction.cross(helper)
+    let tangent = tangent.scale(1.0 / ss_len(tangent))
+    (tangent, direction.cross(tangent))
+}
+
+fn pt_invalidate_cache(mut s: ParticleSystem) {
+    s.cache = []
+}
+
+// ---------------------------------------------------------- configuration
+
+pub fn ParticleSystem.set_emitter_id(mut s: ParticleSystem, emitter_id: u64) {
+    s.emitter_id = emitter_id
+}
+
+pub fn ParticleSystem.emitter_id(s: ParticleSystem) -> u64 { s.emitter_id }
+pub fn ParticleSystem.emitter_kind(s: ParticleSystem) -> u64 { s.emitter_kind }
+pub fn ParticleSystem.seed(s: ParticleSystem) -> u64 { s.seed }
+pub fn ParticleSystem.dt(s: ParticleSystem) -> f64 { s.dt }
+pub fn ParticleSystem.next_id(s: ParticleSystem) -> u64 { s.next_id }
+pub fn ParticleSystem.cache_frames(s: ParticleSystem) -> u64 { s.cache.len() }
+pub fn ParticleSystem.force_count(s: ParticleSystem) -> u64 { s.forces.len() }
+pub fn ParticleSystem.mesh_collider_count(s: ParticleSystem) -> u64 { s.mesh_colliders.len() }
+pub fn ParticleSystem.trail_length(s: ParticleSystem) -> u64 { s.trail_length }
+
+pub fn ParticleSystem.counters(s: ParticleSystem) -> ParticleCounters {
+    ParticleCounters {
+        ticks: s.ticks
+        alive: s.particles.len()
+        emitted_total: s.emitted_total
+        requested_total: s.requested_total
+        dropped_total: s.dropped_total
+        deaths_total: s.deaths_total
+        last_births: s.last_births
+        last_deaths: s.last_deaths
+        last_requested: s.last_requested
+        last_dropped: s.last_dropped
+        last_contacts: s.last_contacts
+        neighbor_pairs: s.neighbor_pairs
+        next_id: s.next_id
+        burst_cursor: s.burst_cursor
+    }
+}
+
+/// Burst schedule: `count` particles at ticks start, start+period,
+/// ... (period 0 = one burst at start). Count 0 disables bursts.
+pub fn ParticleSystem.set_burst(mut s: ParticleSystem, count: u64, period: u64, start: u64) -> bool {
+    if count > particle_max_burst() { return false }
+    s.burst_count = count
+    s.burst_period = period
+    s.burst_start = start
+    pt_invalidate_cache(mut s)
+    true
+}
+
+/// Age-fraction attributes: radius and color lerp start->end over
+/// the lifetime; spin is the max |angular velocity| rad/s, signed
+/// per particle by its birth draw.
+pub fn ParticleSystem.set_attributes(mut s: ParticleSystem, radius_start: f64, radius_end: f64, color_start: Vec3, color_end: Vec3, spin: f64) -> bool {
+    if !(radius_start >= 0.0 && radius_start.is_finite()) { return false }
+    if !(radius_end >= 0.0 && radius_end.is_finite()) { return false }
+    if !ss_finite(color_start) || !ss_finite(color_end) { return false }
+    if !(spin >= 0.0 && spin.is_finite()) { return false }
+    s.radius_start = radius_start
+    s.radius_end = radius_end
+    s.color_start = color_start
+    s.color_end = color_end
+    s.spin = spin
+    pt_invalidate_cache(mut s)
+    true
+}
+
+/// Neighbor repulsion: pairs closer than `radius` push apart with
+/// acceleration strength * (1 - d/radius). `max_neighbors` bounds
+/// pairs applied per particle per substep (budget, counted).
+pub fn ParticleSystem.set_neighbors(mut s: ParticleSystem, radius: f64, strength: f64, max_neighbors: u64) -> bool {
+    if !(radius >= 0.0 && radius.is_finite()) { return false }
+    if !strength.is_finite() { return false }
+    if max_neighbors == 0 || max_neighbors > 4096 { return false }
+    s.neighbor_radius = radius
+    s.neighbor_strength = strength
+    s.neighbor_max = max_neighbors
+    pt_invalidate_cache(mut s)
+    true
+}
+
+pub fn ParticleSystem.set_substeps(mut s: ParticleSystem, substeps: u64) -> bool {
+    if substeps == 0 || substeps > particle_max_substeps() { return false }
+    s.substeps = substeps
+    pt_invalidate_cache(mut s)
+    true
+}
+
+/// Trail history per particle ID (0 disables). Existing trails are
+/// trimmed to the new length.
+pub fn ParticleSystem.set_trail_length(mut s: ParticleSystem, length: u64) -> bool {
+    if length > particle_max_trail_length() { return false }
+    s.trail_length = length
+    if length == 0 {
+        s.trails = []
+    } else {
+        for i in 0..s.trails.len() {
+            while s.trails[i].points.len() > length {
+                let kept: Vec<Vec3> = []
+                for j in 1..s.trails[i].points.len() { kept.push(s.trails[i].points[j]) }
+                s.trails[i].points = kept
+            }
+        }
+    }
+    true
+}
+
+pub fn ParticleSystem.add_force(mut s: ParticleSystem, force: ParticleForce) -> Option<u64> {
+    if !force.valid() || s.forces.len() >= particle_max_forces() { return .None }
+    let id = s.forces.len()
+    s.forces.push(force)
+    pt_invalidate_cache(mut s)
+    .Some(id)
+}
+
+pub fn ParticleSystem.clear_forces(mut s: ParticleSystem) {
+    s.forces = []
+    pt_invalidate_cache(mut s)
+}
+
+/// Volume emitter: uniform births in origin ± half_extents.
+pub fn ParticleSystem.set_volume_emitter(mut s: ParticleSystem, half_extents: Vec3) -> bool {
+    if !ss_finite(half_extents) { return false }
+    if half_extents.x < 0.0 || half_extents.y < 0.0 || half_extents.z < 0.0 { return false }
+    if half_extents.x == 0.0 && half_extents.y == 0.0 && half_extents.z == 0.0 { return false }
+    s.emitter_kind = particle_emitter_volume()
+    s.emitter_object = .None
+    s.volume_half = half_extents
+    pt_invalidate_cache(mut s)
+    true
+}
+
+pub fn ParticleSystem.set_point_emitter(mut s: ParticleSystem) {
+    s.emitter_kind = particle_emitter_point()
+    s.emitter_object = .None
+    pt_invalidate_cache(mut s)
+}
+
+/// Surface emitter over baked world triangles, area-weighted.
+/// Degenerate (zero-area) triangles are excluded; a source with no
+/// positive area rejects.
+pub fn ParticleSystem.set_surface_emitter(mut s: ParticleSystem, object: Option<u64>, triangles: Vec<Triangle>) -> bool {
+    if triangles.len() == 0 || triangles.len() > particle_max_surface_triangles() { return false }
+    let kept: Vec<Triangle> = []
+    let areas: Vec<f64> = []
+    let total: f64 = 0.0
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        if !ss_finite(t.a) || !ss_finite(t.b) || !ss_finite(t.c) { return false }
+        let area = 0.5 * ss_len(t.normal())
+        if area > 0.0 {
+            kept.push(t)
+            total += area
+            areas.push(total)
+        }
+    }
+    if kept.len() == 0 || !(total > 0.0) { return false }
+    s.emitter_kind = particle_emitter_surface()
+    s.emitter_object = object
+    s.surface_triangles = kept
+    s.surface_areas = areas
+    s.surface_total_area = total
+    pt_invalidate_cache(mut s)
+    true
+}
+
+/// Spline emitter over a baked polyline, arc-length uniform;
+/// emission direction follows the local tangent.
+pub fn ParticleSystem.set_spline_emitter(mut s: ParticleSystem, spline: Option<u64>, points: Vec<Vec3>, closed: bool) -> bool {
+    if points.len() < 2 || points.len() > particle_max_spline_points() { return false }
+    for i in 0..points.len() {
+        if !ss_finite(points[i]) { return false }
+    }
+    let lengths: Vec<f64> = []
+    let total: f64 = 0.0
+    let segments = if closed { points.len() } else { points.len() - 1 }
+    for i in 0..segments {
+        let a = points[i]
+        let b = points[(i + 1) % points.len()]
+        total += ss_len(b.sub(a))
+        lengths.push(total)
+    }
+    if !(total > 0.0) { return false }
+    s.emitter_kind = particle_emitter_spline()
+    s.emitter_object = spline
+    s.spline_points = points.clone()
+    s.spline_lengths = lengths
+    s.spline_total_length = total
+    s.spline_closed = closed
+    pt_invalidate_cache(mut s)
+    true
+}
+
+pub fn ParticleSystem.add_mesh_collider(mut s: ParticleSystem, collider: ParticleMeshCollider) -> Option<u64> {
+    if s.mesh_colliders.len() >= particle_max_mesh_colliders() { return .None }
+    if collider.triangles.len() == 0 || collider.triangles.len() > particle_max_collider_triangles() { return .None }
+    if !(collider.friction >= 0.0 && collider.friction.is_finite()) { return .None }
+    if !(collider.restitution >= 0.0 && collider.restitution <= 1.0) { return .None }
+    if !(collider.thickness >= 0.0 && collider.thickness.is_finite()) { return .None }
+    for i in 0..collider.triangles.len() {
+        let t = collider.triangles[i]
+        if !ss_finite(t.a) || !ss_finite(t.b) || !ss_finite(t.c) { return .None }
+    }
+    let id = s.mesh_colliders.len()
+    s.mesh_colliders.push(collider.clone())
+    pt_invalidate_cache(mut s)
+    .Some(id)
+}
+
+// --------------------------------------------------------------- emission
+
+fn pt_birth_pose(s: ParticleSystem, ordinal: u64) -> (Vec3, Vec3) {
+    // Returns (position, base direction) for the emitter kind.
+    if s.emitter_kind == particle_emitter_volume() {
+        let p = Vec3 {
+            x: s.origin.x + (2.0 * pt_draw(s, ordinal, 10) - 1.0) * s.volume_half.x
+            y: s.origin.y + (2.0 * pt_draw(s, ordinal, 11) - 1.0) * s.volume_half.y
+            z: s.origin.z + (2.0 * pt_draw(s, ordinal, 12) - 1.0) * s.volume_half.z
+        }
+        return (p, s.direction)
+    }
+    if s.emitter_kind == particle_emitter_surface() && s.surface_triangles.len() > 0 {
+        let target = pt_draw(s, ordinal, 10) * s.surface_total_area
+        let index: u64 = 0
+        while index + 1 < s.surface_areas.len() && s.surface_areas[index] < target {
+            index += 1
+        }
+        let t = s.surface_triangles[index]
+        let r1 = pt_draw(s, ordinal, 11).sqrt()
+        let r2 = pt_draw(s, ordinal, 12)
+        let a = 1.0 - r1
+        let b = r1 * (1.0 - r2)
+        let c = r1 * r2
+        let p = t.a.scale(a).add(t.b.scale(b)).add(t.c.scale(c))
+        let normal = t.normal()
+        let dir = if ss_len(normal) > 0.0 { normal.scale(1.0 / ss_len(normal)) } else { s.direction }
+        return (p, dir)
+    }
+    if s.emitter_kind == particle_emitter_spline() && s.spline_points.len() >= 2 {
+        let target = pt_draw(s, ordinal, 10) * s.spline_total_length
+        let index: u64 = 0
+        while index + 1 < s.spline_lengths.len() && s.spline_lengths[index] < target {
+            index += 1
+        }
+        let a = s.spline_points[index % s.spline_points.len()]
+        let b = s.spline_points[(index + 1) % s.spline_points.len()]
+        let seg_start = if index == 0 { 0.0 } else { s.spline_lengths[index - 1] }
+        let seg_len = s.spline_lengths[index] - seg_start
+        let f = if seg_len > 0.0 { (target - seg_start) / seg_len } else { 0.0 }
+        let p = a.add(b.sub(a).scale(f))
+        let tangent = b.sub(a)
+        let dir = if ss_len(tangent) > 0.0 { tangent.scale(1.0 / ss_len(tangent)) } else { s.direction }
+        return (p, dir)
+    }
+    (s.origin, s.direction)
+}
+
+fn pt_emit_one(mut s: ParticleSystem) {
+    let ordinal = s.next_id
+    let pose = pt_birth_pose(s, ordinal)
+    let basis = pt_basis(pose.1)
+    let angle = pt_draw(s, ordinal, 0) * 2.0 * std.f64.PI
+    let radial = s.spread * pt_draw(s, ordinal, 1).sqrt()
+    let speed = s.speed * (0.75 + 0.5 * pt_draw(s, ordinal, 2))
+    let lifetime = s.lifetime_min + (s.lifetime_max - s.lifetime_min) * pt_draw(s, ordinal, 3)
+    let dir = pose.1
+        .add(basis.0.scale(radial * angle.cos()))
+        .add(basis.1.scale(radial * angle.sin()))
+    let dir = dir.scale(1.0 / ss_len(dir))
+    s.particles.push(EmittedParticle {
+        id: ordinal
+        birth_tick: s.ticks
+        position: pose.0
+        velocity: dir.scale(speed)
+        age: 0.0
+        lifetime: lifetime
+        radius: s.radius_start
+        color: s.color_start
+        rotation: pt_draw(s, ordinal, 4) * 2.0 * std.f64.PI
+        angular_velocity: (2.0 * pt_draw(s, ordinal, 5) - 1.0) * s.spin
+        source: s.emitter_kind
+    })
+    s.next_id += 1
+    s.emitted_total += 1
+    s.last_births += 1
+}
+
+fn pt_request_births(mut s: ParticleSystem, requested: u64) {
+    s.last_requested += requested
+    s.requested_total += requested
+    for _ in 0..requested {
+        if s.particles.len() < s.cap {
+            pt_emit_one(mut s)
+        } else {
+            s.last_dropped += 1
+            s.dropped_total += 1
+        }
+    }
+}
+
+// ----------------------------------------------------------------- forces
+
+fn pt_falloff(radius: f64, distance: f64) -> f64 {
+    if radius <= 0.0 { return 1.0 }
+    if distance >= radius { return 0.0 }
+    1.0 - distance / radius
+}
+
+fn pt_force_accel(s: ParticleSystem, force: ParticleForce, p: EmittedParticle, time: f64) -> Vec3 {
+    if force.kind == particle_force_vortex() {
+        let radial = p.position.sub(force.center)
+        let axis = force.axis.scale(1.0 / ss_len(force.axis))
+        let along = axis.scale(radial.dot(axis))
+        let out = radial.sub(along)
+        let distance = ss_len(out)
+        if distance < 0.000000001 { return ss_zero() }
+        let tangent = axis.cross(out.scale(1.0 / distance))
+        return tangent.scale(force.strength * pt_falloff(force.radius, distance))
+    }
+    if force.kind == particle_force_attractor() {
+        let delta = force.center.sub(p.position)
+        let distance = ss_len(delta)
+        if distance < 0.000000001 { return ss_zero() }
+        return delta.scale(force.strength * pt_falloff(force.radius, distance) / distance)
+    }
+    if force.kind == particle_force_turbulence() {
+        // Analytic deterministic turbulence: three phase-shifted
+        // sinusoids of position and time, seeded per force.
+        let phase = pt_hash_unit(force.seed, 0, 0, 0) * 2.0 * std.f64.PI
+        let q = p.position.scale(force.scale)
+        let t = time * force.scale
+        return Vec3 {
+            x: (q.y + phase + t).sin() + 0.5 * (q.z * 1.7 - t * 0.6).sin()
+            y: (q.z + phase * 1.3 + t * 0.8).sin() + 0.5 * (q.x * 1.3 - t * 0.5).sin()
+            z: (q.x + phase * 0.7 + t * 0.9).sin() + 0.5 * (q.y * 1.9 - t * 0.7).sin()
+        }.scale(force.strength / 1.5)
+    }
+    // M20 field weight along the field direction (or +Y).
+    if force.field.weight(p.position) is .Some(weight) {
+        let dir = if ss_len(force.axis) > 0.0 {
+            force.axis.scale(1.0 / ss_len(force.axis))
+        } else {
+            Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        }
+        return dir.scale(force.strength * weight)
+    }
+    ss_zero()
+}
+
+// Neighbor repulsion over a uniform spatial hash. Pairs are
+// applied in stable (i, j) index order with equal/opposite
+// acceleration, so the result is independent of bucket layout.
+fn pt_cell_hash(cx: i64, cy: i64, cz: i64) -> u64 {
+    let z = cx.to_u64().wrapping_mul(11400714819323198485u64)
+        ^ cy.to_u64().wrapping_mul(13787848793156543929u64)
+        ^ cz.to_u64().wrapping_mul(10723151780598845931u64)
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z ^ (z >> 31)
+}
+
+fn pt_neighbor_accels(mut s: ParticleSystem) -> Vec<Vec3> {
+    let accels: Vec<Vec3> = []
+    for _ in 0..s.particles.len() { accels.push(ss_zero()) }
+    if s.neighbor_radius <= 0.0 || s.neighbor_strength == 0.0 || s.particles.len() < 2 {
+        return accels
+    }
+    let cell = s.neighbor_radius
+    // Sort (cell hash, particle index) pairs; bucket ranges are
+    // binary-searched. Hash collisions only add distance-checked
+    // candidates, never wrong pairs.
+    let entries: Vec<(u64, u64)> = []
+    for i in 0..s.particles.len() {
+        let p = s.particles[i].position
+        let hash = pt_cell_hash(
+            (p.x / cell).floor().to_i64(),
+            (p.y / cell).floor().to_i64(),
+            (p.z / cell).floor().to_i64()
+        )
+        entries.push((hash, i))
+    }
+    entries.sort()
+    let applied: Vec<u64> = []
+    for _ in 0..s.particles.len() { applied.push(0) }
+    let pairs: u64 = 0
+    for i in 0..s.particles.len() {
+        let p = s.particles[i].position
+        let cx = (p.x / cell).floor().to_i64()
+        let cy = (p.y / cell).floor().to_i64()
+        let cz = (p.z / cell).floor().to_i64()
+        // Collect candidate j > i from the 27 neighboring cells,
+        // then apply in ascending j order (stable pair ordering).
+        let candidates: Vec<u64> = []
+        for dx in 0..3 {
+            for dy in 0..3 {
+                for dz in 0..3 {
+                    let want = pt_cell_hash(cx + dx.to_i64() - 1, cy + dy.to_i64() - 1, cz + dz.to_i64() - 1)
+                    // Binary search the sorted entries for `want`.
+                    let lo: u64 = 0
+                    let hi: u64 = entries.len()
+                    while lo < hi {
+                        let mid = (lo + hi) / 2
+                        if entries[mid].0 < want { lo = mid + 1 } else { hi = mid }
+                    }
+                    let at = lo
+                    while at < entries.len() && entries[at].0 == want {
+                        if entries[at].1 > i { candidates.push(entries[at].1) }
+                        at += 1
+                    }
+                }
+            }
+        }
+        candidates.sort()
+        for c in 0..candidates.len() {
+            // Cell-hash collisions can list a candidate twice.
+            if c > 0 && candidates[c] == candidates[c - 1] { continue }
+            let j = candidates[c]
+            if applied[i] >= s.neighbor_max || applied[j] >= s.neighbor_max { continue }
+            let delta = s.particles[i].position.sub(s.particles[j].position)
+            let distance = ss_len(delta)
+            if distance >= s.neighbor_radius { continue }
+            let dir = if distance < 0.000000001 {
+                // Coincident pair: deterministic separation axis from IDs.
+                let a = pt_hash_unit(s.seed, s.particles[i].id, s.particles[j].id, 77) * 2.0 * std.f64.PI
+                Vec3 { x: a.cos(), y: a.sin(), z: 0.0 }
+            } else {
+                delta.scale(1.0 / distance)
+            }
+            let magnitude = s.neighbor_strength * (1.0 - distance / s.neighbor_radius)
+            accels[i] = accels[i].add(dir.scale(magnitude))
+            accels[j] = accels[j].sub(dir.scale(magnitude))
+            applied[i] += 1
+            applied[j] += 1
+            pairs += 1
+        }
+    }
+    s.neighbor_pairs += pairs
+    accels
+}
+
+// -------------------------------------------------------------- collision
+
+fn pt_respond(velocity: Vec3, normal: Vec3, friction: f64, restitution: f64) -> Vec3 {
+    let vn = velocity.dot(normal)
+    if vn >= 0.0 { return velocity }
+    let tangent = velocity.sub(normal.scale(vn))
+    let mu = ss_clamp(friction, 0.0, 1.0)
+    tangent.scale(1.0 - mu).add(normal.scale(-vn * restitution))
+}
+
+/// Swept mesh collision for one particle over prev -> position:
+/// earliest segment/triangle crossing wins; otherwise a closest
+/// point within thickness pushes out. Returns contact count.
+fn pt_collide_mesh(mut s: ParticleSystem, index: u64, prev: Vec3) -> u64 {
+    let contacts: u64 = 0
+    for k in 0..s.mesh_colliders.len() {
+        let collider = s.mesh_colliders[k].clone()
+        let p = s.particles[index]
+        let move_vec = p.position.sub(prev)
+        let move_len = ss_len(move_vec)
+        let best_t: f64 = -1.0
+        let best_normal = ss_zero()
+        let best_point = ss_zero()
+        if move_len > 0.000000001 {
+            let ray = Ray { origin: prev, direction: move_vec.scale(1.0 / move_len) }
+            for f in 0..collider.triangles.len() {
+                let t = collider.triangles[f]
+                if t.intersect(ray) is .Some(hit) {
+                    if hit.t <= move_len && (best_t < 0.0 || hit.t < best_t) {
+                        let n = t.normal()
+                        if ss_len(n) > 0.0 {
+                            best_t = hit.t
+                            best_normal = n.scale(1.0 / ss_len(n))
+                            best_point = hit.point
+                        }
+                    }
+                }
+            }
+        }
+        if best_t >= 0.0 {
+            // Face the normal against the incoming motion.
+            let normal = if best_normal.dot(move_vec) > 0.0 { best_normal.scale(-1.0) } else { best_normal }
+            let placed = best_point.add(normal.scale(collider.thickness))
+            let rel = p.velocity.sub(collider.velocity)
+            let responded = pt_respond(rel, normal, collider.friction, collider.restitution)
+            s.particles[index].position = placed
+            s.particles[index].velocity = responded.add(collider.velocity)
+            contacts += 1
+            continue
+        }
+        // Penetration / proximity push-out via closest point.
+        let closest_dist: f64 = -1.0
+        let closest_point = ss_zero()
+        let closest_normal = ss_zero()
+        for f in 0..collider.triangles.len() {
+            let t = collider.triangles[f]
+            let cp = t.closest_point(p.position)
+            let d = ss_len(p.position.sub(cp))
+            if closest_dist < 0.0 || d < closest_dist {
+                let n = t.normal()
+                if ss_len(n) > 0.0 {
+                    closest_dist = d
+                    closest_point = cp
+                    closest_normal = n.scale(1.0 / ss_len(n))
+                }
+            }
+        }
+        if closest_dist >= 0.0 && closest_dist < collider.thickness {
+            let side = p.position.sub(closest_point)
+            let normal = if ss_len(side) > 0.000000001 {
+                side.scale(1.0 / ss_len(side))
+            } else {
+                closest_normal
+            }
+            s.particles[index].position = closest_point.add(normal.scale(collider.thickness))
+            let rel = s.particles[index].velocity.sub(collider.velocity)
+            let responded = pt_respond(rel, normal, collider.friction, collider.restitution)
+            s.particles[index].velocity = responded.add(collider.velocity)
+            contacts += 1
+        }
+    }
+    contacts
+}
+
+// ------------------------------------------------------------------- step
+
+fn pt_trail_index(s: ParticleSystem, id: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = s.trails.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.trails[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < s.trails.len() && s.trails[lo].id == id { return .Some(lo) }
+    .None
+}
+
+fn pt_trail_append(mut s: ParticleSystem, id: u64, point: Vec3) {
+    if s.trail_length == 0 { return }
+    if pt_trail_index(s, id) is .Some(i) {
+        s.trails[i].points.push(point)
+        while s.trails[i].points.len() > s.trail_length {
+            let kept: Vec<Vec3> = []
+            for j in 1..s.trails[i].points.len() { kept.push(s.trails[i].points[j]) }
+            s.trails[i].points = kept
+        }
+    } else {
+        // Total trail budget: oldest trails evict first (by ID).
+        // The budget cannot be exceeded until enough trails exist,
+        // so the total scan stays off the hot path.
+        if s.trails.len() * s.trail_length > particle_max_trail_points() {
+            let total: u64 = 0
+            for i in 0..s.trails.len() { total += s.trails[i].points.len() }
+            while total + 1 > particle_max_trail_points() && s.trails.len() > 0 {
+                total -= s.trails[0].points.len()
+                let kept: Vec<ParticleTrail> = []
+                for i in 1..s.trails.len() { kept.push(s.trails[i].clone()) }
+                s.trails = kept
+            }
+        }
+        s.trails.push(ParticleTrail { id: id, points: [point] })
+    }
+}
+
+/// Trail points for one particle ID (random access, survives death
+/// and restart while within the trail budget).
+pub fn ParticleSystem.trail(s: ParticleSystem, id: u64) -> Option<Vec<Vec3>> {
+    if pt_trail_index(s, id) is .Some(i) {
+        return .Some(s.trails[i].points.clone())
+    }
+    .None
+}
+
+pub fn ParticleSystem.trail_count(s: ParticleSystem) -> u64 { s.trails.len() }
+
+pub fn ParticleSystem.particle_by_id(s: ParticleSystem, id: u64) -> Option<EmittedParticle> {
+    for i in 0..s.particles.len() {
+        if s.particles[i].id == id { return .Some(s.particles[i]) }
+    }
+    .None
+}
+
+fn pt_step(mut s: ParticleSystem) -> bool {
+    s.last_births = 0
+    s.last_deaths = 0
+    s.last_requested = 0
+    s.last_dropped = 0
+    // (1) Births: burst schedule, then fractional rate accumulator.
+    if s.burst_count > 0 && s.ticks >= s.burst_start {
+        let due = if s.burst_period == 0 {
+            s.burst_cursor == 0 && s.ticks == s.burst_start
+        } else {
+            (s.ticks - s.burst_start) % s.burst_period == 0
+        }
+        if due {
+            pt_request_births(mut s, s.burst_count)
+            s.burst_cursor += 1
+        }
+    }
+    s.accumulator += s.rate * s.dt
+    let whole = s.accumulator.floor()
+    if whole >= 1.0 {
+        let requested = whole.to_u64()
+        s.accumulator -= whole
+        pt_request_births(mut s, requested)
+    }
+    // (2) Substep integration.
+    let contacts: u64 = 0
+    let h = s.dt / s.substeps.to_f64()
+    for sub in 0..s.substeps {
+        let time = (s.ticks.to_f64() + sub.to_f64() / s.substeps.to_f64()) * s.dt
+        let neighbor = pt_neighbor_accels(mut s)
+        let prevs: Vec<Vec3> = []
+        for i in 0..s.particles.len() { prevs.push(s.particles[i].position) }
+        for i in 0..s.particles.len() {
+            let p = s.particles[i]
+            let accel = s.gravity.add(s.wind.sub(p.velocity).scale(s.drag)).add(neighbor[i])
+            for f in 0..s.forces.len() {
+                accel = accel.add(pt_force_accel(s, s.forces[f], p, time))
+            }
+            s.particles[i].velocity = p.velocity.add(accel.scale(h))
+            s.particles[i].position = p.position.add(s.particles[i].velocity.scale(h))
+        }
+        for i in 0..s.particles.len() {
+            for k in 0..s.colliders.len() {
+                let hit = ss_collide_point(s.colliders[k], s.particles[i].position)
+                if hit.2 {
+                    contacts += 1
+                    s.particles[i].position = hit.0
+                    s.particles[i].velocity = pt_respond(s.particles[i].velocity, hit.1, s.colliders[k].friction, s.colliders[k].restitution)
+                }
+            }
+            if s.mesh_colliders.len() > 0 {
+                contacts += pt_collide_mesh(mut s, i, prevs[i])
+            }
+        }
+    }
+    // (3) Age, attributes, deaths. (4) Trails.
+    let kept: Vec<EmittedParticle> = []
+    for i in 0..s.particles.len() {
+        let p = s.particles[i]
+        p.age += s.dt
+        p.rotation += p.angular_velocity * s.dt
+        let fraction = ss_clamp(p.age / p.lifetime, 0.0, 1.0)
+        p.radius = s.radius_start + (s.radius_end - s.radius_start) * fraction
+        p.color = s.color_start.add(s.color_end.sub(s.color_start).scale(fraction))
+        pt_trail_append(mut s, p.id, p.position)
+        if p.age >= p.lifetime {
+            s.last_deaths += 1
+            s.deaths_total += 1
+        } else {
+            kept.push(p)
+        }
+    }
+    s.particles = kept
+    s.last_contacts = contacts
+    s.ticks += 1
+    true
+}
+
+// ------------------------------------------------- cache / seek / digest
+
+fn pt_frame(s: ParticleSystem) -> ParticleCacheFrame {
+    ParticleCacheFrame {
+        tick: s.ticks
+        particles: s.particles.clone()
+        trails: s.trails.clone()
+        accumulator: s.accumulator
+        next_id: s.next_id
+        emitted_total: s.emitted_total
+        requested_total: s.requested_total
+        dropped_total: s.dropped_total
+        deaths_total: s.deaths_total
+        burst_cursor: s.burst_cursor
+        last_contacts: s.last_contacts
+    }
+}
+
+fn pt_apply_frame(mut s: ParticleSystem, frame: ParticleCacheFrame) {
+    s.particles = frame.particles.clone()
+    s.trails = frame.trails.clone()
+    s.accumulator = frame.accumulator
+    s.next_id = frame.next_id
+    s.emitted_total = frame.emitted_total
+    s.requested_total = frame.requested_total
+    s.dropped_total = frame.dropped_total
+    s.deaths_total = frame.deaths_total
+    s.burst_cursor = frame.burst_cursor
+    s.last_contacts = frame.last_contacts
+    s.ticks = frame.tick
+    s.last_births = 0
+    s.last_deaths = 0
+    s.last_requested = 0
+    s.last_dropped = 0
+}
+
+pub fn ParticleSystem.snapshot(s: ParticleSystem) -> ParticleSnapshot {
+    ParticleSnapshot { frame: pt_frame(s) }
+}
+
+pub fn ParticleSystem.restore(mut s: ParticleSystem, snapshot: ParticleSnapshot) -> bool {
+    pt_apply_frame(mut s, snapshot.frame)
+    true
+}
+
+/// Bake the current tick into the cache (replacing any frame at the
+/// same tick). Cache frames are full restart state.
+pub fn ParticleSystem.cache_bake(mut s: ParticleSystem) -> bool {
+    for i in 0..s.cache.len() {
+        if s.cache[i].tick == s.ticks {
+            s.cache[i] = pt_frame(s)
+            return true
+        }
+    }
+    if s.cache.len() >= particle_max_cache_frames() { return false }
+    s.cache.push(pt_frame(s))
+    true
+}
+
+/// Restore a baked tick. Unknown ticks reject without mutation.
+pub fn ParticleSystem.cache_restore(mut s: ParticleSystem, tick: u64) -> bool {
+    for i in 0..s.cache.len() {
+        if s.cache[i].tick == tick {
+            pt_apply_frame(mut s, s.cache[i].clone())
+            return true
+        }
+    }
+    false
+}
+
+pub fn ParticleSystem.cache_ticks(s: ParticleSystem) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.cache.len() { out.push(s.cache[i].tick) }
+    out
+}
+
+/// Reset to tick 0 keeping authored configuration (emitter, forces,
+/// colliders, attributes). Deterministic replay from here equals a
+/// fresh system with the same configuration.
+pub fn ParticleSystem.reset(mut s: ParticleSystem) {
+    s.particles = []
+    s.trails = []
+    s.accumulator = 0.0
+    s.next_id = 0
+    s.emitted_total = 0
+    s.requested_total = 0
+    s.dropped_total = 0
+    s.deaths_total = 0
+    s.burst_cursor = 0
+    s.last_contacts = 0
+    s.last_births = 0
+    s.last_deaths = 0
+    s.last_requested = 0
+    s.last_dropped = 0
+    s.neighbor_pairs = 0
+    s.ticks = 0
+}
+
+/// Seek to an absolute tick: restore the nearest baked frame at or
+/// before the target (or reset), then step forward. Seeking equals
+/// uninterrupted evaluation bit-for-bit.
+pub fn ParticleSystem.seek_tick(mut s: ParticleSystem, tick: u64) -> bool {
+    if tick > 10000000 { return false }
+    if tick < s.ticks {
+        let best: Option<u64> = .None
+        for i in 0..s.cache.len() {
+            if s.cache[i].tick <= tick {
+                if best is .Some(b) {
+                    if s.cache[i].tick > s.cache[b].tick { best = .Some(i) }
+                } else {
+                    best = .Some(i)
+                }
+            }
+        }
+        if best is .Some(i) {
+            pt_apply_frame(mut s, s.cache[i].clone())
+        } else {
+            s.reset()
+        }
+    }
+    while s.ticks < tick {
+        if !pt_step(mut s) { return false }
+    }
+    true
+}
+
+/// Seek to an absolute time in seconds (nearest tick).
+pub fn ParticleSystem.seek_time(mut s: ParticleSystem, time: f64) -> bool {
+    if !(time >= 0.0 && time.is_finite()) { return false }
+    let tick = (time / s.dt + 0.5).floor()
+    if tick > 10000000.0 { return false }
+    s.seek_tick(tick.to_u64())
+}
+
+fn pt_mix(acc: u64, value: u64) -> u64 {
+    (acc ^ value).wrapping_mul(1099511628211u64)
+}
+
+fn pt_quantize(v: f64) -> u64 {
+    if !v.is_finite() { return 18446744073709551615u64 }
+    let scaled = (v + 10000.0) * 1000000.0
+    if scaled <= 0.0 { return 0 }
+    if scaled >= 18000000000000000000.0 { return 18000000000000000000u64 }
+    scaled.to_u64()
+}
+
+/// Replay digest over identity, attributes and counters: equal iff
+/// two runs reached the identical particle state.
+pub fn ParticleSystem.digest(s: ParticleSystem) -> u64 {
+    let acc: u64 = 14695981039346656037u64
+    acc = pt_mix(acc, s.ticks)
+    acc = pt_mix(acc, s.next_id)
+    acc = pt_mix(acc, s.emitted_total)
+    acc = pt_mix(acc, s.requested_total)
+    acc = pt_mix(acc, s.dropped_total)
+    acc = pt_mix(acc, s.deaths_total)
+    acc = pt_mix(acc, s.burst_cursor)
+    acc = pt_mix(acc, pt_quantize(s.accumulator))
+    for i in 0..s.particles.len() {
+        let p = s.particles[i]
+        acc = pt_mix(acc, p.id + 1)
+        acc = pt_mix(acc, p.birth_tick + 1)
+        acc = pt_mix(acc, pt_quantize(p.position.x))
+        acc = pt_mix(acc, pt_quantize(p.position.y))
+        acc = pt_mix(acc, pt_quantize(p.position.z))
+        acc = pt_mix(acc, pt_quantize(p.velocity.x))
+        acc = pt_mix(acc, pt_quantize(p.velocity.y))
+        acc = pt_mix(acc, pt_quantize(p.velocity.z))
+        acc = pt_mix(acc, pt_quantize(p.age))
+        acc = pt_mix(acc, pt_quantize(p.lifetime))
+        acc = pt_mix(acc, pt_quantize(p.radius))
+        acc = pt_mix(acc, pt_quantize(p.rotation))
+    }
+    acc
+}
+
+pub fn particle_digest_text(digest: u64) -> str {
+    sequence_digest_text(digest)
+}
+
+// -------------------------------------------------------- scene integration
+
+fn pt_object_triangles(s: Scene, object: u64) -> Option<Vec<Triangle>> {
+    if object >= s.object_count() { return .None }
+    let triangles: Vec<Triangle> = []
+    for f in 0..s.evaluated_face_count(object) {
+        if s.world_triangle(object, f) is .Some(t) {
+            triangles.push(t)
+        } else {
+            return .None
+        }
+    }
+    if triangles.len() == 0 { return .None }
+    .Some(move triangles)
+}
+
+/// Surface emitter from a scene object's evaluated world triangles.
+pub fn Scene.particle_set_surface_emitter(mut s: Scene, expected: u64, id: u64, object: u64) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    if pt_object_triangles(s, object) is .Some(triangles) {
+        let staged = s.clone()
+        if !staged.particle_systems[id].system.set_surface_emitter(.Some(object), triangles) { return false }
+        staged.revision += 1
+        s = move staged
+        return true
+    }
+    false
+}
+
+/// Spline emitter from a scene spline asset (arc-length resampled).
+pub fn Scene.particle_set_spline_emitter(mut s: Scene, expected: u64, id: u64, spline: u64, segments: u64) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    if segments < 2 || segments > particle_max_spline_points() { return false }
+    if s.spline(spline) is .Some(asset) {
+        if asset.curve.resample_uniform(segments, segments * 4) is .Some(points) {
+            let staged = s.clone()
+            if !staged.particle_systems[id].system.set_spline_emitter(.Some(spline), points, asset.curve.closed) { return false }
+            staged.revision += 1
+            s = move staged
+            return true
+        }
+    }
+    false
+}
+
+pub fn Scene.particle_set_volume_emitter(mut s: Scene, expected: u64, id: u64, half_extents: Vec3) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    let staged = s.clone()
+    if !staged.particle_systems[id].system.set_volume_emitter(half_extents) { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.particle_add_force(mut s: Scene, expected: u64, id: u64, force: ParticleForce) -> Option<u64> {
+    if expected != s.revision || id >= s.particle_systems.len() { return .None }
+    let staged = s.clone()
+    if staged.particle_systems[id].system.add_force(force) is .Some(force_id) {
+        staged.revision += 1
+        s = move staged
+        return .Some(force_id)
+    }
+    .None
+}
+
+/// Scene-geometry collider from an object's world triangles.
+/// Stepping through the scene re-bakes triangles each call, so the
+/// collider follows a moving object (swept segment test).
+pub fn Scene.particle_add_mesh_collider(mut s: Scene, expected: u64, id: u64, object: u64, friction: f64, restitution: f64, thickness: f64) -> Option<u64> {
+    if expected != s.revision || id >= s.particle_systems.len() { return .None }
+    if pt_object_triangles(s, object) is .Some(triangles) {
+        let origin = if s.world(object) is .Some(world) { world.origin } else { ss_zero() }
+        let staged = s.clone()
+        let collider = ParticleMeshCollider {
+            object: .Some(object)
+            triangles: triangles
+            friction: friction
+            restitution: restitution
+            thickness: thickness
+            velocity: ss_zero()
+            last_origin: origin
+        }
+        if staged.particle_systems[id].system.add_mesh_collider(collider) is .Some(collider_id) {
+            staged.revision += 1
+            s = move staged
+            return .Some(collider_id)
+        }
+    }
+    .None
+}
+
+// Re-bake mesh colliders from their scene objects and estimate
+// collider velocity from origin motion over the stepped interval.
+fn pt_refresh_mesh_colliders(mut staged: Scene, id: u64, steps: u64) -> bool {
+    let dt = staged.particle_systems[id].system.dt
+    for k in 0..staged.particle_systems[id].system.mesh_colliders.len() {
+        if staged.particle_systems[id].system.mesh_colliders[k].object is .Some(object) {
+            if pt_object_triangles(staged, object) is .Some(triangles) {
+                let origin = if staged.world(object) is .Some(world) { world.origin } else { ss_zero() }
+                let last = staged.particle_systems[id].system.mesh_colliders[k].last_origin
+                let span = dt * steps.to_f64()
+                staged.particle_systems[id].system.mesh_colliders[k].velocity =
+                    if span > 0.0 { origin.sub(last).scale(1.0 / span) } else { ss_zero() }
+                staged.particle_systems[id].system.mesh_colliders[k].last_origin = origin
+                staged.particle_systems[id].system.mesh_colliders[k].triangles = triangles
+            } else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn pt_particle_transform(p: EmittedParticle) -> Transform {
+    // Rotation about the velocity axis (or +Z when still), uniform
+    // scale by current radius (source geometry is unit-sized).
+    let axis = if ss_len(p.velocity) > 0.000000001 {
+        p.velocity.scale(1.0 / ss_len(p.velocity))
+    } else {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    }
+    let scale = if p.radius > 0.0 { p.radius } else { 0.000001 }
+    if Quaternion.axis_angle(axis, p.rotation) is .Some(q) {
+        if Transform.trs(p.position, q, Vec3 { x: scale, y: scale, z: scale }) is .Some(t) {
+            return t
+        }
+    }
+    Transform {
+        x: Vec3 { x: scale, y: 0.0, z: 0.0 }
+        y: Vec3 { x: 0.0, y: scale, z: 0.0 }
+        z: Vec3 { x: 0.0, y: 0.0, z: scale }
+        origin: p.position
+    }
+}
+
+// Materialize live particles as linked instances of the bound
+// source on a staged scene; pool slots reuse by index, surplus
+// slots hide. Returns false on any scene write failure.
+fn pt_materialize(mut staged: Scene, id: u64) -> bool {
+    if staged.particle_systems[id].source is .Some(source) {
+        let system = staged.particle_systems[id].system.clone()
+        let instances = staged.particle_systems[id].instances.clone()
+        for i in 0..system.particles.len() {
+            let transform = pt_particle_transform(system.particles[i])
+            if i < instances.len() {
+                let object = instances[i]
+                if !staged.visible(object) {
+                    if !staged.set_visible(staged.revision, object, true) { return false }
+                }
+                if !staged.set_local_checked(staged.revision, object, transform) { return false }
+            } else {
+                if staged.add_instance(staged.revision, source, transform, .None) is .Some(object) {
+                    instances.push(object)
+                } else {
+                    return false
+                }
+            }
+        }
+        for i in system.particles.len()..instances.len() {
+            if staged.visible(instances[i]) {
+                if !staged.set_visible(staged.revision, instances[i], false) { return false }
+            }
+        }
+        staged.particle_systems[id].instances = instances
+        staged.particle_systems[id].active_instances = system.particles.len()
+        staged.particle_systems[id].slot_particles = []
+        staged.particle_systems[id].slot_colors = []
+        for i in 0..system.particles.len() {
+            staged.particle_systems[id].slot_particles.push(system.particles[i].id)
+            staged.particle_systems[id].slot_colors.push(system.particles[i].color)
+        }
+    }
+    true
+}
+
+/// Bind a source object and materialize particles as linked
+/// instances (instanced rendering with per-particle color tint).
+/// Subsequent scene steps/seeks keep instances in sync.
+pub fn Scene.particle_materialize(mut s: Scene, expected: u64, id: u64, source: u64) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    if source >= s.object_count() { return false }
+    let staged = s.clone()
+    staged.particle_systems[id].source = .Some(source)
+    if !pt_materialize(mut staged, id) { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    staged.placement_revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.particle_instance_count(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.particle_systems.len() { return .None }
+    .Some(s.particle_systems[id].active_instances)
+}
+
+/// Per-instance (particle ID, color) for the renderer tint lookup,
+/// mirroring Scene.cloner_instance_attribute.
+pub fn Scene.particle_instance_attribute(s: Scene, object: u64) -> Option<(u64, Vec3)> {
+    for id in 0..s.particle_systems.len() {
+        let asset = s.particle_systems[id].clone()
+        for slot in 0..asset.active_instances {
+            if slot < asset.instances.len() && asset.instances[slot] == object {
+                return .Some((asset.slot_particles[slot], asset.slot_colors[slot]))
+            }
+        }
+    }
+    .None
+}
+
+pub fn Scene.particle_counters(s: Scene, id: u64) -> Option<ParticleCounters> {
+    if id >= s.particle_systems.len() { return .None }
+    .Some(s.particle_systems[id].system.counters())
+}
+
+pub fn Scene.particle_digest(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.particle_systems.len() { return .None }
+    .Some(s.particle_systems[id].system.digest())
+}
+
+pub fn Scene.particle_trail(s: Scene, id: u64, particle: u64) -> Option<Vec<Vec3>> {
+    if id >= s.particle_systems.len() { return .None }
+    s.particle_systems[id].system.trail(particle)
+}
+
+/// Step through the scene: refresh mesh colliders, step, and keep
+/// materialized instances in sync. Atomic under the revision guard.
+pub fn Scene.particle_step_sync(mut s: Scene, expected: u64, id: u64, steps: u64) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    if steps == 0 || steps > 100000 { return false }
+    let staged = s.clone()
+    if !pt_refresh_mesh_colliders(mut staged, id, steps) { return false }
+    if !staged.particle_systems[id].system.step_n(steps) { return false }
+    if !pt_materialize(mut staged, id) { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    staged.placement_revision += 1
+    s = move staged
+    true
+}
+
+/// Evaluate a particle system to an absolute time (sequence
+/// integration): seek (cache/reset + replay) then materialize.
+pub fn Scene.particle_evaluate_to(mut s: Scene, expected: u64, id: u64, time: f64) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    let staged = s.clone()
+    if !pt_refresh_mesh_colliders(mut staged, id, 1) { return false }
+    if !staged.particle_systems[id].system.seek_time(time) { return false }
+    if !pt_materialize(mut staged, id) { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    staged.placement_revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.particle_cache_bake(mut s: Scene, expected: u64, id: u64) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    let staged = s.clone()
+    if !staged.particle_systems[id].system.cache_bake() { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.particle_cache_restore(mut s: Scene, expected: u64, id: u64, tick: u64) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    let staged = s.clone()
+    if !staged.particle_systems[id].system.cache_restore(tick) { return false }
+    if !pt_materialize(mut staged, id) { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    s = move staged
+    true
+}

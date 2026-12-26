@@ -31,7 +31,9 @@ particle/constraint core. It sits beside the M08 rigid-body world
   spread, ±25% speed jitter, lifetime range), exact long-run rate via
   an emission accumulator, alive cap, gravity/wind/drag, and
   restitution + friction collisions. Particle IDs are stable and
-  monotonic; snapshot/restore replays the RNG stream exactly.
+  monotonic; snapshot/restore replays exactly. M21 depth (emitter
+  shapes, bursts, forces/fields, neighbors, trails, cache/seek,
+  instanced rendering, project persistence) is in `docs/particles.md`.
 - **Colliders (`SimCollider`)**: static plane / sphere / axis-aligned
   box (reusing M08 `Collider` shapes; capsule rejected), with surface
   thickness, friction (tangential bleed for cloth/soft bodies,

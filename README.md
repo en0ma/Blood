@@ -84,6 +84,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/cameras.md` — physical camera, lens distortion, depth of field, exposure, rigs and takes (M17)
 - `docs/dynamics.md` — rigid-body dynamics, colliders, solver and scene binding (M08)
 - `docs/simulation.md` — XPBD cloth, soft bodies and particle emission (M09)
+- `docs/particles.md` — particle emitters, forces/fields, trails, cache/seek, instanced rendering (M21)
 - `docs/interchange.md` — OBJ/MTL, glTF, STL, PLY and native scene JSON import/export (M13)
 - `docs/perception.md` — BVH spatial queries and structured defect inspection (M11)
 - `docs/splines-text.md` — spline depth, stroke + user-supplied outline-font text, sweep/wrap and title paths (M18)
