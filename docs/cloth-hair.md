@@ -1,8 +1,8 @@
 # Cloth, hair and grooming (M22)
 
 Garment cloth and groomed hair on top of the M09 XPBD core
-(`docs/simulation.md`). Implementation: `cloth_hair.blood`; tests:
-`cloth_hair_tests.blood` (17 tests).
+(`docs/simulation.md`). Implementation: `cloth_hair.blood` + `cloth_hair2.blood` (slice 2);
+tests: `cloth_hair_tests.blood` (17) + `cloth_hair2_tests.blood` (16).
 
 ## Garment cloth
 
@@ -70,14 +70,59 @@ face in range, barycentrics finite, non-negative, summing to 1).
 Scene assets: `Scene.add_hair_groom` (tube mesh written to the bound
 object), `hair_step`, `hair_inspect`.
 
+## Slice 2 depth (`cloth_hair2.blood`)
+
+- **Exact CCD**: `ccd_vertex_face`, `ccd_edge_edge` and
+  `ccd_triangle_triangle` solve coplanarity cubics for the earliest
+  time of impact in the step; `GarmentCloth.set_ccd(enabled,
+  thickness)` rolls each vertex back to its earliest contact
+  (self, collider and rigid-body faces) so fast cloth cannot tunnel
+  through faces or edges. `ccd_contacts` / `ccd_toi` report the last
+  step.
+- **Anisotropic cloth**: `set_anisotropic(warp_direction, warp, weft,
+  shear)` projects stretch along warp/weft axes with separate
+  compliances plus a shear term; `strain()` reports measured
+  (warp, weft, shear) strain diagnostics.
+- **Tear remeshing**: `set_tear_remesh(true)` duplicates vertices
+  along torn edges instead of dropping faces, preserving corner UVs
+  (`set_corner_attributes`, `corner_uv`), per-face materials
+  (`face_material`) and vertex provenance (`vertex_source` traces a
+  duplicate back to its original vertex). `surface()` exposes the
+  remeshed surface.
+- **Rigid coupling beyond spheres**: `RigidBox` / `RigidCapsule`
+  bodies with analytical inertia, angular velocity and friction
+  exchange positional correction and impulse with cloth particles
+  and faces two-way (`add_rigid_box` / `add_rigid_capsule`), with
+  constraint re-projection after contact.
+- **Evaluated character attachments**: `Scene.garment_attach_rig`
+  pins a particle to a rig joint (plus offset) and
+  `Scene.garment_attach_object` to a scene-object vertex; anchors are
+  re-evaluated from the current pose/transform on every step, so a
+  cape follows a travelling, turning character instead of a
+  constant-velocity proxy. `garment_attachment_kind` distinguishes
+  anchor kinds.
+- **Hair collision and rendering**: `HairGroom.set_collision(
+  self_thickness, scalp_thickness)` adds strand self-collision and
+  scalp-surface collision (`collision_count` diagnostics);
+  `curve_segments()` exposes strand polylines and `ribbon_mesh(
+  view_direction)` builds camera-facing ribbons;
+  `set_render_mode` selects tubes vs ribbons for the bound object.
+- **Texture density**: `set_scalp_uv` / `generate_scalp_uv` plus
+  `apply_density_texture(width, height, values)` drive per-face
+  density from a texture sampled at face UV centroids.
+
 ## Protocol
 
-`garment.create` (grid garment, pin edge, tear threshold, damping),
+`garment.create` (grid garment, pin edge, tear threshold, damping,
+slice-2 CCD/anisotropy/tear-remesh options),
 `garment.add_mesh_collider` (box collider with velocity/angular
-velocity), `garment.step` (optional bake), `garment.inspect`,
-`hair.create` (box scalp, guides, children, grooming, radius, material,
-scalp velocity), `hair.step`, `hair.inspect`. All mutations are
-revision-guarded.
+velocity), `garment.add_rigid` (two-way box/capsule body),
+`garment.attach` (evaluated rig-joint or object-vertex anchor),
+`garment.step` (optional bake), `garment.inspect` (incl. CCD, strain
+and rigid-body diagnostics), `hair.create` (box scalp, guides,
+children, grooming, radius, material, scalp velocity, collision,
+render mode, density texture), `hair.step`, `hair.inspect`. All
+mutations are revision-guarded.
 
 ## Authored project
 
@@ -88,21 +133,28 @@ version for garments; scalp, strands (roots, points, rest shape),
 density and grooming parameters for hair. Records are validated on
 staged open; invalid records reject the whole open. Scenes without
 garments/grooms serialize byte-identically to before. Strand seeds are
-masked to the exact JSON integer range.
+masked to the exact JSON integer range. Slice-2 state (CCD/anisotropy
+settings, rigid boxes/capsules, evaluated attachments, corner
+attributes, hair collision/render mode/density texture) persists in
+additive `slice2` records; garments/grooms not using slice-2 features
+serialize byte-identically to slice 1.
 
 ## Limitations
 
-- Mesh contact is particle-vs-triangle (swept + proximity), not
-  triangle-triangle continuous collision or edge-edge contact.
-  Self-collision remains the M09 particle-thickness projection.
-- No anisotropic continuum stretch/shear tensor; tearing removes faces
-  without duplicating corner attributes (UV/material) or remeshing.
-- Rigid coupling covers dynamic spheres, not general rigid bodies with
-  angular response. Attachments are constant-velocity anchors, not yet
-  bound to evaluated character transforms.
-- Hair guide weights are implicit (nearest guide for clumping); density
-  is per-face scalar, not texture maps. No hair self-collision or scalp
-  collision beyond root pinning; tubes only, no curve renderer.
+- CCD rolls vertices back to earliest contact; it is not a full
+  impact-zone / simultaneous-contact solver, and very dense
+  self-contact can still leave residual interpenetration for the
+  proximity projection to resolve.
+- Anisotropy is a warp/weft/shear projection model, not a full
+  continuum tensor with measured fabric parameters. Tear remeshing
+  duplicates along torn edges; it does not retriangulate or heal.
+- Rigid coupling covers spheres, boxes and capsules; arbitrary
+  convex/mesh rigid bodies and two-way coupling with the M08
+  PhysicsWorld remain open. Evaluated attachments sample the pose at
+  step start (no sub-step pose interpolation).
+- Hair guide weights are implicit (nearest guide for clumping).
+  Ribbons are camera-facing quads rebuilt per render mode, not a
+  strand curve renderer with per-strand shading.
 - Cache frames are in-memory; authored projects persist solver state,
   not cache frames. Legacy cloth/soft-body/particle assets still fail
   project save explicitly.
