@@ -1,0 +1,517 @@
+namespace spatial
+
+// M12 thin-slice coverage: JSON grammar/encoding matrices, JSON-RPC
+// framing, registry/discovery, typed operation execution against the real
+// Scene, revision guards, atomicity (single, batch, notification),
+// determinism and an end-to-end agent session.
+
+fn call(mut s: Scene, text: str) -> Json {
+    let response = protocol_dispatch(mut s, text.clone())
+    if json_parse(response) is .Some(v) { return v }
+    Json.Null
+}
+
+fn result_of(move response: Json) -> Json {
+    if response.field("result") is .Some(v) { return v }
+    Json.Null
+}
+
+fn error_code(move response: Json) -> i64 {
+    if response.field("error") is .Some(e) {
+        if e.field("code") is .Some(c) {
+            if c.as_f64() is .Some(n) { return n.to_i64() }
+        }
+    }
+    0
+}
+
+fn field_u64(value: Json, key: str) -> u64 {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    999999
+}
+
+fn field_f64(value: Json, key: str) -> f64 {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_f64() is .Some(n) { return n }
+    }
+    -999999.0
+}
+
+fn roundtrip(text: str) -> str {
+    if json_parse(text.clone()) is .Some(v) { return v.encode() }
+    "PARSE-FAILED"
+}
+
+test "JSON round-trips canonical documents exactly" {
+    let docs = [
+        "null"
+        "true"
+        "false"
+        "0"
+        "-17"
+        "3.25"
+        "1e+300"
+        "\"plain\""
+        "\"escapes: \\\" \\\\ \\b \\f \\n \\r \\t\""
+        "[]"
+        "{}"
+        "[1,2.5,\"three\",true,null,[[]],{\"k\":{}}]"
+        "{\"a\":1,\"b\":[true,false],\"c\":{\"d\":\"e\"}}"
+        "{\"\":0,\"nested\":{\"deep\":[{\"x\":-0.5}]}}"
+    ]
+    for doc in docs {
+        assert roundtrip(doc) == doc
+    }
+    // Insignificant whitespace and escape spellings canonicalize.
+    assert roundtrip("  {  \"a\" : [ 1 , 2 ] }  ") == "{\"a\":[1,2]}"
+    assert roundtrip("\"\\u0041\\u00e9\"") == "\"Aé\""
+    assert roundtrip("\"a\\/b\"") == "\"a/b\""
+    assert roundtrip("2.0") == "2"
+    assert roundtrip("1E2") == "100"
+    assert roundtrip("-0") == "-0"
+}
+
+test "JSON number grammar accepts RFC forms and rejects near-misses" {
+    let good = ["0", "-0", "123", "-123.456", "0.001", "1e10", "1E-10", "6.02e+23", "9007199254740991"]
+    for doc in good { assert json_parse(doc).is_some() }
+    let bad = ["01", "-01", ".5", "5.", "+5", "1e", "1e+", "-", "NaN", "Infinity", "-Infinity", "0x10", "1_000", "1e999", "-1e999", "1..2", "--1"]
+    for doc in bad { assert json_parse(doc).is_none() }
+    // Exact integer boundary: 2^53-1 is an ID, 2^53 is not.
+    if json_parse("9007199254740991") is .Some(v) {
+        assert v.as_u64() == .Some(9007199254740991)
+    } else { assert false }
+    if json_parse("9007199254740992") is .Some(v) {
+        assert v.as_u64().is_none()
+    } else { assert false }
+    if json_parse("-1") is .Some(v) { assert v.as_u64().is_none() } else { assert false }
+    if json_parse("1.5") is .Some(v) { assert v.as_u64().is_none() } else { assert false }
+}
+
+test "JSON strings handle unicode escapes and reject broken ones" {
+    assert roundtrip("\"\\ud83d\\ude00\"") == "\"😀\""
+    assert roundtrip("\"tab\\there\"") == "\"tab\\there\""
+    let bad = [
+        "\"unterminated"
+        "\"bad \\x escape\""
+        "\"lone high \\ud83d\""
+        "\"lone low \\ude00\""
+        "\"high then plain \\ud83d\\u0041\""
+        "\"short \\u12\""
+        "\"bad hex \\uzzzz\""
+        "'single quotes'"
+    ]
+    for doc in bad { assert json_parse(doc).is_none() }
+    // Raw control character inside a string rejects.
+    let ctrl = "\"a"
+    push_codepoint(mut ctrl, 1)
+    ctrl.push("b\"")
+    assert json_parse(ctrl).is_none()
+    // Encoder escapes every control character and round-trips.
+    let raw = ""
+    for cp in 0..32 { push_codepoint(mut raw, cp) }
+    raw.push("\"\\")
+    let encoded = Json.Text(raw.clone()).encode()
+    if json_parse(encoded) is .Some(v) {
+        assert v.as_text() == .Some(raw)
+    } else { assert false }
+}
+
+test "JSON structure rejects malformed documents and duplicate keys" {
+    let bad = [
+        ""
+        " "
+        "{"
+        "["
+        "{\"a\"}"
+        "{\"a\":}"
+        "{\"a\":1,}"
+        "[1,]"
+        "[1 2]"
+        "{\"a\":1} trailing"
+        "true false"
+        "tru"
+        "nulll"
+        "{a:1}"
+        "{\"a\":1,\"a\":2}"
+        "[}"
+        "{]"
+        ","
+        ":"
+    ]
+    for doc in bad { assert json_parse(doc).is_none() }
+    // Depth bound: 64 nested arrays parse, 200 reject without trapping.
+    let deep_ok = ""
+    for _ in 0..64 { deep_ok.push("[") }
+    deep_ok.push("1")
+    for _ in 0..64 { deep_ok.push("]") }
+    assert json_parse(deep_ok).is_some()
+    let deep_bad = ""
+    for _ in 0..200 { deep_bad.push("[") }
+    deep_bad.push("1")
+    for _ in 0..200 { deep_bad.push("]") }
+    assert json_parse(deep_bad).is_none()
+}
+
+test "JSON encoding is deterministic and key order is insertion order" {
+    let doc = "{\"z\":1,\"a\":2,\"m\":{\"y\":[3,2,1],\"b\":true}}"
+    assert roundtrip(doc) == doc
+    assert roundtrip(doc) == roundtrip(doc)
+    let value = Json.Object([
+        JsonField { key: "b", value: Json.Number(1.5) }
+        JsonField { key: "a", value: Json.Text("x") }
+    ])
+    assert value.encode() == "{\"b\":1.5,\"a\":\"x\"}"
+    // Non-finite numbers never emit invalid JSON.
+    assert Json.Number(1.0 / 0.0).encode() == "null"
+}
+
+test "discovery lists every registry operation with schemas and paginates" {
+    let s = Scene.new()
+    let response = call(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"protocol.discover"}"#)
+    let result = result_of(response)
+    assert field_u64(result.clone(), "total") == operation_registry().len()
+    assert field_u64(result.clone(), "total") >= 12
+    if result.clone().field("operations") is .Some(ops) {
+        if ops.as_array() is .Some(items) {
+            assert items.len() == operation_registry().len()
+            for item in items {
+                assert item.clone().field("name").is_some()
+                assert item.clone().field("mutates").is_some()
+                assert item.clone().field("summary").is_some()
+                if item.clone().field("params") is .Some(params) {
+                    if params.as_array() is .Some(list) {
+                        for p in list {
+                            assert p.clone().field("name").is_some()
+                            assert p.clone().field("type").is_some()
+                            assert p.clone().field("required").is_some()
+                        }
+                    } else { assert false }
+                } else { assert false }
+            }
+        } else { assert false }
+    } else { assert false }
+    // Pagination windows tile the registry without overlap or gaps.
+    let page1 = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":2,"method":"protocol.discover","params":{"offset":0,"limit":5}}"#))
+    let page2 = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":3,"method":"protocol.discover","params":{"offset":5,"limit":5}}"#))
+    if page1.field("operations") is .Some(ops) {
+        if ops.as_array() is .Some(items) { assert items.len() == 5 } else { assert false }
+    } else { assert false }
+    if page2.field("operations") is .Some(ops) {
+        if ops.as_array() is .Some(items) { assert items.len() == 5 } else { assert false }
+    } else { assert false }
+    let past_end = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":4,"method":"protocol.discover","params":{"offset":10000}}"#))
+    if past_end.field("operations") is .Some(ops) {
+        if ops.as_array() is .Some(items) { assert items.len() == 0 } else { assert false }
+    } else { assert false }
+    assert error_code(call(mut s, r#"{"jsonrpc":"2.0","id":5,"method":"protocol.discover","params":{"limit":-1}}"#)) == rpc_invalid_params()
+    assert error_code(call(mut s, r#"{"jsonrpc":"2.0","id":6,"method":"protocol.discover","params":{"bogus":1}}"#)) == rpc_invalid_params()
+}
+
+test "registry entries are unique, named and honestly flagged mutating" {
+    let registry = operation_registry()
+    for i in 0..registry.len() {
+        assert registry[i].name.len() > 0
+        assert registry[i].summary.len() > 0
+        for j in i + 1..registry.len() {
+            assert registry[i].name != registry[j].name
+        }
+        // Every mutating operation must declare the revision guard.
+        if registry[i].mutates {
+            let guarded = false
+            for p in registry[i].params {
+                if p.name == "expected_revision" && p.required { guarded = true }
+            }
+            assert guarded
+        }
+        assert operation_lookup(registry[i].name.clone()).is_some()
+    }
+    assert operation_lookup("object.delete").is_none()
+    assert operation_lookup("").is_none()
+}
+
+test "create, describe, inspect and raycast observe real scene state" {
+    let s = Scene.new()
+    let created = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":"a","method":"object.create_box","params":{"expected_revision":0,"size":[2,2,2],"origin":[0,0,-5]}}"#))
+    assert field_u64(created.clone(), "object") == 0
+    assert field_u64(created.clone(), "revision") == 1
+    assert s.object_count() == 1 && s.revision() == 1
+    let described = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":"b","method":"scene.describe"}"#))
+    assert field_u64(described.clone(), "object_count") == 1
+    assert field_u64(described.clone(), "revision") == 1
+    let inspected = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":"c","method":"object.inspect","params":{"object":0}}"#))
+    assert field_u64(inspected.clone(), "faces") == 12
+    assert field_u64(inspected.clone(), "vertices") == 8
+    if inspected.clone().field("bounds") is .Some(bounds) {
+        if bounds.clone().field("min") is .Some(min) {
+            if min.as_array() is .Some(v) {
+                assert v[0].clone().as_f64() == .Some(-1.0)
+                assert v[2].clone().as_f64() == .Some(-6.0)
+            } else { assert false }
+        } else { assert false }
+        if bounds.field("max") is .Some(max) {
+            if max.as_array() is .Some(v) {
+                assert v[2].clone().as_f64() == .Some(-4.0)
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    let ray = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":"d","method":"query.raycast","params":{"origin":[0,0,0],"direction":[0,0,-1]}}"#))
+    if ray.field("hit") is .Some(hit) {
+        assert field_u64(hit.clone(), "object") == 0
+        assert field_f64(hit.clone(), "distance") == 4.0
+    } else { assert false }
+    let miss = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":"e","method":"query.raycast","params":{"origin":[10,10,0],"direction":[0,0,-1]}}"#))
+    if miss.field("hit") is .Some(hit) { assert hit.is_null() } else { assert false }
+}
+
+test "stale and missing revisions reject mutations without changing state" {
+    let s = Scene.new()
+    let _ = call(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1]}}"#)
+    let stale = call(mut s, r#"{"jsonrpc":"2.0","id":2,"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1]}}"#)
+    assert error_code(stale.clone()) == rpc_stale_revision()
+    assert s.object_count() == 1 && s.revision() == 1
+    let missing = call(mut s, r#"{"jsonrpc":"2.0","id":3,"method":"object.create_box","params":{"size":[1,1,1]}}"#)
+    assert error_code(missing) == rpc_invalid_params()
+    let future = call(mut s, r#"{"jsonrpc":"2.0","id":4,"method":"object.set_visible","params":{"expected_revision":99,"object":0,"visible":false}}"#)
+    assert error_code(future) == rpc_stale_revision()
+    assert s.visible(0) && s.revision() == 1
+    // Reads with a stale guard also reject; without one they observe.
+    let stale_read = call(mut s, r#"{"jsonrpc":"2.0","id":5,"method":"scene.describe","params":{"expected_revision":0}}"#)
+    assert error_code(stale_read) == rpc_stale_revision()
+    let fresh_read = call(mut s, r#"{"jsonrpc":"2.0","id":6,"method":"scene.describe","params":{"expected_revision":1}}"#)
+    assert error_code(fresh_read) == 0
+    // Error data reports the current revision for retry.
+    if stale.clone().field("error") is .Some(e) {
+        if e.field("data") is .Some(data) {
+            assert field_u64(data, "revision") == 1
+        } else { assert false }
+    } else { assert false }
+}
+
+test "invalid parameters reject across the operation matrix" {
+    let s = Scene.new()
+    let _ = call(mut s, r#"{"jsonrpc":"2.0","id":0,"method":"object.create_box","params":{"expected_revision":0,"size":[2,2,2]}}"#)
+    let rev = s.revision()
+    let bad = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":1,"size":[0,1,1]}}"#
+        r#"{"jsonrpc":"2.0","id":2,"method":"object.create_box","params":{"expected_revision":1,"size":[-1,1,1]}}"#
+        r#"{"jsonrpc":"2.0","id":3,"method":"object.create_box","params":{"expected_revision":1,"size":[1,1]}}"#
+        r#"{"jsonrpc":"2.0","id":4,"method":"object.create_box","params":{"expected_revision":1,"size":"big"}}"#
+        r#"{"jsonrpc":"2.0","id":5,"method":"object.create_box","params":{"expected_revision":1,"size":[1,1,1],"colour":"red"}}"#
+        r#"{"jsonrpc":"2.0","id":6,"method":"object.create_box","params":{"expected_revision":1,"size":[1,1,1],"parent":7}}"#
+        r#"{"jsonrpc":"2.0","id":7,"method":"object.create_plane","params":{"expected_revision":1,"size":[1,0]}}"#
+        r#"{"jsonrpc":"2.0","id":8,"method":"object.duplicate","params":{"expected_revision":1,"object":9}}"#
+        r#"{"jsonrpc":"2.0","id":9,"method":"object.set_visible","params":{"expected_revision":1,"object":0,"visible":"yes"}}"#
+        r#"{"jsonrpc":"2.0","id":10,"method":"object.inspect","params":{"object":9}}"#
+        r#"{"jsonrpc":"2.0","id":11,"method":"boolean.create","params":{"expected_revision":1,"a":0,"b":0,"mode":"union"}}"#
+        r#"{"jsonrpc":"2.0","id":12,"method":"boolean.create","params":{"expected_revision":1,"a":0,"b":1,"mode":"xor"}}"#
+        r#"{"jsonrpc":"2.0","id":13,"method":"query.raycast","params":{"origin":[0,0,0],"direction":[0,0,0]}}"#
+        r#"{"jsonrpc":"2.0","id":14,"method":"query.raycast","params":{"origin":[0,0,0],"direction":[0,0,-1],"near":5,"far":5}}"#
+        r#"{"jsonrpc":"2.0","id":15,"method":"object.set_transform","params":{"expected_revision":1,"object":0,"transform":{"x":[0,0,0],"y":[0,1,0],"z":[0,0,1],"origin":[0,0,0]}}}"#
+    ]
+    for request in bad {
+        let response = call(mut s, request)
+        assert error_code(response) != 0
+        assert s.revision() == rev
+        assert s.object_count() == 1
+    }
+}
+
+test "transform, visibility, duplicate and reparent execute for real" {
+    let s = Scene.new()
+    let _ = call(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[2,2,2]}}"#)
+    let _ = call(mut s, r#"{"jsonrpc":"2.0","id":2,"method":"object.create_plane","params":{"expected_revision":1,"size":[4,4],"origin":[0,0,-3]}}"#)
+    let moved = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":3,"method":"object.set_transform","params":{"expected_revision":2,"object":0,"transform":{"x":[2,0,0],"y":[0,2,0],"z":[0,0,2],"origin":[5,0,0]}}}"#))
+    assert field_u64(moved, "revision") == 3
+    if s.world(0) is .Some(t) {
+        assert t.origin.x == 5.0 && t.x.x == 2.0
+    } else { assert false }
+    let dup = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":4,"method":"object.duplicate","params":{"expected_revision":3,"object":0}}"#))
+    assert field_u64(dup, "object") == 2
+    assert s.object_count() == 3
+    let hidden = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":5,"method":"object.set_visible","params":{"expected_revision":4,"object":2,"visible":false}}"#))
+    assert field_u64(hidden, "revision") == 5
+    assert !s.visible(2)
+    // Hidden objects do not raycast; the plane behind still does.
+    let ray = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":6,"method":"query.raycast","params":{"origin":[5,0,10],"direction":[0,0,-1]}}"#))
+    if ray.field("hit") is .Some(hit) {
+        assert field_u64(hit, "object") == 0
+    } else { assert false }
+    // Reparent plane under box, world pose preserved; cycle rejects.
+    let before = s.world(1)
+    let _ = call(mut s, r#"{"jsonrpc":"2.0","id":7,"method":"object.reparent","params":{"expected_revision":5,"object":1,"parent":0}}"#)
+    assert s.parent(1) == .Some(0)
+    if before is .Some(was) {
+        if s.world(1) is .Some(now) {
+            assert now.origin.x == was.origin.x && now.origin.z == was.origin.z
+        } else { assert false }
+    } else { assert false }
+    let cycle = call(mut s, r#"{"jsonrpc":"2.0","id":8,"method":"object.reparent","params":{"expected_revision":6,"object":0,"parent":1}}"#)
+    assert error_code(cycle) == rpc_rejected()
+    assert s.parent(0).is_none() && s.revision() == 6
+    let unparent = call(mut s, r#"{"jsonrpc":"2.0","id":9,"method":"object.reparent","params":{"expected_revision":6,"object":1,"parent":null}}"#)
+    assert error_code(unparent) == 0
+    assert s.parent(1).is_none()
+}
+
+test "Boolean operations create real solids in all three modes" {
+    // A = 4^3 cube at origin (64), B = 2^3 cube at origin (8), nested.
+    let cases = ["union", "intersection", "difference"]
+    let volumes: Vec<f64> = [64.0, 8.0, 56.0]
+    for i in 0..3 {
+        let s = Scene.new()
+        let _ = call(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[4,4,4]}}"#)
+        let _ = call(mut s, r#"{"jsonrpc":"2.0","id":2,"method":"object.create_box","params":{"expected_revision":1,"size":[2,2,2]}}"#)
+        let request = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"boolean.create\",\"params\":{\"expected_revision\":2,\"a\":0,\"b\":1,\"mode\":\"${cases[i]}\"}}"
+        let created = result_of(call(mut s, request))
+        assert field_u64(created.clone(), "object") == 2
+        assert field_u64(created, "faces") > 0
+        if s.geometry_packet(2, true) is .Some(p) {
+            assert p.mesh.closed_manifold_edges()
+            assert (p.mesh.signed_volume().abs() - volumes[i]).abs() < 0.000001
+        } else { assert false }
+        // Sources keep identities and visibility.
+        assert s.object_count() == 3 && s.visible(0) && s.visible(1)
+    }
+    // Empty intersection rejects and changes nothing.
+    let s = Scene.new()
+    let _ = call(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1],"origin":[-5,0,0]}}"#)
+    let _ = call(mut s, r#"{"jsonrpc":"2.0","id":2,"method":"object.create_box","params":{"expected_revision":1,"size":[1,1,1],"origin":[5,0,0]}}"#)
+    let empty = call(mut s, r#"{"jsonrpc":"2.0","id":3,"method":"boolean.create","params":{"expected_revision":2,"a":0,"b":1,"mode":"intersection"}}"#)
+    assert error_code(empty) == rpc_rejected()
+    assert s.object_count() == 2 && s.revision() == 2
+}
+
+test "transaction.batch commits atomically and rolls back wholly on failure" {
+    let s = Scene.new()
+    let ok = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"transaction.batch","params":{"expected_revision":0,"operations":[{"method":"object.create_box","params":{"expected_revision":0,"size":[2,2,2]}},{"method":"object.create_box","params":{"expected_revision":1,"size":[1,1,1],"origin":[3,0,0]}},{"method":"object.set_visible","params":{"expected_revision":2,"object":1,"visible":false}}]}}"#))
+    assert field_u64(ok.clone(), "revision") == 3
+    if ok.field("results") is .Some(results) {
+        if results.as_array() is .Some(items) { assert items.len() == 3 } else { assert false }
+    } else { assert false }
+    assert s.object_count() == 2 && !s.visible(1)
+    // Failure in entry 2 of 3: entry 1's creation must not survive,
+    // revision and object count return to exactly the pre-batch state.
+    let failed = call(mut s, r#"{"jsonrpc":"2.0","id":2,"method":"transaction.batch","params":{"expected_revision":3,"operations":[{"method":"object.create_box","params":{"expected_revision":3,"size":[1,1,1]}},{"method":"object.duplicate","params":{"expected_revision":4,"object":99}},{"method":"object.create_box","params":{"expected_revision":5,"size":[1,1,1]}}]}}"#)
+    assert error_code(failed) == rpc_invalid_params()
+    assert s.object_count() == 2 && s.revision() == 3
+    // Stale guard inside the batch also rolls back.
+    let stale = call(mut s, r#"{"jsonrpc":"2.0","id":3,"method":"transaction.batch","params":{"expected_revision":3,"operations":[{"method":"object.create_box","params":{"expected_revision":3,"size":[1,1,1]}},{"method":"object.create_box","params":{"expected_revision":3,"size":[1,1,1]}}]}}"#)
+    assert error_code(stale.clone()) == rpc_stale_revision()
+    assert s.object_count() == 2 && s.revision() == 3
+    // Nested, empty and malformed batches reject without mutation.
+    let nested = call(mut s, r#"{"jsonrpc":"2.0","id":4,"method":"transaction.batch","params":{"expected_revision":3,"operations":[{"method":"transaction.batch","params":{"expected_revision":3,"operations":[]}}]}}"#)
+    assert error_code(nested) == rpc_invalid_params()
+    let empty = call(mut s, r#"{"jsonrpc":"2.0","id":5,"method":"transaction.batch","params":{"expected_revision":3,"operations":[]}}"#)
+    assert error_code(empty) == rpc_invalid_params()
+    let malformed = call(mut s, r#"{"jsonrpc":"2.0","id":6,"method":"transaction.batch","params":{"expected_revision":3,"operations":[{"params":{}}]}}"#)
+    assert error_code(malformed) == rpc_invalid_params()
+    assert s.object_count() == 2 && s.revision() == 3
+    // IDs freed by rollback are reused deterministically.
+    let again = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":7,"method":"object.create_box","params":{"expected_revision":3,"size":[1,1,1]}}"#))
+    assert field_u64(again, "object") == 2
+}
+
+test "JSON-RPC framing: ids, notifications, batches and error codes" {
+    let s = Scene.new()
+    // Parse error: single response, id null.
+    let parse = call(mut s, "{not json")
+    assert error_code(parse.clone()) == rpc_parse_error()
+    if parse.field("id") is .Some(id) { assert id.is_null() } else { assert false }
+    // Invalid requests.
+    assert error_code(call(mut s, r#"{"id":1,"method":"scene.describe"}"#)) == rpc_invalid_request()
+    assert error_code(call(mut s, r#"{"jsonrpc":"1.0","id":1,"method":"scene.describe"}"#)) == rpc_invalid_request()
+    assert error_code(call(mut s, r#"{"jsonrpc":"2.0","id":1}"#)) == rpc_invalid_request()
+    assert error_code(call(mut s, r#"{"jsonrpc":"2.0","id":1,"method":42}"#)) == rpc_invalid_request()
+    assert error_code(call(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"scene.describe","extra":true}"#)) == rpc_invalid_request()
+    assert error_code(call(mut s, r#"{"jsonrpc":"2.0","id":[1],"method":"scene.describe"}"#)) == rpc_invalid_request()
+    assert error_code(call(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"scene.describe","params":[1]}"#)) == rpc_invalid_params()
+    assert error_code(call(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"no.such.op"}"#)) == rpc_method_not_found()
+    assert error_code(call(mut s, "42")) == rpc_invalid_request()
+    assert error_code(call(mut s, "[]")) == rpc_invalid_request()
+    // String and numeric ids echo verbatim.
+    let by_string = call(mut s, r#"{"jsonrpc":"2.0","id":"req-9","method":"scene.describe"}"#)
+    if by_string.field("id") is .Some(id) { assert id.as_text() == .Some("req-9") } else { assert false }
+    let by_number = call(mut s, r#"{"jsonrpc":"2.0","id":9,"method":"scene.describe"}"#)
+    if by_number.field("id") is .Some(id) { assert id.as_u64() == .Some(9) } else { assert false }
+    // Notification executes but returns no response text.
+    let silent = protocol_dispatch(mut s, r#"{"jsonrpc":"2.0","method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1]}}"#)
+    assert silent == ""
+    assert s.object_count() == 1 && s.revision() == 1
+    // Failed notification also stays silent and changes nothing.
+    let silent_fail = protocol_dispatch(mut s, r#"{"jsonrpc":"2.0","method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1]}}"#)
+    assert silent_fail == ""
+    assert s.object_count() == 1 && s.revision() == 1
+    // JSON-RPC batch: independent entries, order kept, notification omitted,
+    // one failure does not roll back its neighbours.
+    let batch = call(mut s, r#"[{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":1,"size":[1,1,1]}},{"jsonrpc":"2.0","method":"scene.describe"},{"jsonrpc":"2.0","id":2,"method":"object.duplicate","params":{"expected_revision":2,"object":99}},{"jsonrpc":"2.0","id":3,"method":"scene.describe"}]"#)
+    if batch.as_array() is .Some(items) {
+        assert items.len() == 3
+        assert error_code(items[0].clone()) == 0
+        assert error_code(items[1].clone()) == rpc_invalid_params()
+        assert field_u64(result_of(items[2].clone()), "object_count") == 2
+    } else { assert false }
+    assert s.object_count() == 2 && s.revision() == 2
+    // All-notification batch returns no response.
+    let quiet = protocol_dispatch(mut s, r#"[{"jsonrpc":"2.0","method":"scene.describe"}]"#)
+    assert quiet == ""
+}
+
+test "identical request streams produce identical responses" {
+    let script = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"protocol.discover"}"#
+        r#"{"jsonrpc":"2.0","id":2,"method":"object.create_box","params":{"expected_revision":0,"size":[4,4,4]}}"#
+        r#"{"jsonrpc":"2.0","id":3,"method":"object.create_box","params":{"expected_revision":1,"size":[2,2,2],"origin":[1,0,0]}}"#
+        r#"{"jsonrpc":"2.0","id":4,"method":"boolean.create","params":{"expected_revision":2,"a":0,"b":1,"mode":"difference"}}"#
+        r#"{"jsonrpc":"2.0","id":5,"method":"object.inspect","params":{"object":2}}"#
+        r#"{"jsonrpc":"2.0","id":6,"method":"query.raycast","params":{"origin":[0,0,10],"direction":[0,0,-1]}}"#
+        r#"{"jsonrpc":"2.0","id":7,"method":"scene.describe"}"#
+    ]
+    let first: Vec<str> = []
+    let second: Vec<str> = []
+    let a = Scene.new()
+    for request in script { first.push(protocol_dispatch(mut a, request.clone())) }
+    let b = Scene.new()
+    for request in script { second.push(protocol_dispatch(mut b, request.clone())) }
+    assert first.len() == second.len()
+    for i in 0..first.len() { assert first[i] == second[i] }
+    assert a.revision() == b.revision() && a.object_count() == b.object_count()
+}
+
+test "end-to-end agent session: discover, build, observe, patch, verify" {
+    let s = Scene.new()
+    // Discover first, as an external agent would.
+    let discovered = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"protocol.discover"}"#))
+    assert field_u64(discovered, "total") >= 12
+    // Build a small district block atomically: ground slab, two houses,
+    // a window cutter, then difference the window out of house one.
+    let built = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":2,"method":"transaction.batch","params":{"expected_revision":0,"operations":[{"method":"object.create_box","params":{"expected_revision":0,"size":[20,1,20],"origin":[0,-0.5,0]}},{"method":"object.create_box","params":{"expected_revision":1,"size":[4,3,4],"origin":[-5,1.5,0]}},{"method":"object.create_box","params":{"expected_revision":2,"size":[4,3,4],"origin":[5,1.5,0]}},{"method":"object.create_box","params":{"expected_revision":3,"size":[1,1,4.4],"origin":[-5,1.8,0]}}]}}"#))
+    assert field_u64(built, "revision") == 4
+    assert s.object_count() == 4
+    let cut = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":3,"method":"boolean.create","params":{"expected_revision":4,"a":1,"b":3,"mode":"difference"}}"#))
+    assert field_u64(cut, "object") == 4
+    // Observe: ray through the window opening hits the ground slab behind
+    // the house, not the house wall; ray at solid wall hits the result.
+    let _ = call(mut s, r#"{"jsonrpc":"2.0","id":4,"method":"object.set_visible","params":{"expected_revision":5,"object":1,"visible":false}}"#)
+    let _ = call(mut s, r#"{"jsonrpc":"2.0","id":5,"method":"object.set_visible","params":{"expected_revision":6,"object":3,"visible":false}}"#)
+    let through = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":6,"method":"query.raycast","params":{"origin":[-5,1.8,10],"direction":[0,0,-1]}}"#))
+    if through.clone().field("hit") is .Some(hit) {
+        // The cutter spans the full house depth, so the window tunnel is
+        // open end to end: the ray exits the back and hits nothing.
+        assert hit.is_null()
+    } else { assert false }
+    let wall = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":7,"method":"query.raycast","params":{"origin":[-6.5,1.8,10],"direction":[0,0,-1]}}"#))
+    if wall.field("hit") is .Some(hit) {
+        assert field_u64(hit.clone(), "object") == 4
+        assert field_f64(hit, "distance") == 8.0
+    } else { assert false }
+    // Patch only house two (raise it), unrelated IDs and state preserved.
+    let patched = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":8,"method":"object.set_transform","params":{"expected_revision":7,"object":2,"transform":{"x":[1,0,0],"y":[0,1,0],"z":[0,0,1],"origin":[5,2.5,0]}}}"#))
+    assert field_u64(patched, "revision") == 8
+    let described = result_of(call(mut s, r#"{"jsonrpc":"2.0","id":9,"method":"scene.describe","params":{"expected_revision":8}}"#))
+    assert field_u64(described, "object_count") == 5
+    if s.world(2) is .Some(t) { assert t.origin.y == 2.5 } else { assert false }
+    if s.world(0) is .Some(t) { assert t.origin.y == -0.5 } else { assert false }
+    assert !s.visible(1) && !s.visible(3) && s.visible(4)
+}

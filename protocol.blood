@@ -1,0 +1,1327 @@
+namespace spatial
+
+// Agent authoring protocol, thin slice (M12, issue #115).
+//
+// A typed operation registry over the real Scene API plus a JSON value
+// model, a strict bounded JSON parser/encoder and JSON-RPC 2.0 dispatch
+// (single, batch and notification). Transport, authentication, persistent
+// sessions, jobs and CLI/Python/MCP adapters are later slices; dispatch is
+// a pure function of (scene, request text) so any transport can wrap it.
+//
+// Semantics that matter to agents:
+// - Every mutating operation runs inside a scene checkpoint. A failed
+//   operation (bad params, stale revision, engine rejection) leaves the
+//   scene byte-for-byte in its prior state, revision included.
+// - Mutations require "expected_revision" equal to the current scene
+//   revision (optimistic concurrency). Reads may omit it; when present it
+//   must also match, so an agent never observes a state it did not ask for.
+// - Object IDs are the scene's stable append-only IDs. There is no object
+//   delete in the engine yet, so "object.set_visible" is the removal
+//   mechanism; the registry says so instead of faking a delete.
+// - Encoding is canonical: object keys in insertion order, numbers via
+//   the shortest round-trip form, no insignificant whitespace. The same
+//   scene state and request always produce the same response text.
+
+pub enum Json {
+    Null
+    Bool(bool)
+    Number(f64)
+    Text(str)
+    Array(Vec<Json>)
+    Object(Vec<JsonField>)
+}
+
+pub struct JsonField {
+    pub key: str
+    pub value: Json
+}
+
+// Resource bounds for untrusted request text. Exceeding any bound is a
+// parse error, never a trap or an unbounded allocation.
+pub fn json_max_input_bytes() -> u64 { 1048576 }
+pub fn json_max_depth() -> u64 { 64 }
+pub fn json_max_nodes() -> u64 { 65536 }
+
+pub struct JsonError {
+    pub offset: u64
+    pub message: str
+}
+
+struct JsonParser {
+    priv text: str
+    priv at: u64
+    priv nodes: u64
+}
+
+fn json_is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn JsonParser.peek(p: JsonParser) -> Option<u8> {
+    if p.at < p.text.len() { .Some(p.text.byte(p.at)) } else { .None }
+}
+
+fn JsonParser.skip_space(mut p: JsonParser) {
+    loop {
+        if p.peek() is .Some(b) {
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                p.at += 1
+                continue
+            }
+        }
+        break
+    }
+}
+
+fn JsonParser.fail(p: JsonParser, message: str) -> JsonError {
+    JsonError { offset: p.at, message: message.clone() }
+}
+
+// Strict RFC 8259 grammar: no leading zeros, no bare ".5"/"5.", no
+// NaN/Infinity literals, finite results only (1e999 is rejected, not
+// silently turned into infinity).
+fn JsonParser.number(mut p: JsonParser) -> Option<Json> {
+    let start = p.at
+    if p.peek() is .Some(45) { p.at += 1 }
+    if p.peek() is .Some(b) {
+        if b == 48 {
+            p.at += 1
+        } else if b >= 49 && b <= 57 {
+            loop {
+                if p.peek() is .Some(d) {
+                    if json_is_digit(d) {
+                        p.at += 1
+                        continue
+                    }
+                }
+                break
+            }
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    if p.peek() is .Some(46) {
+        p.at += 1
+        let digits = p.at
+        loop {
+            if p.peek() is .Some(d) {
+                if json_is_digit(d) {
+                    p.at += 1
+                    continue
+                }
+            }
+            break
+        }
+        if p.at == digits { return .None }
+    }
+    if p.peek() is .Some(b) {
+        if b == 101 || b == 69 {
+            p.at += 1
+            if p.peek() is .Some(sign) {
+                if sign == 43 || sign == 45 { p.at += 1 }
+            }
+            let digits = p.at
+            loop {
+                if p.peek() is .Some(d) {
+                    if json_is_digit(d) {
+                        p.at += 1
+                        continue
+                    }
+                }
+                break
+            }
+            if p.at == digits { return .None }
+        }
+    }
+    let raw = p.text[start..p.at]
+    let value = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => 0.0 }
+    if !value.is_finite() { return .None }
+    .Some(Json.Number(value))
+}
+
+fn hex_value(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 { return .Some((b - 48).to_u64()) }
+    if b >= 97 && b <= 102 { return .Some((b - 87).to_u64()) }
+    if b >= 65 && b <= 70 { return .Some((b - 55).to_u64()) }
+    .None
+}
+
+fn JsonParser.hex4(mut p: JsonParser) -> Option<u64> {
+    let value: u64 = 0
+    for _ in 0..4 {
+        if p.peek() is .Some(b) {
+            if hex_value(b) is .Some(d) {
+                value = value * 16 + d
+                p.at += 1
+                continue
+            }
+        }
+        return .None
+    }
+    .Some(value)
+}
+
+fn push_codepoint(mut out: str, cp: u64) {
+    // Encode one Unicode scalar value as UTF-8.
+    let bytes: Vec<u8> = []
+    if cp < 128 {
+        bytes.push(cp.to_u8())
+    } else if cp < 2048 {
+        bytes.push((192 + cp / 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        bytes.push((224 + cp / 4096).to_u8())
+        bytes.push((128 + (cp / 64) % 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    } else {
+        bytes.push((240 + cp / 262144).to_u8())
+        bytes.push((128 + (cp / 4096) % 64).to_u8())
+        bytes.push((128 + (cp / 64) % 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    }
+    let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "\u{fffd}" }
+    out.push(text)
+}
+
+// Strings: full escape set including \uXXXX with surrogate pairs. Lone
+// surrogates, raw control characters and unterminated strings reject.
+fn JsonParser.string(mut p: JsonParser) -> Option<str> {
+    if p.peek() is .Some(34) { p.at += 1 } else { return .None }
+    let out = ""
+    let run = p.at
+    loop {
+        if p.peek() is .Some(b) {
+            if b == 34 {
+                if p.at > run { out.push(p.text[run..p.at]) }
+                p.at += 1
+                return .Some(out)
+            }
+            if b < 32 { return .None }
+            if b == 92 {
+                if p.at > run { out.push(p.text[run..p.at]) }
+                p.at += 1
+                if p.peek() is .Some(esc) {
+                    p.at += 1
+                    if esc == 34 { out.push("\"") }
+                    else if esc == 92 { out.push("\\") }
+                    else if esc == 47 { out.push("/") }
+                    else if esc == 98 { push_codepoint(mut out, 8) }
+                    else if esc == 102 { push_codepoint(mut out, 12) }
+                    else if esc == 110 { out.push("\n") }
+                    else if esc == 114 { out.push("\r") }
+                    else if esc == 116 { out.push("\t") }
+                    else if esc == 117 {
+                        if p.hex4() is .Some(cp) {
+                            if cp >= 55296 && cp <= 56319 {
+                                // High surrogate: a low one must follow.
+                                if p.peek() is .Some(92) {
+                                    p.at += 1
+                                    if p.peek() is .Some(117) {
+                                        p.at += 1
+                                        if p.hex4() is .Some(lo) {
+                                            if lo >= 56320 && lo <= 57343 {
+                                                push_codepoint(mut out, 65536 + (cp - 55296) * 1024 + (lo - 56320))
+                                            } else { return .None }
+                                        } else { return .None }
+                                    } else { return .None }
+                                } else { return .None }
+                            } else if cp >= 56320 && cp <= 57343 {
+                                return .None
+                            } else {
+                                push_codepoint(mut out, cp)
+                            }
+                        } else { return .None }
+                    } else { return .None }
+                    run = p.at
+                    continue
+                }
+                return .None
+            }
+            p.at += 1
+            continue
+        }
+        return .None
+    }
+}
+
+fn JsonParser.literal(mut p: JsonParser, word: str, value: Json) -> Option<Json> {
+    if p.at + word.len() <= p.text.len() {
+        if p.text[p.at..p.at + word.len()] == word {
+            p.at += word.len()
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+fn JsonParser.value(mut p: JsonParser, depth: u64) -> Option<Json> {
+    p.nodes += 1
+    if p.nodes > json_max_nodes() || depth > json_max_depth() { return .None }
+    p.skip_space()
+    if p.peek() is .Some(b) {
+        if b == 123 {
+            p.at += 1
+            let fields: Vec<JsonField> = []
+            p.skip_space()
+            if p.peek() is .Some(125) {
+                p.at += 1
+                return .Some(Json.Object(fields))
+            }
+            loop {
+                p.skip_space()
+                if p.string() is .Some(key) {
+                    // Duplicate keys reject: silently keeping the first or
+                    // last is how agents and engines disagree on intent.
+                    for f in fields {
+                        if f.key == key { return .None }
+                    }
+                    p.skip_space()
+                    if p.peek() is .Some(58) { p.at += 1 } else { return .None }
+                    if p.value(depth + 1) is .Some(v) {
+                        fields.push(JsonField { key: key, value: move v })
+                    } else { return .None }
+                    p.skip_space()
+                    if p.peek() is .Some(44) {
+                        p.at += 1
+                        continue
+                    }
+                    if p.peek() is .Some(125) {
+                        p.at += 1
+                        return .Some(Json.Object(fields))
+                    }
+                    return .None
+                }
+                return .None
+            }
+        }
+        if b == 91 {
+            p.at += 1
+            let items: Vec<Json> = []
+            p.skip_space()
+            if p.peek() is .Some(93) {
+                p.at += 1
+                return .Some(Json.Array(items))
+            }
+            loop {
+                if p.value(depth + 1) is .Some(v) {
+                    items.push(move v)
+                } else { return .None }
+                p.skip_space()
+                if p.peek() is .Some(44) {
+                    p.at += 1
+                    continue
+                }
+                if p.peek() is .Some(93) {
+                    p.at += 1
+                    return .Some(Json.Array(items))
+                }
+                return .None
+            }
+        }
+        if b == 34 {
+            if p.string() is .Some(s) { return .Some(Json.Text(s)) }
+            return .None
+        }
+        if b == 116 { return p.literal("true", Json.Bool(true)) }
+        if b == 102 { return p.literal("false", Json.Bool(false)) }
+        if b == 110 { return p.literal("null", Json.Null) }
+        if b == 45 || json_is_digit(b) { return p.number() }
+    }
+    .None
+}
+
+// Parse a complete JSON document. Trailing non-whitespace rejects.
+pub fn json_parse(text: str) -> Option<Json> {
+    if text.len() > json_max_input_bytes() { return .None }
+    let p = JsonParser { text: text.clone(), at: 0, nodes: 0 }
+    if p.value(0) is .Some(v) {
+        p.skip_space()
+        if p.at == text.len() { return .Some(v) }
+    }
+    .None
+}
+
+fn json_escape_into(mut out: str, text: str) {
+    out.push("\"")
+    let run = 0
+    let i = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        let esc = ""
+        if b == 34 { esc = "\\\"" }
+        else if b == 92 { esc = "\\\\" }
+        else if b == 8 { esc = "\\b" }
+        else if b == 12 { esc = "\\f" }
+        else if b == 10 { esc = "\\n" }
+        else if b == 13 { esc = "\\r" }
+        else if b == 9 { esc = "\\t" }
+        else if b < 32 {
+            esc.push("\\u00")
+            let hex = "0123456789abcdef"
+            esc.push(hex[(b / 16).to_u64()..(b / 16).to_u64() + 1])
+            esc.push(hex[(b % 16).to_u64()..(b % 16).to_u64() + 1])
+        }
+        if esc.len() > 0 {
+            if i > run { out.push(text[run..i]) }
+            out.push(esc)
+            run = i + 1
+        }
+        i += 1
+    }
+    if text.len() > run { out.push(text[run..text.len()]) }
+    out.push("\"")
+}
+
+fn json_encode_into(mut out: str, move value: Json) {
+    match value {
+        .Null => { out.push("null") }
+        .Bool(b) => { out.push(if b { "true" } else { "false" }) }
+        .Number(n) => {
+            // Non-finite numbers have no JSON form; encode as null rather
+            // than emitting invalid text. Engine results are checked
+            // finite before they reach here.
+            if !n.is_finite() {
+                out.push("null")
+            } else if n == n.trunc() && n.abs() <= 9007199254740991.0 {
+                // Canonical integer form: 2, not 2.0. Negative zero keeps
+                // its sign so round-trips stay exact.
+                if n == 0.0 && 1.0 / n < 0.0 {
+                    out.push("-0")
+                } else if n < 0.0 {
+                    std.text.push_i64(mut out, n.to_i64())
+                } else {
+                    std.text.push_u64(mut out, n.to_u64())
+                }
+            } else {
+                out.push(std.json.encode(n))
+            }
+        }
+        .Text(s) => { json_escape_into(mut out, s) }
+        .Array(items) => {
+            out.push("[")
+            let first = true
+            for item in move items {
+                if !first { out.push(",") }
+                first = false
+                json_encode_into(mut out, move item)
+            }
+            out.push("]")
+        }
+        .Object(fields) => {
+            out.push("{")
+            let first = true
+            for field in move fields {
+                if !first { out.push(",") }
+                first = false
+                json_escape_into(mut out, field.key)
+                out.push(":")
+                json_encode_into(mut out, move field.value)
+            }
+            out.push("}")
+        }
+    }
+}
+
+pub fn Json.encode(move value: Json) -> str {
+    let out = ""
+    json_encode_into(mut out, move value)
+    out
+}
+
+// --- Typed accessors. Wrong type is .None, never a coercion. ---
+
+pub fn Json.field(move value: Json, key: str) -> Option<Json> {
+    match value {
+        .Object(fields) => {
+            for field in move fields {
+                if field.key == key { return .Some(field.value) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Json.has_field(value: Json, key: str) -> bool {
+    value.clone().field(key).is_some()
+}
+
+pub fn Json.keys(move value: Json) -> Vec<str> {
+    let out: Vec<str> = []
+    match value {
+        .Object(fields) => {
+            for field in move fields { out.push(field.key) }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn Json.as_f64(move value: Json) -> Option<f64> {
+    match value {
+        .Number(n) => .Some(n)
+        _ => .None
+    }
+}
+
+// IDs and revisions travel as JSON numbers; accept only exact
+// non-negative integers in the exactly-representable range.
+pub fn Json.as_u64(move value: Json) -> Option<u64> {
+    match value {
+        .Number(n) => {
+            if n >= 0.0 && n <= 9007199254740991.0 && n == n.trunc() {
+                .Some(n.to_u64())
+            } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn Json.as_bool(move value: Json) -> Option<bool> {
+    match value {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn Json.as_text(move value: Json) -> Option<str> {
+    match value {
+        .Text(s) => .Some(s)
+        _ => .None
+    }
+}
+
+pub fn Json.as_array(move value: Json) -> Option<Vec<Json>> {
+    match value {
+        .Array(items) => .Some(items)
+        _ => .None
+    }
+}
+
+pub fn Json.is_null(move value: Json) -> bool {
+    match value {
+        .Null => true
+        _ => false
+    }
+}
+
+pub fn json_number(value: u64) -> Json { Json.Number(value.to_f64()) }
+
+pub fn json_vec3(v: Vec3) -> Json {
+    Json.Array([Json.Number(v.x), Json.Number(v.y), Json.Number(v.z)])
+}
+
+pub fn json_transform(t: Transform) -> Json {
+    Json.Object([
+        JsonField { key: "x", value: json_vec3(t.x) }
+        JsonField { key: "y", value: json_vec3(t.y) }
+        JsonField { key: "z", value: json_vec3(t.z) }
+        JsonField { key: "origin", value: json_vec3(t.origin) }
+    ])
+}
+
+// --- Operation registry -------------------------------------------------
+//
+// One entry per operation: name, whether it mutates, a human summary and
+// the typed parameter schema (name, JSON type, required, meaning).
+// Discovery serializes exactly this table, so documentation cannot drift
+// from what dispatch accepts. Unknown operations fail explicitly.
+
+pub struct OperationParam {
+    pub name: str
+    pub kind: str
+    pub required: bool
+    pub summary: str
+}
+
+pub struct OperationSpec {
+    pub name: str
+    pub mutates: bool
+    pub summary: str
+    pub params: Vec<OperationParam>
+}
+
+fn param(name: str, kind: str, required: bool, summary: str) -> OperationParam {
+    OperationParam { name: name.clone(), kind: kind.clone(), required: required, summary: summary.clone() }
+}
+
+fn spec(name: str, mutates: bool, summary: str, move params: Vec<OperationParam>) -> OperationSpec {
+    OperationSpec { name: name.clone(), mutates: mutates, summary: summary.clone(), params: move params }
+}
+
+fn revision_param(required: bool) -> OperationParam {
+    param("expected_revision", "integer", required, "Scene revision the request is based on; mismatch rejects without mutation")
+}
+
+pub fn operation_registry() -> Vec<OperationSpec> {
+    [
+        spec("protocol.discover", false, "List operations with parameter schemas, protocol version and limits", [
+            param("offset", "integer", false, "First operation index to return (default 0)")
+            param("limit", "integer", false, "Maximum operations to return (default all)")
+        ])
+        spec("scene.describe", false, "Scene revision, object count and per-object summary", [
+            revision_param(false)
+        ])
+        spec("object.create_box", true, "Create a centered box mesh object; returns the new object ID", [
+            revision_param(true)
+            param("size", "vec3", true, "Width, height, depth in meters; each > 0")
+            param("origin", "vec3", false, "Local origin in meters (default 0,0,0)")
+            param("parent", "integer|null", false, "Existing parent object ID")
+        ])
+        spec("object.create_plane", true, "Create an XY plane mesh object facing +Z; returns the new object ID", [
+            revision_param(true)
+            param("size", "vec2", true, "Width and height in meters; each > 0")
+            param("origin", "vec3", false, "Local origin in meters (default 0,0,0)")
+            param("parent", "integer|null", false, "Existing parent object ID")
+        ])
+        spec("object.duplicate", true, "Duplicate an object with its mesh, pose, parent and visibility", [
+            revision_param(true)
+            param("object", "integer", true, "Object ID to duplicate")
+        ])
+        spec("object.set_transform", true, "Set an object's local transform (basis columns x/y/z and origin)", [
+            revision_param(true)
+            param("object", "integer", true, "Object ID")
+            param("transform", "transform", true, "Local transform; basis must be finite and non-singular")
+        ])
+        spec("object.set_visible", true, "Show or hide an object. Hiding is the removal mechanism until engine delete exists", [
+            revision_param(true)
+            param("object", "integer", true, "Object ID")
+            param("visible", "boolean", true, "New visibility")
+        ])
+        spec("object.reparent", true, "Reparent an object preserving world pose; cycles reject", [
+            revision_param(true)
+            param("object", "integer", true, "Object ID")
+            param("parent", "integer|null", true, "New parent object ID, or null for root")
+        ])
+        spec("object.inspect", false, "Object parent, visibility, local/world transform, bounds and evaluated counts", [
+            revision_param(false)
+            param("object", "integer", true, "Object ID")
+        ])
+        spec("boolean.create", true, "Create a Boolean result object from two solids; sources keep their identities", [
+            revision_param(true)
+            param("a", "integer", true, "First solid object ID")
+            param("b", "integer", true, "Second solid object ID")
+            param("mode", "string", true, "union | intersection | difference (a minus b)")
+            param("epsilon", "number", false, "Classification tolerance in meters (default 1e-6, must be > 0)")
+        ])
+        spec("query.raycast", false, "Nearest visible evaluated face along a world ray", [
+            revision_param(false)
+            param("origin", "vec3", true, "Ray origin in world meters")
+            param("direction", "vec3", true, "Ray direction; normalized by the engine")
+            param("near", "number", false, "Minimum distance in meters (default 0)")
+            param("far", "number", false, "Maximum distance in meters (default 1e6)")
+        ])
+        spec("transaction.batch", true, "Apply operations atomically: all commit or none do; later ops see earlier revisions", [
+            revision_param(true)
+            param("operations", "array", true, "Array of {method, params} entries; nested batches reject")
+        ])
+    ]
+}
+
+pub fn operation_lookup(name: str) -> Option<OperationSpec> {
+    for entry in move operation_registry() {
+        if entry.name == name { return .Some(entry) }
+    }
+    .None
+}
+
+fn param_json(p: OperationParam) -> Json {
+    Json.Object([
+        JsonField { key: "name", value: Json.Text(p.name.clone()) }
+        JsonField { key: "type", value: Json.Text(p.kind.clone()) }
+        JsonField { key: "required", value: Json.Bool(p.required) }
+        JsonField { key: "summary", value: Json.Text(p.summary.clone()) }
+    ])
+}
+
+fn spec_json(entry: OperationSpec) -> Json {
+    let params: Vec<Json> = []
+    for p in entry.params { params.push(param_json(p.clone())) }
+    Json.Object([
+        JsonField { key: "name", value: Json.Text(entry.name.clone()) }
+        JsonField { key: "mutates", value: Json.Bool(entry.mutates) }
+        JsonField { key: "summary", value: Json.Text(entry.summary.clone()) }
+        JsonField { key: "params", value: Json.Array(params) }
+    ])
+}
+
+// --- Errors -------------------------------------------------------------
+//
+// JSON-RPC 2.0 reserved codes plus engine codes in the server range.
+// "data" always carries the machine-readable reason and, where relevant,
+// the current revision so an agent can retry against fresh state.
+
+pub fn rpc_parse_error() -> i64 { -32700 }
+pub fn rpc_invalid_request() -> i64 { -32600 }
+pub fn rpc_method_not_found() -> i64 { -32601 }
+pub fn rpc_invalid_params() -> i64 { -32602 }
+pub fn rpc_internal_error() -> i64 { -32603 }
+pub fn rpc_stale_revision() -> i64 { -32001 }
+pub fn rpc_rejected() -> i64 { -32002 }
+
+pub struct ProtocolError {
+    pub code: i64
+    pub message: str
+    pub reason: str
+}
+
+fn protocol_error(code: i64, message: str, reason: str) -> ProtocolError {
+    ProtocolError { code: code, message: message.clone(), reason: reason.clone() }
+}
+
+fn invalid_params(reason: str) -> ProtocolError {
+    protocol_error(rpc_invalid_params(), "Invalid params", reason)
+}
+
+fn rejected(reason: str) -> ProtocolError {
+    protocol_error(rpc_rejected(), "Operation rejected", reason)
+}
+
+// --- Parameter decoding -------------------------------------------------
+//
+// Every field is type-checked; unknown fields reject (a typo'd parameter
+// must not silently become a default). Vec3 is [x,y,z] finite numbers.
+
+fn check_known_fields(params: Json, move allowed: Vec<str>) -> Option<ProtocolError> {
+    for key in params.clone().keys() {
+        let known = false
+        for name in allowed {
+            if name == key { known = true }
+        }
+        if !known { return .Some(invalid_params("unknown parameter: ${key}")) }
+    }
+    .None
+}
+
+fn finite_number(move value: Json) -> Option<f64> {
+    if value.as_f64() is .Some(n) {
+        if n.is_finite() { return .Some(n) }
+    }
+    .None
+}
+
+fn decode_vec3(move value: Json) -> Option<Vec3> {
+    if value.as_array() is .Some(items) {
+        if items.len() == 3 {
+            if finite_number(items[0].clone()) is .Some(x) {
+                if finite_number(items[1].clone()) is .Some(y) {
+                    if finite_number(items[2].clone()) is .Some(z) {
+                        return .Some(Vec3 { x: x, y: y, z: z })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn decode_vec2(move value: Json) -> Option<(f64, f64)> {
+    if value.as_array() is .Some(items) {
+        if items.len() == 2 {
+            if finite_number(items[0].clone()) is .Some(x) {
+                if finite_number(items[1].clone()) is .Some(y) {
+                    return .Some((x, y))
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn identity_transform(origin: Vec3) -> Transform {
+    Transform {
+        x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        y: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        z: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        origin: origin
+    }
+}
+
+fn decode_transform(move value: Json) -> Option<Transform> {
+    if value.clone().field("x") is .Some(xv) {
+        if value.clone().field("y") is .Some(yv) {
+            if value.clone().field("z") is .Some(zv) {
+                if value.clone().field("origin") is .Some(ov) {
+                    if decode_vec3(xv) is .Some(x) {
+                        if decode_vec3(yv) is .Some(y) {
+                            if decode_vec3(zv) is .Some(z) {
+                                if decode_vec3(ov) is .Some(origin) {
+                                    let t = Transform { x: x, y: y, z: z, origin: origin }
+                                    // A singular basis has no inverse and
+                                    // collapses geometry; reject up front.
+                                    if t.inverse().is_some() { return .Some(t) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Revision guard. Mutations require the field; reads accept its absence.
+// Returns the error to report, or .None when the guard passes.
+fn revision_guard(s: Scene, params: Json, required: bool) -> Option<ProtocolError> {
+    if params.clone().field("expected_revision") is .Some(value) {
+        if value.as_u64() is .Some(expected) {
+            if expected != s.revision() {
+                return .Some(protocol_error(rpc_stale_revision(), "Stale revision", "expected ${expected}, current ${s.revision()}"))
+            }
+            return .None
+        }
+        return .Some(invalid_params("expected_revision must be a non-negative integer"))
+    }
+    if required { return .Some(invalid_params("expected_revision is required")) }
+    .None
+}
+
+fn required_object(s: Scene, params: Json, key: str) -> Option<u64> {
+    if params.clone().field(key) is .Some(value) {
+        if value.as_u64() is .Some(id) {
+            if id < s.object_count() { return .Some(id) }
+        }
+    }
+    .None
+}
+
+// Parent: absent means root (when optional), null means root, integer
+// must name an existing object. Outer .None is a parameter error.
+fn decode_parent(s: Scene, params: Json, required: bool) -> Option<Option<u64>> {
+    if params.clone().field("parent") is .Some(value) {
+        if value.clone().is_null() { return .Some(.None) }
+        if value.as_u64() is .Some(id) {
+            if id < s.object_count() { return .Some(.Some(id)) }
+        }
+        return .None
+    }
+    if required { return .None }
+    .Some(.None)
+}
+
+fn result_with_revision(s: Scene, move fields: Vec<JsonField>) -> Json {
+    let all: Vec<JsonField> = [JsonField { key: "revision", value: json_number(s.revision()) }]
+    for field in move fields { all.push(move field) }
+    Json.Object(all)
+}
+
+fn object_summary(s: Scene, id: u64) -> Json {
+    let parent = Json.Null
+    if s.parent(id) is .Some(p) { parent = json_number(p) }
+    Json.Object([
+        JsonField { key: "object", value: json_number(id) }
+        JsonField { key: "parent", value: parent }
+        JsonField { key: "visible", value: Json.Bool(s.visible(id)) }
+        JsonField { key: "faces", value: json_number(s.evaluated_face_count(id)) }
+        JsonField { key: "vertices", value: json_number(s.evaluated_vertex_count(id)) }
+    ])
+}
+
+// --- Operation execution ------------------------------------------------
+//
+// Returns .Some(result) on success or .Err via the second channel:
+// (result, error) with exactly one present. Callers wrap mutations in a
+// checkpoint, so any error path may assume the scene will be restored.
+
+fn execute_discover(params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["offset", "limit"]) is .Some(e) { return (.None, .Some(e)) }
+    let offset: u64 = 0
+    let limit: u64 = 0
+    let has_limit = false
+    if params.clone().field("offset") is .Some(v) {
+        if v.as_u64() is .Some(n) { offset = n } else { return (.None, .Some(invalid_params("offset must be a non-negative integer"))) }
+    }
+    if params.clone().field("limit") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            limit = n
+            has_limit = true
+        } else { return (.None, .Some(invalid_params("limit must be a non-negative integer"))) }
+    }
+    let registry = operation_registry()
+    let total = registry.len()
+    let operations: Vec<Json> = []
+    for i in 0..total {
+        if i < offset { continue }
+        if has_limit && operations.len() >= limit { break }
+        operations.push(spec_json(registry[i].clone()))
+    }
+    (.Some(Json.Object([
+        JsonField { key: "protocol", value: Json.Text("blood-agent") }
+        JsonField { key: "version", value: Json.Text("0.1") }
+        JsonField { key: "units", value: Json.Text("meters") }
+        JsonField { key: "coordinates", value: Json.Text("right-handed, Y up") }
+        JsonField { key: "total", value: json_number(total) }
+        JsonField { key: "offset", value: json_number(offset) }
+        JsonField { key: "operations", value: Json.Array(operations) }
+        JsonField { key: "limits", value: Json.Object([
+            JsonField { key: "max_input_bytes", value: json_number(json_max_input_bytes()) }
+            JsonField { key: "max_depth", value: json_number(json_max_depth()) }
+            JsonField { key: "max_nodes", value: json_number(json_max_nodes()) }
+        ]) }
+    ])), .None)
+}
+
+fn execute_describe(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let objects: Vec<Json> = []
+    for id in 0..s.object_count() { objects.push(object_summary(s, id)) }
+    (.Some(result_with_revision(s, [
+        JsonField { key: "object_count", value: json_number(s.object_count()) }
+        JsonField { key: "objects", value: Json.Array(objects) }
+    ])), .None)
+}
+
+fn execute_create_box(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "size", "origin", "parent"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let size = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("size") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { size = decoded } else { return (.None, .Some(invalid_params("size must be [width,height,depth] finite numbers"))) }
+    } else { return (.None, .Some(invalid_params("size is required"))) }
+    let origin = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("origin") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { origin = decoded } else { return (.None, .Some(invalid_params("origin must be a vec3"))) }
+    }
+    let parent: Option<u64> = .None
+    if decode_parent(s, params.clone(), false) is .Some(decoded) { parent = decoded } else { return (.None, .Some(invalid_params("parent must be an existing object ID or null"))) }
+    if Mesh.box(size.x, size.y, size.z) is .Some(mesh) {
+        if s.add(move mesh, identity_transform(origin), parent) is .Some(id) {
+            return (.Some(result_with_revision(s, [JsonField { key: "object", value: json_number(id) }])), .None)
+        }
+        return (.None, .Some(rejected("scene rejected the new object")))
+    }
+    (.None, .Some(invalid_params("size components must each be > 0")))
+}
+
+fn execute_create_plane(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "size", "origin", "parent"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let width: f64 = 0.0
+    let height: f64 = 0.0
+    if params.clone().field("size") is .Some(v) {
+        if decode_vec2(v) is .Some(pair) {
+            width = pair.0
+            height = pair.1
+        } else { return (.None, .Some(invalid_params("size must be [width,height] finite numbers"))) }
+    } else { return (.None, .Some(invalid_params("size is required"))) }
+    let origin = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("origin") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { origin = decoded } else { return (.None, .Some(invalid_params("origin must be a vec3"))) }
+    }
+    let parent: Option<u64> = .None
+    if decode_parent(s, params.clone(), false) is .Some(decoded) { parent = decoded } else { return (.None, .Some(invalid_params("parent must be an existing object ID or null"))) }
+    if Mesh.plane(width, height) is .Some(mesh) {
+        if s.add(move mesh, identity_transform(origin), parent) is .Some(id) {
+            return (.Some(result_with_revision(s, [JsonField { key: "object", value: json_number(id) }])), .None)
+        }
+        return (.None, .Some(rejected("scene rejected the new object")))
+    }
+    (.None, .Some(invalid_params("size components must each be > 0")))
+}
+
+fn execute_duplicate(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "object"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    if required_object(s, params.clone(), "object") is .Some(id) {
+        if s.duplicate(s.revision(), id) is .Some(next) {
+            return (.Some(result_with_revision(s, [JsonField { key: "object", value: json_number(next) }])), .None)
+        }
+        return (.None, .Some(rejected("object cannot be duplicated")))
+    }
+    (.None, .Some(invalid_params("object must be an existing object ID")))
+}
+
+fn execute_set_transform(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "object", "transform"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    if required_object(s, params.clone(), "object") is .Some(id) {
+        if params.clone().field("transform") is .Some(v) {
+            if decode_transform(v) is .Some(t) {
+                if s.set_local_checked(s.revision(), id, t) {
+                    return (.Some(result_with_revision(s, [JsonField { key: "object", value: json_number(id) }])), .None)
+                }
+                return (.None, .Some(rejected("transform rejected")))
+            }
+            return (.None, .Some(invalid_params("transform needs finite non-singular x/y/z/origin vec3 fields")))
+        }
+        return (.None, .Some(invalid_params("transform is required")))
+    }
+    (.None, .Some(invalid_params("object must be an existing object ID")))
+}
+
+fn execute_set_visible(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "object", "visible"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    if required_object(s, params.clone(), "object") is .Some(id) {
+        if params.clone().field("visible") is .Some(v) {
+            if v.as_bool() is .Some(visible) {
+                if s.set_visible(s.revision(), id, visible) {
+                    return (.Some(result_with_revision(s, [
+                        JsonField { key: "object", value: json_number(id) }
+                        JsonField { key: "visible", value: Json.Bool(visible) }
+                    ])), .None)
+                }
+                return (.None, .Some(rejected("visibility change rejected")))
+            }
+            return (.None, .Some(invalid_params("visible must be a boolean")))
+        }
+        return (.None, .Some(invalid_params("visible is required")))
+    }
+    (.None, .Some(invalid_params("object must be an existing object ID")))
+}
+
+fn execute_reparent(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "object", "parent"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    if required_object(s, params.clone(), "object") is .Some(id) {
+        if decode_parent(s, params.clone(), true) is .Some(parent) {
+            if s.reparent(s.revision(), id, parent) {
+                return (.Some(result_with_revision(s, [JsonField { key: "object", value: json_number(id) }])), .None)
+            }
+            return (.None, .Some(rejected("reparent rejected (cycle or singular parent transform)")))
+        }
+        return (.None, .Some(invalid_params("parent must be an existing object ID or null")))
+    }
+    (.None, .Some(invalid_params("object must be an existing object ID")))
+}
+
+fn execute_inspect(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "object"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    if required_object(s, params.clone(), "object") is .Some(id) {
+        let local = Json.Null
+        if s.local(id) is .Some(t) { local = json_transform(t) }
+        let world = Json.Null
+        if s.world(id) is .Some(t) { world = json_transform(t) }
+        let bounds = Json.Null
+        if s.bounds(id) is .Some(b) {
+            bounds = Json.Object([
+                JsonField { key: "min", value: json_vec3(b.min) }
+                JsonField { key: "max", value: json_vec3(b.max) }
+            ])
+        }
+        let parent = Json.Null
+        if s.parent(id) is .Some(p) { parent = json_number(p) }
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "object", value: json_number(id) }
+            JsonField { key: "parent", value: parent }
+            JsonField { key: "visible", value: Json.Bool(s.visible(id)) }
+            JsonField { key: "faces", value: json_number(s.evaluated_face_count(id)) }
+            JsonField { key: "vertices", value: json_number(s.evaluated_vertex_count(id)) }
+            JsonField { key: "local", value: local }
+            JsonField { key: "world", value: world }
+            JsonField { key: "bounds", value: bounds }
+        ])), .None)
+    }
+    (.None, .Some(invalid_params("object must be an existing object ID")))
+}
+
+fn execute_boolean(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "a", "b", "mode", "epsilon"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let a: u64 = 0
+    let b: u64 = 0
+    if required_object(s, params.clone(), "a") is .Some(id) { a = id } else { return (.None, .Some(invalid_params("a must be an existing object ID"))) }
+    if required_object(s, params.clone(), "b") is .Some(id) { b = id } else { return (.None, .Some(invalid_params("b must be an existing object ID"))) }
+    if a == b { return (.None, .Some(invalid_params("a and b must differ"))) }
+    let mode: u64 = 0
+    let mode_name = ""
+    if params.clone().field("mode") is .Some(v) {
+        if v.as_text() is .Some(name) {
+            mode_name = name.clone()
+            if name == "union" { mode = 0 }
+            else if name == "intersection" { mode = 1 }
+            else if name == "difference" { mode = 2 }
+            else { return (.None, .Some(invalid_params("mode must be union, intersection or difference"))) }
+        } else { return (.None, .Some(invalid_params("mode must be a string"))) }
+    } else { return (.None, .Some(invalid_params("mode is required"))) }
+    let epsilon: f64 = 0.000001
+    if params.clone().field("epsilon") is .Some(v) {
+        if finite_number(v) is .Some(n) {
+            if n > 0.0 { epsilon = n } else { return (.None, .Some(invalid_params("epsilon must be > 0"))) }
+        } else { return (.None, .Some(invalid_params("epsilon must be a finite number"))) }
+    }
+    if s.create_boolean(s.revision(), a, b, mode, epsilon) is .Some(id) {
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "object", value: json_number(id) }
+            JsonField { key: "mode", value: Json.Text(mode_name) }
+            JsonField { key: "faces", value: json_number(s.evaluated_face_count(id)) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("Boolean produced no solid (empty result or unsupported configuration)")))
+}
+
+fn execute_raycast(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "origin", "direction", "near", "far"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let origin = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let direction = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("origin") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { origin = decoded } else { return (.None, .Some(invalid_params("origin must be a vec3"))) }
+    } else { return (.None, .Some(invalid_params("origin is required"))) }
+    if params.clone().field("direction") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { direction = decoded } else { return (.None, .Some(invalid_params("direction must be a vec3"))) }
+    } else { return (.None, .Some(invalid_params("direction is required"))) }
+    let near: f64 = 0.0
+    let far: f64 = 1000000.0
+    if params.clone().field("near") is .Some(v) {
+        if finite_number(v) is .Some(n) { near = n } else { return (.None, .Some(invalid_params("near must be a finite number"))) }
+    }
+    if params.clone().field("far") is .Some(v) {
+        if finite_number(v) is .Some(n) { far = n } else { return (.None, .Some(invalid_params("far must be a finite number"))) }
+    }
+    if near < 0.0 || far <= near { return (.None, .Some(invalid_params("need 0 <= near < far"))) }
+    if direction.dot(direction) == 0.0 { return (.None, .Some(invalid_params("direction must be non-zero"))) }
+    let hit = Json.Null
+    if s.trace_ray(Ray { origin: origin, direction: direction }, near, far) is .Some(found) {
+        hit = Json.Object([
+            JsonField { key: "object", value: json_number(found.object) }
+            JsonField { key: "face", value: json_number(found.face) }
+            JsonField { key: "distance", value: Json.Number(found.hit.t) }
+            JsonField { key: "point", value: json_vec3(found.hit.point) }
+            JsonField { key: "barycentric", value: Json.Array([Json.Number(found.hit.u), Json.Number(found.hit.v)]) }
+        ])
+    }
+    (.Some(result_with_revision(s, [JsonField { key: "hit", value: hit }])), .None)
+}
+
+
+// Roll back to a checkpoint and restore the exact pre-operation revision
+// counters. Rollback alone bumps revisions to stay monotonic across an
+// exposed state change; here the intermediate state was never exposed
+// (one request, one response), so exact restoration is the atomicity
+// contract agents rely on: a failed request changes nothing, revision
+// included. The checkpoint generation still advances, invalidating
+// receipts and checkpoints issued before the failed request.
+fn rollback_exact(mut s: Scene, move checkpoint: SceneCheckpoint, revision: u64, geometry_revision: u64, placement_revision: u64) {
+    if s.rollback(s.revision(), move checkpoint).is_some() {
+        s.revision = revision
+        s.geometry_revision = geometry_revision
+        s.placement_revision = placement_revision
+    }
+}
+
+// Dispatch one registry operation against the scene. Mutations are
+// checkpoint-wrapped here so every entry point (single, batch element,
+// notification) gets identical atomicity.
+pub fn operation_execute(mut s: Scene, method: str, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if operation_lookup(method.clone()) is .None {
+        return (.None, .Some(protocol_error(rpc_method_not_found(), "Method not found", "unknown operation: ${method}")))
+    }
+    match params.clone() {
+        .Object(_) => {}
+        _ => { return (.None, .Some(invalid_params("params must be an object"))) }
+    }
+    if method == "protocol.discover" { return execute_discover(params.clone()) }
+    if method == "scene.describe" { return execute_describe(s, params.clone()) }
+    if method == "object.inspect" { return execute_inspect(s, params.clone()) }
+    if method == "query.raycast" { return execute_raycast(s, params.clone()) }
+    if method == "transaction.batch" { return execute_batch(mut s, params.clone()) }
+    // Remaining operations mutate: checkpoint, run, roll back on error.
+    let checkpoint = s.checkpoint()
+    let before = s.revision()
+    let geometry_before = s.geometry_revision()
+    let placement_before = s.placement_revision()
+    let outcome = (.None, .Some(rejected("unreachable")))
+    if method == "object.create_box" { outcome = execute_create_box(mut s, params.clone()) }
+    else if method == "object.create_plane" { outcome = execute_create_plane(mut s, params.clone()) }
+    else if method == "object.duplicate" { outcome = execute_duplicate(mut s, params.clone()) }
+    else if method == "object.set_transform" { outcome = execute_set_transform(mut s, params.clone()) }
+    else if method == "object.set_visible" { outcome = execute_set_visible(mut s, params.clone()) }
+    else if method == "object.reparent" { outcome = execute_reparent(mut s, params.clone()) }
+    else if method == "boolean.create" { outcome = execute_boolean(mut s, params.clone()) }
+    if outcome.1.is_some() && s.revision() != before {
+        rollback_exact(mut s, move checkpoint, before, geometry_before, placement_before)
+    }
+    outcome
+}
+
+// Atomic batch: every entry runs against the evolving scene (so entry N
+// guards on the revision entry N-1 produced); any failure rolls the whole
+// batch back to the pre-batch checkpoint. Nested batches reject.
+fn execute_batch(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "operations"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let entries: Vec<Json> = []
+    if params.clone().field("operations") is .Some(v) {
+        if v.as_array() is .Some(items) { entries = items } else { return (.None, .Some(invalid_params("operations must be an array"))) }
+    } else { return (.None, .Some(invalid_params("operations is required"))) }
+    if entries.len() == 0 { return (.None, .Some(invalid_params("operations must not be empty"))) }
+    if entries.len() > 256 { return (.None, .Some(invalid_params("operations exceeds the 256-entry batch limit"))) }
+    let checkpoint = s.checkpoint()
+    let before = s.revision()
+    let geometry_before = s.geometry_revision()
+    let placement_before = s.placement_revision()
+    let results: Vec<Json> = []
+    for index in 0..entries.len() {
+        let entry = entries[index].clone()
+        let method = ""
+        if entry.clone().field("method") is .Some(v) {
+            if v.as_text() is .Some(name) { method = name }
+        }
+        if method.len() == 0 {
+            rollback_exact(mut s, move checkpoint, before, geometry_before, placement_before)
+            return (.None, .Some(invalid_params("operations[${index}].method must be a string")))
+        }
+        if method == "transaction.batch" {
+            rollback_exact(mut s, move checkpoint, before, geometry_before, placement_before)
+            return (.None, .Some(invalid_params("nested transaction.batch is not supported")))
+        }
+        let entry_params = Json.Object([])
+        if entry.clone().field("params") is .Some(v) { entry_params = v }
+        let outcome = operation_execute(mut s, method.clone(), entry_params)
+        if outcome.1 is .Some(e) {
+            rollback_exact(mut s, move checkpoint, before, geometry_before, placement_before)
+            return (.None, .Some(protocol_error(e.code, e.message.clone(), "operations[${index}] (${method}): ${e.reason}")))
+        }
+        if outcome.0 is .Some(result) { results.push(result) }
+    }
+    (.Some(result_with_revision(s, [JsonField { key: "results", value: Json.Array(results) }])), .None)
+}
+
+
+// --- JSON-RPC 2.0 dispatch ----------------------------------------------
+//
+// Request:  {"jsonrpc":"2.0","id":<string|number|null>,"method":...,
+//            "params":{...}}
+// Response: {"jsonrpc":"2.0","id":...,"result":...} or
+//           {"jsonrpc":"2.0","id":...,"error":{"code":...,"message":...,
+//            "data":{"reason":...,"revision":...}}}
+// A request without "id" is a notification: it executes (mutations
+// included) but produces no response. A top-level array is a JSON-RPC
+// batch: each entry executes independently and responses keep request
+// order, notifications omitted. That is deliberately different from
+// transaction.batch, which is one atomic operation. An empty batch and
+// unparseable input each produce a single error response with id null.
+
+fn rpc_error_response(id: Json, error: ProtocolError, revision: u64) -> Json {
+    Json.Object([
+        JsonField { key: "jsonrpc", value: Json.Text("2.0") }
+        JsonField { key: "id", value: id.clone() }
+        JsonField { key: "error", value: Json.Object([
+            JsonField { key: "code", value: Json.Number(error.code.to_f64()) }
+            JsonField { key: "message", value: Json.Text(error.message.clone()) }
+            JsonField { key: "data", value: Json.Object([
+                JsonField { key: "reason", value: Json.Text(error.reason.clone()) }
+                JsonField { key: "revision", value: json_number(revision) }
+            ]) }
+        ]) }
+    ])
+}
+
+fn rpc_result_response(id: Json, result: Json) -> Json {
+    Json.Object([
+        JsonField { key: "jsonrpc", value: Json.Text("2.0") }
+        JsonField { key: "id", value: id.clone() }
+        JsonField { key: "result", value: result.clone() }
+    ])
+}
+
+// Valid ids: string, finite number, or null. Anything else makes the
+// request invalid and the response id null (per JSON-RPC 2.0).
+fn rpc_id_valid(id: Json) -> bool {
+    match id {
+        .Null => true
+        .Text(_) => true
+        .Number(n) => n.is_finite()
+        _ => false
+    }
+}
+
+// Execute one request object. Returns .None for notifications.
+fn rpc_dispatch_one(mut s: Scene, request: Json) -> Option<Json> {
+    let is_object = false
+    match request.clone() {
+        .Object(_) => { is_object = true }
+        _ => {}
+    }
+    if !is_object {
+        return .Some(rpc_error_response(Json.Null, protocol_error(rpc_invalid_request(), "Invalid Request", "request must be an object"), s.revision()))
+    }
+    let has_id = request.clone().has_field("id")
+    let id = Json.Null
+    if request.clone().field("id") is .Some(value) { id = value }
+    if has_id && !rpc_id_valid(id.clone()) {
+        return .Some(rpc_error_response(Json.Null, protocol_error(rpc_invalid_request(), "Invalid Request", "id must be a string, number or null"), s.revision()))
+    }
+    // From here, errors still answer unless this is a notification.
+    let version_ok = false
+    if request.clone().field("jsonrpc") is .Some(v) {
+        if v.as_text() is .Some(text) {
+            if text == "2.0" { version_ok = true }
+        }
+    }
+    if !version_ok {
+        if !has_id { return .None }
+        return .Some(rpc_error_response(id, protocol_error(rpc_invalid_request(), "Invalid Request", "jsonrpc must be \"2.0\""), s.revision()))
+    }
+    for key in request.clone().keys() {
+        if key != "jsonrpc" && key != "id" && key != "method" && key != "params" {
+            if !has_id { return .None }
+            return .Some(rpc_error_response(id, protocol_error(rpc_invalid_request(), "Invalid Request", "unknown request field: ${key}"), s.revision()))
+        }
+    }
+    let method = ""
+    if request.clone().field("method") is .Some(v) {
+        if v.as_text() is .Some(name) { method = name.clone() }
+    }
+    if method.len() == 0 {
+        if !has_id { return .None }
+        return .Some(rpc_error_response(id, protocol_error(rpc_invalid_request(), "Invalid Request", "method must be a non-empty string"), s.revision()))
+    }
+    let params = Json.Object([])
+    if request.clone().field("params") is .Some(v) {
+        match v.clone() {
+            .Object(_) => { params = v }
+            _ => {
+                if !has_id { return .None }
+                return .Some(rpc_error_response(id, invalid_params("params must be an object (named parameters only)"), s.revision()))
+            }
+        }
+    }
+    let outcome = operation_execute(mut s, method.clone(), params)
+    if !has_id { return .None }
+    if outcome.1 is .Some(error) {
+        return .Some(rpc_error_response(id, error, s.revision()))
+    }
+    if outcome.0 is .Some(result) {
+        return .Some(rpc_result_response(id, result))
+    }
+    .Some(rpc_error_response(id, protocol_error(rpc_internal_error(), "Internal error", "operation produced neither result nor error"), s.revision()))
+}
+
+// Dispatch raw request text against the scene and return response text.
+// An empty return means "no response" (notification or all-notification
+// batch); transports must not send an empty frame for it.
+pub fn protocol_dispatch(mut s: Scene, text: str) -> str {
+    if json_parse(text.clone()) is .Some(document) {
+        match document.clone() {
+            .Array(entries) => {
+                if entries.len() == 0 {
+                    return rpc_error_response(Json.Null, protocol_error(rpc_invalid_request(), "Invalid Request", "batch must not be empty"), s.revision()).encode()
+                }
+                if entries.len() > 256 {
+                    return rpc_error_response(Json.Null, protocol_error(rpc_invalid_request(), "Invalid Request", "batch exceeds the 256-entry limit"), s.revision()).encode()
+                }
+                let responses: Vec<Json> = []
+                for entry in move entries {
+                    if rpc_dispatch_one(mut s, entry) is .Some(response) {
+                        responses.push(response)
+                    }
+                }
+                if responses.len() == 0 { return "" }
+                return Json.Array(responses).encode()
+            }
+            _ => {
+                if rpc_dispatch_one(mut s, document) is .Some(response) {
+                    return response.encode()
+                }
+                return ""
+            }
+        }
+    }
+    rpc_error_response(Json.Null, protocol_error(rpc_parse_error(), "Parse error", "input is not valid JSON within protocol limits"), s.revision()).encode()
+}
