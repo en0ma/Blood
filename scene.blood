@@ -1020,6 +1020,162 @@ pub fn Scene.bevel_edge(mut s: Scene, expected: u64, object: u64, a: u64, b: u64
     true
 }
 
+/// Propagate selections and per-face attributes through a modeling
+/// operation's remap. Selections stamped with the pre-operation topology
+/// revision are rewritten element by element (removed elements drop out,
+/// duplicates collapse, created faces are not auto-selected) and
+/// re-stamped; stale selections are left untouched and stay invalid.
+/// Face materials and packet origins follow surviving faces; created
+/// faces get no material and a self origin. Attribute arrays whose
+/// length does not match the pre-operation face count are cleared
+/// rather than left misaligned.
+fn scene_propagate_modeling(mut s: Scene, object: u64, old_faces: u64, result: ModelingResult) {
+    let old_topology = s.objects[object].topology_revision
+    let new_topology = old_topology + 1
+    for i in 0..s.objects[object].selections.len() {
+        if s.objects[object].selections[i].topology != old_topology { continue }
+        let value = s.objects[object].selections[i].clone()
+        let out = MeshSelection.new(value.domain)
+        out.topology = new_topology
+        if value.domain == 0 {
+            for j in 0..value.vertices.len() {
+                if value.vertices[j] < result.remap.vertices.len() {
+                    if result.remap.vertices[value.vertices[j]] is .Some(v) {
+                        if !selection_has(out.vertices, v) { out.vertices.push(v) }
+                    }
+                }
+            }
+        } else if value.domain == 1 {
+            for j in 0..value.edges.len() {
+                let e = value.edges[j]
+                if e.a < result.remap.vertices.len() && e.b < result.remap.vertices.len() {
+                    if result.remap.vertices[e.a] is .Some(a) {
+                        if result.remap.vertices[e.b] is .Some(b) {
+                            if a != b {
+                                let info = s.objects[object].mesh.edge_info(a, b)
+                                if info.forward + info.reverse > 0
+                                    && !selection_edge_has(out.edges, a, b) {
+                                    out.edges.push(if a < b {
+                                        SelectionEdge { a: a, b: b }
+                                    } else {
+                                        SelectionEdge { a: b, b: a }
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if value.domain == 2 {
+            for j in 0..value.faces.len() {
+                if value.faces[j] < result.remap.faces.len() {
+                    if result.remap.faces[value.faces[j]] is .Some(f) {
+                        if !selection_has(out.faces, f) { out.faces.push(f) }
+                    }
+                }
+            }
+        }
+        s.objects[object].selections[i] = move out
+    }
+    if s.objects[object].face_materials.len() == old_faces {
+        let materials: Vec<Option<u64>> = []
+        for i in 0..s.objects[object].mesh.face_count() { materials.push(.None) }
+        for i in 0..old_faces {
+            if result.remap.faces[i] is .Some(j) {
+                materials[j] = s.objects[object].face_materials[i]
+            }
+        }
+        s.objects[object].face_materials = move materials
+    } else {
+        s.objects[object].face_materials = []
+    }
+    if s.objects[object].packet_origins.len() == old_faces {
+        let origins: Vec<FaceOrigin> = []
+        for i in 0..s.objects[object].mesh.face_count() {
+            origins.push(FaceOrigin { object: object, face: i, copy: 0, material: .None })
+        }
+        for i in 0..old_faces {
+            if result.remap.faces[i] is .Some(j) {
+                origins[j] = s.objects[object].packet_origins[i]
+            }
+        }
+        s.objects[object].packet_origins = move origins
+    } else {
+        s.objects[object].packet_origins = []
+    }
+}
+
+fn scene_commit_modeling(mut s: Scene, object: u64, old_faces: u64, result: ModelingResult) {
+    scene_propagate_modeling(mut s, object, old_faces, result)
+    s.revision += 1
+    s.geometry_revision += 1
+    s.objects[object].dirty_base = .None
+    s.objects[object].dirty_vertices = []
+    s.objects[object].mesh_revision += 1
+    s.objects[object].topology_revision += 1
+    s.objects[object].base_uv = []
+    s.cached_bvh = .None
+    s.dirty_objects = []
+}
+
+fn scene_modeling_ready(s: Scene, expected: u64, object: u64) -> bool {
+    if s.geometry_owner(object) != object { return false }
+    if expected != s.revision || object >= s.objects.len() { return false }
+    s.objects[object].subdivision == 0
+}
+
+/// Fill every boundary ring of the object's mesh. Revision-guarded and
+/// atomic; selections and face attributes propagate through the remap.
+/// False (with no state change) when there is no hole or a ring cannot
+/// be filled.
+pub fn Scene.fill_holes(mut s: Scene, expected: u64, object: u64, epsilon: f64) -> bool {
+    if !scene_modeling_ready(s, expected, object) { return false }
+    let old_faces = s.objects[object].mesh.face_count()
+    if s.objects[object].mesh.fill_all_holes(epsilon) is .Some(result) {
+        scene_commit_modeling(mut s, object, old_faces, result)
+        return true
+    }
+    false
+}
+
+/// Collapse one edge; see `Mesh.collapse_edge` for validity rules.
+pub fn Scene.collapse_edge(mut s: Scene, expected: u64, object: u64, a: u64, b: u64, fraction: f64) -> bool {
+    if !scene_modeling_ready(s, expected, object) { return false }
+    let old_faces = s.objects[object].mesh.face_count()
+    if s.objects[object].mesh.collapse_edge(a, b, fraction) is .Some(result) {
+        scene_commit_modeling(mut s, object, old_faces, result)
+        return true
+    }
+    false
+}
+
+/// Greedy shortest-edge simplification toward a face-count target; see
+/// `Mesh.simplify`. Partial progress (target unreachable) still commits
+/// and bumps the revision, because the mesh did change.
+pub fn Scene.simplify_mesh(mut s: Scene, expected: u64, object: u64, target_faces: u64) -> bool {
+    if !scene_modeling_ready(s, expected, object) { return false }
+    let old_faces = s.objects[object].mesh.face_count()
+    if s.objects[object].mesh.simplify(target_faces) is .Some(result) {
+        scene_commit_modeling(mut s, object, old_faces, result)
+        return true
+    }
+    false
+}
+
+/// Drop degenerate/duplicate faces and unify winding; see
+/// `Mesh.repair_mesh`. False with no state change when the mesh is
+/// already clean or repair rejects.
+pub fn Scene.repair_mesh(mut s: Scene, expected: u64, object: u64, epsilon: f64) -> bool {
+    if !scene_modeling_ready(s, expected, object) { return false }
+    let old_faces = s.objects[object].mesh.face_count()
+    if s.objects[object].mesh.repair_mesh(epsilon) is .Some(result) {
+        if result.removed_faces == 0 && result.flipped_faces == 0 { return false }
+        scene_commit_modeling(mut s, object, old_faces, result)
+        return true
+    }
+    false
+}
+
 pub fn Scene.subdivide_mesh(mut s: Scene, expected: u64, object: u64) -> bool {
     if s.geometry_owner(object) != object { return false }
     if expected != s.revision || object >= s.objects.len() {
