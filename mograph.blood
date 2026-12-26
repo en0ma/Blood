@@ -11,9 +11,13 @@ namespace spatial
 // source object, so geometry is shared, never copied per clone.
 //
 // Distribution kinds: 0 linear, 1 grid, 2 radial, 3 object vertices,
-// 4 object surface. Effector kinds: 0 plain, 1 random, 2 step, 3 time.
-// Field kinds: 0 none, 1 spherical, 2 box. Field curves: 0 linear,
-// 1 smoothstep.
+// 4 object surface, 5 spline (arc-length frames from a spline asset),
+// 6 honeycomb (offset-row packing). Effector kinds: 0 plain, 1 random,
+// 2 step, 3 time, 4 shader, 5 delay, 6 spring. Field kinds: 0 none,
+// 1 spherical, 2 box, 3 linear, 4 radial (cylindrical), 5 noise
+// (seeded 3D value-noise fBm), 6 shader (checker/gradient/rings).
+// Field curves: 0 linear, 1 smoothstep. Every field then passes the
+// remap window [remap_min, remap_max] and gamma before inversion.
 
 pub fn mograph_max_clones() -> u64 { 10000 }
 pub fn mograph_max_effectors() -> u64 { 64 }
@@ -42,6 +46,13 @@ pub struct MoField {
     pub inner: f64
     pub invert: bool
     pub curve: u64
+    pub direction: Vec3
+    pub seed: u64
+    pub scale: f64
+    pub detail: u64
+    pub remap_min: f64
+    pub remap_max: f64
+    pub gamma: f64
 }
 
 @derive(Copy)
@@ -58,6 +69,9 @@ pub struct MoEffector {
     pub frequency: f64
     pub field: MoField
     pub material: Option<u64>
+    pub delay: f64
+    pub stiffness: f64
+    pub damping: f64
 }
 
 pub struct ClonerSpec {
@@ -72,6 +86,8 @@ pub struct CloneAnchor {
     pub position: Vec3
     pub normal: Vec3
     pub stable_id: u64
+    pub tangent: Vec3
+    pub binormal: Vec3
 }
 
 pub struct CloneInstance {
@@ -82,12 +98,26 @@ pub struct CloneInstance {
     pub weight: f64
     pub color: Vec3
     pub material: Option<u64>
+    pub field_weights: Vec<f64>
+}
+
+/// Deterministic work counters for one evaluation (no wall clock):
+/// field samples and transform composes actually performed, so large
+/// arrays have a budgetable cost model independent of machine speed.
+@derive(Copy)
+pub struct ClonerCounters {
+    pub clones: u64
+    pub effectors: u64
+    pub anchors: u64
+    pub field_samples: u64
+    pub transform_composes: u64
 }
 
 pub struct ClonerEvaluation {
     pub source: u64
     pub clones: Vec<CloneInstance>
     pub time: f64
+    pub counters: ClonerCounters
 }
 
 fn mo_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
@@ -124,23 +154,93 @@ pub fn ClonerDistribution.object_surface(object: u64, count: u64) -> ClonerDistr
     ClonerDistribution { kind: 4, count: count, nx: 0, ny: 0, nz: 0, step: mo_zero(), center: mo_zero(), axis: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, radius: 0.0, angle: 0.0, object: object }
 }
 
+/// Clones along spline asset `spline` (scene layer), arc-length spaced,
+/// oriented to parallel-transport frames (x normal, y binormal,
+/// z tangent). `axis` is the frame up hint, `angle` the start offset
+/// as a fraction of arc length in [0, 1), `center` a constant offset.
+pub fn ClonerDistribution.spline(spline: u64, count: u64, up: Vec3, offset: f64, center: Vec3) -> ClonerDistribution {
+    ClonerDistribution { kind: 5, count: count, nx: 0, ny: 0, nz: 0, step: mo_zero(), center: center, axis: up, radius: 0.0, angle: offset, object: spline }
+}
+
+/// Honeycomb packing: nx*ny*nz clones, alternate rows offset by half
+/// the x spacing, row pitch step.y*sqrt(3)/2, alternate layers offset
+/// by half the x spacing. Centered like grid; ids pack coordinates.
+pub fn ClonerDistribution.honeycomb(nx: u64, ny: u64, nz: u64, step: Vec3, center: Vec3) -> ClonerDistribution {
+    ClonerDistribution { kind: 6, count: 0, nx: nx, ny: ny, nz: nz, step: step, center: center, axis: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, radius: 0.0, angle: 0.0, object: 0 }
+}
+
+fn mo_field_base(kind: u64, center: Vec3) -> MoField {
+    MoField { kind: kind, center: center, half_extents: mo_one(), radius: 1.0, inner: 0.0, invert: false, curve: 1, direction: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, seed: 0, scale: 1.0, detail: 4, remap_min: 0.0, remap_max: 1.0, gamma: 1.0 }
+}
+
 pub fn MoField.none() -> MoField {
-    MoField { kind: 0, center: mo_zero(), half_extents: mo_one(), radius: 1.0, inner: 0.0, invert: false, curve: 0 }
+    let f = mo_field_base(0, mo_zero())
+    f.curve = 0
+    f
 }
 
 pub fn MoField.sphere(center: Vec3, radius: f64, inner: f64) -> MoField {
-    MoField { kind: 1, center: center, half_extents: mo_one(), radius: radius, inner: inner, invert: false, curve: 1 }
+    let f = mo_field_base(1, center)
+    f.radius = radius
+    f.inner = inner
+    f
 }
 
 pub fn MoField.box_field(center: Vec3, half_extents: Vec3, inner: f64) -> MoField {
-    MoField { kind: 2, center: center, half_extents: half_extents, radius: 1.0, inner: inner, invert: false, curve: 1 }
+    let f = mo_field_base(2, center)
+    f.half_extents = half_extents
+    f.inner = inner
+    f
+}
+
+/// Linear gradient field: weight 0 at center - direction*radius, 1 at
+/// center + direction*radius, clamped outside.
+pub fn MoField.linear(center: Vec3, direction: Vec3, radius: f64) -> MoField {
+    let f = mo_field_base(3, center)
+    f.direction = direction
+    f.radius = radius
+    f.curve = 0
+    f
+}
+
+/// Radial (cylindrical) field around the axis line through `center`
+/// along `direction`: falloff by perpendicular distance / radius.
+pub fn MoField.radial(center: Vec3, direction: Vec3, radius: f64, inner: f64) -> MoField {
+    let f = mo_field_base(4, center)
+    f.direction = direction
+    f.radius = radius
+    f.inner = inner
+    f
+}
+
+/// Seeded 3D value-noise fBm field, `detail` octaves (1..8), sampled
+/// at (p - center) * scale. Weight in [0, 1], deterministic per seed.
+pub fn MoField.noise(center: Vec3, seed: u64, scale: f64, detail: u64) -> MoField {
+    let f = mo_field_base(5, center)
+    f.seed = seed
+    f.scale = scale
+    f.detail = detail
+    f.curve = 0
+    f
+}
+
+/// Shader field: detail 0 checker, 1 gradient along direction,
+/// 2 concentric rings around center; `scale` is cells per meter.
+pub fn MoField.shader(center: Vec3, direction: Vec3, scale: f64, pattern: u64) -> MoField {
+    let f = mo_field_base(6, center)
+    f.direction = direction
+    f.scale = scale
+    f.detail = pattern
+    f.curve = 0
+    f
 }
 
 fn mo_effector(kind: u64, offset: Vec3, rotation: Vec3, scale: Vec3) -> MoEffector {
     MoEffector {
         kind: kind, strength: 1.0, offset: offset, rotation: rotation, scale: scale,
         color: mo_one(), seed: 0, phase: 0.0, phase_step: 0.0, frequency: 1.0,
-        field: MoField.none(), material: .None
+        field: MoField.none(), material: .None,
+        delay: 0.0, stiffness: 25.0, damping: 0.35
     }
 }
 
@@ -161,6 +261,36 @@ pub fn MoEffector.step(offset: Vec3, rotation: Vec3, scale: Vec3) -> MoEffector 
 pub fn MoEffector.time_driven(frequency: f64, phase: f64, phase_step: f64, offset: Vec3, rotation: Vec3, scale: Vec3) -> MoEffector {
     let e = mo_effector(3, offset, rotation, scale)
     e.frequency = frequency
+    e.phase = phase
+    e.phase_step = phase_step
+    e
+}
+
+/// Shader effector: influence shaped by its (shader/noise) field
+/// weight itself, so strength * field^2; color blends by field weight.
+pub fn MoEffector.shader(offset: Vec3, rotation: Vec3, scale: Vec3) -> MoEffector {
+    mo_effector(4, offset, rotation, scale)
+}
+
+/// Delay effector: response ramps smoothstep from 0 to 1 over
+/// [phase + index*phase_step, + delay] seconds. Analytic in time, so
+/// backward and random seeks reproduce sequential evaluation exactly.
+pub fn MoEffector.delayed(delay: f64, phase: f64, phase_step: f64, offset: Vec3, rotation: Vec3, scale: Vec3) -> MoEffector {
+    let e = mo_effector(5, offset, rotation, scale)
+    e.delay = delay
+    e.phase = phase
+    e.phase_step = phase_step
+    e
+}
+
+/// Spring effector: damped-oscillator step response from
+/// phase + index*phase_step, omega = sqrt(stiffness), damping ratio
+/// `damping` in [0, 2]; underdamped springs overshoot past 1.
+/// Analytic in time: deterministic state, exact on any seek order.
+pub fn MoEffector.spring(stiffness: f64, damping: f64, phase: f64, phase_step: f64, offset: Vec3, rotation: Vec3, scale: Vec3) -> MoEffector {
+    let e = mo_effector(6, offset, rotation, scale)
+    e.stiffness = stiffness
+    e.damping = damping
     e.phase = phase
     e.phase_step = phase_step
     e
@@ -190,51 +320,190 @@ fn mo_signed(seed: u64, id: u64, channel: u64) -> f64 {
 }
 
 fn mo_field_valid(f: MoField) -> bool {
-    if f.kind > 2 || f.curve > 1 { return false }
-    if !mo_finite(f.center) || !f.inner.is_finite() || f.inner < 0.0 || f.inner >= 1.0 { return false }
-    if f.kind == 1 && !(f.radius.is_finite() && f.radius > 0.0) { return false }
+    if f.kind > 6 || f.curve > 1 { return false }
+    if !mo_finite(f.center) || !mo_finite(f.direction) { return false }
+    if !f.inner.is_finite() || f.inner < 0.0 || f.inner >= 1.0 { return false }
+    if !f.remap_min.is_finite() || !f.remap_max.is_finite() { return false }
+    if f.remap_min < 0.0 || f.remap_max > 1.0 || f.remap_min >= f.remap_max { return false }
+    if !f.gamma.is_finite() || f.gamma <= 0.0 || f.gamma > 16.0 { return false }
+    if (f.kind == 1 || f.kind == 3 || f.kind == 4) && !(f.radius.is_finite() && f.radius > 0.0) { return false }
     if f.kind == 2 {
         if !mo_finite(f.half_extents) { return false }
         if !(f.half_extents.x > 0.0 && f.half_extents.y > 0.0 && f.half_extents.z > 0.0) { return false }
     }
+    if f.kind == 3 || f.kind == 4 || f.kind == 6 {
+        if f.direction.unit().is_none() { return false }
+    }
+    if f.kind == 5 {
+        if !(f.scale.is_finite() && f.scale > 0.0) || f.detail == 0 || f.detail > 8 { return false }
+    }
+    if f.kind == 6 {
+        if !(f.scale.is_finite() && f.scale > 0.0) || f.detail > 2 { return false }
+    }
     true
 }
 
-/// Field falloff weight in [0, 1] at a world/cloner-space point. `.None`
-/// for an invalid field definition.
+fn mo_lattice(x: f64) -> Option<u64> {
+    if !x.is_finite() || x < -1048576.0 || x >= 1048576.0 { return .None }
+    .Some((x.floor().to_i64() + 1048576).to_u64())
+}
+
+fn mo_value_noise(seed: u64, p: Vec3) -> Option<f64> {
+    let ix = mo_lattice(p.x) ?? return .None
+    let iy = mo_lattice(p.y) ?? return .None
+    let iz = mo_lattice(p.z) ?? return .None
+    let fx = p.x - p.x.floor()
+    let fy = p.y - p.y.floor()
+    let fz = p.z - p.z.floor()
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let sz = fz * fz * (3.0 - 2.0 * fz)
+    let c000 = mo_unit(seed, ix + iy * 2097152 + iz * 4398046511104, 201)
+    let c100 = mo_unit(seed, ix + 1 + iy * 2097152 + iz * 4398046511104, 201)
+    let c010 = mo_unit(seed, ix + (iy + 1) * 2097152 + iz * 4398046511104, 201)
+    let c110 = mo_unit(seed, ix + 1 + (iy + 1) * 2097152 + iz * 4398046511104, 201)
+    let c001 = mo_unit(seed, ix + iy * 2097152 + (iz + 1) * 4398046511104, 201)
+    let c101 = mo_unit(seed, ix + 1 + iy * 2097152 + (iz + 1) * 4398046511104, 201)
+    let c011 = mo_unit(seed, ix + (iy + 1) * 2097152 + (iz + 1) * 4398046511104, 201)
+    let c111 = mo_unit(seed, ix + 1 + (iy + 1) * 2097152 + (iz + 1) * 4398046511104, 201)
+    let x00 = c000 + (c100 - c000) * sx
+    let x10 = c010 + (c110 - c010) * sx
+    let x01 = c001 + (c101 - c001) * sx
+    let x11 = c011 + (c111 - c011) * sx
+    let y0 = x00 + (x10 - x00) * sy
+    let y1 = x01 + (x11 - x01) * sy
+    .Some(y0 + (y1 - y0) * sz)
+}
+
+fn mo_noise_field(f: MoField, p: Vec3) -> Option<f64> {
+    let q = p.sub(f.center).scale(f.scale)
+    let sum: f64 = 0.0
+    let amplitude: f64 = 0.5
+    let total: f64 = 0.0
+    for octave in 0..f.detail {
+        let n = mo_value_noise(f.seed.wrapping_add(octave.wrapping_mul(2654435769u64)), q) ?? return .None
+        sum += amplitude * n
+        total += amplitude
+        amplitude *= 0.5
+        q = q.scale(2.0)
+    }
+    .Some(sum / total)
+}
+
+fn mo_shader_field(f: MoField, p: Vec3) -> Option<f64> {
+    let d = p.sub(f.center)
+    if f.detail == 0 {
+        let cx = mo_lattice(d.x * f.scale) ?? return .None
+        let cy = mo_lattice(d.y * f.scale) ?? return .None
+        let cz = mo_lattice(d.z * f.scale) ?? return .None
+        return .Some(if (cx + cy + cz) % 2 == 0 { 1.0 } else { 0.0 })
+    }
+    if f.direction.unit() is .Some(dir) {
+        if f.detail == 1 {
+            let along = d.dot(dir) * f.scale
+            return .Some(along - along.floor())
+        }
+        let dist = d.dot(d).sqrt() * f.scale
+        return .Some(dist - dist.floor())
+    }
+    .None
+}
+
+/// Field falloff weight in [0, 1] at a world/cloner-space point, after
+/// falloff curve, remap window and gamma, before inversion is applied
+/// last. `.None` for an invalid field definition or a sample outside
+/// the supported noise/shader lattice domain.
 pub fn MoField.weight(f: MoField, p: Vec3) -> Option<f64> {
     if !mo_field_valid(f) || !mo_finite(p) { return .None }
-    if f.kind == 0 { return .Some(1.0) }
-    let d = p.sub(f.center)
-    let t: f64 = 0.0
-    if f.kind == 1 {
-        t = d.dot(d).sqrt() / f.radius
-    } else {
-        t = (d.x.abs() / f.half_extents.x).max(d.y.abs() / f.half_extents.y).max(d.z.abs() / f.half_extents.z)
-    }
-    let w: f64 = 0.0
-    if t <= f.inner {
-        w = 1.0
-    } else if t < 1.0 {
-        w = (1.0 - t) / (1.0 - f.inner)
+    let w: f64 = 1.0
+    if f.kind == 5 {
+        w = mo_noise_field(f, p) ?? return .None
+    } else if f.kind == 6 {
+        w = mo_shader_field(f, p) ?? return .None
+    } else if f.kind == 3 {
+        if f.direction.unit() is .Some(dir) {
+            w = (0.5 + p.sub(f.center).dot(dir) / (2.0 * f.radius)).max(0.0).min(1.0)
+        } else { return .None }
+    } else if f.kind != 0 {
+        let d = p.sub(f.center)
+        let t: f64 = 0.0
+        if f.kind == 1 {
+            t = d.dot(d).sqrt() / f.radius
+        } else if f.kind == 2 {
+            t = (d.x.abs() / f.half_extents.x).max(d.y.abs() / f.half_extents.y).max(d.z.abs() / f.half_extents.z)
+        } else {
+            // Radial: perpendicular distance to the axis line.
+            if f.direction.unit() is .Some(dir) {
+                let along = d.dot(dir)
+                let perp = d.sub(dir.scale(along))
+                t = perp.dot(perp).sqrt() / f.radius
+            } else { return .None }
+        }
+        w = 0.0
+        if t <= f.inner {
+            w = 1.0
+        } else if t < 1.0 {
+            w = (1.0 - t) / (1.0 - f.inner)
+        }
     }
     if f.curve == 1 { w = w * w * (3.0 - 2.0 * w) }
+    w = ((w - f.remap_min) / (f.remap_max - f.remap_min)).max(0.0).min(1.0)
+    if f.gamma != 1.0 { w = if w <= 0.0 { 0.0 } else { (f.gamma * w.ln()).exp() } }
     if f.invert { w = 1.0 - w }
     .Some(w)
 }
 
 fn mo_effector_valid(e: MoEffector) -> bool {
-    if e.kind > 3 { return false }
+    if e.kind > 6 { return false }
     if !e.strength.is_finite() || !e.phase.is_finite() || !e.phase_step.is_finite() || !e.frequency.is_finite() { return false }
     if !mo_finite(e.offset) || !mo_finite(e.rotation) || !mo_finite(e.scale) || !mo_finite(e.color) { return false }
+    if e.kind == 5 && !(e.delay.is_finite() && e.delay > 0.0) { return false }
+    if e.kind == 6 {
+        if !(e.stiffness.is_finite() && e.stiffness > 0.0) { return false }
+        if !(e.damping.is_finite() && e.damping >= 0.0 && e.damping <= 2.0) { return false }
+    }
     mo_field_valid(e.field)
+}
+
+/// Delay response in [0, 1]: smoothstep ramp starting at
+/// phase + index*phase_step over `delay` seconds.
+pub fn mo_delay_response(e: MoEffector, index: u64, time: f64) -> Option<f64> {
+    if e.kind != 5 || !mo_effector_valid(e) || !time.is_finite() { return .None }
+    let start = e.phase + index.to_f64() * e.phase_step
+    let t = ((time - start) / e.delay).max(0.0).min(1.0)
+    .Some(t * t * (3.0 - 2.0 * t))
+}
+
+/// Spring step response: damped oscillator released toward 1 at
+/// phase + index*phase_step. Underdamped (damping < 1) overshoots;
+/// critical/overdamped approach monotonically. Analytic, so any seek
+/// order reproduces the sequential state exactly.
+pub fn mo_spring_response(e: MoEffector, index: u64, time: f64) -> Option<f64> {
+    if e.kind != 6 || !mo_effector_valid(e) || !time.is_finite() { return .None }
+    let start = e.phase + index.to_f64() * e.phase_step
+    let t = time - start
+    if t <= 0.0 { return .Some(0.0) }
+    let omega = e.stiffness.sqrt()
+    let zeta = e.damping
+    if zeta < 1.0 {
+        let wd = omega * (1.0 - zeta * zeta).sqrt()
+        let envelope = (-zeta * omega * t).exp()
+        return .Some(1.0 - envelope * ((wd * t).cos() + zeta * omega / wd * (wd * t).sin()))
+    }
+    if zeta == 1.0 {
+        return .Some(1.0 - (-omega * t).exp() * (1.0 + omega * t))
+    }
+    let root = (zeta * zeta - 1.0).sqrt()
+    let r1 = -omega * (zeta - root)
+    let r2 = -omega * (zeta + root)
+    .Some(1.0 - (r2 * (r1 * t).exp() - r1 * (r2 * t).exp()) / (r2 - r1))
 }
 
 pub fn ClonerDistribution.clone_count(d: ClonerDistribution, anchors: u64) -> Option<u64> {
     let n: u64 = 0
-    if d.kind == 0 || d.kind == 2 || d.kind == 4 {
+    if d.kind == 0 || d.kind == 2 || d.kind == 4 || d.kind == 5 {
         n = d.count
-    } else if d.kind == 1 {
+    } else if d.kind == 1 || d.kind == 6 {
         if d.nx == 0 || d.ny == 0 || d.nz == 0 { return .None }
         if d.nx > 10000 || d.ny > 10000 || d.nz > 10000 { return .None }
         n = d.nx * d.ny * d.nz
@@ -254,6 +523,13 @@ pub fn ClonerSpec.valid(spec: ClonerSpec) -> bool {
     if d.kind == 2 {
         if d.radius < 0.0 { return false }
         if d.axis.unit().is_none() { return false }
+    }
+    if d.kind == 5 {
+        if d.axis.unit().is_none() { return false }
+        if !(d.angle >= 0.0 && d.angle < 1.0) { return false }
+    }
+    if d.kind == 6 {
+        if !(d.step.x > 0.0 && d.step.y > 0.0 && d.step.z > 0.0) { return false }
     }
     if spec.effectors.len() > mograph_max_effectors() { return false }
     for i in 0..spec.effectors.len() {
@@ -317,6 +593,38 @@ fn mo_distribution_transforms(spec: ClonerSpec, anchors: Vec<CloneAnchor>) -> Op
                 }
             } else { return .None }
         } else { return .None }
+    } else if d.kind == 6 {
+        // Honeycomb: alternate rows/layers offset by half x spacing,
+        // row pitch step.y * sqrt(3)/2 (equilateral packing when
+        // step.x == step.y). Centered on the mean position.
+        let pitch = d.step.y * 0.8660254037844386
+        for z in 0..d.nz {
+            for y in 0..d.ny {
+                for x in 0..d.nx {
+                    let row_offset = if (y + z) % 2 == 1 { d.step.x * 0.5 } else { 0.0 }
+                    let offset = Vec3 {
+                        x: (x.to_f64() - (d.nx.to_f64() - 1.0) * 0.5) * d.step.x + row_offset - d.step.x * 0.25
+                        y: (y.to_f64() - (d.ny.to_f64() - 1.0) * 0.5) * pitch
+                        z: (z.to_f64() - (d.nz.to_f64() - 1.0) * 0.5) * d.step.z
+                    }
+                    transforms.push(mo_identity(d.center.add(offset)))
+                    ids.push(x + y * 2097152 + z * 4398046511104)
+                }
+            }
+        }
+    } else if d.kind == 5 {
+        // Spline: scene layer supplies one arc-length frame anchor per
+        // clone; basis x normal, y binormal, z tangent.
+        if anchors.len() != d.count { return .None }
+        for i in 0..d.count {
+            let anchor = anchors[i]
+            if !mo_finite(anchor.position) || !mo_finite(anchor.normal) { return .None }
+            if !mo_finite(anchor.tangent) || !mo_finite(anchor.binormal) { return .None }
+            let t = Transform { x: anchor.normal, y: anchor.binormal, z: anchor.tangent, origin: anchor.position.add(d.center) }
+            if t.inverse().is_none() { return .None }
+            transforms.push(t)
+            ids.push(anchor.stable_id)
+        }
     } else if d.kind == 3 || d.kind == 4 {
         if anchors.len() == 0 { return .None }
         let n: u64 = anchors.len()
@@ -370,11 +678,12 @@ pub fn cloner_evaluate(spec: ClonerSpec, anchors: Vec<CloneAnchor>, time: f64) -
             let clone = CloneInstance {
                 id: ids[i], index: i, source: spec.source,
                 transform: transforms[i], weight: fraction,
-                color: mo_one(), material: .None
+                color: mo_one(), material: .None, field_weights: []
             }
             for e in 0..spec.effectors.len() {
                 let effector = spec.effectors[e]
                 if effector.field.weight(clone.transform.origin) is .Some(field_weight) {
+                    clone.field_weights.push(field_weight)
                     let w = effector.strength * field_weight
                     let u = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
                     if effector.kind == 1 {
@@ -389,6 +698,16 @@ pub fn cloner_evaluate(spec: ClonerSpec, anchors: Vec<CloneAnchor>, time: f64) -
                     } else if effector.kind == 3 {
                         let s = (2.0 * std.f64.PI * (effector.frequency * time + effector.phase) + i.to_f64() * effector.phase_step).sin()
                         u = Vec3 { x: s, y: s, z: s }
+                    } else if effector.kind == 4 {
+                        u = Vec3 { x: field_weight, y: field_weight, z: field_weight }
+                    } else if effector.kind == 5 {
+                        if mo_delay_response(effector, i, time) is .Some(r) {
+                            u = Vec3 { x: r, y: r, z: r }
+                        } else { return .None }
+                    } else if effector.kind == 6 {
+                        if mo_spring_response(effector, i, time) is .Some(r) {
+                            u = Vec3 { x: r, y: r, z: r }
+                        } else { return .None }
                     }
                     let offset = Vec3 {
                         x: effector.offset.x * u.x * w
@@ -439,7 +758,12 @@ pub fn cloner_evaluate(spec: ClonerSpec, anchors: Vec<CloneAnchor>, time: f64) -
             if !mo_finite(clone.transform.origin) || !mo_finite(clone.color) { return .None }
             clones.push(move clone)
         }
-        return .Some(ClonerEvaluation { source: spec.source, clones: move clones, time: time })
+        let counters = ClonerCounters {
+            clones: total, effectors: spec.effectors.len(), anchors: anchors.len(),
+            field_samples: total * spec.effectors.len(),
+            transform_composes: total * spec.effectors.len()
+        }
+        return .Some(ClonerEvaluation { source: spec.source, clones: move clones, time: time, counters: counters })
     }
     .None
 }
@@ -479,7 +803,7 @@ pub fn cloner_surface_anchors(triangles: Vec<Triangle>, count: u64, seed: u64) -
         let c = r1 * r2
         let position = t.a.scale(a).add(t.b.scale(b)).add(t.c.scale(c))
         if t.normal().unit() is .Some(normal) {
-            anchors.push(CloneAnchor { position: position, normal: normal, stable_id: i })
+            anchors.push(CloneAnchor { position: position, normal: normal, stable_id: i, tangent: mo_zero(), binormal: mo_zero() })
         } else { return .None }
     }
     .Some(move anchors)
@@ -492,10 +816,55 @@ pub struct ClonerAsset {
     priv active_clones: u64
     priv evaluations: u64
     priv time: f64
+    priv clone_weights: Vec<f64>
+    priv clone_colors: Vec<Vec3>
+    priv counters: ClonerCounters
+}
+
+fn mo_spline_anchors(s: Scene, spec: ClonerSpec) -> Option<Vec<CloneAnchor>> {
+    let d = spec.distribution
+    if s.spline(d.object) is .Some(asset) {
+        let curve = asset.curve
+        let segments = d.count * 16
+        if segments < 256 { segments = 256 }
+        if segments > 65536 { segments = 65536 }
+        if curve.arc_table(segments) is .Some(table) {
+            let length = table.length()
+            if !(length > 0.0) { return .None }
+            let anchors: Vec<CloneAnchor> = []
+            let normal = mo_zero()
+            for i in 0..d.count {
+                let fraction: f64 = 0.0
+                if curve.closed {
+                    fraction = i.to_f64() / d.count.to_f64()
+                } else if d.count > 1 {
+                    fraction = i.to_f64() / (d.count.to_f64() - 1.0)
+                }
+                let travelled = (d.angle + fraction) * length
+                let distance = travelled - (travelled / length).floor() * length
+                if !curve.closed && d.angle == 0.0 && fraction == 1.0 { distance = length }
+                let position = table.sample(distance) ?? return .None
+                let ahead = table.sample((distance + length * 0.001).min(length)) ?? return .None
+                let behind = table.sample((distance - length * 0.001).max(0.0)) ?? return .None
+                let tangent = ahead.sub(behind).unit() ?? return .None
+                if i == 0 {
+                    normal = d.axis.sub(tangent.scale(d.axis.dot(tangent))).unit() ?? return .None
+                } else {
+                    // Parallel transport: project previous normal.
+                    normal = normal.sub(tangent.scale(normal.dot(tangent))).unit() ?? return .None
+                }
+                let binormal = tangent.cross(normal)
+                anchors.push(CloneAnchor { position: position, normal: normal, stable_id: i, tangent: tangent, binormal: binormal })
+            }
+            return .Some(move anchors)
+        }
+    }
+    .None
 }
 
 fn mo_scene_anchors(s: Scene, spec: ClonerSpec) -> Option<Vec<CloneAnchor>> {
     let d = spec.distribution
+    if d.kind == 5 { return mo_spline_anchors(s, spec) }
     if d.kind != 3 && d.kind != 4 { return .Some([]) }
     if d.object >= s.object_count() { return .None }
     if s.world(d.object) is .Some(world) {
@@ -521,9 +890,9 @@ fn mo_scene_anchors(s: Scene, spec: ClonerSpec) -> Option<Vec<CloneAnchor>> {
                 if s.evaluated_vertex(d.object, v) is .Some(local) {
                     let normal = world.vector(normals[v])
                     if normal.unit() is .Some(unit) {
-                        anchors.push(CloneAnchor { position: world.point(local), normal: unit, stable_id: v })
+                        anchors.push(CloneAnchor { position: world.point(local), normal: unit, stable_id: v, tangent: mo_zero(), binormal: mo_zero() })
                     } else {
-                        anchors.push(CloneAnchor { position: world.point(local), normal: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, stable_id: v })
+                        anchors.push(CloneAnchor { position: world.point(local), normal: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, stable_id: v, tangent: mo_zero(), binormal: mo_zero() })
                     }
                 } else { return .None }
             }
@@ -603,6 +972,13 @@ fn mo_materialize(mut staged: Scene, asset: ClonerAsset, evaluation: ClonerEvalu
     let updated = asset.clone()
     updated.instances = move instances
     updated.active_clones = evaluation.clones.len()
+    updated.clone_weights = []
+    updated.clone_colors = []
+    for i in 0..evaluation.clones.len() {
+        updated.clone_weights.push(evaluation.clones[i].weight)
+        updated.clone_colors.push(evaluation.clones[i].color)
+    }
+    updated.counters = evaluation.counters
     .Some(move updated)
 }
 
@@ -615,7 +991,7 @@ pub fn Scene.add_cloner(mut s: Scene, expected: u64, spec: ClonerSpec, parent: O
     }
     if mo_scene_evaluate(s, spec.clone(), time) is .Some(evaluation) {
         let staged = s.clone()
-        let asset = ClonerAsset { spec: spec.clone(), parent: parent, instances: [], active_clones: 0, evaluations: 1, time: time }
+        let asset = ClonerAsset { spec: spec.clone(), parent: parent, instances: [], active_clones: 0, evaluations: 1, time: time, clone_weights: [], clone_colors: [], counters: ClonerCounters { clones: 0, effectors: 0, anchors: 0, field_samples: 0, transform_composes: 0 } }
         if mo_materialize(mut staged, asset.clone(), evaluation) is .Some(materialized) {
             let id = staged.cloners.len()
             staged.cloners.push(move materialized)
@@ -692,4 +1068,44 @@ pub fn Scene.cloner_time(s: Scene, id: u64) -> Option<f64> {
 pub fn Scene.cloner_evaluation(s: Scene, id: u64, time: f64) -> Option<ClonerEvaluation> {
     if id >= s.cloners.len() { return .None }
     mo_scene_evaluate(s, s.cloners[id].spec.clone(), time)
+}
+
+pub fn Scene.cloner_evaluations(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.cloners.len() { return .None }
+    .Some(s.cloners[id].evaluations)
+}
+
+pub fn Scene.cloner_counters(s: Scene, id: u64) -> Option<ClonerCounters> {
+    if id >= s.cloners.len() { return .None }
+    .Some(s.cloners[id].counters)
+}
+
+/// Per-instance attributes from the last materialized evaluation:
+/// (weight, color) for a clone instance object, consumed by the
+/// renderer as a base-color tint and exposed to agents. `.None` for
+/// objects that are not active clone instances.
+pub fn Scene.cloner_instance_attribute(s: Scene, object: u64) -> Option<(f64, Vec3)> {
+    for c in 0..s.cloners.len() {
+        let asset = s.cloners[c].clone()
+        // Fast path: instance IDs are appended in clone order, so the
+        // index is usually object - first_instance (renderer hot path).
+        if asset.active_clones > 0 && object >= asset.instances[0] {
+            let guess = object - asset.instances[0]
+            if guess < asset.active_clones && asset.instances[guess] == object {
+                if guess < asset.clone_weights.len() && guess < asset.clone_colors.len() {
+                    return .Some((asset.clone_weights[guess], asset.clone_colors[guess]))
+                }
+                return .None
+            }
+        }
+        for i in 0..asset.active_clones {
+            if asset.instances[i] == object {
+                if i < asset.clone_weights.len() && i < asset.clone_colors.len() {
+                    return .Some((asset.clone_weights[i], asset.clone_colors[i]))
+                }
+                return .None
+            }
+        }
+    }
+    .None
 }
