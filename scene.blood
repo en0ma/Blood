@@ -43,6 +43,7 @@ pub struct HistoryEntry {
 pub struct Scene {
     priv compositions: Vec<CompositionAsset>
     priv cloners: Vec<ClonerAsset>
+    priv physics_worlds: Vec<PhysicsWorld>
     priv animations: Vec<AnimationAsset>
     priv procedural_links: Vec<GeneratorLink>
     priv splines: Vec<SplineAsset>
@@ -75,10 +76,16 @@ pub struct Scene {
     priv history_cursor: u64
     priv history_generation: u64
     priv history_next_token: u64
+    priv eval_object_stamps: Vec<u64>
+    priv eval_material_stamps: Vec<u64>
+    priv eval_object_counts: Vec<u64>
+    priv eval_runs: u64
+    priv eval_time: f64
+    priv eval_has_time: bool
 }
 
 pub fn Scene.new() -> Scene {
-    Scene { compositions: [], cloners: [], animations: [], procedural_links: [], splines: [], generators: [], objects: [], materials: [], transmissions: [], patterns: [], images: [], material_maps: [], normal_maps: [], texture_bindings: [], pattern_modes: [], lights: [], environment: .None, revision: 0, geometry_revision: 0, placement_revision: 0, cached_bvh: .None, cached_tlas: .None, tlas_builds: 0, tlas_refits: 0, blas_builds: 0, cache_builds: 0, cache_refits: 0, dirty_objects: [], bindings: [], checkpoint_generation: 0, history: [], history_cursor: 0, history_generation: 0, history_next_token: 1 }
+    Scene { compositions: [], cloners: [], physics_worlds: [], animations: [], procedural_links: [], splines: [], generators: [], objects: [], materials: [], transmissions: [], patterns: [], images: [], material_maps: [], normal_maps: [], texture_bindings: [], pattern_modes: [], lights: [], environment: .None, revision: 0, geometry_revision: 0, placement_revision: 0, cached_bvh: .None, cached_tlas: .None, tlas_builds: 0, tlas_refits: 0, blas_builds: 0, cache_builds: 0, cache_refits: 0, dirty_objects: [], bindings: [], checkpoint_generation: 0, history: [], history_cursor: 0, history_generation: 0, history_next_token: 1, eval_object_stamps: [], eval_material_stamps: [], eval_object_counts: [], eval_runs: 0, eval_time: 0.0, eval_has_time: false }
 }
 
 /// Parents must already exist; append-only IDs prevent hierarchy cycles.
@@ -5290,4 +5297,498 @@ test "Mixed material Boolean installation preserves live bindings and historical
             if s.face_material_id(id,f) is .Some(m) { assert m == 0 } else { assert false }
         }
     } else { assert false }
+}
+// ---------------------------------------------------------------------------
+// M05 unified dependency evaluation.
+//
+// One typed graph spans every authored subsystem that can invalidate
+// evaluated geometry: splines, generators (including procedural links),
+// compositions, scene objects (hierarchy, instances, modifier stacks) and
+// materials and MoGraph cloners. Node kinds: 0 spline, 1 generator,
+// 2 composition, 3 object, 4 material, 5 cloner. `dependencies` lists node indices that must evaluate first.
+//
+// Dirty state is stamp-based, not flag-based: each object/material carries
+// an authored-state checksum recorded at the last successful evaluation, so
+// any edit path (transform, material assignment, topology, modifier stack,
+// visibility, reparenting) is detected without every mutator remembering to
+// set a flag. Dirty then propagates along graph edges in topological order,
+// which is what makes "only affected nodes recompute" provable through the
+// per-node evaluation counters.
+//
+// Evaluation is transactional: it runs on a staged clone and commits only
+// when every evaluated node succeeds and no evaluated object is invalid.
+// A cycle, a failed generator/composition rebuild, or an invalid evaluated
+// object leaves the scene bit-identical, revision included.
+
+pub struct EvalNode {
+    pub kind: u64
+    pub id: u64
+    pub dirty: bool
+    pub evaluations: u64
+    pub dependencies: Vec<u64>
+}
+
+pub struct EvalGraph {
+    pub nodes: Vec<EvalNode>
+    pub order: Vec<u64>
+    pub cycle: Vec<u64>
+}
+
+@derive(Copy)
+pub struct EvalOutcome {
+    pub nodes: u64
+    pub evaluated: u64
+    pub skipped: u64
+    pub generators_evaluated: u64
+    pub compositions_evaluated: u64
+    pub cloners_evaluated: u64
+    pub objects_evaluated: u64
+    pub revision: u64
+    pub time: f64
+    pub full: bool
+}
+
+pub struct EvalSnapshotEntry {
+    pub object: u64
+    pub vertices: u64
+    pub faces: u64
+    pub material: Option<u64>
+    pub visible: bool
+    pub origin: Vec3
+    pub checksum: u64
+}
+
+pub struct EvalSnapshot {
+    pub revision: u64
+    pub entries: Vec<EvalSnapshotEntry>
+}
+
+fn eval_mix(acc: u64, value: u64) -> u64 {
+    let x = acc.wrapping_add(value.wrapping_add(2654435769u64))
+    x.wrapping_mul(1099511628211u64)
+}
+
+fn eval_quantize(v: f64) -> u64 {
+    if !v.is_finite() { return 18446744073709551615u64 }
+    let scaled = (v + 1000000.0) * 1000000.0
+    if scaled <= 0.0 { return 0 }
+    if scaled >= 18000000000000000000.0 { return 18000000000000000000u64 }
+    scaled.to_u64()
+}
+
+fn eval_vec(acc: u64, v: Vec3) -> u64 {
+    eval_mix(eval_mix(eval_mix(acc, eval_quantize(v.x)), eval_quantize(v.y)), eval_quantize(v.z))
+}
+
+fn Scene.eval_object_stamp(s: Scene, object: u64) -> u64 {
+    let o = s.objects[object]
+    let acc = eval_mix(1469598103934665603u64, o.mesh_revision)
+    acc = eval_mix(acc, o.topology_revision)
+    acc = eval_mix(acc, o.subdivision)
+    acc = eval_vec(acc, o.local.origin)
+    acc = eval_vec(acc, o.local.x)
+    acc = eval_vec(acc, o.local.y)
+    acc = eval_vec(acc, o.local.z)
+    if o.parent is .Some(p) { acc = eval_mix(acc, p + 1) } else { acc = eval_mix(acc, 0) }
+    if o.source is .Some(src) { acc = eval_mix(acc, src + 1) } else { acc = eval_mix(acc, 0) }
+    if o.material is .Some(m) { acc = eval_mix(acc, m + 1) } else { acc = eval_mix(acc, 0) }
+    acc = eval_mix(acc, if o.visible { 1 } else { 0 })
+    acc = eval_mix(acc, o.modifiers.len())
+    for i in 0..o.modifiers.len() {
+        let m = o.modifiers[i]
+        acc = eval_mix(acc, if m.enabled { 1 } else { 0 })
+        acc = eval_mix(acc, if m.twist { 1 } else { 0 })
+        acc = eval_mix(acc, eval_quantize(m.deformation.rate))
+        acc = eval_vec(acc, m.deformation.origin)
+        acc = eval_vec(acc, m.deformation.axis)
+        acc = eval_mix(acc, o.modes[i].kind)
+        acc = eval_vec(acc, o.modes[i].direction)
+        if o.fields[i] is .Some(f) {
+            acc = eval_vec(acc, f.origin)
+            acc = eval_vec(acc, f.axis)
+            acc = eval_mix(acc, eval_quantize(f.radius))
+        }
+    }
+    acc = eval_mix(acc, o.face_materials.len())
+    for i in 0..o.face_materials.len() {
+        if o.face_materials[i] is .Some(m) { acc = eval_mix(acc, m + 1) } else { acc = eval_mix(acc, 0) }
+    }
+    acc
+}
+
+fn Scene.eval_material_stamp(s: Scene, material: u64) -> u64 {
+    let m = s.materials[material]
+    let acc = eval_vec(1469598103934665603u64, m.base)
+    acc = eval_mix(acc, eval_quantize(m.roughness))
+    acc = eval_mix(acc, eval_quantize(m.metallic))
+    acc = eval_vec(acc, m.emission)
+    if s.patterns[material] is .Some(p) {
+        acc = eval_vec(acc, p.a)
+        acc = eval_vec(acc, p.b)
+        acc = eval_mix(acc, eval_quantize(p.frequency))
+    }
+    if s.texture_bindings[material] is .Some(t) {
+        acc = eval_mix(acc, t.image + 1)
+        acc = eval_mix(acc, t.wrap_u)
+        acc = eval_mix(acc, t.wrap_v)
+        acc = eval_mix(acc, if t.linear { 1 } else { 0 })
+    }
+    acc = eval_mix(acc, s.pattern_modes[material])
+    acc
+}
+
+fn eval_add_dep(mut deps: Vec<u64>, node: u64) {
+    for i in 0..deps.len() {
+        if deps[i] == node { return }
+    }
+    deps.push(node)
+}
+
+/// Build the unified dependency graph with deterministic topological order.
+/// When a cycle exists, `order` is empty and `cycle` holds one concrete
+/// cycle path (node indices, first repeated at the end).
+pub fn Scene.evaluation_graph(s: Scene) -> EvalGraph {
+    let spline_base = 0
+    let generator_base = s.splines.len()
+    let composition_base = generator_base + s.generators.len()
+    let object_base = composition_base + s.compositions.len()
+    let material_base = object_base + s.objects.len()
+    let cloner_base = material_base + s.materials.len()
+    let total = cloner_base + s.cloners.len()
+    let nodes: Vec<EvalNode> = []
+    for i in 0..s.splines.len() {
+        nodes.push(EvalNode { kind: 0, id: i, dirty: false, evaluations: s.splines[i].revision, dependencies: [] })
+    }
+    for i in 0..s.generators.len() {
+        let deps: Vec<u64> = []
+        for j in 0..s.generators[i].spec.sources.len() {
+            let src = s.generators[i].spec.sources[j]
+            if src < s.splines.len() { eval_add_dep(mut deps, spline_base + src) }
+        }
+        for j in 0..s.procedural_links.len() {
+            if s.procedural_links[j].target == i { eval_add_dep(mut deps, generator_base + s.procedural_links[j].source) }
+        }
+        if s.generators[i].spec.material_source is .Some(o) {
+            if o < s.objects.len() { eval_add_dep(mut deps, object_base + o) }
+        }
+        nodes.push(EvalNode { kind: 1, id: i, dirty: s.generator_dirty(i), evaluations: s.generators[i].evaluations, dependencies: move deps })
+    }
+    for i in 0..s.compositions.len() {
+        let deps: Vec<u64> = []
+        for j in 0..s.compositions[i].spec.sources.len() {
+            let src = s.compositions[i].spec.sources[j]
+            if src < s.objects.len() { eval_add_dep(mut deps, object_base + src) }
+        }
+        nodes.push(EvalNode { kind: 2, id: i, dirty: s.composition_dirty(i), evaluations: s.compositions[i].evaluations, dependencies: move deps })
+    }
+    for i in 0..s.objects.len() {
+        let deps: Vec<u64> = []
+        if s.objects[i].parent is .Some(p) {
+            if p < s.objects.len() { eval_add_dep(mut deps, object_base + p) }
+        }
+        if s.objects[i].source is .Some(src) {
+            if src < s.objects.len() && src != i { eval_add_dep(mut deps, object_base + src) }
+        }
+        if s.generator_for_object(i) is .Some(g) { eval_add_dep(mut deps, generator_base + g) }
+        if s.composition_for_object(i) is .Some(c) { eval_add_dep(mut deps, composition_base + c) }
+        if s.objects[i].material is .Some(m) {
+            if m < s.materials.len() { eval_add_dep(mut deps, material_base + m) }
+        }
+        for c in 0..s.cloners.len() {
+            if s.cloner_clone_count(c) is .Some(clones) {
+                for k in 0..clones {
+                    if s.cloner_instance(c, k) is .Some(instance) {
+                        if instance == i { eval_add_dep(mut deps, cloner_base + c) }
+                    }
+                }
+            }
+        }
+        let stamp_dirty = i >= s.eval_object_stamps.len() || s.eval_object_stamps[i] != s.eval_object_stamp(i)
+        let count = if i < s.eval_object_counts.len() { s.eval_object_counts[i] } else { 0 }
+        nodes.push(EvalNode { kind: 3, id: i, dirty: stamp_dirty, evaluations: count, dependencies: move deps })
+    }
+    for i in 0..s.materials.len() {
+        let stamp_dirty = i >= s.eval_material_stamps.len() || s.eval_material_stamps[i] != s.eval_material_stamp(i)
+        nodes.push(EvalNode { kind: 4, id: i, dirty: stamp_dirty, evaluations: 0, dependencies: [] })
+    }
+    for i in 0..s.cloners.len() {
+        let deps: Vec<u64> = []
+        if s.cloner_spec(i) is .Some(spec) {
+            if spec.source < s.objects.len() { eval_add_dep(mut deps, object_base + spec.source) }
+            if (spec.distribution.kind == 3 || spec.distribution.kind == 4) && spec.distribution.object < s.objects.len() {
+                eval_add_dep(mut deps, object_base + spec.distribution.object)
+            }
+            for e in 0..spec.effectors.len() {
+                if spec.effectors[e].material is .Some(m) {
+                    if m < s.materials.len() { eval_add_dep(mut deps, material_base + m) }
+                }
+            }
+        }
+        let time_dirty = !s.eval_has_time
+        if s.cloner_time(i) is .Some(t) {
+            if s.eval_has_time && t != s.eval_time { time_dirty = true }
+        }
+        let clones: u64 = 0
+        if s.cloner_clone_count(i) is .Some(n) { clones = n }
+        nodes.push(EvalNode { kind: 5, id: i, dirty: time_dirty, evaluations: clones, dependencies: move deps })
+    }
+    // Kahn topological sort with deterministic (lowest-index-first) ready set.
+    let indegree: Vec<u64> = []
+    let dependents: Vec<Vec<u64>> = []
+    for i in 0..total { indegree.push(nodes[i].dependencies.len())
+        dependents.push([]) }
+    for i in 0..total {
+        for j in 0..nodes[i].dependencies.len() {
+            dependents[nodes[i].dependencies[j]].push(i)
+        }
+    }
+    let order: Vec<u64> = []
+    let ready: Vec<u64> = []
+    for i in 0..total { if indegree[i] == 0 { ready.push(i) } }
+    let head: u64 = 0
+    for step in 0..total {
+        if head >= ready.len() { break }
+        // Keep the ready queue sorted for a deterministic order.
+        let pick = head
+        for k in head + 1..ready.len() { if ready[k] < ready[pick] { pick = k } }
+        let node = ready[pick]
+        ready[pick] = ready[head]
+        head += 1
+        order.push(node)
+        for j in 0..dependents[node].len() {
+            let d = dependents[node][j]
+            indegree[d] -= 1
+            if indegree[d] == 0 { ready.push(d) }
+        }
+    }
+    if order.len() != total {
+        // Extract one concrete cycle from the unscheduled remainder by
+        // walking dependency edges that stay inside the remainder.
+        let scheduled: Vec<bool> = []
+        for i in 0..total { scheduled.push(false) }
+        for i in 0..order.len() { scheduled[order[i]] = true }
+        let start = total
+        for i in 0..total { if !scheduled[i] && start == total { start = i } }
+        let path: Vec<u64> = []
+        let position: Vec<u64> = []
+        for i in 0..total { position.push(total) }
+        let cursor = start
+        let cycle: Vec<u64> = []
+        for step in 0..total + 1 {
+            if position[cursor] != total {
+                for k in position[cursor]..path.len() { cycle.push(path[k]) }
+                cycle.push(cursor)
+                break
+            }
+            position[cursor] = path.len()
+            path.push(cursor)
+            let next = total
+            for j in 0..nodes[cursor].dependencies.len() {
+                let d = nodes[cursor].dependencies[j]
+                if !scheduled[d] && next == total { next = d }
+            }
+            if next == total { break }
+            cursor = next
+        }
+        return EvalGraph { nodes: move nodes, order: [], cycle: move cycle }
+    }
+    // Dirty propagation in topological order.
+    for k in 0..order.len() {
+        let node = order[k]
+        if nodes[node].dirty { continue }
+        for j in 0..nodes[node].dependencies.len() {
+            if nodes[nodes[node].dependencies[j]].dirty {
+                nodes[node].dirty = true
+                break
+            }
+        }
+    }
+    EvalGraph { nodes: move nodes, order: move order, cycle: [] }
+}
+
+/// Number of successful unified evaluations committed to this scene.
+pub fn Scene.evaluation_runs(s: Scene) -> u64 {
+    s.eval_runs
+}
+
+/// How many times an object node has been (re)evaluated by evaluate_scene.
+/// Untouched subtrees keep their count, which is the incremental proof.
+pub fn Scene.object_evaluations(s: Scene, object: u64) -> u64 {
+    if object < s.eval_object_counts.len() { return s.eval_object_counts[object] }
+    0
+}
+
+/// Transactionally evaluate the unified graph at `time`. Incremental mode
+/// recomputes only dirty nodes (and their dependents); full mode forces
+/// every node. Returns .None, leaving the scene unchanged, on a cycle, a
+/// failed rebuild, an invalid evaluated object, or a stale revision guard.
+pub fn Scene.evaluate_scene(mut s: Scene, expected: u64, time: f64, full: bool) -> Option<EvalOutcome> {
+    if expected != s.revision || !time.is_finite() { return .None }
+    let staged = s.clone()
+    let graph = staged.evaluation_graph()
+    if graph.cycle.len() > 0 { return .None }
+    let time_changed = !staged.eval_has_time || staged.eval_time != time
+    // Objects driven by scalar bindings are time-dependent.
+    let binding_dirty: Vec<bool> = []
+    for i in 0..staged.objects.len() { binding_dirty.push(false) }
+    if time_changed {
+        for i in 0..staged.bindings.len() {
+            let o = staged.bindings[i].object
+            if o < staged.objects.len() { binding_dirty[o] = true }
+        }
+    }
+    let node_dirty: Vec<bool> = []
+    for i in 0..graph.nodes.len() { node_dirty.push(graph.nodes[i].dirty || full) }
+    // Binding dirtiness propagates to dependents through the object node.
+    for k in 0..graph.order.len() {
+        let node = graph.order[k]
+        if graph.nodes[node].kind == 3 && binding_dirty[graph.nodes[node].id] { node_dirty[node] = true }
+        if graph.nodes[node].kind == 5 && time_changed { node_dirty[node] = true }
+        if !node_dirty[node] {
+            for j in 0..graph.nodes[node].dependencies.len() {
+                if node_dirty[graph.nodes[node].dependencies[j]] {
+                    node_dirty[node] = true
+                    break
+                }
+            }
+        }
+    }
+    let gen_before: u64 = 0
+    for i in 0..staged.generators.len() { gen_before += staged.generators[i].evaluations }
+    let comp_before: u64 = 0
+    for i in 0..staged.compositions.len() { comp_before += staged.compositions[i].evaluations }
+    // Generators first (procedural links read source bounds), then
+    // compositions (sources may be generator objects), matching topo order
+    // between the two subsystems.
+    if !staged.evaluate_generator_graph(staged.revision) { return .None }
+    if full {
+        if staged.generator_order() is .Some(gen_order) {
+            for k in 0..gen_order.len() {
+                let id = gen_order[k]
+                if staged.generators[id].active {
+                    let spec = staged.generators[id].spec.clone()
+                    if !staged.set_generator(staged.revision, id, spec) { return .None }
+                }
+            }
+        } else { return .None }
+    }
+    if !staged.evaluate_compositions(staged.revision) { return .None }
+    if full {
+        if staged.composition_order() is .Some(comp_order) {
+            for k in 0..comp_order.len() {
+                let id = comp_order[k]
+                if staged.compositions[id].active {
+                    let spec = staged.compositions[id].spec.clone()
+                    if !staged.set_composition(staged.revision, id, spec) { return .None }
+                }
+            }
+        } else { return .None }
+    }
+    let cloners_evaluated: u64 = 0
+    for k in 0..graph.order.len() {
+        let node = graph.order[k]
+        if graph.nodes[node].kind == 5 && node_dirty[node] {
+            if !staged.evaluate_cloner(staged.revision, graph.nodes[node].id, time) { return .None }
+            cloners_evaluated += 1
+        }
+    }
+    // Validate evaluated objects and advance their counters. An invalid
+    // evaluated object fails the whole transaction.
+    let evaluated: u64 = 0
+    let objects_evaluated: u64 = 0
+    for k in 0..graph.order.len() {
+        let node = graph.order[k]
+        if !node_dirty[node] { continue }
+        evaluated += 1
+        if graph.nodes[node].kind == 3 {
+            let object = graph.nodes[node].id
+            if staged.evaluation_report(object) is .Some(report) {
+                if report.invalid > 0 { return .None }
+            } else { return .None }
+            objects_evaluated += 1
+        }
+    }
+    let object_node_base = staged.splines.len() + staged.generators.len() + staged.compositions.len()
+    for i in 0..staged.objects.len() {
+        if node_dirty[object_node_base + i] {
+            for c in staged.eval_object_counts.len()..i + 1 { staged.eval_object_counts.push(0) }
+            staged.eval_object_counts[i] += 1
+        }
+    }
+    // Record stamps for the committed state.
+    let object_stamps: Vec<u64> = []
+    for i in 0..staged.objects.len() { object_stamps.push(staged.eval_object_stamp(i)) }
+    staged.eval_object_stamps = move object_stamps
+    let material_stamps: Vec<u64> = []
+    for i in 0..staged.materials.len() { material_stamps.push(staged.eval_material_stamp(i)) }
+    staged.eval_material_stamps = move material_stamps
+    staged.eval_runs += 1
+    staged.eval_time = time
+    staged.eval_has_time = true
+    staged.dirty_objects = []
+    let gen_after: u64 = 0
+    for i in 0..staged.generators.len() { gen_after += staged.generators[i].evaluations }
+    let comp_after: u64 = 0
+    for i in 0..staged.compositions.len() { comp_after += staged.compositions[i].evaluations }
+    let outcome = EvalOutcome {
+        nodes: graph.nodes.len(),
+        evaluated: evaluated,
+        skipped: graph.nodes.len() - evaluated,
+        generators_evaluated: gen_after - gen_before,
+        compositions_evaluated: comp_after - comp_before,
+        cloners_evaluated: cloners_evaluated,
+        objects_evaluated: objects_evaluated,
+        revision: staged.revision,
+        time: time,
+        full: full
+    }
+    s = move staged
+    .Some(outcome)
+}
+
+/// Stable evaluated-state snapshot: per-object counts, material, visibility,
+/// world origin and a checksum over evaluated vertex positions. Incremental
+/// and full evaluation of the same authored state must produce equal
+/// snapshots (revision may differ and is excluded from equality).
+pub fn Scene.evaluated_snapshot(s: Scene) -> EvalSnapshot {
+    let entries: Vec<EvalSnapshotEntry> = []
+    for i in 0..s.objects.len() {
+        let vertices = s.evaluated_vertex_count(i)
+        let checksum = eval_mix(1469598103934665603u64, vertices)
+        checksum = eval_mix(checksum, s.evaluated_face_count(i))
+        for v in 0..vertices {
+            if s.evaluated_vertex(i, v) is .Some(p) {
+                checksum = eval_vec(checksum, p)
+            } else {
+                checksum = eval_mix(checksum, 18446744073709551615u64)
+            }
+        }
+        let origin = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        if s.world(i) is .Some(t) { origin = t.origin }
+        entries.push(EvalSnapshotEntry {
+            object: i,
+            vertices: vertices,
+            faces: s.evaluated_face_count(i),
+            material: s.material_id(i),
+            visible: s.visible(i),
+            origin: origin,
+            checksum: checksum
+        })
+    }
+    EvalSnapshot { revision: s.revision, entries: move entries }
+}
+
+pub fn EvalSnapshot.equal(a: EvalSnapshot, b: EvalSnapshot) -> bool {
+    if a.entries.len() != b.entries.len() { return false }
+    for i in 0..a.entries.len() {
+        let x = a.entries[i]
+        let y = b.entries[i]
+        if x.object != y.object || x.vertices != y.vertices || x.faces != y.faces { return false }
+        if x.visible != y.visible || x.checksum != y.checksum { return false }
+        if x.origin.x != y.origin.x || x.origin.y != y.origin.y || x.origin.z != y.origin.z { return false }
+        if x.material is .Some(m) {
+            if y.material is .Some(n) { if m != n { return false } } else { return false }
+        } else if y.material.is_some() { return false }
+    }
+    true
 }
