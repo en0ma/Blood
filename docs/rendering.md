@@ -1,4 +1,4 @@
-# Rendering (M10 + M16 slices 1-3)
+# Rendering (M10 + M16 slices 1-4)
 
 Status: sampled PBR direct-light renderer with synchronized observation
 buffers and agent protocol operations, plus M16 slice 1 temporal
@@ -7,9 +7,12 @@ sequence frames (M16 slice 1), plus path-traced global illumination,
 component AOVs, ACES color management and HDR delivery (M16 slice 2,
 issue #159), plus emissive-mesh/portal sampling, adaptive allocation,
 cryptomatte coverage, AOV-guided denoising, GI combined with temporal
-motion blur and physical cameras, and GI job chunking (M16 slice 3).
-Neither #113 nor #159 closes any acceptance checkbox on these slices
-alone; volumetrics in the GI path and guiding are later M16 slices.
+motion blur and physical cameras, and GI job chunking (M16 slice 3),
+plus volumetrics inside the GI path, light-guided continuation,
+secondary cryptomatte, temporal denoising, temporal GI jobs, GI frame
+sequences, tiled checkpoint resume and per-vertex velocity (M16
+slice 4). Neither #113 nor #159 closes any acceptance checkbox on
+these slices alone.
 
 ## What exists
 
@@ -89,8 +92,8 @@ alone; volumetrics in the GI path and guiding are later M16 slices.
   `render.image`/`observe.buffers` jobs chunk by rows (physical
   camera, portals, adaptive and denoise-at-assembly included) and
   assemble identically to one-shot, including cancel/resume and
-  session-journal replay; temporal GI jobs still reject (one-shot
-  or `render.sequence`). Protocol: `gi_emissive_sampling`,
+  session-journal replay; temporal GI jobs chunk by rows from
+  slice 4. Protocol: `gi_emissive_sampling`,
   `gi_adaptive`, `gi_target_error`, `gi_denoise`,
   `gi_denoise_radius`, `gi_denoise_strength`, `gi_portals`, plus
   `sample_counts` / `cryptomatte_*` observe buffers; the protocol
@@ -100,6 +103,53 @@ alone; volumetrics in the GI path and guiding are later M16 slices.
   sums/ranking, denoise MSE vs 256-path reference and edge
   preservation, exposure ratio, motion/scrub/static equivalence,
   job one-shot byte equality).
+- GI depth (M16 slice 4, `gi.blood` + `render_depth4.blood`):
+  authored smoke volumes scatter and absorb inside the path tracer
+  (`GiSettings.volumetrics`; protocol `volumes: true` with GI):
+  every path segment and shadow/next-event ray marches the grids
+  with the authored volume settings, inscatter is its own
+  component so diffuse+specular+emission+volume = rgb exactly, and
+  volumetrics off is byte-identical to slice 3. Diffuse
+  continuation can be light-guided (`gi_guiding`,
+  `gi_guide_strength` 0..0.9): a mixture proposal toward
+  emissive/portal area sources (capped at 64, renormalized) with
+  the exact mixture pdf in the estimator weight, so guiding
+  changes variance, not the mean; next-event accounting is
+  unchanged and `guided_bounces`/`volume_steps` report the work.
+  Secondary cryptomatte ranks first-bounce object/material
+  coverage over paths traced (`cryptomatte_secondary_*`, -1 =
+  background/miss/no continuation). Temporal denoising
+  (`gi_temporal_denoise` on GI sequences) reprojects the raw
+  previous frame through the motion AOV, rejects on surface
+  identity/depth/normal disagreement, clamps history luminance
+  to the current 3x3 neighborhood and blends components with one
+  shared weight (cap 0.9); history is always the raw previous
+  frame and a chunk renders one seed frame first, so chunked,
+  scrubbed and sequential manifests agree exactly. Temporal GI
+  `render.image`/`observe.buffers` jobs chunk by rows (motion
+  rows included) and assemble identically to one-shot.
+  `render.sequence` accepts the full `gi_*` option set: still GI,
+  physical-camera GI and temporal GI per frame with component,
+  variance, rays, volume/guided counters, motion and denoise
+  statistics in the manifest (particles/smoke/liquid system
+  evaluation in GI sequences rejects explicitly; authored smoke
+  grids still scatter with `volumes: true`), and GI sequence jobs
+  chunk by frames. Tiled rendering (`render_image_gi_region`,
+  `GiTileCheckpoint`) renders rectangular tiles with full-frame
+  sample addresses in any order, checkpoints to
+  `blood-gi-tile-checkpoint/1` JSON with a digest, and resumes
+  only missing tiles in a fresh process, assembling identically
+  to one-shot. Per-vertex velocity (`Scene.vertex_velocity_field`)
+  diffs absolute evaluations at two times into world-space
+  velocity per evaluated vertex (topology change rejects), with
+  barycentric face interpolation and camera motion projection.
+  Evidence in `render_depth4_tests.blood` (guide pdf math and
+  mean agreement, volume partition/attenuation/off-identity,
+  secondary coverage ranking, temporal-denoise
+  identity/history/rejection, tile assembly/checkpoint
+  resume/tamper rejection, temporal row bands, GI sequence
+  chunk/scrub/denoise identity, analytical vertex velocity,
+  protocol buffers/rejections, job one-shot byte equality).
 - Protocol: `render.image` returns a base64 PNG/PPM plus stats;
   `observe.buffers` returns selected AOV arrays (`object_ids`,
   `material_ids`, `depths`, `normals`, `coverage`, linear `rgb`).
@@ -138,8 +188,9 @@ alone; volumetrics in the GI path and guiding are later M16 slices.
   `render.image`/`observe.buffers` accept the same options plus
   `time`/`animation`/`cloners`, and `observe.buffers` gains the
   `motion_vectors` + `motion_valid` buffers. Temporal single-frame
-  jobs reject at submit (bounded one-shot work; long temporal work
-  chunks as a sequence job). Note the still physical path spreads
+  jobs chunk by rows when GI is enabled (slice 4); temporal
+  non-GI jobs reject at submit (bounded one-shot work; long
+  temporal work chunks as a sequence job). Note the still physical path spreads
   its spatial samples over the aperture disk, so the degenerate
   delegate inherits that sample semantics exactly.
 
@@ -162,23 +213,25 @@ alone; volumetrics in the GI path and guiding are later M16 slices.
 
 ## Limitations
 
-- Volumetrics in the GI path, guiding, rough-refraction blur and
-  absorption volumes remain M16. The denoiser is a single-frame
-  bilateral filter (no temporal accumulation or learned model);
-  cryptomatte coverage is primary-sample area only (no secondary
-  IDs); emissive radiance is constant per triangle. Motion blur is
-  uniform shutter
-  sampling (no rolling shutter); deforming topology tracks the
-  barycentric point on the evaluated triangle until per-vertex
-  velocity lands. Camera rigs are native-only in temporal renders
-  (no protocol rig parameter yet).
+- Rough-refraction blur and absorption volumes remain M16.
+  Guiding is source-guided only (no learned spatial-directional
+  cache); the volume model is the still path's single-scatter
+  inscatter with shadow march and multiple-scatter term, marched
+  per segment (no equiangular sampling or volume phase-function
+  choice). Denoising is bilateral + temporal reprojection (no
+  learned model); cryptomatte covers primary and first-bounce
+  IDs (no deeper ranks); emissive radiance is constant per
+  triangle. Motion blur is uniform shutter sampling (no rolling
+  shutter). Camera rigs are native-only in temporal renders (no
+  protocol rig parameter yet). Dedicated-hardware p95 budgets and
+  independent visual review remain open for #159 acceptance.
 - Area lights use stratified point sampling, not LTC; spot/area
   contribution to the one-bounce reflection term is not included
   (direct term only).
 - Transmission/dielectric transport is wired into the GI path
   (authored `Transmission` records refract/reflect by Fresnel
   roulette); the still `render_image` path remains opaque.
-- CPU only; no path guiding or learned denoising.
+- CPU only; no learned denoising.
   Primary, shadow, environment-occlusion and reflection rays trace
   through the TLAS/BLAS hierarchy (built once per render call);
   `render_image_reference` keeps the brute-force trace as the

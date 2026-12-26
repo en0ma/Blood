@@ -837,6 +837,98 @@ class Character2(unittest.TestCase):
         self.assertIn("result", out[5])
 
 
+class RenderSlice4(unittest.TestCase):
+    """M16 slice 4 (#159) over the real serve transport."""
+
+    def test_render_slice4_ops(self):
+        # Guiding + volumetrics + secondary cryptomatte buffers,
+        # temporal GI job by rows, GI sequence with temporal
+        # denoising -- generic ops only, job == one-shot.
+        def serve(lines):
+            proc = run_engine(["serve"], "\n".join(
+                json.dumps(x) for x in lines) + "\n")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return [json.loads(x) for x in proc.stdout.splitlines()]
+
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params}
+
+        observe_params = {
+            "width": 16, "height": 12, "seed": 7, "gi_samples": 8,
+            "temporal_samples": 2, "gi_guiding": True,
+            "volumes": True,
+            "buffers": ["motion_vectors", "volume",
+                        "cryptomatte_secondary_object_ids"]}
+        out = serve([
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [1, 1, 1],
+                  "origin": [0, 0.5, 0]}),
+            call(2, "observe.buffers", observe_params),
+            call(3, "job.submit",
+                 {"method": "observe.buffers", "chunk_size": 5,
+                  "params": observe_params}),
+            call(4, "render.sequence",
+                 {"width": 16, "height": 12, "seed": 7,
+                  "frame_count": 3, "gi_samples": 8,
+                  "physical_camera": {"eye": [0, 1.2, 5],
+                                      "target": [0, 0.6, 0]},
+                  "temporal_samples": 2,
+                  "gi_temporal_denoise": True}),
+        ])
+        for entry in out:
+            self.assertNotIn("error", entry, entry)
+        direct = out[1]["result"]
+        self.assertIn("mean_volume", direct)
+        self.assertIn("guided_bounces", direct)
+        self.assertEqual(len(direct["volume"]), 16 * 12)
+        self.assertEqual(
+            len(direct["cryptomatte_secondary_object_ids"]),
+            16 * 12 * 4)
+        sequence = out[3]["result"]
+        self.assertEqual(sequence["gi_samples"], 8)
+        self.assertTrue(sequence["gi_temporal_denoise"])
+        self.assertEqual(len(sequence["frames"]), 3)
+        self.assertGreater(sequence["frames"][1]["history_pixels"], 0)
+        self.assertIn("mean_volume", sequence["frames"][1])
+        # Poll the temporal GI job in a fresh session is not
+        # possible (jobs are session state), so submit + poll in
+        # one serve process and compare against one-shot there.
+        lines = [
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [1, 1, 1],
+                  "origin": [0, 0.5, 0]}),
+            call(2, "observe.buffers", observe_params),
+            call(3, "job.submit",
+                 {"method": "observe.buffers", "chunk_size": 5,
+                  "params": observe_params}),
+        ]
+        proc = subprocess.Popen([ENGINE, "serve"],
+                                stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        try:
+            def send(obj):
+                proc.stdin.write(json.dumps(obj) + "\n")
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())
+            send(lines[0])
+            one_shot = send(lines[1])["result"]
+            handle = send(lines[2])["result"]["handle"]
+            job_result = None
+            for attempt in range(10):
+                polled = send(call(10 + attempt, "job.poll",
+                                   {"handle": handle,
+                                    "chunks": 2}))["result"]
+                if polled["state"] == "completed":
+                    job_result = polled["result"]
+                    break
+            self.assertIsNotNone(job_result)
+            self.assertEqual(job_result, one_shot)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=60)
+
+
 class ProjectFileTransport(unittest.TestCase):
     """Gate A #116: authored project files across fresh processes."""
 
