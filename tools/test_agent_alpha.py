@@ -177,6 +177,36 @@ class CliModes(unittest.TestCase):
             self.assertIn(phase, data["phases"])
             self.assertGreater(data["phases"][phase]["ops"], 0)
 
+    def test_archviz_fixture(self):
+        # M29 (#172): archviz interior/exterior, Boolean openings,
+        # GI + HDR, save/reopen, defect/repair preserving IDs.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = os.path.join(tmp, "report.json")
+            hdr = os.path.join(tmp, "exterior.hdr")
+            proc = subprocess.run(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", "archviz_fixture.py"),
+                 "--engine", ENGINE, "--report", report,
+                 "--hdr", hdr],
+                capture_output=True, text=True, timeout=180)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(report) as fh:
+                data = json.load(fh)
+            self.assertEqual(data["schema"], "archviz-fixture/1")
+            self.assertEqual(data["status"], "pass")
+            self.assertGreater(data["assertions"], 40)
+            self.assertGreater(
+                data["evidence"]["renders"]["interior_gi"]
+                ["mean_rgb_gi"],
+                data["evidence"]["renders"]["interior_gi"]
+                ["mean_rgb_direct"])
+            self.assertEqual(data["evidence"]["defect"]
+                             ["sofa_pixels_after"], 0)
+            self.assertGreater(data["evidence"]["document"]["bytes"],
+                               1000)
+            with open(hdr, "rb") as fh:
+                self.assertEqual(fh.read(2), b"#?")
+
 
     def test_product_viz_fixture(self):
         # M29 domain fixture 1 (#172): studio product scene, stored
