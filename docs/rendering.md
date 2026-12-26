@@ -72,8 +72,11 @@ does not close any acceptance checkbox on its own.
   (direct term only).
 - Transmission/dielectric transport exists in the TLAS path
   (`render_tlas`) but is not wired into `render_image` yet.
-- Uniform sampling only: no adaptive sampling, no denoiser, CPU only,
-  no acceleration structure in this path (brute-force trace per sample;
-  BVH/TLAS paths remain available for primary rays).
+- Uniform sampling only: no adaptive sampling, no denoiser, CPU only.
+  Primary, shadow, environment-occlusion and reflection rays trace
+  through the TLAS/BLAS hierarchy (built once per render call);
+  `render_image_reference` keeps the brute-force trace as the
+  equivalence oracle (see `docs/performance.md` for measurements
+  and the bounded grazing-ray divergence).
 - PNG encoder uses stored (uncompressed) zlib blocks: correct but
   larger than a filtered/deflated encoder would produce.
