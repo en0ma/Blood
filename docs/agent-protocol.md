@@ -101,11 +101,14 @@ protocol version 0.2:
   -32008 job not found, -32009 job conflict (retryable).
 - **Background jobs with cost reporting**: `job.submit` pins a
   snapshot of the routed scene/branch bound to project generation and
-  base revision, for `render.image`, `observe.buffers`, `io.export`,
+  base revision, for `render.image`, `observe.buffers`,
+  `render.sequence` (frame-chunked; manifest identical to one-shot),
+  `io.export`,
   `sim.step`, `physics.step`, `scene.evaluate`, `animate.evaluate`
   and `mograph.evaluate`. Execution is cooperative and honest about
   the single process: there is no worker thread, `job.poll` advances
-  bounded deterministic chunks (render rows, sim/physics steps) and
+  bounded deterministic chunks (render rows, sequence frames,
+  sim/physics steps) and
   `job.status` is a pure read. Read-only jobs observe the pin even
   after live edits; mutating jobs stage on the pin and commit
   atomically as one undoable step only if the live target is still at

@@ -148,6 +148,36 @@ class CliModes(unittest.TestCase):
                 self.assertIn("blood-project/1", fh.read())
 
 
+    def test_gate_b_title_fixture(self):
+        # Gate B (#172/#168): 120-frame 5s title, chunked sequence
+        # job + mid-sequence save/reopen + defect/repair + retime.
+        proc = subprocess.run(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "gate_b_title.py"),
+             "--engine", ENGINE, "--json"],
+            capture_output=True, text=True, timeout=180)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["schema"], "gate-b-title/1")
+        self.assertEqual(data["status"], "pass")
+        self.assertGreater(data["assertions"], 500)
+        self.assertEqual(data["evidence"]["object_ids"],
+                         list(range(13)))
+        self.assertEqual(data["evidence"]["full"]["distinct_digests"],
+                         120)
+        self.assertEqual(data["evidence"]["full"]["hierarchy_builds"], 1)
+        self.assertGreaterEqual(
+            data["evidence"]["full"]["hierarchy_refits"], 1)
+        self.assertEqual(data["evidence"]["defect"]["object"], 2)
+        self.assertGreater(
+            data["evidence"]["timing"]["per_frame_ms_median"], 0)
+        for phase in ("build", "first_half_and_save",
+                      "second_half_and_proofs", "defect_and_repair",
+                      "retime_after_reload"):
+            self.assertIn(phase, data["phases"])
+            self.assertGreater(data["phases"][phase]["ops"], 0)
+
+
 class McpAdapter(unittest.TestCase):
     def run_mcp(self, messages):
         proc = subprocess.run(
