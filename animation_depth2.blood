@@ -1,0 +1,1054 @@
+namespace spatial
+
+// M25 animation depth slice 2 (issue #168): clip time maps/masks on
+// bindings, bounded typed driver expressions with cycle rejection,
+// parent/point/orient/aim/spring constraints, timeline markers and
+// takes, animation retargeting, camera animation channels (18..29,
+// read/write in animation.blood), and adaptive baking with reported
+// error bounds. Everything here is authored data on AnimationAsset,
+// serialized in blood-project/1 (fields omitted when empty, so older
+// documents stay byte-identical) and evaluated inside the existing
+// atomic Scene.evaluate_animation pipeline:
+//
+//   take time map -> bindings (clip map/mask) -> drivers (topological
+//   order over declared channel dependencies) -> constraints
+//   (dependency order, kind priority parent<point<orient<aim<spring)
+//
+// Pure parts (bindings, drivers, parent/point/orient/aim) are exact
+// functions of evaluation time: sequential playback and random-access
+// scrubbing agree bit-for-bit. The spring constraint is the one
+// stateful piece: it integrates at fixed 1/240 substeps from a
+// checkpoint stored on the asset; evaluating backwards, or jumping
+// more than two seconds, restarts the checkpoint at the object's
+// current world origin with zero velocity (documented restart rule).
+
+pub fn animation_max_drivers() -> u64 { 1024 }
+pub fn animation_max_constraints() -> u64 { 1024 }
+pub fn animation_max_markers() -> u64 { 4096 }
+pub fn animation_max_takes() -> u64 { 256 }
+pub fn animation_max_expr_nodes() -> u64 { 256 }
+pub fn animation_max_expr_depth() -> u64 { 16 }
+
+fn anim2_finite(v: f64) -> bool { v.is_finite() }
+fn anim2_vec_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn anim2_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+// --- Clip time maps and masks --------------------------------------------
+//
+// A ClipMap places a binding's layer stack on the timeline. Phase
+// u = (t - start) / (end - start); cycle mode decides u outside the
+// authored range: 0 clamp (inactive outside [start, end], mask 0),
+// 1 loop (u wraps with period end-start for all t; an exact period
+// boundary maps to u = 0), 2 pingpong (u mirrors with period
+// 2*(end-start)). Easing shapes u before mapping to local stack time:
+// 0 linear, 1 smoothstep, 2 ease-in (u^2), 3 ease-out (1-(1-u)^2).
+// local = local_start + eased_u * (local_end - local_start) + offset;
+// local_end < local_start plays the stack in reverse. The mask is
+// mask_weight scaled by a fade envelope: within each period, the
+// first fade_in seconds ramp 0->1 and the last fade_out seconds ramp
+// 1->0 (smoothstep ramps; fades longer than the period overlap by
+// taking the smaller ramp). A masked override blends toward the
+// captured base; a masked additive scales the added value.
+
+pub struct ClipMap {
+    pub start: f64
+    pub end: f64
+    pub local_start: f64
+    pub local_end: f64
+    pub cycle: u64
+    pub offset: f64
+    pub ease: u64
+    pub fade_in: f64
+    pub fade_out: f64
+    pub mask_weight: f64
+}
+
+pub fn ClipMap.new(start: f64, end: f64, local_start: f64, local_end: f64, cycle: u64) -> Option<ClipMap> {
+    let clip = ClipMap {
+        start: start, end: end, local_start: local_start, local_end: local_end
+        cycle: cycle, offset: 0.0, ease: 0, fade_in: 0.0, fade_out: 0.0, mask_weight: 1.0
+    }
+    if clip.valid() { return .Some(clip) }
+    .None
+}
+
+pub fn ClipMap.valid(c: ClipMap) -> bool {
+    if !anim2_finite(c.start) || !anim2_finite(c.end) || c.end <= c.start { return false }
+    if !anim2_finite(c.local_start) || !anim2_finite(c.local_end) { return false }
+    if c.cycle > 2 || c.ease > 3 { return false }
+    if !anim2_finite(c.offset) { return false }
+    if !anim2_finite(c.fade_in) || c.fade_in < 0.0 { return false }
+    if !anim2_finite(c.fade_out) || c.fade_out < 0.0 { return false }
+    if !anim2_finite(c.mask_weight) || c.mask_weight < 0.0 || c.mask_weight > 1.0 { return false }
+    true
+}
+
+fn anim2_smooth(u: f64) -> f64 {
+    let x = u.max(0.0).min(1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Map timeline time to (local stack time, mask weight). Mask 0 means
+/// the clip contributes nothing at this time (clamp mode outside the
+/// authored range); local time is still the clamped endpoint.
+pub fn ClipMap.map_time(c: ClipMap, time: f64) -> Option<(f64, f64)> {
+    if !c.valid() || !time.is_finite() { return .None }
+    let span = c.end - c.start
+    let raw = (time - c.start) / span
+    let u = 0.0
+    let active = true
+    let period_pos = 0.0
+    if c.cycle == 0 {
+        if raw < 0.0 || raw > 1.0 { active = false }
+        u = raw.max(0.0).min(1.0)
+        period_pos = u * span
+    } else if c.cycle == 1 {
+        u = raw - raw.floor()
+        period_pos = u * span
+    } else {
+        let doubled = raw - 2.0 * (raw / 2.0).floor()
+        if doubled <= 1.0 { u = doubled } else { u = 2.0 - doubled }
+        period_pos = doubled * span
+        if period_pos > span { period_pos = 2.0 * span - period_pos }
+    }
+    let eased = u
+    if c.ease == 1 { eased = anim2_smooth(u) }
+    if c.ease == 2 { eased = u * u }
+    if c.ease == 3 { eased = 1.0 - (1.0 - u) * (1.0 - u) }
+    let local = c.local_start + eased * (c.local_end - c.local_start) + c.offset
+    if !local.is_finite() { return .None }
+    if !active { return .Some((local, 0.0)) }
+    let envelope: f64 = 1.0
+    if c.fade_in > 0.0 { envelope = envelope.min(anim2_smooth(period_pos / c.fade_in)) }
+    if c.fade_out > 0.0 { envelope = envelope.min(anim2_smooth((span - period_pos) / c.fade_out)) }
+    .Some((local, c.mask_weight * envelope))
+}
+
+// --- Driver expressions ----------------------------------------------------
+//
+// Bounded typed expression tree. Only whitelisted arithmetic and
+// channel reads: 0 constant, 1 channel read (channel/target), 2 time,
+// 3 add, 4 subtract, 5 multiply, 6 divide, 7 negate, 8 min, 9 max,
+// 10 clamp(x, lo, hi), 11 sin, 12 cos, 13 abs, 14 sqrt, 15 power,
+// 16 lerp(a, b, t). Division by zero, sqrt of a negative, a
+// non-finite intermediate, or clamp with lo > hi reject evaluation
+// atomically. Declared dependencies are exactly the channel reads.
+
+pub struct AnimExpr {
+    pub kind: u64
+    pub value: f64
+    pub channel: u64
+    pub target: u64
+    pub children: Vec<AnimExpr>
+}
+
+pub fn AnimExpr.constant(value: f64) -> AnimExpr {
+    AnimExpr { kind: 0, value: value, channel: 0, target: 0, children: [] }
+}
+pub fn AnimExpr.time() -> AnimExpr {
+    AnimExpr { kind: 2, value: 0.0, channel: 0, target: 0, children: [] }
+}
+pub fn AnimExpr.read(channel: u64, target: u64) -> AnimExpr {
+    AnimExpr { kind: 1, value: 0.0, channel: channel, target: target, children: [] }
+}
+pub fn AnimExpr.unary(kind: u64, child: AnimExpr) -> AnimExpr {
+    AnimExpr { kind: kind, value: 0.0, channel: 0, target: 0, children: [child.clone()] }
+}
+pub fn AnimExpr.binary(kind: u64, a: AnimExpr, b: AnimExpr) -> AnimExpr {
+    AnimExpr { kind: kind, value: 0.0, channel: 0, target: 0, children: [a.clone(), b.clone()] }
+}
+pub fn AnimExpr.ternary(kind: u64, a: AnimExpr, b: AnimExpr, c: AnimExpr) -> AnimExpr {
+    AnimExpr { kind: kind, value: 0.0, channel: 0, target: 0, children: [a.clone(), b.clone(), c.clone()] }
+}
+
+fn anim2_expr_arity(kind: u64) -> Option<u64> {
+    if kind <= 2 { return .Some(0) }
+    if kind == 7 || kind == 11 || kind == 12 || kind == 13 || kind == 14 { return .Some(1) }
+    if kind == 10 || kind == 16 { return .Some(3) }
+    if kind <= 16 { return .Some(2) }
+    .None
+}
+
+pub fn AnimExpr.node_count(e: AnimExpr) -> u64 {
+    let total: u64 = 1
+    for i in 0..e.children.len() { total += e.children[i].clone().node_count() }
+    total
+}
+
+fn anim2_expr_valid(e: AnimExpr, depth: u64) -> bool {
+    if depth > animation_max_expr_depth() { return false }
+    if anim2_expr_arity(e.kind) is .Some(arity) {
+        if e.children.len() != arity { return false }
+    } else { return false }
+    if e.kind == 0 && !e.value.is_finite() { return false }
+    if e.kind == 1 && !anim_channel_valid(e.channel) { return false }
+    for i in 0..e.children.len() {
+        if !anim2_expr_valid(e.children[i].clone(), depth + 1) { return false }
+    }
+    true
+}
+
+pub fn AnimExpr.valid(e: AnimExpr) -> bool {
+    e.node_count() <= animation_max_expr_nodes() && anim2_expr_valid(e, 0)
+}
+
+/// Declared dependencies: every (channel, target) the expression reads.
+pub fn AnimExpr.dependencies(e: AnimExpr) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    if e.kind == 1 { found.push((e.channel, e.target)) }
+    for i in 0..e.children.len() {
+        for dep in e.children[i].clone().dependencies() { found.push(dep) }
+    }
+    found
+}
+
+fn anim2_expr_eval(s: Scene, e: AnimExpr, time: f64) -> Option<f64> {
+    let result = 0.0
+    if e.kind == 0 {
+        result = e.value
+    } else if e.kind == 2 {
+        result = time
+    } else if e.kind == 1 {
+        result = anim_read_slot(s, e.channel, e.target) ?? return .None
+    } else {
+        let a = anim2_expr_eval(s, e.children[0].clone(), time) ?? return .None
+        if e.children.len() == 1 {
+            if e.kind == 7 { result = 0.0 - a }
+            else if e.kind == 11 { result = a.sin() }
+            else if e.kind == 12 { result = a.cos() }
+            else if e.kind == 13 { result = a.abs() }
+            else {
+                if a < 0.0 { return .None }
+                result = a.sqrt()
+            }
+        } else {
+            let b = anim2_expr_eval(s, e.children[1].clone(), time) ?? return .None
+            if e.kind == 3 { result = a + b }
+            else if e.kind == 4 { result = a - b }
+            else if e.kind == 5 { result = a * b }
+            else if e.kind == 6 {
+                if b == 0.0 { return .None }
+                result = a / b
+            } else if e.kind == 8 { result = a.min(b) }
+            else if e.kind == 9 { result = a.max(b) }
+            else if e.kind == 15 { result = a.pow(b) }
+            else {
+                let c = anim2_expr_eval(s, e.children[2].clone(), time) ?? return .None
+                if e.kind == 10 {
+                    if b > c { return .None }
+                    result = a.max(b).min(c)
+                } else {
+                    result = a + (c - a) * b
+                }
+            }
+        }
+    }
+    if !result.is_finite() { return .None }
+    .Some(result)
+}
+
+/// One driver: writes an expression result to a channel slot.
+/// Mode 0 override (slot = expr), 1 additive (slot = captured base +
+/// expr). The base is captured when the driver is added.
+pub struct AnimDriver {
+    pub channel: u64
+    pub target: u64
+    pub mode: u64
+    pub base: f64
+    pub expr: AnimExpr
+}
+
+// --- Constraints -----------------------------------------------------------
+//
+// Kinds: 0 parent (world pose follows the target with the relative
+// transform captured at add time), 1 point (world origin follows the
+// target-space offset captured at add time), 2 orient (world basis
+// rotation follows the target with captured relative rotation; own
+// origin and column lengths kept), 3 aim (a cardinal local axis is
+// rotated to point at the target origin, up hint breaks the roll;
+// own origin and column lengths kept), 4 spring (world origin is
+// pulled toward the point-constraint goal by a damped spring
+// integrated at fixed 1/240 substeps from the stored checkpoint).
+// Weight blends the constrained pose with the pre-constraint pose
+// (origin lerp, basis column lerp re-orthonormalised at the original
+// column lengths). Residual is measured after application and stored
+// for inspection: origin distance for parent/point/spring, basis
+// column deviation for orient, 1 - dot for aim.
+
+pub struct AnimConstraint {
+    pub kind: u64
+    pub object: u64
+    pub target: u64
+    pub weight: f64
+    pub axis: Vec3
+    pub up: Vec3
+    pub stiffness: f64
+    pub damping: f64
+    pub offset: Vec3
+    pub relative: Transform
+    pub spring_pos: Vec3
+    pub spring_vel: Vec3
+    pub spring_time: f64
+    pub spring_live: bool
+    pub residual: f64
+    pub lengths: Vec3
+}
+
+pub struct AnimMarker {
+    pub time: f64
+    pub name: str
+}
+
+/// A named timeline range. While a take is active, evaluation time is
+/// clamped into [start, end] and mapped by
+/// offset + (t - start) * speed before bindings/drivers/constraints
+/// sample. Speed must be positive; reverse playback is expressed
+/// with clip maps, keeping take mapping monotone for markers.
+pub struct AnimTake {
+    pub name: str
+    pub start: f64
+    pub end: f64
+    pub speed: f64
+    pub offset: f64
+}
+
+pub fn AnimTake.valid(t: AnimTake) -> bool {
+    t.name.len() > 0 && t.name.len() <= 128
+        && t.start.is_finite() && t.end.is_finite() && t.end > t.start
+        && t.speed.is_finite() && t.speed > 0.0 && t.offset.is_finite()
+}
+
+fn anim2_take_time(asset: AnimationAsset, time: f64) -> f64 {
+    if asset.active_take is .Some(index) {
+        if index < asset.takes.len() {
+            let take = asset.takes[index].clone()
+            let clamped = time.max(take.start).min(take.end)
+            return take.offset + (clamped - take.start) * take.speed
+        }
+    }
+    time
+}
+
+/// Binding value at timeline time: take mapping is applied by the
+/// caller; here the clip map/mask (if any) shapes the stack sample.
+fn anim2_binding_value(binding: AnimBinding, time: f64) -> Option<f64> {
+    let local = time
+    let mask = 1.0
+    if binding.clip is .Some(clip) {
+        if clip.map_time(time) is .Some(mapped) {
+            local = mapped.0
+            mask = mapped.1
+        } else { return .None }
+    }
+    if binding.stack.sample(local) is .Some(sampled) {
+        if binding.mode == 1 { return .Some(binding.base + sampled * mask) }
+        return .Some(binding.base + (sampled - binding.base) * mask)
+    }
+    .None
+}
+
+// Driver dependency graph: an edge driver -> driver when the first
+// reads a slot the second writes. Cycles reject at add time and at
+// evaluation (authored documents are validated on open too).
+fn anim2_driver_order(drivers: Vec<AnimDriver>) -> Option<Vec<u64>> {
+    let done: Vec<bool> = []
+    for i in 0..drivers.len() { done.push(false) }
+    let order: Vec<u64> = []
+    for round in 0..drivers.len() {
+        let progressed = false
+        for i in 0..drivers.len() {
+            if done[i] { continue }
+            let ready = true
+            for dep in drivers[i].clone().expr.dependencies() {
+                for j in 0..drivers.len() {
+                    if j != i && !done[j] && drivers[j].channel == dep.0 && drivers[j].target == dep.1 {
+                        ready = false
+                    }
+                }
+            }
+            if ready {
+                done[i] = true
+                order.push(i)
+                progressed = true
+            }
+        }
+        if order.len() == drivers.len() { return .Some(order) }
+        if !progressed { return .None }
+    }
+    if order.len() == drivers.len() { return .Some(order) }
+    .None
+}
+
+fn anim2_apply_drivers(mut s: Scene, id: u64, time: f64) -> bool {
+    let drivers = s.animations[id].drivers.clone()
+    if drivers.len() == 0 { return true }
+    if anim2_driver_order(drivers.clone()) is .Some(order) {
+        for step in 0..order.len() {
+            let driver = drivers[order[step]].clone()
+            if anim2_expr_eval(s, driver.expr.clone(), time) is .Some(value) {
+                let written = value
+                if driver.mode == 1 { written = driver.base + value }
+                if !anim_write_slot(mut s, driver.channel, driver.target, written) { return false }
+                if driver.channel <= 5 || (driver.channel >= 15 && driver.channel <= 17) {
+                    s.mark_dirty(driver.target)
+                }
+            } else { return false }
+        }
+        return true
+    }
+    false
+}
+
+fn anim2_orthonormal(x: Vec3, y: Vec3, z: Vec3, lengths: Vec3) -> Option<Transform> {
+    if x.unit() is .Some(xu) {
+        let y_orth = y.sub(xu.scale(y.dot(xu)))
+        if y_orth.unit() is .Some(yu) {
+            let zu = xu.cross(yu)
+            if z.dot(zu) < 0.0 { return .None }
+            return .Some(Transform {
+                x: xu.scale(lengths.x), y: yu.scale(lengths.y), z: zu.scale(lengths.z)
+                origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            })
+        }
+    }
+    .None
+}
+
+fn anim2_blend_pose(current: Transform, desired: Transform, weight: f64, lengths: Vec3) -> Option<Transform> {
+    if weight >= 1.0 { return .Some(desired) }
+    let bx = current.x.scale(1.0 - weight).add(desired.x.scale(weight))
+    let by = current.y.scale(1.0 - weight).add(desired.y.scale(weight))
+    let bz = current.z.scale(1.0 - weight).add(desired.z.scale(weight))
+    if anim2_orthonormal(bx, by, bz, lengths) is .Some(found) {
+        let basis = found
+        basis.origin = current.origin.scale(1.0 - weight).add(desired.origin.scale(weight))
+        return .Some(basis)
+    }
+    .None
+}
+
+fn anim2_x_axis() -> Vec3 { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+fn anim2_z_axis() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+
+fn anim2_aim_basis(current: Transform, axis: Vec3, up: Vec3, goal: Vec3, lengths: Vec3) -> Option<Transform> {
+    if goal.sub(current.origin).unit() is .Some(forward) {
+        let columns: Vec<Vec3> = [Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }]
+        let index: u64 = 2
+        let sign = 1.0
+        if axis.x.abs() > 0.5 { index = 0; sign = axis.x }
+        if axis.y.abs() > 0.5 { index = 1; sign = axis.y }
+        if axis.z.abs() > 0.5 { index = 2; sign = axis.z }
+        columns[index] = forward.scale(sign)
+        let reference = up
+        if reference.unit().is_none() { reference = Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+        if index == 2 {
+            if reference.cross(columns[2]).unit() is .Some(xu) {
+                columns[0] = xu
+                columns[1] = columns[2].cross(xu)
+            } else if anim2_x_axis().cross(columns[2]).unit() is .Some(xu) {
+                columns[0] = xu
+                columns[1] = columns[2].cross(xu)
+            } else { return .None }
+        } else if index == 0 {
+            if columns[0].cross(reference).unit() is .Some(zu) {
+                columns[2] = zu
+                columns[1] = zu.cross(columns[0])
+            } else if columns[0].cross(anim2_z_axis()).unit() is .Some(zu) {
+                columns[2] = zu
+                columns[1] = zu.cross(columns[0])
+            } else { return .None }
+        } else {
+            if anim2_z_axis().cross(columns[1]).unit() is .Some(xu) {
+                columns[0] = xu
+                columns[2] = xu.cross(columns[1])
+            } else if anim2_x_axis().cross(columns[1]).unit() is .Some(xu) {
+                columns[0] = xu
+                columns[2] = xu.cross(columns[1])
+            } else { return .None }
+        }
+        return .Some(Transform {
+            x: columns[0].scale(lengths.x), y: columns[1].scale(lengths.y)
+            z: columns[2].scale(lengths.z), origin: current.origin
+        })
+    }
+    .None
+}
+
+// Constraint dependency order: a constraint whose target object is
+// itself constrained evaluates after that constraint; ties break by
+// kind priority then insertion order. Cycles reject.
+fn anim2_constraint_order(constraints: Vec<AnimConstraint>) -> Option<Vec<u64>> {
+    let done: Vec<bool> = []
+    for i in 0..constraints.len() { done.push(false) }
+    let order: Vec<u64> = []
+    for round in 0..constraints.len() {
+        let progressed = false
+        for kind in 0..5 {
+            for i in 0..constraints.len() {
+                if done[i] || constraints[i].kind != kind { continue }
+                let ready = true
+                for j in 0..constraints.len() {
+                    if j != i && !done[j] && constraints[j].object == constraints[i].target {
+                        ready = false
+                    }
+                }
+                if ready {
+                    done[i] = true
+                    order.push(i)
+                    progressed = true
+                }
+            }
+        }
+        if order.len() == constraints.len() { return .Some(order) }
+        if !progressed { return .None }
+    }
+    if order.len() == constraints.len() { return .Some(order) }
+    .None
+}
+
+fn anim2_set_world(mut s: Scene, object: u64, world: Transform) -> bool {
+    if world.inverse().is_none() { return false }
+    if s.objects[object].parent is .Some(parent) {
+        if s.world(parent) is .Some(parent_world) {
+            if parent_world.inverse() is .Some(inv) {
+                s.objects[object].local = inv.compose(world)
+                s.mark_dirty(object)
+                return true
+            }
+        }
+        return false
+    }
+    s.objects[object].local = world
+    s.mark_dirty(object)
+    true
+}
+
+fn anim2_apply_constraint(mut s: Scene, id: u64, index: u64, time: f64) -> bool {
+    let constraint = s.animations[id].constraints[index].clone()
+    let current = s.world(constraint.object) ?? return false
+    let target_world = s.world(constraint.target) ?? return false
+    let desired = current
+    if constraint.kind == 0 {
+        desired = target_world.compose(constraint.relative)
+    } else if constraint.kind == 1 {
+        desired.origin = target_world.point(constraint.offset)
+    } else if constraint.kind == 2 {
+        let lengths = constraint.lengths
+        let rel = constraint.relative
+        if anim2_orthonormal(target_world.vector(rel.x), target_world.vector(rel.y), target_world.vector(rel.z), lengths) is .Some(basis) {
+            desired.x = basis.x
+            desired.y = basis.y
+            desired.z = basis.z
+        } else { return false }
+    } else if constraint.kind == 3 {
+        if anim2_aim_basis(current, constraint.axis, constraint.up, target_world.origin, constraint.lengths) is .Some(aimed) {
+            desired = aimed
+        } else { return false }
+    } else if constraint.kind == 4 {
+        let goal = target_world.point(constraint.offset)
+        let state = constraint
+        if !state.spring_live || time < state.spring_time || time - state.spring_time > 2.0 {
+            state.spring_pos = current.origin
+            state.spring_vel = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            state.spring_time = time
+            state.spring_live = true
+        }
+        let remaining = time - state.spring_time
+        let steps = (remaining * 240.0).ceil().to_u64()
+        if steps > 0 {
+            let dt = remaining / steps.to_f64()
+            for step in 0..steps {
+                let accel = goal.sub(state.spring_pos).scale(constraint.stiffness)
+                    .sub(state.spring_vel.scale(constraint.damping))
+                state.spring_vel = state.spring_vel.add(accel.scale(dt))
+                state.spring_pos = state.spring_pos.add(state.spring_vel.scale(dt))
+                if !anim2_vec_finite(state.spring_pos) || !anim2_vec_finite(state.spring_vel) { return false }
+            }
+            state.spring_time = time
+        }
+        s.animations[id].constraints[index].spring_pos = state.spring_pos
+        s.animations[id].constraints[index].spring_vel = state.spring_vel
+        s.animations[id].constraints[index].spring_time = state.spring_time
+        s.animations[id].constraints[index].spring_live = true
+        desired.origin = state.spring_pos
+    } else { return false }
+    if anim2_blend_pose(current, desired, constraint.weight, constraint.lengths) is .Some(blended) {
+        if !anim2_set_world(mut s, constraint.object, blended) { return false }
+    } else { return false }
+    // Residual against the unblended goal, measured on the result.
+    if s.world(constraint.object) is .Some(after) {
+        let residual = 0.0
+        if constraint.kind == 2 {
+            residual = anim2_len(after.x.sub(desired.x)) + anim2_len(after.y.sub(desired.y))
+                + anim2_len(after.z.sub(desired.z))
+        } else if constraint.kind == 3 {
+            if after.vector(constraint.axis).unit() is .Some(dir) {
+                if target_world.origin.sub(after.origin).unit() is .Some(goal_dir) {
+                    residual = 1.0 - dir.dot(goal_dir)
+                }
+            }
+        } else {
+            residual = anim2_len(after.origin.sub(desired.origin))
+        }
+        s.animations[id].constraints[index].residual = residual
+    }
+    true
+}
+
+fn anim2_apply_constraints(mut s: Scene, id: u64, time: f64) -> bool {
+    let constraints = s.animations[id].constraints.clone()
+    if constraints.len() == 0 { return true }
+    if anim2_constraint_order(constraints) is .Some(order) {
+        for step in 0..order.len() {
+            if !anim2_apply_constraint(mut s, id, order[step], time) { return false }
+        }
+        return true
+    }
+    false
+}
+
+// --- Authoring API ---------------------------------------------------------
+
+pub fn Scene.set_animation_clip(mut s: Scene, expected: u64, id: u64, binding: u64, clip: Option<ClipMap>) -> bool {
+    if expected != s.revision || id >= s.animations.len() { return false }
+    if binding >= s.animations[id].bindings.len() { return false }
+    if clip is .Some(found) { if !found.valid() { return false } }
+    s.animations[id].bindings[binding].clip = clip.clone()
+    s.revision += 1
+    true
+}
+
+pub fn Scene.animation_clip(s: Scene, id: u64, binding: u64) -> Option<ClipMap> {
+    if id >= s.animations.len() || binding >= s.animations[id].bindings.len() { return .None }
+    s.animations[id].bindings[binding].clip
+}
+
+/// Add a driver. Rejects: invalid expression, a slot already written
+/// by a binding or another driver of this animation, an unreadable
+/// dependency slot, and dependency cycles (including self-reads).
+pub fn Scene.add_animation_driver(mut s: Scene, expected: u64, id: u64, channel: u64, target: u64, mode: u64, expr: AnimExpr) -> Option<u64> {
+    if expected != s.revision || id >= s.animations.len() { return .None }
+    if !anim_channel_valid(channel) || mode > 1 || !expr.valid() { return .None }
+    if s.animations[id].drivers.len() >= animation_max_drivers() { return .None }
+    for i in 0..s.animations[id].bindings.len() {
+        let binding = s.animations[id].bindings[i].clone()
+        if binding.channel == channel && binding.target == target { return .None }
+    }
+    for i in 0..s.animations[id].drivers.len() {
+        let driver = s.animations[id].drivers[i].clone()
+        if driver.channel == channel && driver.target == target { return .None }
+    }
+    for dep in expr.clone().dependencies() {
+        if dep.0 == channel && dep.1 == target { return .None }
+        if anim_read_slot(s, dep.0, dep.1).is_none() { return .None }
+    }
+    let base = anim_read_slot(s, channel, target) ?? return .None
+    let candidate = s.animations[id].drivers.clone()
+    candidate.push(AnimDriver { channel: channel, target: target, mode: mode, base: base, expr: expr.clone() })
+    if anim2_driver_order(candidate).is_none() { return .None }
+    let index = s.animations[id].drivers.len()
+    s.animations[id].drivers.push(AnimDriver { channel: channel, target: target, mode: mode, base: base, expr: expr.clone() })
+    s.revision += 1
+    .Some(index)
+}
+
+pub fn Scene.animation_driver_count(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.animations.len() { return .None }
+    .Some(s.animations[id].drivers.len())
+}
+
+pub fn Scene.animation_driver(s: Scene, id: u64, index: u64) -> Option<AnimDriver> {
+    if id >= s.animations.len() || index >= s.animations[id].drivers.len() { return .None }
+    .Some(s.animations[id].drivers[index].clone())
+}
+
+pub fn Scene.remove_animation_driver(mut s: Scene, expected: u64, id: u64, index: u64) -> bool {
+    if expected != s.revision || id >= s.animations.len() { return false }
+    if index >= s.animations[id].drivers.len() { return false }
+    let kept: Vec<AnimDriver> = []
+    for i in 0..s.animations[id].drivers.len() {
+        if i != index { kept.push(s.animations[id].drivers[i].clone()) }
+    }
+    s.animations[id].drivers = kept
+    s.revision += 1
+    true
+}
+
+fn anim2_is_ancestor(s: Scene, ancestor: u64, object: u64) -> bool {
+    let cursor = s.objects[object].parent
+    for i in 0..s.objects.len() {
+        if cursor is .Some(current) {
+            if current == ancestor { return true }
+            cursor = s.objects[current].parent
+        } else { return false }
+    }
+    false
+}
+
+/// Add a constraint, capturing maintained offsets from the current
+/// world poses. Rejects self-constraints, hierarchy cycles (the
+/// constrained object may not be an ancestor of its target),
+/// duplicate (kind, object) pairs, constraint dependency cycles,
+/// non-cardinal aim axes, and invalid spring parameters.
+pub fn Scene.add_animation_constraint(mut s: Scene, expected: u64, id: u64, kind: u64, object: u64, target: u64, weight: f64, axis: Vec3, up: Vec3, stiffness: f64, damping: f64) -> Option<u64> {
+    if expected != s.revision || id >= s.animations.len() || kind > 4 { return .None }
+    if object >= s.objects.len() || target >= s.objects.len() || object == target { return .None }
+    if !weight.is_finite() || weight < 0.0 || weight > 1.0 { return .None }
+    if !anim2_vec_finite(axis) || !anim2_vec_finite(up) { return .None }
+    if kind == 3 {
+        let cardinal = (axis.x.abs() == 1.0 && axis.y == 0.0 && axis.z == 0.0)
+            || (axis.y.abs() == 1.0 && axis.x == 0.0 && axis.z == 0.0)
+            || (axis.z.abs() == 1.0 && axis.x == 0.0 && axis.y == 0.0)
+        if !cardinal { return .None }
+    }
+    if kind == 4 {
+        if !stiffness.is_finite() || stiffness <= 0.0 { return .None }
+        if !damping.is_finite() || damping < 0.0 { return .None }
+    }
+    if s.animations[id].constraints.len() >= animation_max_constraints() { return .None }
+    if anim2_is_ancestor(s, object, target) { return .None }
+    for i in 0..s.animations[id].constraints.len() {
+        let existing = s.animations[id].constraints[i].clone()
+        if existing.kind == kind && existing.object == object { return .None }
+    }
+    let object_world = s.world(object) ?? return .None
+    let target_world = s.world(target) ?? return .None
+    let target_inv = target_world.inverse() ?? return .None
+    let constraint = AnimConstraint {
+        kind: kind, object: object, target: target, weight: weight
+        axis: axis, up: up, stiffness: stiffness, damping: damping
+        offset: target_inv.point(object_world.origin)
+        relative: target_inv.compose(object_world)
+        spring_pos: object_world.origin
+        spring_vel: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        spring_time: 0.0, spring_live: false, residual: 0.0
+        lengths: Vec3 { x: anim2_len(object_world.x), y: anim2_len(object_world.y), z: anim2_len(object_world.z) }
+    }
+    let candidate = s.animations[id].constraints.clone()
+    candidate.push(constraint.clone())
+    if anim2_constraint_order(candidate).is_none() { return .None }
+    let index = s.animations[id].constraints.len()
+    s.animations[id].constraints.push(constraint)
+    s.revision += 1
+    .Some(index)
+}
+
+pub fn Scene.animation_constraint_count(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.animations.len() { return .None }
+    .Some(s.animations[id].constraints.len())
+}
+
+pub fn Scene.animation_constraint(s: Scene, id: u64, index: u64) -> Option<AnimConstraint> {
+    if id >= s.animations.len() || index >= s.animations[id].constraints.len() { return .None }
+    .Some(s.animations[id].constraints[index].clone())
+}
+
+pub fn Scene.remove_animation_constraint(mut s: Scene, expected: u64, id: u64, index: u64) -> bool {
+    if expected != s.revision || id >= s.animations.len() { return false }
+    if index >= s.animations[id].constraints.len() { return false }
+    let kept: Vec<AnimConstraint> = []
+    for i in 0..s.animations[id].constraints.len() {
+        if i != index { kept.push(s.animations[id].constraints[i].clone()) }
+    }
+    s.animations[id].constraints = kept
+    s.revision += 1
+    true
+}
+
+/// Markers are kept sorted by time; (time, name) pairs are unique.
+pub fn Scene.add_animation_marker(mut s: Scene, expected: u64, id: u64, time: f64, name: str) -> Option<u64> {
+    if expected != s.revision || id >= s.animations.len() { return .None }
+    if !time.is_finite() || name.len() == 0 || name.len() > 128 { return .None }
+    if s.animations[id].markers.len() >= animation_max_markers() { return .None }
+    for i in 0..s.animations[id].markers.len() {
+        let marker = s.animations[id].markers[i].clone()
+        if marker.time == time && marker.name == name { return .None }
+    }
+    let markers: Vec<AnimMarker> = []
+    let inserted = false
+    let index: u64 = 0
+    for i in 0..s.animations[id].markers.len() {
+        let marker = s.animations[id].markers[i].clone()
+        if !inserted && time < marker.time {
+            index = markers.len()
+            markers.push(AnimMarker { time: time, name: name.clone() })
+            inserted = true
+        }
+        markers.push(marker)
+    }
+    if !inserted {
+        index = markers.len()
+        markers.push(AnimMarker { time: time, name: name.clone() })
+    }
+    s.animations[id].markers = markers
+    s.revision += 1
+    .Some(index)
+}
+
+pub fn Scene.animation_marker_count(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.animations.len() { return .None }
+    .Some(s.animations[id].markers.len())
+}
+
+pub fn Scene.animation_marker(s: Scene, id: u64, index: u64) -> Option<AnimMarker> {
+    if id >= s.animations.len() || index >= s.animations[id].markers.len() { return .None }
+    .Some(s.animations[id].markers[index].clone())
+}
+
+/// First marker strictly after `time` (timeline navigation).
+pub fn Scene.next_animation_marker(s: Scene, id: u64, time: f64) -> Option<AnimMarker> {
+    if id >= s.animations.len() || !time.is_finite() { return .None }
+    for i in 0..s.animations[id].markers.len() {
+        if s.animations[id].markers[i].time > time {
+            return .Some(s.animations[id].markers[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn Scene.remove_animation_marker(mut s: Scene, expected: u64, id: u64, index: u64) -> bool {
+    if expected != s.revision || id >= s.animations.len() { return false }
+    if index >= s.animations[id].markers.len() { return false }
+    let kept: Vec<AnimMarker> = []
+    for i in 0..s.animations[id].markers.len() {
+        if i != index { kept.push(s.animations[id].markers[i].clone()) }
+    }
+    s.animations[id].markers = kept
+    s.revision += 1
+    true
+}
+
+pub fn Scene.add_animation_take(mut s: Scene, expected: u64, id: u64, take: AnimTake) -> Option<u64> {
+    if expected != s.revision || id >= s.animations.len() || !take.valid() { return .None }
+    if s.animations[id].takes.len() >= animation_max_takes() { return .None }
+    for i in 0..s.animations[id].takes.len() {
+        if s.animations[id].takes[i].name == take.name { return .None }
+    }
+    let index = s.animations[id].takes.len()
+    s.animations[id].takes.push(take.clone())
+    s.revision += 1
+    .Some(index)
+}
+
+pub fn Scene.animation_take_count(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.animations.len() { return .None }
+    .Some(s.animations[id].takes.len())
+}
+
+pub fn Scene.animation_take(s: Scene, id: u64, index: u64) -> Option<AnimTake> {
+    if id >= s.animations.len() || index >= s.animations[id].takes.len() { return .None }
+    .Some(s.animations[id].takes[index].clone())
+}
+
+pub fn Scene.set_active_animation_take(mut s: Scene, expected: u64, id: u64, take: Option<u64>) -> bool {
+    if expected != s.revision || id >= s.animations.len() { return false }
+    if take is .Some(index) {
+        if index >= s.animations[id].takes.len() { return false }
+    }
+    s.animations[id].active_take = take
+    s.revision += 1
+    true
+}
+
+pub fn Scene.active_animation_take(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.animations.len() { return .None }
+    s.animations[id].active_take
+}
+
+/// Effective (take-mapped) evaluation time for a timeline time.
+pub fn Scene.animation_effective_time(s: Scene, id: u64, time: f64) -> Option<f64> {
+    if id >= s.animations.len() || !time.is_finite() { return .None }
+    .Some(anim2_take_time(s.animations[id].clone(), time))
+}
+
+// --- Retargeting -------------------------------------------------------------
+//
+// Copy selected bindings of a source animation into a new animation
+// asset, remapped to destination channel/target slots with an affine
+// value transform value' = value * scale + offset (rest-relative
+// retargeting: scale = destination range / source range, offset =
+// destination rest - source rest * scale). The transform is baked
+// into the copied layer stack as a multiply layer then an additive
+// constant layer, so source curves are shared by value, never
+// mutated, and clip maps/masks carry over. Markers copy; drivers,
+// constraints and takes do not (they reference scene slots directly
+// and must be re-authored against the destination).
+
+pub struct RetargetPair {
+    pub binding: u64
+    pub channel: u64
+    pub target: u64
+    pub scale: f64
+    pub offset: f64
+}
+
+fn anim2_constant_layer(value: f64, mode: u64) -> Option<AnimLayer> {
+    let curve = Curve.with_extrapolation(0, 0) ?? return .None
+    if !curve.set_key(CurveKey.linear(0.0, value)) { return .None }
+    AnimLayer.new(curve, 1.0, mode)
+}
+
+pub fn Scene.retarget_animation(mut s: Scene, expected: u64, source: u64, pairs: Vec<RetargetPair>) -> Option<u64> {
+    if expected != s.revision || source >= s.animations.len() || pairs.len() == 0 { return .None }
+    if pairs.len() > animation_max_bindings() { return .None }
+    let staged = s.clone()
+    let asset = AnimationAsset {
+        bindings: [], time: 0.0, evaluations: 0
+        drivers: [], constraints: [], markers: staged.animations[source].markers.clone()
+        takes: [], active_take: .None
+    }
+    for p in 0..pairs.len() {
+        let pair = pairs[p].clone()
+        if !anim_channel_valid(pair.channel) { return .None }
+        if !pair.scale.is_finite() || !pair.offset.is_finite() { return .None }
+        if pair.binding >= staged.animations[source].bindings.len() { return .None }
+        for q in 0..asset.bindings.len() {
+            if asset.bindings[q].channel == pair.channel && asset.bindings[q].target == pair.target {
+                return .None
+            }
+        }
+        let original = staged.animations[source].bindings[pair.binding].clone()
+        let base = anim_read_slot(staged, pair.channel, pair.target) ?? return .None
+        let stack = original.stack.clone()
+        // Additive bindings sample base + stack; the affine transform
+        // applies to the authored stack value, then the destination
+        // base is captured fresh below.
+        if pair.scale != 1.0 {
+            if anim2_constant_layer(pair.scale, 2) is .Some(layer) {
+                if !stack.add_layer(layer) { return .None }
+            } else { return .None }
+        }
+        if pair.offset != 0.0 {
+            if anim2_constant_layer(pair.offset, 1) is .Some(layer) {
+                if !stack.add_layer(layer) { return .None }
+            } else { return .None }
+        }
+        asset.bindings.push(AnimBinding {
+            channel: pair.channel, target: pair.target, mode: original.mode
+            base: base, stack: stack, clip: original.clip
+        })
+    }
+    let id = staged.animations.len()
+    staged.animations.push(asset)
+    staged.revision += 1
+    s = move staged
+    .Some(id)
+}
+
+// --- Adaptive baking ---------------------------------------------------------
+//
+// Recursive subdivision: a segment is accepted when the sampled
+// function deviates from linear interpolation by at most the
+// tolerance at the quarter, midpoint and three-quarter probes;
+// otherwise it splits until the sample budget is exhausted. The
+// result reports the largest probe deviation over accepted segments
+// (the measured error bound) and whether it met the tolerance —
+// unmet bounds are reported, never silently widened. For rotation
+// channels the tolerance is in radians (angular error).
+
+pub struct AdaptiveBake {
+    pub times: Vec<f64>
+    pub values: Vec<f64>
+    pub max_error: f64
+    pub tolerance: f64
+    pub met: bool
+}
+
+pub fn AdaptiveBake.sample(baked: AdaptiveBake, time: f64) -> Option<f64> {
+    if !time.is_finite() || baked.times.len() < 2 { return .None }
+    if time <= baked.times[0] { return .Some(baked.values[0]) }
+    let last = baked.times.len() - 1
+    if time >= baked.times[last] { return .Some(baked.values[last]) }
+    let lo: u64 = 0
+    let hi = last
+    for step in 0..64 {
+        if hi - lo <= 1 { break }
+        let mid = (lo + hi) / 2
+        if baked.times[mid] <= time { lo = mid } else { hi = mid }
+    }
+    let span = baked.times[hi] - baked.times[lo]
+    if span <= 0.0 { return .None }
+    let u = (time - baked.times[lo]) / span
+    .Some(baked.values[lo] * (1.0 - u) + baked.values[hi] * u)
+}
+
+struct Anim2BakeSource {
+    stack: Option<LayerStack>
+    scene: Option<Scene>
+    animation: u64
+    binding: u64
+}
+
+fn anim2_bake_sample(source: Anim2BakeSource, time: f64) -> Option<f64> {
+    if source.stack is .Some(stack) { return stack.sample(time) }
+    if source.scene is .Some(scene) {
+        return scene.animation_binding_value(source.animation, source.binding, time)
+    }
+    .None
+}
+
+struct Anim2BakeState {
+    times: Vec<f64>
+    values: Vec<f64>
+    max_error: f64
+    budget: u64
+    failed: bool
+}
+
+fn anim2_bake_segment(mut state: Anim2BakeState, source: Anim2BakeSource, t0: f64, v0: f64, t1: f64, v1: f64, tolerance: f64, depth: u64, allowance: u64) {
+    if state.failed { return }
+    let worst: f64 = 0.0
+    for probe in 1..4 {
+        let u = probe.to_f64() / 4.0
+        if anim2_bake_sample(source, t0 + (t1 - t0) * u) is .Some(value) {
+            let linear = v0 + (v1 - v0) * u
+            worst = worst.max((value - linear).abs())
+        } else {
+            state.failed = true
+            return
+        }
+    }
+    let can_split = allowance > 0 && depth < 40 && (t1 - t0) > 0.000000001
+    if worst > tolerance && can_split {
+        let tm = (t0 + t1) / 2.0
+        if anim2_bake_sample(source, tm) is .Some(vm) {
+            let left_allowance = (allowance - 1) / 2
+            anim2_bake_segment(mut state, source.clone(), t0, v0, tm, vm, tolerance, depth + 1, left_allowance)
+            anim2_bake_segment(mut state, source.clone(), tm, vm, t1, v1, tolerance, depth + 1, allowance - 1 - left_allowance)
+            return
+        }
+        state.failed = true
+        return
+    }
+    state.max_error = state.max_error.max(worst)
+    state.times.push(t1)
+    state.values.push(v1)
+}
+
+fn anim2_bake(source: Anim2BakeSource, start: f64, end: f64, tolerance: f64, max_samples: u64) -> Option<AdaptiveBake> {
+    if !start.is_finite() || !end.is_finite() || end <= start { return .None }
+    if !tolerance.is_finite() || tolerance <= 0.0 { return .None }
+    if max_samples < 2 || max_samples > animation_max_bake_samples() { return .None }
+    let v0 = anim2_bake_sample(source, start) ?? return .None
+    let v1 = anim2_bake_sample(source, end) ?? return .None
+    let state = Anim2BakeState { times: [start], values: [v0], max_error: 0.0, budget: max_samples, failed: false }
+    anim2_bake_segment(mut state, source.clone(), start, v0, end, v1, tolerance, 0, max_samples - 2)
+    if state.failed || state.times.len() < 2 { return .None }
+    .Some(AdaptiveBake {
+        times: state.times.clone(), values: state.values.clone()
+        max_error: state.max_error, tolerance: tolerance
+        met: state.max_error <= tolerance
+    })
+}
+
+/// Adaptive bake of a layer stack over [start, end].
+pub fn bake_stack_adaptive(stack: LayerStack, start: f64, end: f64, tolerance: f64, max_samples: u64) -> Option<AdaptiveBake> {
+    anim2_bake(Anim2BakeSource { stack: .Some(stack.clone()), scene: .None, animation: 0, binding: 0 }, start, end, tolerance, max_samples)
+}
+
+/// Adaptive bake of one binding's timeline value (take and clip
+/// mapping applied, exactly as evaluation samples it).
+pub fn Scene.bake_animation_binding_adaptive(s: Scene, id: u64, binding: u64, start: f64, end: f64, tolerance: f64, max_samples: u64) -> Option<AdaptiveBake> {
+    if id >= s.animations.len() || binding >= s.animations[id].bindings.len() { return .None }
+    anim2_bake(Anim2BakeSource { stack: .None, scene: .Some(s.clone()), animation: id, binding: binding }, start, end, tolerance, max_samples)
+}
