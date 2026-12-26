@@ -612,6 +612,46 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("near", "number", false, "Minimum distance in meters (default 0)")
             param("far", "number", false, "Maximum distance in meters (default 1e6)")
         ])
+        spec("query.raycast_all", false, "Every visible surface along a world ray, nearest first, with material/normal/uv and BVH stats", [
+            revision_param(false)
+            param("origin", "vec3", true, "Ray origin in world meters")
+            param("direction", "vec3", true, "Ray direction; normalized by the engine")
+            param("near", "number", false, "Minimum distance in meters (default 0)")
+            param("far", "number", false, "Maximum distance in meters (default 1e6)")
+            param("limit", "integer", false, "Maximum hits to return, 1..4096 (default 256)")
+        ])
+        spec("query.overlap_sphere", false, "Faces intersecting a world sphere, ordered by object/face", [
+            revision_param(false)
+            param("center", "vec3", true, "Sphere centre in world meters")
+            param("radius", "number", true, "Sphere radius in meters, >= 0")
+            param("limit", "integer", false, "Maximum faces to return, 1..4096 (default 256)")
+        ])
+        spec("query.overlap_box", false, "Faces intersecting a world axis-aligned box, ordered by object/face", [
+            revision_param(false)
+            param("min", "vec3", true, "Box minimum corner in world meters")
+            param("max", "vec3", true, "Box maximum corner in world meters")
+            param("limit", "integer", false, "Maximum faces to return, 1..4096 (default 256)")
+        ])
+        spec("query.closest_point", false, "Closest visible surface point to a probe, with BVH stats", [
+            revision_param(false)
+            param("point", "vec3", true, "Probe point in world meters")
+            param("max_distance", "number", false, "Search bound in meters (default 1e6)")
+        ])
+        spec("query.contains", false, "Point-in-solid for a closed object; null when inside is undefined (open surface)", [
+            revision_param(false)
+            param("object", "integer", true, "Object ID")
+            param("point", "vec3", true, "Probe point in world meters")
+        ])
+        spec("query.distance", false, "Minimum surface distance between two visible objects with witness points/faces", [
+            revision_param(false)
+            param("a", "integer", true, "First object ID")
+            param("b", "integer", true, "Second object ID")
+        ])
+        spec("inspect.defects", false, "Structured scene defects by stable ID: degenerate/boundary/non-manifold/winding/flipped/self-intersection/disconnected/isolated/transform anomalies", [
+            revision_param(false)
+            param("epsilon", "number", false, "Degenerate/contact tolerance (default 1e-9, must be > 0)")
+            param("limit", "integer", false, "Maximum defects to return, 1..8192 (default 512)")
+        ])
         spec("modeling.fill_holes", true, "Fill every boundary ring of an object's mesh with certified triangulation; selections and face attributes propagate", [
             revision_param(true)
             param("object", "integer", true, "Object ID")
@@ -2575,6 +2615,280 @@ fn execute_raycast(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolErro
 }
 
 
+// Perception operations (M11): spatial queries and defect inspection over
+// a per-call BVH index of the visible evaluated scene. Semantics live in
+// queries.blood; these wrappers only decode, bound and encode.
+fn query_limit(params: Json, fallback: u64, maximum: u64) -> Option<u64> {
+    if params.clone().field("limit") is .Some(v) {
+        if v.as_u64() is .Some(limit) {
+            if limit >= 1 && limit <= maximum { return .Some(limit) }
+        }
+        return .None
+    }
+    .Some(fallback)
+}
+
+fn query_hit_json(hit: QueryHit) -> Json {
+    let material = Json.Null
+    if hit.material is .Some(id) { material = json_number(id) }
+    let uv = Json.Null
+    if hit.uv is .Some(value) { uv = Json.Array([Json.Number(value.u), Json.Number(value.v)]) }
+    Json.Object([
+        JsonField { key: "object", value: json_number(hit.object) }
+        JsonField { key: "face", value: json_number(hit.face) }
+        JsonField { key: "material", value: material }
+        JsonField { key: "distance", value: Json.Number(hit.distance) }
+        JsonField { key: "point", value: json_vec3(hit.point) }
+        JsonField { key: "normal", value: json_vec3(hit.normal) }
+        JsonField { key: "barycentric", value: Json.Array([Json.Number(hit.barycentric_u), Json.Number(hit.barycentric_v)]) }
+        JsonField { key: "uv", value: uv }
+        JsonField { key: "front_face", value: Json.Bool(hit.front_face) }
+    ])
+}
+
+fn query_stats_json(stats: QueryStats) -> Json {
+    Json.Object([
+        JsonField { key: "nodes_visited", value: json_number(stats.nodes_visited) }
+        JsonField { key: "triangle_tests", value: json_number(stats.triangle_tests) }
+        JsonField { key: "faces_indexed", value: json_number(stats.faces_indexed) }
+    ])
+}
+
+fn execute_raycast_all(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "origin", "direction", "near", "far", "limit"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let origin = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let direction = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("origin") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { origin = decoded } else { return (.None, .Some(invalid_params("origin must be a vec3"))) }
+    } else { return (.None, .Some(invalid_params("origin is required"))) }
+    if params.clone().field("direction") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { direction = decoded } else { return (.None, .Some(invalid_params("direction must be a vec3"))) }
+    } else { return (.None, .Some(invalid_params("direction is required"))) }
+    let near: f64 = 0.0
+    let far: f64 = 1000000.0
+    if params.clone().field("near") is .Some(v) {
+        if finite_number(v) is .Some(n) { near = n } else { return (.None, .Some(invalid_params("near must be a finite number"))) }
+    }
+    if params.clone().field("far") is .Some(v) {
+        if finite_number(v) is .Some(n) { far = n } else { return (.None, .Some(invalid_params("far must be a finite number"))) }
+    }
+    if near < 0.0 || far <= near { return (.None, .Some(invalid_params("need 0 <= near < far"))) }
+    if direction.dot(direction) == 0.0 { return (.None, .Some(invalid_params("direction must be non-zero"))) }
+    let limit: u64 = 256
+    if query_limit(params.clone(), 256, query_max_hits()) is .Some(value) { limit = value } else { return (.None, .Some(invalid_params("limit must be within 1..4096"))) }
+    if s.query_index() is .Some(index) {
+        if index.raycast_all(Ray { origin: origin, direction: direction }, near, far) is .Some(report) {
+            let hits: Vec<Json> = []
+            for i in 0..report.hits.len() {
+                if i >= limit { break }
+                hits.push(query_hit_json(report.hits[i]))
+            }
+            return (.Some(result_with_revision(s, [
+                JsonField { key: "hits", value: Json.Array(hits) }
+                JsonField { key: "truncated", value: Json.Bool(report.truncated || report.hits.len() > limit) }
+                JsonField { key: "stats", value: query_stats_json(report.stats) }
+            ])), .None)
+        }
+    }
+    (.None, .Some(rejected("scene geometry cannot be indexed for queries")))
+}
+
+fn execute_overlap(s: Scene, params: Json, sphere: bool) -> (Option<Json>, Option<ProtocolError>) {
+    if sphere {
+        if check_known_fields(params.clone(), ["expected_revision", "center", "radius", "limit"]) is .Some(e) { return (.None, .Some(e)) }
+    } else {
+        if check_known_fields(params.clone(), ["expected_revision", "min", "max", "limit"]) is .Some(e) { return (.None, .Some(e)) }
+    }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let limit: u64 = 256
+    if query_limit(params.clone(), 256, query_max_hits()) is .Some(value) { limit = value } else { return (.None, .Some(invalid_params("limit must be within 1..4096"))) }
+    if s.query_index() is .Some(index) {
+        let faces: Option<Vec<OverlapFace>> = .None
+        if sphere {
+            let center = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            if params.clone().field("center") is .Some(v) {
+                if decode_vec3(v) is .Some(decoded) { center = decoded } else { return (.None, .Some(invalid_params("center must be a vec3"))) }
+            } else { return (.None, .Some(invalid_params("center is required"))) }
+            let radius: f64 = -1.0
+            if params.clone().field("radius") is .Some(v) {
+                if finite_number(v) is .Some(n) { radius = n } else { return (.None, .Some(invalid_params("radius must be a finite number"))) }
+            } else { return (.None, .Some(invalid_params("radius is required"))) }
+            if radius < 0.0 { return (.None, .Some(invalid_params("radius must be >= 0"))) }
+            faces = index.overlap_sphere(center, radius)
+        } else {
+            let lo = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            let hi = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            if params.clone().field("min") is .Some(v) {
+                if decode_vec3(v) is .Some(decoded) { lo = decoded } else { return (.None, .Some(invalid_params("min must be a vec3"))) }
+            } else { return (.None, .Some(invalid_params("min is required"))) }
+            if params.clone().field("max") is .Some(v) {
+                if decode_vec3(v) is .Some(decoded) { hi = decoded } else { return (.None, .Some(invalid_params("max must be a vec3"))) }
+            } else { return (.None, .Some(invalid_params("max is required"))) }
+            if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z { return (.None, .Some(invalid_params("need min <= max per axis"))) }
+            faces = index.overlap_box(Bounds { min: lo, max: hi })
+        }
+        if faces is .Some(found) {
+            let items: Vec<Json> = []
+            for i in 0..found.len() {
+                if i >= limit { break }
+                let material = Json.Null
+                if found[i].material is .Some(id) { material = json_number(id) }
+                items.push(Json.Object([
+                    JsonField { key: "object", value: json_number(found[i].object) }
+                    JsonField { key: "face", value: json_number(found[i].face) }
+                    JsonField { key: "material", value: material }
+                ]))
+            }
+            return (.Some(result_with_revision(s, [
+                JsonField { key: "faces", value: Json.Array(items) }
+                JsonField { key: "truncated", value: Json.Bool(found.len() > limit) }
+            ])), .None)
+        }
+    }
+    (.None, .Some(rejected("scene geometry cannot be indexed for queries")))
+}
+
+fn execute_closest_point(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "point", "max_distance"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let probe = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("point") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { probe = decoded } else { return (.None, .Some(invalid_params("point must be a vec3"))) }
+    } else { return (.None, .Some(invalid_params("point is required"))) }
+    let max_distance: f64 = 1000000.0
+    if params.clone().field("max_distance") is .Some(v) {
+        if finite_number(v) is .Some(n) { max_distance = n } else { return (.None, .Some(invalid_params("max_distance must be a finite number"))) }
+    }
+    if max_distance < 0.0 { return (.None, .Some(invalid_params("max_distance must be >= 0"))) }
+    if s.query_index() is .Some(index) {
+        if index.closest_point(probe, max_distance) is .Some(report) {
+            let closest = Json.Null
+            if report.closest is .Some(c) {
+                let material = Json.Null
+                if c.material is .Some(id) { material = json_number(id) }
+                let uv = Json.Null
+                if c.uv is .Some(value) { uv = Json.Array([Json.Number(value.u), Json.Number(value.v)]) }
+                closest = Json.Object([
+                    JsonField { key: "object", value: json_number(c.object) }
+                    JsonField { key: "face", value: json_number(c.face) }
+                    JsonField { key: "material", value: material }
+                    JsonField { key: "distance", value: Json.Number(c.distance) }
+                    JsonField { key: "point", value: json_vec3(c.point) }
+                    JsonField { key: "normal", value: json_vec3(c.normal) }
+                    JsonField { key: "barycentric", value: Json.Array([Json.Number(c.barycentric_u), Json.Number(c.barycentric_v)]) }
+                    JsonField { key: "uv", value: uv }
+                ])
+            }
+            return (.Some(result_with_revision(s, [
+                JsonField { key: "closest", value: closest }
+                JsonField { key: "stats", value: query_stats_json(report.stats) }
+            ])), .None)
+        }
+    }
+    (.None, .Some(rejected("scene geometry cannot be indexed for queries")))
+}
+
+fn execute_contains(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "object", "point"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let object: u64 = 0
+    if required_object(s, params.clone(), "object") is .Some(id) { object = id } else { return (.None, .Some(invalid_params("object must be an existing object ID"))) }
+    let probe = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if params.clone().field("point") is .Some(v) {
+        if decode_vec3(v) is .Some(decoded) { probe = decoded } else { return (.None, .Some(invalid_params("point must be a vec3"))) }
+    } else { return (.None, .Some(invalid_params("point is required"))) }
+    let inside = Json.Null
+    if s.point_in_object(object, probe) is .Some(value) { inside = Json.Bool(value) }
+    (.Some(result_with_revision(s, [
+        JsonField { key: "object", value: json_number(object) }
+        JsonField { key: "inside", value: inside }
+    ])), .None)
+}
+
+fn execute_object_distance(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "a", "b"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let a: u64 = 0
+    let b: u64 = 0
+    if required_object(s, params.clone(), "a") is .Some(id) { a = id } else { return (.None, .Some(invalid_params("a must be an existing object ID"))) }
+    if required_object(s, params.clone(), "b") is .Some(id) { b = id } else { return (.None, .Some(invalid_params("b must be an existing object ID"))) }
+    if a == b { return (.None, .Some(invalid_params("a and b must differ"))) }
+    if s.object_distance(a, b) is .Some(d) {
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "distance", value: Json.Number(d.distance) }
+            JsonField { key: "point_a", value: json_vec3(d.point_a) }
+            JsonField { key: "point_b", value: json_vec3(d.point_b) }
+            JsonField { key: "face_a", value: json_number(d.face_a) }
+            JsonField { key: "face_b", value: json_number(d.face_b) }
+            JsonField { key: "intersecting", value: Json.Bool(d.intersecting) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("distance undefined for hidden or empty objects")))
+}
+
+fn defect_kind_name(kind: u64) -> str {
+    if kind == defect_degenerate_face() { return "degenerate_face" }
+    if kind == defect_boundary_edge() { return "boundary_edge" }
+    if kind == defect_nonmanifold_edge() { return "nonmanifold_edge" }
+    if kind == defect_winding_edge() { return "winding_edge" }
+    if kind == defect_flipped_face() { return "flipped_face" }
+    if kind == defect_self_intersection() { return "self_intersection" }
+    if kind == defect_disconnected_component() { return "disconnected_component" }
+    if kind == defect_isolated_vertex() { return "isolated_vertex" }
+    if kind == defect_singular_transform() { return "singular_transform" }
+    if kind == defect_mirrored_transform() { return "mirrored_transform" }
+    if kind == defect_extreme_scale() { return "extreme_scale" }
+    "empty_object"
+}
+
+fn execute_inspect_defects(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "epsilon", "limit"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let epsilon: f64 = 0.000000001
+    if params.clone().field("epsilon") is .Some(v) {
+        if finite_number(v) is .Some(n) { epsilon = n } else { return (.None, .Some(invalid_params("epsilon must be a finite number"))) }
+    }
+    if epsilon <= 0.0 { return (.None, .Some(invalid_params("epsilon must be > 0"))) }
+    let limit: u64 = 512
+    if query_limit(params.clone(), 512, query_max_defects()) is .Some(value) { limit = value } else { return (.None, .Some(invalid_params("limit must be within 1..8192"))) }
+    if s.inspect_defects(epsilon) is .Some(report) {
+        let items: Vec<Json> = []
+        for i in 0..report.defects.len() {
+            if i >= limit { break }
+            let d = report.defects[i]
+            let face = Json.Null
+            if d.face is .Some(id) { face = json_number(id) }
+            let other_face = Json.Null
+            if d.other_face is .Some(id) { other_face = json_number(id) }
+            let vertex = Json.Null
+            if d.vertex is .Some(id) { vertex = json_number(id) }
+            let edge = Json.Null
+            if d.edge_a is .Some(ea) {
+                if d.edge_b is .Some(eb) { edge = Json.Array([json_number(ea), json_number(eb)]) }
+            }
+            items.push(Json.Object([
+                JsonField { key: "kind", value: Json.Text(defect_kind_name(d.kind)) }
+                JsonField { key: "object", value: json_number(d.object) }
+                JsonField { key: "face", value: face }
+                JsonField { key: "other_face", value: other_face }
+                JsonField { key: "vertex", value: vertex }
+                JsonField { key: "edge", value: edge }
+                JsonField { key: "value", value: Json.Number(d.value) }
+            ]))
+        }
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "clean", value: Json.Bool(report.clean) }
+            JsonField { key: "defects", value: Json.Array(items) }
+            JsonField { key: "truncated", value: Json.Bool(report.truncated || report.defects.len() > limit) }
+            JsonField { key: "objects_checked", value: json_number(report.objects_checked) }
+            JsonField { key: "faces_checked", value: json_number(report.faces_checked) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("defect inspection rejected")))
+}
+
+
 // Rigging operations (M07): typed wrappers over the revision-guarded rig
 // scene operations; skeleton/skinning/IK semantics live in rig.blood.
 fn decode_euler_quaternion(rotation: Vec3) -> Option<Quaternion> {
@@ -2952,6 +3266,13 @@ pub fn operation_execute(mut s: Scene, method: str, params: Json) -> (Option<Jso
     if method == "scene.describe" { return execute_describe(s, params.clone()) }
     if method == "object.inspect" { return execute_inspect(s, params.clone()) }
     if method == "query.raycast" { return execute_raycast(s, params.clone()) }
+    if method == "query.raycast_all" { return execute_raycast_all(s, params.clone()) }
+    if method == "query.overlap_sphere" { return execute_overlap(s, params.clone(), true) }
+    if method == "query.overlap_box" { return execute_overlap(s, params.clone(), false) }
+    if method == "query.closest_point" { return execute_closest_point(s, params.clone()) }
+    if method == "query.contains" { return execute_contains(s, params.clone()) }
+    if method == "query.distance" { return execute_object_distance(s, params.clone()) }
+    if method == "inspect.defects" { return execute_inspect_defects(s, params.clone()) }
     if method == "uv.report" { return execute_uv_report(s, params.clone()) }
     if method == "evaluation.report" { return execute_evaluation_report(s, params.clone()) }
     if method == "mograph.inspect" { return execute_inspect_cloner(s, params.clone()) }
