@@ -208,6 +208,40 @@ class CliModes(unittest.TestCase):
                 self.assertEqual(fh.read(2), b"#?")
 
 
+    def test_simulation_shot_fixture(self):
+        # M29 (#172): rigid + cloth + particles + smoke/fire shot,
+        # cache/seek, sequence manifest, volume render, file-transport
+        # save/reopen continuation, defect/repair preserving IDs.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = os.path.join(tmp, "report.json")
+            render = os.path.join(tmp, "hero.png")
+            proc = subprocess.run(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", "simulation_shot.py"),
+                 "--engine", ENGINE, "--report", report,
+                 "--render", render],
+                capture_output=True, text=True, timeout=180)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(report) as fh:
+                data = json.load(fh)
+            self.assertEqual(data["schema"], "simulation-shot/1")
+            self.assertEqual(data["status"], "pass")
+            self.assertGreater(data["assertions"], 40)
+            self.assertEqual(
+                data["evidence"]["sequence"]["distinct_digests"], 36)
+            self.assertGreater(
+                data["evidence"]["document"]["bytes"], 1048576)
+            self.assertEqual(data["evidence"]["defect"]
+                             ["pixels_after"], 0)
+            self.assertGreater(
+                data["evidence"]["renders"]["hero"]
+                ["mean_rgb_volumes"],
+                data["evidence"]["renders"]["hero"]
+                ["mean_rgb_no_volumes"])
+            with open(render, "rb") as fh:
+                self.assertEqual(fh.read(8), b"\x89PNG\r\n\x1a\n")
+
+
     def test_product_viz_fixture(self):
         # M29 domain fixture 1 (#172): studio product scene, stored
         # physical camera, material separation, turntable sequence,
