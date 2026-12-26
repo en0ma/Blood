@@ -1,0 +1,1091 @@
+namespace spatial
+
+// M11 agent perception: spatial queries and scene defect inspection.
+//
+// SceneQueryIndex is a BVH over the evaluated world-space triangles of the
+// visible scene objects, built from one scene revision. It answers the
+// questions an external agent asks while building and repairing a scene:
+// every surface along a ray (not just the nearest), what overlaps a sphere
+// or box, the closest surface point to a probe, whether a point is inside
+// a solid, and how far two objects are apart. Hits carry stable object /
+// face IDs, resolved material IDs, barycentric coordinates, interpolated
+// UVs when assigned, and geometric normals, so a repair can target exactly
+// the reported element. Traversal statistics (nodes visited, triangle
+// tests) are returned with ray/closest queries as performance evidence and
+// to prove the BVH prunes versus a brute-force scan.
+//
+// Scene.inspect_defects reports structured, ID-addressed defects:
+// degenerate faces, non-manifold / boundary / inconsistently-wound edges,
+// flipped faces (against the object's signed-volume orientation),
+// self-intersecting face pairs, disconnected face components, isolated
+// vertices, and transform anomalies (singular, mirrored, extreme scale).
+// A clean closed scene reports zero defects.
+//
+// All queries are deterministic: equal-distance hits order by
+// (distance, object, face); overlap results order by (object, face).
+
+pub fn defect_degenerate_face() -> u64 { 0 }
+pub fn defect_boundary_edge() -> u64 { 1 }
+pub fn defect_nonmanifold_edge() -> u64 { 2 }
+pub fn defect_winding_edge() -> u64 { 3 }
+pub fn defect_flipped_face() -> u64 { 4 }
+pub fn defect_self_intersection() -> u64 { 5 }
+pub fn defect_disconnected_component() -> u64 { 6 }
+pub fn defect_isolated_vertex() -> u64 { 7 }
+pub fn defect_singular_transform() -> u64 { 8 }
+pub fn defect_mirrored_transform() -> u64 { 9 }
+pub fn defect_extreme_scale() -> u64 { 10 }
+pub fn defect_empty_object() -> u64 { 11 }
+
+pub fn query_max_hits() -> u64 { 4096 }
+pub fn query_max_defects() -> u64 { 8192 }
+
+fn q_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn q_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn q_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+fn q_axis(v: Vec3, axis: u64) -> f64 {
+    if axis == 0 { return v.x }
+    if axis == 1 { return v.y }
+    v.z
+}
+
+fn q_union(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        min: Vec3 { x: a.min.x.min(b.min.x), y: a.min.y.min(b.min.y), z: a.min.z.min(b.min.z) }
+        max: Vec3 { x: a.max.x.max(b.max.x), y: a.max.y.max(b.max.y), z: a.max.z.max(b.max.z) }
+    }
+}
+
+fn q_bounds_distance_sq(b: Bounds, p: Vec3) -> f64 {
+    let dx = (b.min.x - p.x).max(p.x - b.max.x).max(0.0)
+    let dy = (b.min.y - p.y).max(p.y - b.max.y).max(0.0)
+    let dz = (b.min.z - p.z).max(p.z - b.max.z).max(0.0)
+    dx * dx + dy * dy + dz * dz
+}
+
+@derive(Copy)
+pub struct QueryHit {
+    pub object: u64
+    pub face: u64
+    pub material: Option<u64>
+    pub distance: f64
+    pub point: Vec3
+    pub normal: Vec3
+    pub barycentric_u: f64
+    pub barycentric_v: f64
+    pub uv: Option<Uv>
+    pub front_face: bool
+}
+
+@derive(Copy)
+pub struct QueryStats {
+    pub nodes_visited: u64
+    pub triangle_tests: u64
+    pub faces_indexed: u64
+}
+
+pub struct RaycastAllReport {
+    pub hits: Vec<QueryHit>
+    pub truncated: bool
+    pub stats: QueryStats
+}
+
+@derive(Copy)
+pub struct ClosestPoint {
+    pub object: u64
+    pub face: u64
+    pub material: Option<u64>
+    pub point: Vec3
+    pub normal: Vec3
+    pub distance: f64
+    pub barycentric_u: f64
+    pub barycentric_v: f64
+    pub uv: Option<Uv>
+}
+
+pub struct ClosestReport {
+    pub closest: Option<ClosestPoint>
+    pub stats: QueryStats
+}
+
+@derive(Copy)
+pub struct OverlapFace {
+    pub object: u64
+    pub face: u64
+    pub material: Option<u64>
+}
+
+@derive(Copy)
+pub struct ObjectDistance {
+    pub distance: f64
+    pub point_a: Vec3
+    pub point_b: Vec3
+    pub face_a: u64
+    pub face_b: u64
+    pub intersecting: bool
+}
+
+@derive(Copy)
+struct QueryFace {
+    object: u64
+    face: u64
+    material: Option<u64>
+    triangle: Triangle
+    bounds: Bounds
+    normal: Vec3
+    uv: Option<FaceUv>
+}
+
+@derive(Copy)
+struct QueryNode {
+    bounds: Bounds
+    start: u64
+    end: u64
+    left: u64
+    right: u64
+}
+
+pub struct SceneQueryIndex {
+    pub revision: u64
+    priv faces: Vec<QueryFace>
+    priv nodes: Vec<QueryNode>
+}
+
+fn q_centroid(f: QueryFace, axis: u64) -> f64 {
+    q_axis(f.bounds.min, axis) * 0.5 + q_axis(f.bounds.max, axis) * 0.5
+}
+
+// Median partition of faces[start..end] by centroid along axis; returns the
+// split index. Deterministic: pivot is the middle element's centroid and
+// ties partition by (object, face) so equal centroids cannot stall or
+// reorder nondeterministically.
+fn SceneQueryIndex.partition(mut q: SceneQueryIndex, start: u64, end: u64, axis: u64) -> u64 {
+    let mid = start + (end - start) / 2
+    let pivot = q_centroid(q.faces[mid], axis)
+    let pivot_object = q.faces[mid].object
+    let pivot_face = q.faces[mid].face
+    let lo = start
+    let hi = end
+    while lo < hi {
+        while lo < hi {
+            let c = q_centroid(q.faces[lo], axis)
+            let less = c < pivot || (c == pivot && (q.faces[lo].object < pivot_object || (q.faces[lo].object == pivot_object && q.faces[lo].face < pivot_face)))
+            if less { lo += 1 } else { break }
+        }
+        while lo < hi {
+            let c = q_centroid(q.faces[hi - 1], axis)
+            let greater = c > pivot || (c == pivot && (q.faces[hi - 1].object > pivot_object || (q.faces[hi - 1].object == pivot_object && q.faces[hi - 1].face > pivot_face)))
+            if greater { hi -= 1 } else { break }
+        }
+        if lo < hi {
+            let tmp = q.faces[lo]
+            q.faces[lo] = q.faces[hi - 1]
+            q.faces[hi - 1] = tmp
+            lo += 1
+            hi -= 1
+        }
+    }
+    if lo <= start { return start + 1 }
+    if lo >= end { return end - 1 }
+    lo
+}
+
+fn SceneQueryIndex.build_node(mut q: SceneQueryIndex, start: u64, end: u64) -> u64 {
+    let bounds = q.faces[start].bounds
+    for i in start..end {
+        bounds = q_union(bounds, q.faces[i].bounds)
+    }
+    let id = q.nodes.len()
+    q.nodes.push(QueryNode { bounds: bounds, start: start, end: end, left: id, right: id })
+    if end - start > 4 {
+        let size = bounds.size()
+        let axis: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+        let split = q.partition(start, end, axis)
+        let left = q.build_node(start, split)
+        let right = q.build_node(split, end)
+        q.nodes[id] = QueryNode { bounds: bounds, start: start, end: end, left: left, right: right }
+    }
+    id
+}
+
+/// Build a query index over the visible evaluated geometry of one scene
+/// revision. Returns .None when a visible object fails evaluation, so a
+/// query never silently runs over partial geometry.
+pub fn Scene.query_index(s: Scene) -> Option<SceneQueryIndex> {
+    let faces: Vec<QueryFace> = []
+    for object in 0..s.object_count() {
+        if !s.visible(object) { continue }
+        if !s.evaluation_valid(object) { return .None }
+        for face in 0..s.evaluated_face_count(object) {
+            if s.world_triangle(object, face) is .Some(t) {
+                let normal = q_zero()
+                if t.normal().unit() is .Some(n) { normal = n }
+                faces.push(QueryFace {
+                    object: object
+                    face: face
+                    material: s.face_material_id(object, face)
+                    triangle: t
+                    bounds: t.bounds()
+                    normal: normal
+                    uv: s.face_uv(object, face)
+                })
+            } else {
+                return .None
+            }
+        }
+    }
+    let index = SceneQueryIndex { revision: s.revision(), faces: move faces, nodes: [] }
+    if index.faces.len() > 0 {
+        index.build_node(0, index.faces.len())
+    }
+    .Some(index)
+}
+
+pub fn SceneQueryIndex.face_count(q: SceneQueryIndex) -> u64 { q.faces.len() }
+pub fn SceneQueryIndex.node_count(q: SceneQueryIndex) -> u64 { q.nodes.len() }
+pub fn SceneQueryIndex.current(q: SceneQueryIndex, s: Scene) -> bool { q.revision == s.revision() }
+
+
+fn q_stack_push(mut stack: Vec<u64>, cursor: u64, value: u64) -> u64 {
+    if cursor < stack.len() {
+        stack[cursor] = value
+    } else {
+        stack.push(value)
+    }
+    cursor + 1
+}
+
+fn q_hit(f: QueryFace, h: Hit, dir: Vec3) -> QueryHit {
+    let uv: Option<Uv> = .None
+    if f.uv is .Some(face_uv) {
+        uv = face_uv.interpolate(h.u, h.v)
+    }
+    QueryHit {
+        object: f.object
+        face: f.face
+        material: f.material
+        distance: h.t
+        point: h.point
+        normal: f.normal
+        barycentric_u: h.u
+        barycentric_v: h.v
+        uv: uv
+        front_face: f.normal.dot(dir) < 0.0
+    }
+}
+
+fn q_hit_before(a: QueryHit, b: QueryHit) -> bool {
+    if a.distance != b.distance { return a.distance < b.distance }
+    if a.object != b.object { return a.object < b.object }
+    a.face < b.face
+}
+
+fn q_sort_hits(mut hits: Vec<QueryHit>) {
+    // Insertion sort: hit counts are bounded and usually small; the order
+    // is total (distance, object, face) so the result is deterministic.
+    for i in 1..hits.len() {
+        let value = hits[i]
+        let j = i
+        while j > 0 && q_hit_before(value, hits[j - 1]) {
+            hits[j] = hits[j - 1]
+            j -= 1
+        }
+        hits[j] = value
+    }
+}
+
+/// Every visible surface along the ray within [near, far], nearest first.
+/// Direction is normalized so distances are world meters. At most
+/// query_max_hits() hits are returned; `truncated` reports overflow.
+pub fn SceneQueryIndex.raycast_all(q: SceneQueryIndex, ray: Ray, near: f64, far: f64) -> Option<RaycastAllReport> {
+    if !q_finite(ray.origin) || !near.is_finite() || !far.is_finite() || near < 0.0 || far <= near {
+        return .None
+    }
+    if ray.direction.unit() is .Some(dir) {
+        let r = Ray { origin: ray.origin, direction: dir }
+        let hits: Vec<QueryHit> = []
+        let stats = QueryStats { nodes_visited: 0, triangle_tests: 0, faces_indexed: q.faces.len() }
+        if q.nodes.len() > 0 {
+            let stack: Vec<u64> = [0]
+            let cursor: u64 = 1
+            while cursor > 0 {
+                cursor -= 1
+                let node = q.nodes[stack[cursor]]
+                stats.nodes_visited += 1
+                if node.bounds.intersects_ray(r, near, far) {
+                    if node.left != stack[cursor] {
+                        cursor = q_stack_push(mut stack, cursor, node.left)
+                        cursor = q_stack_push(mut stack, cursor, node.right)
+                    } else {
+                        for i in node.start..node.end {
+                            stats.triangle_tests += 1
+                            if q.faces[i].triangle.intersect(r) is .Some(h) {
+                                if h.t >= near && h.t <= far {
+                                    hits.push(q_hit(q.faces[i], h, dir))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        q_sort_hits(mut hits)
+        let truncated = hits.len() > query_max_hits()
+        let capped: Vec<QueryHit> = []
+        for i in 0..hits.len() {
+            if i >= query_max_hits() { break }
+            capped.push(hits[i])
+        }
+        return .Some(RaycastAllReport { hits: move capped, truncated: truncated, stats: stats })
+    }
+    .None
+}
+
+/// Nearest surface along the ray, BVH branch-and-bound: subtrees whose
+/// bounds entry exceeds the incumbent hit are pruned, so triangle_tests
+/// stays far below the indexed face count on spread-out scenes. The
+/// report holds at most one hit; `truncated` is false (use raycast_all
+/// to enumerate). Ordering ties match raycast_all.
+pub fn SceneQueryIndex.raycast_nearest(q: SceneQueryIndex, ray: Ray, near: f64, far: f64) -> Option<RaycastAllReport> {
+    if !q_finite(ray.origin) || !near.is_finite() || !far.is_finite() || near < 0.0 || far <= near {
+        return .None
+    }
+    if ray.direction.unit() is .Some(dir) {
+        let r = Ray { origin: ray.origin, direction: dir }
+        let stats = QueryStats { nodes_visited: 0, triangle_tests: 0, faces_indexed: q.faces.len() }
+        let best: Option<QueryHit> = .None
+        let best_distance = far
+        if q.nodes.len() > 0 {
+            let stack: Vec<u64> = [0]
+            let cursor: u64 = 1
+            while cursor > 0 {
+                cursor -= 1
+                let node_id = stack[cursor]
+                let node = q.nodes[node_id]
+                stats.nodes_visited += 1
+                if node.bounds.ray_entry(r, near, best_distance) is .Some(entry) {
+                    if entry <= best_distance {
+                        if node.left != node_id {
+                            cursor = q_stack_push(mut stack, cursor, node.left)
+                            cursor = q_stack_push(mut stack, cursor, node.right)
+                        } else {
+                            for i in node.start..node.end {
+                                stats.triangle_tests += 1
+                                if q.faces[i].triangle.intersect(r) is .Some(h) {
+                                    if h.t >= near && h.t <= far {
+                                        let candidate = q_hit(q.faces[i], h, dir)
+                                        let replace = best.is_none()
+                                        if best is .Some(old) {
+                                            replace = q_hit_before(candidate, old)
+                                        }
+                                        if replace {
+                                            best_distance = h.t
+                                            best = .Some(candidate)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let hits: Vec<QueryHit> = []
+        if best is .Some(hit) { hits.push(hit) }
+        return .Some(RaycastAllReport { hits: move hits, truncated: false, stats: stats })
+    }
+    .None
+}
+
+fn q_sort_overlaps(mut faces: Vec<OverlapFace>) {
+    for i in 1..faces.len() {
+        let value = faces[i]
+        let j = i
+        while j > 0 && (value.object < faces[j - 1].object || (value.object == faces[j - 1].object && value.face < faces[j - 1].face)) {
+            faces[j] = faces[j - 1]
+            j -= 1
+        }
+        faces[j] = value
+    }
+}
+
+fn q_triangle_sphere_overlap(t: Triangle, center: Vec3, radius: f64) -> bool {
+    let q = t.closest_point(center)
+    q.sub(center).dot(q.sub(center)) <= radius * radius
+}
+
+fn q_triangle_box_overlap(t: Triangle, b: Bounds) -> bool {
+    if !t.bounds().overlaps(b) { return false }
+    // Separating-axis test: box axes, triangle normal, edge x axis crosses.
+    let center = b.min.add(b.max).scale(0.5)
+    let half = b.size().scale(0.5)
+    let v0 = t.a.sub(center)
+    let v1 = t.b.sub(center)
+    let v2 = t.c.sub(center)
+    let axes: Vec<Vec3> = [
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        t.normal()
+    ]
+    let edges: Vec<Vec3> = [v1.sub(v0), v2.sub(v1), v0.sub(v2)]
+    for e in 0..3 {
+        for a in 0..3 {
+            let unit = Vec3 { x: if a == 0 { 1.0 } else { 0.0 }, y: if a == 1 { 1.0 } else { 0.0 }, z: if a == 2 { 1.0 } else { 0.0 } }
+            axes.push(edges[e].cross(unit))
+        }
+    }
+    for i in 0..axes.len() {
+        let axis = axes[i]
+        if axis.dot(axis) <= 0.0 { continue }
+        let p0 = v0.dot(axis)
+        let p1 = v1.dot(axis)
+        let p2 = v2.dot(axis)
+        let lo = p0.min(p1).min(p2)
+        let hi = p0.max(p1).max(p2)
+        let r = half.x * axis.x.abs() + half.y * axis.y.abs() + half.z * axis.z.abs()
+        if lo > r || hi < -r { return false }
+    }
+    true
+}
+
+/// Faces whose triangles intersect the sphere (exact triangle distance,
+/// not bounds), ordered by (object, face). Bounded by query_max_hits().
+pub fn SceneQueryIndex.overlap_sphere(q: SceneQueryIndex, center: Vec3, radius: f64) -> Option<Vec<OverlapFace>> {
+    if !q_finite(center) || !radius.is_finite() || radius < 0.0 { return .None }
+    let area = Bounds { min: center.sub(Vec3 { x: radius, y: radius, z: radius }), max: center.add(Vec3 { x: radius, y: radius, z: radius }) }
+    let out: Vec<OverlapFace> = []
+    if q.nodes.len() > 0 {
+        let stack: Vec<u64> = [0]
+        let cursor: u64 = 1
+        while cursor > 0 {
+            cursor -= 1
+            let node = q.nodes[stack[cursor]]
+            if node.bounds.overlaps(area) {
+                if node.left != stack[cursor] {
+                    cursor = q_stack_push(mut stack, cursor, node.left)
+                    cursor = q_stack_push(mut stack, cursor, node.right)
+                } else {
+                    for i in node.start..node.end {
+                        if q_triangle_sphere_overlap(q.faces[i].triangle, center, radius) {
+                            out.push(OverlapFace { object: q.faces[i].object, face: q.faces[i].face, material: q.faces[i].material })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    q_sort_overlaps(mut out)
+    let capped: Vec<OverlapFace> = []
+    for i in 0..out.len() {
+        if i >= query_max_hits() { break }
+        capped.push(out[i])
+    }
+    .Some(capped)
+}
+
+/// Faces whose triangles intersect the axis-aligned box (separating-axis
+/// test), ordered by (object, face). Bounded by query_max_hits().
+pub fn SceneQueryIndex.overlap_box(q: SceneQueryIndex, area: Bounds) -> Option<Vec<OverlapFace>> {
+    if !q_finite(area.min) || !q_finite(area.max) { return .None }
+    if area.min.x > area.max.x || area.min.y > area.max.y || area.min.z > area.max.z { return .None }
+    let out: Vec<OverlapFace> = []
+    if q.nodes.len() > 0 {
+        let stack: Vec<u64> = [0]
+        let cursor: u64 = 1
+        while cursor > 0 {
+            cursor -= 1
+            let node = q.nodes[stack[cursor]]
+            if node.bounds.overlaps(area) {
+                if node.left != stack[cursor] {
+                    cursor = q_stack_push(mut stack, cursor, node.left)
+                    cursor = q_stack_push(mut stack, cursor, node.right)
+                } else {
+                    for i in node.start..node.end {
+                        if q_triangle_box_overlap(q.faces[i].triangle, area) {
+                            out.push(OverlapFace { object: q.faces[i].object, face: q.faces[i].face, material: q.faces[i].material })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    q_sort_overlaps(mut out)
+    let capped: Vec<OverlapFace> = []
+    for i in 0..out.len() {
+        if i >= query_max_hits() { break }
+        capped.push(out[i])
+    }
+    .Some(capped)
+}
+
+fn q_barycentric(t: Triangle, p: Vec3) -> (f64, f64) {
+    let ab = t.b.sub(t.a)
+    let ac = t.c.sub(t.a)
+    let ap = p.sub(t.a)
+    let aa = ab.dot(ab)
+    let bb = ab.dot(ac)
+    let cc = ac.dot(ac)
+    let det = aa * cc - bb * bb
+    if det <= 0.0 { return (0.0, 0.0) }
+    let u = (cc * ap.dot(ab) - bb * ap.dot(ac)) / det
+    let v = (aa * ap.dot(ac) - bb * ap.dot(ab)) / det
+    (u.max(0.0).min(1.0), v.max(0.0).min(1.0))
+}
+
+/// Closest surface point to a probe, BVH branch-and-bound. Ties resolve to
+/// the lowest (object, face). `max_distance` bounds the search (inclusive).
+pub fn SceneQueryIndex.closest_point(q: SceneQueryIndex, probe: Vec3, max_distance: f64) -> Option<ClosestReport> {
+    if !q_finite(probe) || !max_distance.is_finite() || max_distance < 0.0 { return .None }
+    let stats = QueryStats { nodes_visited: 0, triangle_tests: 0, faces_indexed: q.faces.len() }
+    let best: Option<ClosestPoint> = .None
+    let best_sq = max_distance * max_distance
+    if q.nodes.len() > 0 {
+        let stack: Vec<u64> = [0]
+        let cursor: u64 = 1
+        while cursor > 0 {
+            cursor -= 1
+            let node = q.nodes[stack[cursor]]
+            stats.nodes_visited += 1
+            if q_bounds_distance_sq(node.bounds, probe) <= best_sq {
+                if node.left != stack[cursor] {
+                    // Visit the nearer child last-pushed-first for pruning.
+                    let dl = q_bounds_distance_sq(q.nodes[node.left].bounds, probe)
+                    let dr = q_bounds_distance_sq(q.nodes[node.right].bounds, probe)
+                    if dl <= dr {
+                        cursor = q_stack_push(mut stack, cursor, node.right)
+                        cursor = q_stack_push(mut stack, cursor, node.left)
+                    } else {
+                        cursor = q_stack_push(mut stack, cursor, node.left)
+                        cursor = q_stack_push(mut stack, cursor, node.right)
+                    }
+                } else {
+                    for i in node.start..node.end {
+                        stats.triangle_tests += 1
+                        let f = q.faces[i]
+                        let point = f.triangle.closest_point(probe)
+                        let d_sq = point.sub(probe).dot(point.sub(probe))
+                        let better = d_sq < best_sq || (d_sq == best_sq && best.is_none())
+                        let tie = d_sq == best_sq
+                        if better || tie {
+                            let replace = better
+                            if tie && best is .Some(old) {
+                                replace = f.object < old.object || (f.object == old.object && f.face < old.face)
+                            }
+                            if replace {
+                                let bary = q_barycentric(f.triangle, point)
+                                let uv: Option<Uv> = .None
+                                if f.uv is .Some(face_uv) { uv = face_uv.interpolate(bary.0, bary.1) }
+                                best_sq = d_sq
+                                best = .Some(ClosestPoint {
+                                    object: f.object
+                                    face: f.face
+                                    material: f.material
+                                    point: point
+                                    normal: f.normal
+                                    distance: d_sq.sqrt()
+                                    barycentric_u: bary.0
+                                    barycentric_v: bary.1
+                                    uv: uv
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(ClosestReport { closest: best, stats: stats })
+}
+
+/// Point-in-solid for one object via ray parity over its evaluated faces.
+/// Returns .None for an unknown/hidden object or a non-closed surface
+/// (boundary edges make inside/outside undefined, reported honestly
+/// instead of guessing). Points on the surface count as inside.
+pub fn Scene.point_in_object(s: Scene, object: u64, probe: Vec3) -> Option<bool> {
+    if object >= s.object_count() || !s.visible(object) || !q_finite(probe) { return .None }
+    if s.query_index() is .Some(index) {
+        // Closedness: every directed edge needs its reverse partner.
+        if s.evaluated_face(object, 0).is_none() && s.evaluated_face_count(object) > 0 { return .None }
+        let edges: Vec<(u64, u64)> = []
+        for face in 0..s.evaluated_face_count(object) {
+            if s.evaluated_face(object, face) is .Some(f) {
+                edges.push((f.a, f.b))
+                edges.push((f.b, f.c))
+                edges.push((f.c, f.a))
+            } else {
+                return .None
+            }
+        }
+        if edges.len() == 0 { return .None }
+        for i in 0..edges.len() {
+            let partners: u64 = 0
+            for j in 0..edges.len() {
+                if edges[j].0 == edges[i].1 && edges[j].1 == edges[i].0 { partners += 1 }
+            }
+            if partners != 1 { return .None }
+        }
+        if index.closest_point(probe, 1000000.0) is .Some(report) {
+            if report.closest is .Some(closest) {
+                if closest.object == object && closest.distance <= 0.000000001 { return .Some(true) }
+            }
+        }
+        // Parity along +X; nudge directions to avoid edge/vertex hits.
+        let dirs: Vec<Vec3> = [
+            Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+            Vec3 { x: 1.0, y: 0.123456789, z: 0.0456789123 }
+            Vec3 { x: 0.0456789123, y: 1.0, z: 0.123456789 }
+        ]
+        for d in 0..dirs.len() {
+            if index.raycast_all(Ray { origin: probe, direction: dirs[d] }, 0.000000001, 1000000.0) is .Some(report) {
+                let crossings: u64 = 0
+                let degenerate = false
+                let last = -1.0
+                for i in 0..report.hits.len() {
+                    let hit = report.hits[i]
+                    if hit.object != object { continue }
+                    if hit.distance - last <= 0.000000001 { degenerate = true }
+                    last = hit.distance
+                    crossings += 1
+                }
+                if !degenerate {
+                    return .Some(crossings % 2 == 1)
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+fn q_segment_segment_closest(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let s = 0.0
+    let t = 0.0
+    if a <= 0.0 && e <= 0.0 { return (p1, p2) }
+    if a <= 0.0 {
+        t = (f / e).max(0.0).min(1.0)
+    } else {
+        let c = d1.dot(r)
+        if e <= 0.0 {
+            s = (-c / a).max(0.0).min(1.0)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom > 0.0 { s = ((b * f - c * e) / denom).max(0.0).min(1.0) }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = (-c / a).max(0.0).min(1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = ((b - c) / a).max(0.0).min(1.0)
+            }
+        }
+    }
+    (p1.add(d1.scale(s)), p2.add(d2.scale(t)))
+}
+
+fn q_triangle_triangle_closest(a: Triangle, b: Triangle) -> (Vec3, Vec3, bool) {
+    if a.contact(b, 0.000000001) is .Some(contact) {
+        if contact.intersects {
+            let point = a.closest_point(b.a)
+            return (point, point, true)
+        }
+    }
+    let best_a = a.a
+    let best_b = b.closest_point(a.a)
+    let best_sq = best_a.sub(best_b).dot(best_a.sub(best_b))
+    let corners_a: Vec<Vec3> = [a.a, a.b, a.c]
+    let corners_b: Vec<Vec3> = [b.a, b.b, b.c]
+    for i in 0..3 {
+        let q = b.closest_point(corners_a[i])
+        let d = corners_a[i].sub(q).dot(corners_a[i].sub(q))
+        if d < best_sq { best_sq = d; best_a = corners_a[i]; best_b = q }
+        let p = a.closest_point(corners_b[i])
+        let e = corners_b[i].sub(p).dot(corners_b[i].sub(p))
+        if e < best_sq { best_sq = e; best_a = p; best_b = corners_b[i] }
+    }
+    let edges_a: Vec<(Vec3, Vec3)> = [(a.a, a.b), (a.b, a.c), (a.c, a.a)]
+    let edges_b: Vec<(Vec3, Vec3)> = [(b.a, b.b), (b.b, b.c), (b.c, b.a)]
+    for i in 0..3 {
+        for j in 0..3 {
+            let pair = q_segment_segment_closest(edges_a[i].0, edges_a[i].1, edges_b[j].0, edges_b[j].1)
+            let d = pair.0.sub(pair.1).dot(pair.0.sub(pair.1))
+            if d < best_sq { best_sq = d; best_a = pair.0; best_b = pair.1 }
+        }
+    }
+    (best_a, best_b, false)
+}
+
+/// Minimum surface distance between two visible objects with the witness
+/// points and faces. Bounds pruning keeps separated objects cheap;
+/// intersecting surfaces report distance 0 with `intersecting` true.
+/// Containment without surface contact reports the surface gap.
+pub fn Scene.object_distance(s: Scene, a: u64, b: u64) -> Option<ObjectDistance> {
+    if a >= s.object_count() || b >= s.object_count() || a == b { return .None }
+    if !s.visible(a) || !s.visible(b) { return .None }
+    if s.bounds(a) is .Some(bounds_a) {
+        if s.bounds(b) is .Some(bounds_b) {
+            let best: Option<ObjectDistance> = .None
+            let best_sq = 0.0
+            let have_best = false
+            for face_a in 0..s.evaluated_face_count(a) {
+                if s.world_triangle(a, face_a) is .Some(ta) {
+                    for face_b in 0..s.evaluated_face_count(b) {
+                        if s.world_triangle(b, face_b) is .Some(tb) {
+                            if have_best && q_bounds_distance_sq(tb.bounds(), ta.a) > best_sq && q_bounds_distance_sq(ta.bounds(), tb.a) > best_sq {
+                                // Bounds gap lower-bounds this pair only when
+                                // both corner probes exceed the incumbent;
+                                // exact check below still guards correctness
+                                // via triangle bounds distance.
+                                let gap_x = (ta.bounds().min.x - tb.bounds().max.x).max(tb.bounds().min.x - ta.bounds().max.x).max(0.0)
+                                let gap_y = (ta.bounds().min.y - tb.bounds().max.y).max(tb.bounds().min.y - ta.bounds().max.y).max(0.0)
+                                let gap_z = (ta.bounds().min.z - tb.bounds().max.z).max(tb.bounds().min.z - ta.bounds().max.z).max(0.0)
+                                if gap_x * gap_x + gap_y * gap_y + gap_z * gap_z > best_sq { continue }
+                            }
+                            let pair = q_triangle_triangle_closest(ta, tb)
+                            let d_sq = pair.0.sub(pair.1).dot(pair.0.sub(pair.1))
+                            if !have_best || d_sq < best_sq {
+                                have_best = true
+                                best_sq = d_sq
+                                best = .Some(ObjectDistance {
+                                    distance: d_sq.sqrt()
+                                    point_a: pair.0
+                                    point_b: pair.1
+                                    face_a: face_a
+                                    face_b: face_b
+                                    intersecting: pair.2
+                                })
+                                if pair.2 { return best }
+                            }
+                        }
+                    }
+                }
+            }
+            return best
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct SceneDefect {
+    pub kind: u64
+    pub object: u64
+    pub face: Option<u64>
+    pub other_face: Option<u64>
+    pub vertex: Option<u64>
+    pub edge_a: Option<u64>
+    pub edge_b: Option<u64>
+    pub value: f64
+}
+
+pub struct DefectReport {
+    pub defects: Vec<SceneDefect>
+    pub truncated: bool
+    pub objects_checked: u64
+    pub faces_checked: u64
+    pub clean: bool
+}
+
+fn q_defect(kind: u64, object: u64) -> SceneDefect {
+    SceneDefect { kind: kind, object: object, face: .None, other_face: .None, vertex: .None, edge_a: .None, edge_b: .None, value: 0.0 }
+}
+
+/// Structured defect inspection over every object (visible or hidden:
+/// repair targets authored geometry, not just what renders). `epsilon`
+/// is the degenerate-face threshold on twice-area in square meters and
+/// the self-intersection contact tolerance in meters; must be > 0.
+/// At most query_max_defects() defects are returned (`truncated` flags
+/// overflow; counts still cover the whole scene).
+pub fn Scene.inspect_defects(s: Scene, epsilon: f64) -> Option<DefectReport> {
+    if !epsilon.is_finite() || epsilon <= 0.0 { return .None }
+    let defects: Vec<SceneDefect> = []
+    let faces_checked: u64 = 0
+    for object in 0..s.object_count() {
+        // Transform anomalies from the world pose.
+        if s.world(object) is .Some(world) {
+            let det = world.x.dot(world.y.cross(world.z))
+            let lx = q_len(world.x)
+            let ly = q_len(world.y)
+            let lz = q_len(world.z)
+            if world.inverse().is_none() || det == 0.0 {
+                let d = q_defect(defect_singular_transform(), object)
+                d.value = det
+                defects.push(d)
+            } else {
+                if det < 0.0 {
+                    let d = q_defect(defect_mirrored_transform(), object)
+                    d.value = det
+                    defects.push(d)
+                }
+                let longest = lx.max(ly).max(lz)
+                let shortest = lx.min(ly).min(lz)
+                if longest > 1000000.0 || shortest < 0.000001 || longest / shortest > 10000.0 {
+                    let d = q_defect(defect_extreme_scale(), object)
+                    d.value = longest / shortest
+                    defects.push(d)
+                }
+            }
+        } else {
+            defects.push(q_defect(defect_singular_transform(), object))
+        }
+        let face_count = s.evaluated_face_count(object)
+        faces_checked += face_count
+        if face_count == 0 {
+            defects.push(q_defect(defect_empty_object(), object))
+            continue
+        }
+        // Topology tables for this object.
+        let topology: Vec<Face> = []
+        let topology_ok = true
+        for face in 0..face_count {
+            if s.evaluated_face(object, face) is .Some(f) {
+                topology.push(f)
+            } else {
+                topology_ok = false
+            }
+        }
+        if !topology_ok { continue }
+        // Degenerate faces (world-space twice-area at/below epsilon).
+        for face in 0..face_count {
+            if s.world_triangle(object, face) is .Some(t) {
+                let twice_area = q_len(t.normal())
+                if twice_area <= epsilon {
+                    let d = q_defect(defect_degenerate_face(), object)
+                    d.face = .Some(face)
+                    d.value = twice_area * 0.5
+                    defects.push(d)
+                }
+            }
+        }
+        // Edge manifoldness and winding. Each directed edge should have
+        // exactly one reverse partner in a closed oriented surface.
+        let directed: Vec<(u64, u64, u64)> = []
+        for face in 0..face_count {
+            let f = topology[face]
+            directed.push((f.a, f.b, face))
+            directed.push((f.b, f.c, face))
+            directed.push((f.c, f.a, face))
+        }
+        let flipped_votes: Vec<u64> = []
+        for face in 0..face_count { flipped_votes.push(0) }
+        for i in 0..directed.len() {
+            let reverse: u64 = 0
+            let same: u64 = 0
+            for j in 0..directed.len() {
+                if i == j { continue }
+                if directed[j].0 == directed[i].1 && directed[j].1 == directed[i].0 { reverse += 1 }
+                if directed[j].0 == directed[i].0 && directed[j].1 == directed[i].1 { same += 1 }
+            }
+            // Report each undirected edge once, from its lower directed
+            // occurrence, to keep reports stable and duplicate-free.
+            let first = true
+            for j in 0..i {
+                if (directed[j].0 == directed[i].0 && directed[j].1 == directed[i].1) || (directed[j].0 == directed[i].1 && directed[j].1 == directed[i].0) {
+                    first = false
+                }
+            }
+            if same > 0 {
+                flipped_votes[directed[i].2] += 1
+            }
+            if !first { continue }
+            let total = reverse + same + 1
+            if total == 1 {
+                let d = q_defect(defect_boundary_edge(), object)
+                d.face = .Some(directed[i].2)
+                d.edge_a = .Some(directed[i].0)
+                d.edge_b = .Some(directed[i].1)
+                d.value = 1.0
+                defects.push(d)
+            } else if total > 2 {
+                let d = q_defect(defect_nonmanifold_edge(), object)
+                d.face = .Some(directed[i].2)
+                d.edge_a = .Some(directed[i].0)
+                d.edge_b = .Some(directed[i].1)
+                d.value = total.to_f64()
+                defects.push(d)
+            } else if same > 0 {
+                let d = q_defect(defect_winding_edge(), object)
+                d.face = .Some(directed[i].2)
+                d.edge_a = .Some(directed[i].0)
+                d.edge_b = .Some(directed[i].1)
+                d.value = 2.0
+                defects.push(d)
+            }
+        }
+        // A face voting same-direction on at least two edges is flipped
+        // relative to its neighbours.
+        for face in 0..face_count {
+            if flipped_votes[face] >= 2 {
+                let d = q_defect(defect_flipped_face(), object)
+                d.face = .Some(face)
+                d.value = flipped_votes[face].to_f64()
+                defects.push(d)
+            }
+        }
+        // Globally inverted closed solid: signed volume (about the bounds
+        // centre) is negative while winding is internally consistent.
+        if s.bounds(object) is .Some(bounds) {
+            let centre = bounds.min.add(bounds.max).scale(0.5)
+            let volume6 = 0.0
+            let boundary_free = true
+            for i in 0..defects.len() {
+                if defects[i].object == object && defects[i].kind == defect_boundary_edge() { boundary_free = false }
+            }
+            for face in 0..face_count {
+                if s.world_triangle(object, face) is .Some(t) {
+                    volume6 += t.a.sub(centre).dot(t.b.sub(centre).cross(t.c.sub(centre)))
+                }
+            }
+            if boundary_free && volume6 < 0.0 {
+                let any_flipped = false
+                for i in 0..defects.len() {
+                    if defects[i].object == object && defects[i].kind == defect_flipped_face() { any_flipped = true }
+                }
+                if !any_flipped {
+                    for face in 0..face_count {
+                        let d = q_defect(defect_flipped_face(), object)
+                        d.face = .Some(face)
+                        d.value = volume6 / 6.0
+                        defects.push(d)
+                    }
+                }
+            }
+        }
+        // Isolated vertices.
+        let vertex_count = s.evaluated_vertex_count(object)
+        let referenced: Vec<bool> = []
+        for v in 0..vertex_count { referenced.push(false) }
+        for face in 0..face_count {
+            let f = topology[face]
+            if f.a < vertex_count { referenced[f.a] = true }
+            if f.b < vertex_count { referenced[f.b] = true }
+            if f.c < vertex_count { referenced[f.c] = true }
+        }
+        for v in 0..vertex_count {
+            if !referenced[v] {
+                let d = q_defect(defect_isolated_vertex(), object)
+                d.vertex = .Some(v)
+                defects.push(d)
+            }
+        }
+        // Disconnected face components (union-find over shared vertices).
+        let parent: Vec<u64> = []
+        for face in 0..face_count { parent.push(face) }
+        for i in 0..face_count {
+            for j in i + 1..face_count {
+                let a = topology[i]
+                let b = topology[j]
+                if a.a == b.a || a.a == b.b || a.a == b.c || a.b == b.a || a.b == b.b || a.b == b.c || a.c == b.a || a.c == b.b || a.c == b.c {
+                    let ri = q_find(mut parent, i)
+                    let rj = q_find(mut parent, j)
+                    if ri != rj { parent[rj] = ri }
+                }
+            }
+        }
+        let roots: Vec<u64> = []
+        for face in 0..face_count {
+            let root = q_find(mut parent, face)
+            let seen = false
+            for r in 0..roots.len() { if roots[r] == root { seen = true } }
+            if !seen { roots.push(root) }
+        }
+        if roots.len() > 1 {
+            // Largest component is the body; every other component is a
+            // floating/disconnected defect addressed by its first face.
+            let sizes: Vec<u64> = []
+            for r in 0..roots.len() {
+                let size: u64 = 0
+                for face in 0..face_count {
+                    if q_find(mut parent, face) == roots[r] { size += 1 }
+                }
+                sizes.push(size)
+            }
+            let main_root = roots[0]
+            let main_size = sizes[0]
+            for r in 0..roots.len() {
+                if sizes[r] > main_size { main_size = sizes[r]; main_root = roots[r] }
+            }
+            for r in 0..roots.len() {
+                if roots[r] == main_root { continue }
+                let first_face = face_count
+                for face in 0..face_count {
+                    if q_find(mut parent, face) == roots[r] && face < first_face { first_face = face }
+                }
+                let d = q_defect(defect_disconnected_component(), object)
+                d.face = .Some(first_face)
+                d.value = sizes[r].to_f64()
+                defects.push(d)
+            }
+        }
+        // Self-intersecting face pairs (no shared vertex; bounds first).
+        for i in 0..face_count {
+            if s.world_triangle(object, i) is .Some(ti) {
+                for j in i + 1..face_count {
+                    let a = topology[i]
+                    let b = topology[j]
+                    if a.a == b.a || a.a == b.b || a.a == b.c || a.b == b.a || a.b == b.b || a.b == b.c || a.c == b.a || a.c == b.b || a.c == b.c {
+                        continue
+                    }
+                    if s.world_triangle(object, j) is .Some(tj) {
+                        if !ti.bounds().overlaps(tj.bounds()) { continue }
+                        if ti.contact(tj, epsilon) is .Some(contact) {
+                            if contact.intersects {
+                                let d = q_defect(defect_self_intersection(), object)
+                                d.face = .Some(i)
+                                d.other_face = .Some(j)
+                                defects.push(d)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let truncated = defects.len() > query_max_defects()
+    let clean = defects.len() == 0
+    let capped: Vec<SceneDefect> = []
+    for i in 0..defects.len() {
+        if i >= query_max_defects() { break }
+        capped.push(defects[i])
+    }
+    .Some(DefectReport {
+        defects: move capped
+        truncated: truncated
+        objects_checked: s.object_count()
+        faces_checked: faces_checked
+        clean: clean
+    })
+}
+
+fn q_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let root = x
+    while parent[root] != root { root = parent[root] }
+    let cursor = x
+    while parent[cursor] != root {
+        let next = parent[cursor]
+        parent[cursor] = root
+        cursor = next
+    }
+    root
+}
+
+/// Count defects of one kind in a report (agent repair-loop helper).
+pub fn DefectReport.count_kind(report: DefectReport, kind: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..report.defects.len() {
+        if report.defects[i].kind == kind { count += 1 }
+    }
+    count
+}
