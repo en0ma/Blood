@@ -71,6 +71,8 @@ fn q_bounds_distance_sq(b: Bounds, p: Vec3) -> f64 {
 pub struct QueryHit {
     pub object: u64
     pub face: u64
+    /// Linked-instance source object (provenance), .None for authored.
+    pub source: Option<u64>
     pub material: Option<u64>
     pub distance: f64
     pub point: Vec3
@@ -98,6 +100,7 @@ pub struct RaycastAllReport {
 pub struct ClosestPoint {
     pub object: u64
     pub face: u64
+    pub source: Option<u64>
     pub material: Option<u64>
     pub point: Vec3
     pub normal: Vec3
@@ -116,6 +119,7 @@ pub struct ClosestReport {
 pub struct OverlapFace {
     pub object: u64
     pub face: u64
+    pub source: Option<u64>
     pub material: Option<u64>
 }
 
@@ -133,6 +137,7 @@ pub struct ObjectDistance {
 struct QueryFace {
     object: u64
     face: u64
+    source: Option<u64>
     material: Option<u64>
     triangle: Triangle
     bounds: Bounds
@@ -227,6 +232,7 @@ pub fn Scene.query_index(s: Scene) -> Option<SceneQueryIndex> {
                 faces.push(QueryFace {
                     object: object
                     face: face
+                    source: s.instance_source(object)
                     material: s.face_material_id(object, face)
                     triangle: t
                     bounds: t.bounds()
@@ -267,6 +273,7 @@ fn q_hit(f: QueryFace, h: Hit, dir: Vec3) -> QueryHit {
     QueryHit {
         object: f.object
         face: f.face
+        source: f.source
         material: f.material
         distance: h.t
         point: h.point
@@ -472,7 +479,7 @@ pub fn SceneQueryIndex.overlap_sphere(q: SceneQueryIndex, center: Vec3, radius: 
                 } else {
                     for i in node.start..node.end {
                         if q_triangle_sphere_overlap(q.faces[i].triangle, center, radius) {
-                            out.push(OverlapFace { object: q.faces[i].object, face: q.faces[i].face, material: q.faces[i].material })
+                            out.push(OverlapFace { object: q.faces[i].object, face: q.faces[i].face, source: q.faces[i].source, material: q.faces[i].material })
                         }
                     }
                 }
@@ -507,7 +514,7 @@ pub fn SceneQueryIndex.overlap_box(q: SceneQueryIndex, area: Bounds) -> Option<V
                 } else {
                     for i in node.start..node.end {
                         if q_triangle_box_overlap(q.faces[i].triangle, area) {
-                            out.push(OverlapFace { object: q.faces[i].object, face: q.faces[i].face, material: q.faces[i].material })
+                            out.push(OverlapFace { object: q.faces[i].object, face: q.faces[i].face, source: q.faces[i].source, material: q.faces[i].material })
                         }
                     }
                 }
@@ -584,6 +591,7 @@ pub fn SceneQueryIndex.closest_point(q: SceneQueryIndex, probe: Vec3, max_distan
                                 best = .Some(ClosestPoint {
                                     object: f.object
                                     face: f.face
+                                    source: f.source
                                     material: f.material
                                     point: point
                                     normal: f.normal
@@ -791,6 +799,12 @@ pub struct SceneDefect {
 }
 
 pub struct DefectReport {
+    /// Scene revision inspected; a repair from this report is stale
+    /// once the scene moves past it.
+    pub revision: u64
+    /// Tolerance the inspection ran with (measured values compare
+    /// against this).
+    pub epsilon: f64
     pub defects: Vec<SceneDefect>
     pub truncated: bool
     pub objects_checked: u64
@@ -1061,6 +1075,8 @@ pub fn Scene.inspect_defects(s: Scene, epsilon: f64) -> Option<DefectReport> {
         capped.push(defects[i])
     }
     .Some(DefectReport {
+        revision: s.revision()
+        epsilon: epsilon
         defects: move capped
         truncated: truncated
         objects_checked: s.object_count()
@@ -1088,4 +1104,93 @@ pub fn DefectReport.count_kind(report: DefectReport, kind: u64) -> u64 {
         if report.defects[i].kind == kind { count += 1 }
     }
     count
+}
+
+@derive(Copy)
+pub struct QueryRefitReport {
+    /// Faces whose triangle/material/UV actually changed.
+    pub faces_updated: u64
+    pub faces_total: u64
+    pub nodes_refit: u64
+    pub revision: u64
+}
+
+/// Incremental refit after placement/material/visibility-preserving
+/// edits: when the visible (object, face) identity set is unchanged,
+/// update indexed triangles in place and refit BVH bounds bottom-up
+/// instead of rebuilding. Returns .None when topology or visibility
+/// changed the identity set (caller rebuilds with query_index), or
+/// when a visible object fails evaluation; the index is untouched
+/// then, so its revision still names the state it describes.
+pub fn SceneQueryIndex.refit(mut q: SceneQueryIndex, s: Scene) -> Option<QueryRefitReport> {
+    // Identity-set check: per-object visible face counts must match
+    // the indexed counts exactly.
+    let indexed_counts: Vec<u64> = []
+    for object in 0..s.object_count() { indexed_counts.push(0) }
+    for i in 0..q.faces.len() {
+        if q.faces[i].object >= s.object_count() { return .None }
+        indexed_counts[q.faces[i].object] += 1
+    }
+    for object in 0..s.object_count() {
+        let expected: u64 = if s.visible(object) && !s.object_deleted(object) {
+            if !s.evaluation_valid(object) { return .None }
+            s.evaluated_face_count(object)
+        } else { 0 }
+        if indexed_counts[object] != expected { return .None }
+    }
+    // Stage updates first so a failed evaluation cannot half-refit.
+    let staged: Vec<QueryFace> = []
+    let faces_updated: u64 = 0
+    for i in 0..q.faces.len() {
+        let old = q.faces[i]
+        if s.world_triangle(old.object, old.face) is .Some(t) {
+            let normal = q_zero()
+            if t.normal().unit() is .Some(n) { normal = n }
+            let material = s.face_material_id(old.object, old.face)
+            let changed = t.a.x != old.triangle.a.x || t.a.y != old.triangle.a.y || t.a.z != old.triangle.a.z
+                || t.b.x != old.triangle.b.x || t.b.y != old.triangle.b.y || t.b.z != old.triangle.b.z
+                || t.c.x != old.triangle.c.x || t.c.y != old.triangle.c.y || t.c.z != old.triangle.c.z
+                || material != old.material
+            if changed { faces_updated += 1 }
+            staged.push(QueryFace {
+                object: old.object
+                face: old.face
+                source: s.instance_source(old.object)
+                material: material
+                triangle: t
+                bounds: t.bounds()
+                normal: normal
+                uv: s.face_uv(old.object, old.face)
+            })
+        } else {
+            return .None
+        }
+    }
+    for i in 0..staged.len() { q.faces[i] = staged[i] }
+    // Children always carry higher node IDs than their parent
+    // (build_node pushes the parent first), so reverse order refits
+    // leaves before the bounds that union them.
+    let nodes_refit: u64 = 0
+    let cursor = q.nodes.len()
+    while cursor > 0 {
+        cursor -= 1
+        let node = q.nodes[cursor]
+        let bounds = q.faces[node.start].bounds
+        if node.left == cursor {
+            for i in node.start..node.end {
+                bounds = q_union(bounds, q.faces[i].bounds)
+            }
+        } else {
+            bounds = q_union(q.nodes[node.left].bounds, q.nodes[node.right].bounds)
+        }
+        q.nodes[cursor] = QueryNode { bounds: bounds, start: node.start, end: node.end, left: node.left, right: node.right }
+        nodes_refit += 1
+    }
+    q.revision = s.revision()
+    .Some(QueryRefitReport {
+        faces_updated: faces_updated
+        faces_total: q.faces.len()
+        nodes_refit: nodes_refit
+        revision: q.revision
+    })
 }

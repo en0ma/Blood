@@ -1,0 +1,382 @@
+namespace spatial
+
+// M11 perception identity (issue #114, production-review P0).
+//
+// An observation is only useful for repair if the agent can prove which
+// scene state, camera and sampling produced it, and that the IDs in it
+// still name the same authored elements. This module defines that
+// contract:
+//
+// - ObservationIdentity binds one RenderImage to the scene revision,
+//   optional frame/time, camera asset ID (when the pose came from a
+//   scene camera), full camera pose/intrinsics, resolution, samples and
+//   seed. A repair carrying an identity whose revision no longer
+//   matches the scene is stale and must be rejected, never applied to
+//   whatever the IDs happen to mean now.
+// - Object/material/face IDs in the AOVs are the authored scene IDs:
+//   they survive transform, material and visibility edits, authored
+//   project save/open and branch repair of unrelated objects. Face IDs
+//   are evaluated-face indices of the named object at the observed
+//   revision (topology edits may renumber faces of the edited object;
+//   the revision binding is what makes that detectable).
+// - Visibility is explicit, never inferred: a pixel is background,
+//   center-hit, or center-miss with positive sample coverage (a
+//   silhouette pixel whose center ray missed). An object with no
+//   center pixels is "not observed" (occluded, out of frame, or
+//   sub-pixel), which is unknown, not absent.
+// - Motion maps the same surface point (object+face at the previous
+//   pixel) into the adjacent frame; correspondence is valid only when
+//   the target pixel still shows that object+face, so disocclusion and
+//   topology change mark the vector invalid instead of guessing.
+//
+// Pixel convention everywhere: row-major, origin top-left, pixel
+// centers at (x+0.5, y+0.5), units meters, depths[ ] are ray meters
+// and axial_depths are positive camera-axis meters.
+
+/// Pixel visibility states (RenderImage.visibility_states).
+pub fn visibility_background() -> u64 { 0 }
+pub fn visibility_center_hit() -> u64 { 1 }
+pub fn visibility_center_miss_covered() -> u64 { 2 }
+
+/// Per-object visibility states (Scene.object_visibility).
+pub fn object_visibility_visible() -> u64 { 0 }
+pub fn object_visibility_hidden() -> u64 { 1 }
+pub fn object_visibility_not_observed() -> u64 { 2 }
+pub fn object_visibility_deleted() -> u64 { 3 }
+
+@derive(Copy)
+pub struct ObservationIdentity {
+    /// Scene revision the buffers were rendered from.
+    pub revision: u64
+    /// Frame index / rational evaluation time when the caller bound
+    /// the observation to a frame; frame is .None for a still.
+    pub frame: Option<u64>
+    pub time_num: u64
+    pub time_den: u64
+    /// Scene camera asset ID when the pose came from one.
+    pub camera_id: Option<u64>
+    pub camera: RenderCamera
+    pub width: u64
+    pub height: u64
+    pub samples: u64
+    pub seed: u64
+}
+
+pub fn ObservationIdentity.new(image: RenderImage, camera: RenderCamera, camera_id: Option<u64>, frame: Option<u64>, time_num: u64, time_den: u64) -> ObservationIdentity {
+    ObservationIdentity {
+        revision: image.revision
+        frame: frame
+        time_num: time_num
+        time_den: time_den
+        camera_id: camera_id
+        camera: camera
+        width: image.width
+        height: image.height
+        samples: image.samples
+        seed: image.seed
+    }
+}
+
+pub fn ObservationIdentity.valid(id: ObservationIdentity) -> bool {
+    id.camera.valid() && id.width > 0 && id.height > 0 && id.samples > 0 && id.time_den > 0
+}
+
+/// A repair based on this observation may only apply while the scene
+/// is still at the observed revision.
+pub fn ObservationIdentity.current(id: ObservationIdentity, s: Scene) -> bool {
+    id.valid() && id.revision == s.revision()
+}
+
+/// Exact camera/resolution/sampling equality: two observations are
+/// pixel-comparable only when this holds (revision may differ).
+pub fn ObservationIdentity.same_camera(a: ObservationIdentity, b: ObservationIdentity) -> bool {
+    a.width == b.width && a.height == b.height && a.samples == b.samples && a.seed == b.seed
+        && a.camera.projection == b.camera.projection
+        && a.camera.eye.x == b.camera.eye.x && a.camera.eye.y == b.camera.eye.y && a.camera.eye.z == b.camera.eye.z
+        && a.camera.target.x == b.camera.target.x && a.camera.target.y == b.camera.target.y && a.camera.target.z == b.camera.target.z
+        && a.camera.up.x == b.camera.up.x && a.camera.up.y == b.camera.up.y && a.camera.up.z == b.camera.up.z
+        && a.camera.focal_mm == b.camera.focal_mm && a.camera.sensor_width_mm == b.camera.sensor_width_mm
+        && a.camera.ortho_width == b.camera.ortho_width
+        && a.camera.near == b.camera.near && a.camera.far == b.camera.far
+}
+
+/// Evaluated face index per pixel (-1 background), synchronized with
+/// object_ids/material_ids from the same center ray.
+pub fn RenderImage.face_ids(image: RenderImage) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..image.pixels.len() {
+        let p = image.pixels[i]
+        if p.valid { out.push(p.face.to_i64()) } else { out.push(-1) }
+    }
+    out
+}
+
+/// Explicit per-pixel visibility: background, center-hit, or
+/// center-miss with positive sample coverage (silhouette). A
+/// center-miss pixel must never be read as "nothing there".
+pub fn RenderImage.visibility_states(image: RenderImage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..image.pixels.len() {
+        if image.pixels[i].valid {
+            out.push(visibility_center_hit())
+        } else if i < image.coverage.len() && image.coverage[i] > 0.0 {
+            out.push(visibility_center_miss_covered())
+        } else {
+            out.push(visibility_background())
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct ObjectVisibility {
+    pub object: u64
+    /// object_visibility_* state.
+    pub state: u64
+    /// Pixels whose center ray hit this object.
+    pub center_pixels: u64
+    /// center_pixels / total pixels.
+    pub center_fraction: f64
+    /// Nearest/farthest center-ray depth over those pixels (0 if none).
+    pub nearest: f64
+    pub farthest: f64
+}
+
+/// Visible-versus-isolated classification for one object in one
+/// observation. Hidden and deleted are authored facts; a visible
+/// object with no center pixels is not_observed (unknown: occluded,
+/// out of frame or sub-pixel), never "absent".
+pub fn Scene.object_visibility(s: Scene, image: RenderImage, object: u64) -> ObjectVisibility {
+    let state = object_visibility_not_observed()
+    if s.object_deleted(object) {
+        state = object_visibility_deleted()
+    } else if !s.visible(object) {
+        state = object_visibility_hidden()
+    }
+    let center_pixels: u64 = 0
+    let nearest = 0.0
+    let farthest = 0.0
+    for i in 0..image.pixels.len() {
+        let p = image.pixels[i]
+        if p.valid && p.object == object {
+            if center_pixels == 0 || p.depth < nearest { nearest = p.depth }
+            if center_pixels == 0 || p.depth > farthest { farthest = p.depth }
+            center_pixels += 1
+        }
+    }
+    if state == object_visibility_not_observed() && center_pixels > 0 {
+        state = object_visibility_visible()
+    }
+    let total = image.pixels.len().to_f64()
+    ObjectVisibility {
+        object: object
+        state: state
+        center_pixels: center_pixels
+        center_fraction: if total > 0.0 { center_pixels.to_f64() / total } else { 0.0 }
+        nearest: nearest
+        farthest: farthest
+    }
+}
+
+@derive(Copy)
+pub struct ProjectedPoint {
+    /// Image coordinates in pixel units, origin top-left.
+    pub u: f64
+    pub v: f64
+    /// Positive camera-axis meters from the eye plane.
+    pub axial_depth: f64
+    /// Ray meters from the eye (perspective) or ray origin (ortho).
+    pub ray_distance: f64
+}
+
+/// Project a world point through the render camera. .None when the
+/// point is behind the eye plane or outside near/far; u/v may lie
+/// outside the frame (cropped points still project, callers check).
+pub fn RenderCamera.project_point(c: RenderCamera, width: u64, height: u64, point: Vec3) -> Option<ProjectedPoint> {
+    if !c.valid() || width == 0 || height == 0 { return .None }
+    if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) { return .None }
+    if Transform.look_at(c.eye, c.target, c.up) is .Some(pose) {
+        let rel = point.sub(c.eye)
+        let local_x = rel.dot(pose.x)
+        let local_y = rel.dot(pose.y)
+        let axial = rel.dot(pose.z.scale(-1.0))
+        if axial < c.near || axial > c.far { return .None }
+        let w = width.to_f64()
+        let h = height.to_f64()
+        if c.projection == 0 {
+            let fx = c.focal_mm / c.sensor_width_mm * w
+            return .Some(ProjectedPoint {
+                u: w / 2.0 + local_x / axial * fx
+                v: h / 2.0 - local_y / axial * fx
+                axial_depth: axial
+                ray_distance: rel.dot(rel).sqrt()
+            })
+        }
+        let aspect = w / h
+        let ortho_height = c.ortho_width / aspect
+        return .Some(ProjectedPoint {
+            u: (local_x / c.ortho_width + 0.5) * w
+            v: (0.5 - local_y / ortho_height) * h
+            axial_depth: axial
+            ray_distance: axial
+        })
+    }
+    .None
+}
+
+/// World point at a pixel center at the given axial depth; the exact
+/// inverse of project_point for points on that pixel's center ray.
+pub fn RenderCamera.unproject_pixel(c: RenderCamera, width: u64, height: u64, x: u64, y: u64, axial_depth: f64) -> Option<Vec3> {
+    if !c.valid() || width == 0 || height == 0 || x >= width || y >= height { return .None }
+    if !axial_depth.is_finite() || axial_depth < c.near || axial_depth > c.far { return .None }
+    if Transform.look_at(c.eye, c.target, c.up) is .Some(pose) {
+        let w = width.to_f64()
+        let h = height.to_f64()
+        let local_x = 0.0
+        let local_y = 0.0
+        if c.projection == 0 {
+            let fx = c.focal_mm / c.sensor_width_mm * w
+            local_x = (x.to_f64() + 0.5 - w / 2.0) / fx * axial_depth
+            local_y = (h / 2.0 - (y.to_f64() + 0.5)) / fx * axial_depth
+        } else {
+            let aspect = w / h
+            let ortho_height = c.ortho_width / aspect
+            local_x = ((x.to_f64() + 0.5) / w - 0.5) * c.ortho_width
+            local_y = (0.5 - (y.to_f64() + 0.5) / h) * ortho_height
+        }
+        return .Some(pose.point(Vec3 { x: local_x, y: local_y, z: -axial_depth }))
+    }
+    .None
+}
+
+pub struct MotionField {
+    pub width: u64
+    pub height: u64
+    /// Pixel displacement from the previous frame to the current one,
+    /// per previous-frame pixel; meaningful only where valid[i].
+    pub dx: Vec<f64>
+    pub dy: Vec<f64>
+    pub valid: Vec<bool>
+    pub valid_count: u64
+}
+
+/// Camera-motion correspondence between two observations of a static
+/// scene (use motion_between_scenes when objects moved). Each valid
+/// previous pixel's surface point is mapped into the current camera; the vector is valid only when the
+/// landing pixel still shows the same object+face, so disocclusion,
+/// occlusion and topology change invalidate rather than guess.
+/// Resolutions must match.
+pub fn motion_between(previous: RenderImage, previous_camera: RenderCamera, current: RenderImage, current_camera: RenderCamera) -> Option<MotionField> {
+    if previous.width != current.width || previous.height != current.height { return .None }
+    if previous.width == 0 || previous.height == 0 { return .None }
+    if previous.pixels.len() != previous.width * previous.height { return .None }
+    if current.pixels.len() != current.width * current.height { return .None }
+    if !previous_camera.valid() || !current_camera.valid() { return .None }
+    let dx: Vec<f64> = []
+    let dy: Vec<f64> = []
+    let valid: Vec<bool> = []
+    let valid_count: u64 = 0
+    for y in 0..previous.height {
+        for x in 0..previous.width {
+            let p = previous.pixels[y * previous.width + x]
+            let step_x = 0.0
+            let step_y = 0.0
+            let ok = false
+            if p.valid {
+                if previous_camera.ray(previous.width, previous.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                    let point = ray.origin.add(ray.direction.scale(p.depth))
+                    if current_camera.project_point(current.width, current.height, point) is .Some(projected) {
+                        if projected.u >= 0.0 && projected.v >= 0.0
+                            && projected.u < current.width.to_f64() && projected.v < current.height.to_f64() {
+                            let tx = projected.u.floor().to_u64()
+                            let ty = projected.v.floor().to_u64()
+                            let target = current.pixels[ty * current.width + tx]
+                            if target.valid && target.object == p.object && target.face == p.face {
+                                step_x = projected.u - (x.to_f64() + 0.5)
+                                step_y = projected.v - (y.to_f64() + 0.5)
+                                ok = true
+                            }
+                        }
+                    }
+                }
+            }
+            if ok { valid_count += 1 }
+            dx.push(step_x)
+            dy.push(step_y)
+            valid.push(ok)
+        }
+    }
+    .Some(MotionField {
+        width: previous.width
+        height: previous.height
+        dx: move dx
+        dy: move dy
+        valid: move valid
+        valid_count: valid_count
+    })
+}
+
+/// Motion correspondence when the scene itself moved between frames:
+/// each previous pixel's surface point is carried by its object's
+/// world-transform delta (current * previous^-1) before projection,
+/// so rigid object motion and camera motion both register. Pixels
+/// whose object was deleted/hidden, whose transform is singular, or
+/// whose landing pixel no longer shows the same object+face
+/// (disocclusion, topology change, deformation beyond the rigid
+/// delta) are invalid rather than guessed.
+pub fn motion_between_scenes(previous_scene: Scene, previous: RenderImage, previous_camera: RenderCamera, current_scene: Scene, current: RenderImage, current_camera: RenderCamera) -> Option<MotionField> {
+    if previous.width != current.width || previous.height != current.height { return .None }
+    if previous.width == 0 || previous.height == 0 { return .None }
+    if previous.pixels.len() != previous.width * previous.height { return .None }
+    if current.pixels.len() != current.width * current.height { return .None }
+    if !previous_camera.valid() || !current_camera.valid() { return .None }
+    let dx: Vec<f64> = []
+    let dy: Vec<f64> = []
+    let valid: Vec<bool> = []
+    let valid_count: u64 = 0
+    for y in 0..previous.height {
+        for x in 0..previous.width {
+            let p = previous.pixels[y * previous.width + x]
+            let step_x = 0.0
+            let step_y = 0.0
+            let ok = false
+            if p.valid && current_scene.visible(p.object) {
+                if previous_scene.world(p.object) is .Some(prev_world) {
+                    if current_scene.world(p.object) is .Some(cur_world) {
+                        if prev_world.inverse() is .Some(prev_inverse) {
+                            if previous_camera.ray(previous.width, previous.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                                let point = ray.origin.add(ray.direction.scale(p.depth))
+                                let carried = cur_world.point(prev_inverse.point(point))
+                                if current_camera.project_point(current.width, current.height, carried) is .Some(projected) {
+                                    if projected.u >= 0.0 && projected.v >= 0.0
+                                        && projected.u < current.width.to_f64() && projected.v < current.height.to_f64() {
+                                        let tx = projected.u.floor().to_u64()
+                                        let ty = projected.v.floor().to_u64()
+                                        let target = current.pixels[ty * current.width + tx]
+                                        if target.valid && target.object == p.object && target.face == p.face {
+                                            step_x = projected.u - (x.to_f64() + 0.5)
+                                            step_y = projected.v - (y.to_f64() + 0.5)
+                                            ok = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if ok { valid_count += 1 }
+            dx.push(step_x)
+            dy.push(step_y)
+            valid.push(ok)
+        }
+    }
+    .Some(MotionField {
+        width: previous.width
+        height: previous.height
+        dx: move dx
+        dy: move dy
+        valid: move valid
+        valid_count: valid_count
+    })
+}
