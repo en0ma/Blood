@@ -85,7 +85,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/simulation.md` — XPBD cloth, soft bodies and particle emission (M09)
 - `docs/interchange.md` — OBJ/MTL, glTF, STL, PLY and native scene JSON import/export (M13)
 - `docs/perception.md` — BVH spatial queries and structured defect inspection (M11)
-- `docs/splines-text.md` — spline depth, stroke-font text, sweep/wrap and title paths (M18)
+- `docs/splines-text.md` — spline depth, stroke + user-supplied outline-font text, sweep/wrap and title paths (M18)
 - `docs/materials.md` — shade node graphs, procedural/image textures, presets (M15)
 - `docs/project.md` — authored project save/open, atomic file transport, staged reopen, session undo (Gate A, M13)
 - `docs/performance.md` — scale fixtures, transaction-cost budgets and measured actuals (M26)
