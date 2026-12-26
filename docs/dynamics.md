@@ -57,6 +57,12 @@ are added with `Scene.physics_add_free_body`.
 Protocol operations: `physics.create_world`, `physics.add_body`
 (object-bound or free), `physics.step`, `physics.inspect`.
 
+Physics worlds persist in `blood-project/1` (`physics_world`
+records: dt, gravity, substeps, iterations, ticks, diagnostics and
+full body state), omitted when a scene has none so physics-free
+documents stay byte-identical. Continuation after reopen is
+bit-identical (M29 simulation shot, `docs/simulation-shot.md`).
+
 ## Limitations
 
 - No joints/constraints in `PhysicsWorld` yet (distance joints exist only
