@@ -59,18 +59,53 @@ adapters can wrap it without re-implementing semantics.
   shortest round-trip floats), so identical request streams produce
   byte-identical responses.
 
+## Implemented: Gate A session depth (session_depth.blood, #171/#115)
+
+`ProtocolSession` (behind `AgentSession` serve/script/MCP) adds, at
+protocol version 0.2:
+
+- **Typed batch references**: a `transaction.batch` entry may bind its
+  result with `"as": "alias"`; later entries reference earlier result
+  fields anywhere in params as `{"$ref": "alias.object"}` or typed
+  `{"$ref": "alias.object", "$type": "object_id"}`. Forward refs,
+  duplicate aliases, unknown fields and type mismatches reject; the
+  alias map returns only on success. An entry omitting
+  `expected_revision` guards on the staged revision. Nested batches,
+  session operations and `project.open` reject inside a batch; the
+  one-checkpoint atomicity above is unchanged.
+- **Preview branches with project generation**: `branch.create`
+  returns a typed handle `{branch, handle, generation, base_revision,
+  project_id}`. Edits route via the `branch` param or
+  `branch.checkout`; `branch.commit` is one undoable mainline step.
+  Every successful `project.open` advances the slot generation: a
+  branch created before the open is stale afterwards and routed edits,
+  checkout and commit fail closed (-32006, retryable) — only
+  `branch.discard`/`branch.list` still work. Two branches racing to
+  commit: the first moves the mainline, the second conflicts unless
+  `force` is explicit (force never overrides a generation change).
+- **Idempotency keys**: mutating operations accept
+  `idempotency_key`; identical retries replay the stored result with
+  `idempotent_replay: true` without re-executing, key reuse with a
+  different request conflicts (-32003), failed mutations are not
+  recorded. Records are in-memory, capped at 1024 FIFO; restart
+  recovery is a later #171 step.
+- **Multi-scene routing**: `scene.create/list/select/delete` (max 32
+  slots), per-operation `scene` routing, per-scene/branch snapshot
+  undo/redo (`scene.undo`/`scene.redo`).
+- **Object delete**: `object.delete` tombstones the object (ID never
+  recycled, tombstone round-trips through project save/open) with
+  dependent cleanup reported in the result.
+- Structured errors carry `error.data.kind` and `retryable` alongside
+  reason and revision. New codes: -32003 idempotency conflict, -32005
+  scene not found, -32006 branch conflict, -32007 branch not found.
+
 ### Limitations of this slice
 
-- Transport landed in the agent alpha (`server.blood` AgentSession +
-  `blood-engine serve` stdio, CLI, MCP adapter; see
-  `docs/agent-alpha.md`). Still no authentication or multi-scene
-  routing; one scene per server process.
-- No object delete in the engine: `object.set_visible(false)` is the
-  removal mechanism and discovery says so.
-- No local references inside batches (entries use real IDs and the
-  evolving revision), no idempotency keys, jobs, preview/branch
-  sessions, or durable project sessions. See [rendering](rendering.md) for the
-  implemented render and observation operations.
+- No authentication, HTTP transport, background jobs, observation
+  streaming or cost reporting yet (#171 remainder). Idempotency and
+  branch state are session-lifetime only.
+- See [rendering](rendering.md) for the implemented render and
+  observation operations.
 - IDs and revisions are JSON numbers, exact up to 2^53-1.
 - A standalone mutation or atomic batch still clones the full scene.
   A batch of N mutating children now takes one protocol snapshot

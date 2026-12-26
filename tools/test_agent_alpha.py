@@ -43,7 +43,7 @@ class ServeTransport(unittest.TestCase):
         proc = run_engine(["serve"],
                           '{"jsonrpc":"2.0","id":1,"method":"server.info"}\n')
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("0.1.0-alpha", proc.stdout)
+        self.assertIn("0.2.0-alpha", proc.stdout)
 
     def test_partial_last_line_at_eof_is_handled(self):
         proc = run_engine(["serve"],
@@ -54,7 +54,7 @@ class ServeTransport(unittest.TestCase):
 
 class CliModes(unittest.TestCase):
     def test_version_and_help(self):
-        self.assertIn("0.1.0-alpha", run_engine(["version"]).stdout)
+        self.assertIn("0.2.0-alpha", run_engine(["version"]).stdout)
         self.assertIn("serve", run_engine(["help"]).stdout)
         self.assertEqual(run_engine(["bogus"]).returncode, 2)
 
