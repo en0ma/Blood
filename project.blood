@@ -1,0 +1,1291 @@
+namespace spatial
+
+// Authored project document (M13 / Gate A, issue #116).
+//
+// `project.save` / `project.open` persist the *authored* scene: source
+// meshes, hierarchy, linked-instance sources, modifier stacks, material
+// parameters and shade graphs (with image texels), lights, environment,
+// cloner recipes with their instance IDs, animation bindings, splines,
+// generator recipes and links, and compositions. Derived state
+// (acceleration caches, compiled graph order, subdivision output,
+// evaluated packets, history) is rebuilt on open, never stored.
+//
+// This is deliberately separate from `io.export`, which writes evaluated
+// snapshots and loses recipes. Save/open naming is reserved for this
+// lossless authored document; snapshot persistence must not reuse it.
+//
+// Format "blood-project/1": a manifest (format, version, minimum reader,
+// project ID, source revision, units, axes, rational timebase, camera,
+// next-ID counters, asset digest table) plus typed authored records.
+// A FNV-1a digest over the canonical payload detects corruption.
+// Version 0 documents (no digest/timebase/camera) migrate on open;
+// newer versions and minimum-reader requirements reject explicitly.
+// Authored records this codec cannot yet persist (rigs, physics,
+// cloth/soft-body/particle assets, transmission/pattern/map records,
+// displacement) make save fail explicitly instead of silently dropping
+// them. Open is staged: the document is fully decoded and validated
+// into a fresh scene and evaluated before it replaces the live scene
+// under the expected revision, so any failure leaves the live scene
+// bit-identical. IDs are preserved exactly; the reopened scene gets a
+// fresh monotonic revision and checkpoint generation so stale writes
+// and receipts from before the open cannot target it.
+
+pub fn project_format() -> str { "blood-project/1" }
+pub fn project_version() -> u64 { 1 }
+pub fn project_max_bytes() -> u64 { 1048576 }
+
+pub struct ProjectResult {
+    pub ok: bool
+    pub error: str
+    pub text: str
+    pub project_id: str
+    pub digest: str
+    pub source_revision: u64
+    pub revision: u64
+    pub objects: u64
+    pub materials: u64
+    pub lights: u64
+    pub cloners: u64
+    pub animations: u64
+    pub camera: Option<RenderCamera>
+}
+
+fn project_fail(error: str) -> ProjectResult {
+    ProjectResult { ok: false, error: error.clone(), text: "", project_id: "", digest: "", source_revision: 0, revision: 0, objects: 0, materials: 0, lights: 0, cloners: 0, animations: 0, camera: .None }
+}
+
+fn jf(key: str, move value: Json) -> JsonField { JsonField { key: key.clone(), value: move value } }
+fn jn(v: f64) -> Json { Json.Number(v) }
+fn ju(v: u64) -> Json { Json.Number(v.to_f64()) }
+fn jb(v: bool) -> Json { Json.Bool(v) }
+fn js(v: str) -> Json { Json.Text(v.clone()) }
+fn jv3(v: Vec3) -> Json { Json.Array([jn(v.x), jn(v.y), jn(v.z)]) }
+fn jopt(v: Option<u64>) -> Json {
+    if v is .Some(n) { return ju(n) }
+    Json.Null
+}
+fn jtransform(t: Transform) -> Json {
+    Json.Object([jf("x", jv3(t.x)), jf("y", jv3(t.y)), jf("z", jv3(t.z)), jf("origin", jv3(t.origin))])
+}
+fn jmaterial(m: Material) -> Json {
+    Json.Object([jf("base", jv3(m.base)), jf("roughness", jn(m.roughness)), jf("metallic", jn(m.metallic)), jf("emission", jv3(m.emission))])
+}
+
+fn project_digest(text: str) -> str {
+    let hash: u64 = 14695981039346656037u64
+    for i in 0..text.len() {
+        hash = (hash ^ text.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+    }
+    let out = "fnv1a64:"
+    let hex = "0123456789abcdef"
+    let shift: u64 = 60
+    loop {
+        let digit = (hash >> shift) % 16
+        out.push(hex[digit..digit + 1])
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}
+
+// --- decoding helpers: wrong type or missing field is .None ---
+
+fn pget(value: Json, key: str) -> Option<Json> { value.clone().field(key) }
+fn pf64(value: Json, key: str) -> Option<f64> {
+    if pget(value, key) is .Some(v) {
+        if v.as_f64() is .Some(n) {
+            if n.is_finite() { return .Some(n) }
+        }
+    }
+    .None
+}
+fn pu64(value: Json, key: str) -> Option<u64> {
+    if pget(value, key) is .Some(v) { return v.as_u64() }
+    .None
+}
+fn pbool(value: Json, key: str) -> Option<bool> {
+    if pget(value, key) is .Some(v) { return v.as_bool() }
+    .None
+}
+fn pstr(value: Json, key: str) -> Option<str> {
+    if pget(value, key) is .Some(v) { return v.as_text() }
+    .None
+}
+fn parr(value: Json, key: str) -> Option<Vec<Json>> {
+    if pget(value, key) is .Some(v) { return v.as_array() }
+    .None
+}
+fn popt(value: Json, key: str) -> Option<Option<u64>> {
+    if pget(value, key) is .Some(v) {
+        if v.clone().is_null() { return .Some(.None) }
+        if v.as_u64() is .Some(n) { return .Some(.Some(n)) }
+    }
+    .None
+}
+fn dvec3(value: Json) -> Option<Vec3> {
+    if value.clone().as_array() is .Some(items) {
+        if items.len() == 3 {
+            if items[0].clone().as_f64() is .Some(x) {
+                if items[1].clone().as_f64() is .Some(y) {
+                    if items[2].clone().as_f64() is .Some(z) {
+                        if x.is_finite() && y.is_finite() && z.is_finite() {
+                            return .Some(Vec3 { x: x, y: y, z: z })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+fn pvec3(value: Json, key: str) -> Option<Vec3> {
+    if pget(value, key) is .Some(v) { return dvec3(v) }
+    .None
+}
+fn dtransform(value: Json) -> Option<Transform> {
+    if pvec3(value.clone(), "x") is .Some(x) {
+        if pvec3(value.clone(), "y") is .Some(y) {
+            if pvec3(value.clone(), "z") is .Some(z) {
+                if pvec3(value, "origin") is .Some(origin) {
+                    let t = Transform { x: x, y: y, z: z, origin: origin }
+                    if t.inverse().is_some() { return .Some(t) }
+                }
+            }
+        }
+    }
+    .None
+}
+fn dmaterial(value: Json) -> Option<Material> {
+    if pvec3(value.clone(), "base") is .Some(base) {
+        if pf64(value.clone(), "roughness") is .Some(roughness) {
+            if pf64(value.clone(), "metallic") is .Some(metallic) {
+                if pvec3(value, "emission") is .Some(emission) {
+                    let m = Material { base: base, roughness: roughness, metallic: metallic, emission: emission }
+                    if m.valid() { return .Some(m) }
+                }
+            }
+        }
+    }
+    .None
+}
+fn dflat_f64(items: Vec<Json>) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    for item in items {
+        if item.clone().as_f64() is .Some(n) {
+            if !n.is_finite() { return .None }
+            out.push(n)
+        } else { return .None }
+    }
+    .Some(move out)
+}
+fn dflat_u64(items: Vec<Json>) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for item in items {
+        if item.clone().as_u64() is .Some(n) { out.push(n) } else { return .None }
+    }
+    .Some(move out)
+}
+fn jflat_f64(values: Vec<f64>) -> Json {
+    let out: Vec<Json> = []
+    for v in values { out.push(jn(v)) }
+    Json.Array(out)
+}
+fn jflat_u64(values: Vec<u64>) -> Json {
+    let out: Vec<Json> = []
+    for v in values { out.push(ju(v)) }
+    Json.Array(out)
+}
+
+// Authored records this codec cannot persist yet. Save fails with the
+// record named rather than producing a lossy document.
+pub fn Scene.project_unsupported(s: Scene) -> Option<str> {
+    if s.rigs.len() > 0 { return .Some("rig assets are not yet persisted by blood-project/1") }
+    if s.physics_worlds.len() > 0 { return .Some("physics worlds are not yet persisted by blood-project/1") }
+    if s.cloths.len() > 0 { return .Some("cloth assets are not yet persisted by blood-project/1") }
+    if s.soft_bodies.len() > 0 { return .Some("soft-body assets are not yet persisted by blood-project/1") }
+    if s.particle_systems.len() > 0 { return .Some("particle systems are not yet persisted by blood-project/1") }
+    if s.images.len() > 0 { return .Some("scene image records are not yet persisted by blood-project/1") }
+    for i in 0..s.material_maps.len() {
+        let maps = s.material_maps[i]
+        if maps.roughness.is_some() || maps.metallic.is_some() || maps.emission.is_some() || maps.lod != 0.0 || maps.trilinear {
+            return .Some("material map records are not yet persisted by blood-project/1")
+        }
+    }
+    for i in 0..s.normal_maps.len() {
+        let maps = s.normal_maps[i]
+        if maps.normal.is_some() || maps.height.is_some() || maps.normal_strength != 1.0 || maps.height_strength != 0.0 || maps.step != 0.001 {
+            return .Some("normal map records are not yet persisted by blood-project/1")
+        }
+    }
+    for i in 0..s.transmissions.len() {
+        if s.transmissions[i].is_some() { return .Some("transmission records are not yet persisted by blood-project/1") }
+    }
+    for i in 0..s.patterns.len() {
+        if s.patterns[i].is_some() { return .Some("uv pattern records are not yet persisted by blood-project/1") }
+    }
+    for i in 0..s.texture_bindings.len() {
+        if s.texture_bindings[i].is_some() { return .Some("texture bindings are not yet persisted by blood-project/1") }
+    }
+    for i in 0..s.objects.len() {
+        if s.objects[i].displacement.is_some() { return .Some("displacement records are not yet persisted by blood-project/1") }
+    }
+    .None
+}
+
+// --- record encoding ---
+
+fn jcamera(c: RenderCamera) -> Json {
+    Json.Object([
+        jf("projection", ju(c.projection)), jf("eye", jv3(c.eye)), jf("target", jv3(c.target)),
+        jf("up", jv3(c.up)), jf("focal_mm", jn(c.focal_mm)), jf("sensor_width_mm", jn(c.sensor_width_mm)),
+        jf("ortho_width", jn(c.ortho_width)), jf("near", jn(c.near)), jf("far", jn(c.far))
+    ])
+}
+fn dcamera(value: Json) -> Option<RenderCamera> {
+    if pu64(value.clone(), "projection") is .Some(projection) {
+        if pvec3(value.clone(), "eye") is .Some(eye) {
+            if pvec3(value.clone(), "target") is .Some(target) {
+                if pvec3(value.clone(), "up") is .Some(up) {
+                    if pf64(value.clone(), "focal_mm") is .Some(focal) {
+                        if pf64(value.clone(), "sensor_width_mm") is .Some(sensor) {
+                            if pf64(value.clone(), "ortho_width") is .Some(ortho) {
+                                if pf64(value.clone(), "near") is .Some(near) {
+                                    if pf64(value, "far") is .Some(far) {
+                                        if projection > 1 || near <= 0.0 || far <= near { return .None }
+                                        if projection == 0 && (focal <= 0.0 || sensor <= 0.0) { return .None }
+                                        if projection == 1 && ortho <= 0.0 { return .None }
+                                        return .Some(RenderCamera { projection: projection, eye: eye, target: target, up: up, focal_mm: focal, sensor_width_mm: sensor, ortho_width: ortho, near: near, far: far })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn jgraph(g: ShadeGraph) -> Json {
+    let nodes: Vec<Json> = []
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        let procedural = Json.Null
+        if n.procedural is .Some(p) {
+            procedural = Json.Object([
+                jf("kind", ju(p.kind)), jf("a", jv3(p.a)), jf("b", jv3(p.b)),
+                jf("scale", jn(p.scale)), jf("seed", ju(p.seed)), jf("detail", ju(p.detail)), jf("extra", jn(p.extra))
+            ])
+        }
+        nodes.push(Json.Object([
+            jf("kind", ju(n.kind)), jf("a", jopt(n.a)), jf("b", jopt(n.b)), jf("c", jopt(n.c)),
+            jf("value", jv3(n.value)), jf("value2", jv3(n.value2)),
+            jf("scalar", jn(n.scalar)), jf("scalar2", jn(n.scalar2)), jf("extra", jn(n.extra)),
+            jf("procedural", procedural), jf("image", jopt(n.image)),
+            jf("wrap_u", ju(n.wrap_u)), jf("wrap_v", ju(n.wrap_v)), jf("linear", jb(n.linear))
+        ]))
+    }
+    let images: Vec<Json> = []
+    for i in 0..g.images.len() {
+        let image = g.images[i].clone()
+        let texels: Vec<f64> = []
+        for t in 0..image.texels.len() {
+            texels.push(image.texels[t].x)
+            texels.push(image.texels[t].y)
+            texels.push(image.texels[t].z)
+        }
+        images.push(Json.Object([
+            jf("width", ju(image.width)), jf("height", ju(image.height)),
+            jf("digest", js(project_digest(jflat_f64(texels.clone()).encode()))),
+            jf("texels", jflat_f64(texels))
+        ]))
+    }
+    Json.Object([
+        jf("nodes", Json.Array(nodes)), jf("images", Json.Array(images)),
+        jf("outputs", Json.Object([
+            jf("base", jopt(g.outputs.base)), jf("roughness", jopt(g.outputs.roughness)),
+            jf("metallic", jopt(g.outputs.metallic)), jf("emission", jopt(g.outputs.emission)),
+            jf("normal", jopt(g.outputs.normal))
+        ])),
+        jf("fallback", jmaterial(g.fallback))
+    ])
+}
+
+fn dgraph(value: Json) -> Option<ShadeGraph> {
+    let nodes: Vec<ShadeNode> = []
+    if parr(value.clone(), "nodes") is .Some(items) {
+        for item in items {
+            if pu64(item.clone(), "kind") is .Some(kind) {
+                if popt(item.clone(), "a") is .Some(a) {
+                    if popt(item.clone(), "b") is .Some(b) {
+                        if popt(item.clone(), "c") is .Some(c) {
+                            if pvec3(item.clone(), "value") is .Some(v) {
+                                if pvec3(item.clone(), "value2") is .Some(v2) {
+                                    if pf64(item.clone(), "scalar") is .Some(scalar) {
+                                        if pf64(item.clone(), "scalar2") is .Some(scalar2) {
+                                            if pf64(item.clone(), "extra") is .Some(extra) {
+                                                if popt(item.clone(), "image") is .Some(image) {
+                                                    if pu64(item.clone(), "wrap_u") is .Some(wrap_u) {
+                                                        if pu64(item.clone(), "wrap_v") is .Some(wrap_v) {
+                                                            if pbool(item.clone(), "linear") is .Some(linear) {
+                                                                let procedural: Option<ProceduralTexture> = .None
+                                                                let bad = false
+                                                                if pget(item.clone(), "procedural") is .Some(pv) {
+                                                                    if !pv.clone().is_null() {
+                                                                        if pu64(pv.clone(), "kind") is .Some(pk) {
+                                                                            if pvec3(pv.clone(), "a") is .Some(pa) {
+                                                                                if pvec3(pv.clone(), "b") is .Some(pb) {
+                                                                                    if pf64(pv.clone(), "scale") is .Some(scale) {
+                                                                                        if pu64(pv.clone(), "seed") is .Some(seed) {
+                                                                                            if pu64(pv.clone(), "detail") is .Some(detail) {
+                                                                                                if pf64(pv, "extra") is .Some(pextra) {
+                                                                                                    procedural = .Some(ProceduralTexture { kind: pk, a: pa, b: pb, scale: scale, seed: seed, detail: detail, extra: pextra })
+                                                                                                } else { bad = true }
+                                                                                            } else { bad = true }
+                                                                                        } else { bad = true }
+                                                                                    } else { bad = true }
+                                                                                } else { bad = true }
+                                                                            } else { bad = true }
+                                                                        } else { bad = true }
+                                                                    }
+                                                                } else { bad = true }
+                                                                if bad { return .None }
+                                                                nodes.push(ShadeNode { kind: kind, a: a, b: b, c: c, value: v, value2: v2, scalar: scalar, scalar2: scalar2, extra: extra, procedural: procedural, image: image, wrap_u: wrap_u, wrap_v: wrap_v, linear: linear })
+                                                                continue
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return .None
+        }
+    } else { return .None }
+    let images: Vec<ImageTexture> = []
+    if parr(value.clone(), "images") is .Some(items) {
+        for item in items {
+            if pu64(item.clone(), "width") is .Some(width) {
+                if pu64(item.clone(), "height") is .Some(height) {
+                    if parr(item.clone(), "texels") is .Some(raw) {
+                        if dflat_f64(raw) is .Some(flat) {
+                            if pstr(item.clone(), "digest") is .Some(digest) {
+                                if digest != project_digest(jflat_f64(flat.clone()).encode()) { return .None }
+                            } else { return .None }
+                            if flat.len() % 3 != 0 { return .None }
+                            let texels: Vec<Vec3> = []
+                            let i: u64 = 0
+                            while i < flat.len() {
+                                texels.push(Vec3 { x: flat[i], y: flat[i + 1], z: flat[i + 2] })
+                                i += 3
+                            }
+                            if ImageTexture.new(width, height, texels) is .Some(image) {
+                                images.push(image)
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            return .None
+        }
+    } else { return .None }
+    if pget(value.clone(), "outputs") is .Some(outputs) {
+        if popt(outputs.clone(), "base") is .Some(base) {
+            if popt(outputs.clone(), "roughness") is .Some(roughness) {
+                if popt(outputs.clone(), "metallic") is .Some(metallic) {
+                    if popt(outputs.clone(), "emission") is .Some(emission) {
+                        if popt(outputs, "normal") is .Some(normal) {
+                            if pget(value, "fallback") is .Some(fallback_json) {
+                                if dmaterial(fallback_json) is .Some(fallback) {
+                                    let graph = ShadeGraph { nodes: nodes, images: images, outputs: ShadeOutputs { base: base, roughness: roughness, metallic: metallic, emission: emission, normal: normal }, fallback: fallback }
+                                    if graph.validate().valid { return .Some(graph) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn juvs(values: Vec<FaceUv>) -> Json {
+    let flat: Vec<f64> = []
+    for i in 0..values.len() {
+        let f = values[i]
+        flat.push(f.a.u); flat.push(f.a.v); flat.push(f.b.u); flat.push(f.b.v)
+        flat.push(f.c.u); flat.push(f.c.v); flat.push(if f.assigned { 1.0 } else { 0.0 })
+    }
+    jflat_f64(flat)
+}
+fn duvs(items: Vec<Json>) -> Option<Vec<FaceUv>> {
+    if dflat_f64(items) is .Some(flat) {
+        if flat.len() % 7 != 0 { return .None }
+        let out: Vec<FaceUv> = []
+        let i: u64 = 0
+        while i < flat.len() {
+            if flat[i + 6] != 0.0 && flat[i + 6] != 1.0 { return .None }
+            out.push(FaceUv {
+                a: Uv { u: flat[i], v: flat[i + 1] }, b: Uv { u: flat[i + 2], v: flat[i + 3] },
+                c: Uv { u: flat[i + 4], v: flat[i + 5] }, assigned: flat[i + 6] == 1.0
+            })
+            i += 7
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+fn jobject(s: Scene, id: u64) -> Json {
+    let object = s.objects[id].clone()
+    let vertices: Vec<f64> = []
+    for i in 0..object.mesh.vertex_count() {
+        if object.mesh.vertex(i) is .Some(v) {
+            vertices.push(v.x); vertices.push(v.y); vertices.push(v.z)
+        }
+    }
+    let faces: Vec<u64> = []
+    for i in 0..object.mesh.face_count() {
+        if object.mesh.face(i) is .Some(f) {
+            faces.push(f.a); faces.push(f.b); faces.push(f.c)
+        }
+    }
+    let face_materials: Vec<Json> = []
+    for i in 0..object.face_materials.len() { face_materials.push(jopt(object.face_materials[i])) }
+    let modifiers: Vec<Json> = []
+    for i in 0..object.modifiers.len() {
+        let m = object.modifiers[i]
+        let field = Json.Null
+        if i < object.fields.len() {
+            if object.fields[i] is .Some(f) {
+                field = Json.Object([jf("origin", jv3(f.origin)), jf("axis", jv3(f.axis)), jf("radius", jn(f.radius)), jf("spherical", jb(f.spherical))])
+            }
+        }
+        let mode = Json.Object([jf("kind", ju(0)), jf("direction", jv3(m.deformation.axis))])
+        if i < object.modes.len() {
+            mode = Json.Object([jf("kind", ju(object.modes[i].kind)), jf("direction", jv3(object.modes[i].direction))])
+        }
+        modifiers.push(Json.Object([
+            jf("origin", jv3(m.deformation.origin)), jf("axis", jv3(m.deformation.axis)),
+            jf("rate", jn(m.deformation.rate)), jf("twist", jb(m.twist)), jf("enabled", jb(m.enabled)),
+            jf("field", field), jf("mode", mode)
+        ]))
+    }
+    let selections: Vec<Json> = []
+    for i in 0..object.selections.len() {
+        let selection = object.selections[i].clone()
+        let edges: Vec<u64> = []
+        for e in 0..selection.edges.len() {
+            edges.push(selection.edges[e].a)
+            edges.push(selection.edges[e].b)
+        }
+        selections.push(Json.Object([
+            jf("domain", ju(selection.domain)), jf("vertices", jflat_u64(selection.vertices)),
+            jf("edges", jflat_u64(edges)), jf("faces", jflat_u64(selection.faces)),
+            jf("topology", ju(selection.topology))
+        ]))
+    }
+    Json.Object([
+        jf("type", js("object")), jf("schema", ju(1)), jf("id", ju(id)),
+        jf("parent", jopt(object.parent)), jf("source", jopt(object.source)),
+        jf("visible", jb(object.visible)), jf("local", jtransform(object.local)),
+        jf("material", jopt(object.material)), jf("face_materials", Json.Array(face_materials)),
+        jf("vertices", jflat_f64(vertices)), jf("faces", jflat_u64(faces)),
+        jf("uv", juvs(object.uv)), jf("base_uv", juvs(object.base_uv)),
+        jf("subdivision", ju(object.subdivision)), jf("smooth", jb(object.smooth)),
+        jf("smooth_angle", jn(object.smooth_angle)),
+        jf("modifiers", Json.Array(modifiers)), jf("selections", Json.Array(selections))
+    ])
+}
+
+fn jcloner(asset: ClonerAsset, id: u64) -> Json {
+    let d = asset.spec.distribution
+    let effectors: Vec<Json> = []
+    for i in 0..asset.spec.effectors.len() {
+        let e = asset.spec.effectors[i]
+        effectors.push(Json.Object([
+            jf("kind", ju(e.kind)), jf("strength", jn(e.strength)), jf("offset", jv3(e.offset)),
+            jf("rotation", jv3(e.rotation)), jf("scale", jv3(e.scale)), jf("color", jv3(e.color)),
+            jf("seed", ju(e.seed)), jf("phase", jn(e.phase)), jf("phase_step", jn(e.phase_step)),
+            jf("frequency", jn(e.frequency)), jf("material", jopt(e.material)),
+            jf("field", Json.Object([
+                jf("kind", ju(e.field.kind)), jf("center", jv3(e.field.center)),
+                jf("half_extents", jv3(e.field.half_extents)), jf("radius", jn(e.field.radius)),
+                jf("inner", jn(e.field.inner)), jf("invert", jb(e.field.invert)), jf("curve", ju(e.field.curve))
+            ]))
+        ]))
+    }
+    Json.Object([
+        jf("type", js("cloner")), jf("schema", ju(1)), jf("id", ju(id)),
+        jf("source", ju(asset.spec.source)), jf("seed", ju(asset.spec.seed)),
+        jf("parent", jopt(asset.parent)), jf("instances", jflat_u64(asset.instances.clone())),
+        jf("active_clones", ju(asset.active_clones)), jf("time", jn(asset.time)),
+        jf("distribution", Json.Object([
+            jf("kind", ju(d.kind)), jf("count", ju(d.count)),
+            jf("nx", ju(d.nx)), jf("ny", ju(d.ny)), jf("nz", ju(d.nz)),
+            jf("step", jv3(d.step)), jf("center", jv3(d.center)), jf("axis", jv3(d.axis)),
+            jf("radius", jn(d.radius)), jf("angle", jn(d.angle)), jf("object", ju(d.object))
+        ])),
+        jf("effectors", Json.Array(effectors))
+    ])
+}
+
+fn jcurve(curve: Curve) -> Json {
+    let keys: Vec<Json> = []
+    for i in 0..curve.keys.len() {
+        let k = curve.keys[i]
+        keys.push(Json.Object([
+            jf("time", jn(k.time)), jf("value", jn(k.value)),
+            jf("in_tangent", jn(k.in_tangent)), jf("out_tangent", jn(k.out_tangent)),
+            jf("interp", ju(k.interp))
+        ]))
+    }
+    Json.Object([jf("keys", Json.Array(keys)), jf("pre", ju(curve.pre)), jf("post", ju(curve.post))])
+}
+fn dcurve(value: Json) -> Option<Curve> {
+    if parr(value.clone(), "keys") is .Some(items) {
+        if pu64(value.clone(), "pre") is .Some(pre) {
+            if pu64(value, "post") is .Some(post) {
+                if pre > 4 || post > 4 { return .None }
+                let curve = Curve.new()
+                curve.pre = pre
+                curve.post = post
+                for item in items {
+                    if pf64(item.clone(), "time") is .Some(time) {
+                        if pf64(item.clone(), "value") is .Some(v) {
+                            if pf64(item.clone(), "in_tangent") is .Some(in_tangent) {
+                                if pf64(item.clone(), "out_tangent") is .Some(out_tangent) {
+                                    if pu64(item, "interp") is .Some(interp) {
+                                        if curve.set_key(CurveKey { time: time, value: v, in_tangent: in_tangent, out_tangent: out_tangent, interp: interp }) {
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return .None
+                }
+                if curve.valid() { return .Some(curve) }
+            }
+        }
+    }
+    .None
+}
+
+fn janimation(asset: AnimationAsset, id: u64) -> Json {
+    let bindings: Vec<Json> = []
+    for i in 0..asset.bindings.len() {
+        let binding = asset.bindings[i].clone()
+        let layers: Vec<Json> = []
+        for l in 0..binding.stack.layers.len() {
+            let layer = binding.stack.layers[l].clone()
+            layers.push(Json.Object([
+                jf("curve", jcurve(layer.curve)), jf("weight", jn(layer.weight)), jf("mode", ju(layer.mode))
+            ]))
+        }
+        bindings.push(Json.Object([
+            jf("channel", ju(binding.channel)), jf("target", ju(binding.target)),
+            jf("mode", ju(binding.mode)), jf("base", jn(binding.base)),
+            jf("stack_base", jn(binding.stack.base)), jf("layers", Json.Array(layers))
+        ]))
+    }
+    Json.Object([
+        jf("type", js("animation")), jf("schema", ju(1)), jf("id", ju(id)),
+        jf("time", jn(asset.time)), jf("bindings", Json.Array(bindings))
+    ])
+}
+
+fn jspline(asset: SplineAsset, id: u64) -> Json {
+    let points: Vec<f64> = []
+    for i in 0..asset.curve.points.len() {
+        points.push(asset.curve.points[i].x)
+        points.push(asset.curve.points[i].y)
+        points.push(asset.curve.points[i].z)
+    }
+    Json.Object([
+        jf("type", js("spline")), jf("schema", ju(1)), jf("id", ju(id)),
+        jf("kind", ju(asset.curve.kind)), jf("closed", jb(asset.curve.closed)),
+        jf("revision", ju(asset.revision)), jf("points", jflat_f64(points))
+    ])
+}
+
+fn jgenerator(asset: GeneratorAsset, id: u64) -> Json {
+    let spec = asset.spec.clone()
+    let profile: Vec<f64> = []
+    for i in 0..spec.profile.len() {
+        profile.push(spec.profile[i].x)
+        profile.push(spec.profile[i].y)
+        profile.push(spec.profile[i].z)
+    }
+    Json.Object([
+        jf("type", js("generator")), jf("schema", ju(1)), jf("id", ju(id)),
+        jf("object", ju(asset.object)), jf("active", jb(asset.active)),
+        jf("kind", ju(spec.kind)), jf("sources", jflat_u64(spec.sources)),
+        jf("profile", jflat_f64(profile)), jf("radii", jflat_f64(spec.radii)),
+        jf("resolution", ju(spec.resolution)), jf("taper", jn(spec.taper)),
+        jf("twist", jn(spec.twist)), jf("offset", jv3(spec.offset)), jf("up", jv3(spec.up)),
+        jf("caps", jb(spec.caps)), jf("closed", jb(spec.closed)), jf("angle", jn(spec.angle)),
+        jf("material_source", jopt(spec.material_source))
+    ])
+}
+
+fn jcomposition(asset: CompositionAsset, id: u64) -> Json {
+    let poses: Vec<Json> = []
+    for i in 0..asset.spec.poses.len() { poses.push(jtransform(asset.spec.poses[i])) }
+    Json.Object([
+        jf("type", js("composition")), jf("schema", ju(1)), jf("id", ju(id)),
+        jf("object", ju(asset.object)), jf("active", jb(asset.active)),
+        jf("sources", jflat_u64(asset.spec.sources.clone())), jf("poses", Json.Array(poses)),
+        jf("world_space", jb(asset.spec.world_space))
+    ])
+}
+
+// Save the authored scene as a canonical blood-project/1 document.
+// `camera` and the rational timebase are document settings (the scene
+// has no camera asset yet); pass .None / 1,24 for defaults.
+pub fn Scene.project_save(s: Scene, camera: Option<RenderCamera>, timebase_num: u64, timebase_den: u64) -> ProjectResult {
+    if s.project_unsupported() is .Some(reason) { return project_fail(reason) }
+    if timebase_num == 0 || timebase_den == 0 { return project_fail("timebase must be a positive rational") }
+    let materials: Vec<Json> = []
+    let assets: Vec<Json> = []
+    for i in 0..s.materials.len() {
+        let graph = Json.Null
+        if i < s.material_graphs.len() {
+            if s.material_graphs[i] is .Some(compiled) {
+                graph = jgraph(compiled.graph.clone())
+                for image in 0..compiled.graph.images.len() {
+                    let texels: Vec<f64> = []
+                    for t in 0..compiled.graph.images[image].texels.len() {
+                        texels.push(compiled.graph.images[image].texels[t].x)
+                        texels.push(compiled.graph.images[image].texels[t].y)
+                        texels.push(compiled.graph.images[image].texels[t].z)
+                    }
+                    assets.push(Json.Object([
+                        jf("kind", js("material_image")), jf("material", ju(i)), jf("image", ju(image)),
+                        jf("digest", js(project_digest(jflat_f64(texels).encode())))
+                    ]))
+                }
+            }
+        }
+        materials.push(Json.Object([
+            jf("type", js("material")), jf("schema", ju(1)), jf("id", ju(i)),
+            jf("material", jmaterial(s.materials[i])), jf("graph", graph)
+        ]))
+    }
+    let lights: Vec<Json> = []
+    for i in 0..s.lights.len() {
+        let light = s.lights[i]
+        lights.push(Json.Object([
+            jf("type", js("light")), jf("schema", ju(1)), jf("id", ju(i)),
+            jf("point", jb(light.point)), jf("vector", jv3(light.vector)),
+            jf("color", jv3(light.color)), jf("intensity", jn(light.intensity))
+        ]))
+    }
+    let environment = Json.Null
+    if s.environment is .Some(env) {
+        environment = Json.Object([
+            jf("zenith", jv3(env.zenith)), jf("horizon", jv3(env.horizon)),
+            jf("ground", jv3(env.ground)), jf("intensity", jn(env.intensity))
+        ])
+    }
+    let objects: Vec<Json> = []
+    for i in 0..s.objects.len() { objects.push(jobject(s, i)) }
+    let cloners: Vec<Json> = []
+    for i in 0..s.cloners.len() { cloners.push(jcloner(s.cloners[i].clone(), i)) }
+    let animations: Vec<Json> = []
+    for i in 0..s.animations.len() { animations.push(janimation(s.animations[i].clone(), i)) }
+    let splines: Vec<Json> = []
+    for i in 0..s.splines.len() { splines.push(jspline(s.splines[i].clone(), i)) }
+    let generators: Vec<Json> = []
+    for i in 0..s.generators.len() { generators.push(jgenerator(s.generators[i].clone(), i)) }
+    let links: Vec<Json> = []
+    for i in 0..s.procedural_links.len() {
+        let link = s.procedural_links[i]
+        links.push(Json.Object([
+            jf("source", ju(link.source)), jf("target", ju(link.target)),
+            jf("channel", ju(link.channel)), jf("metric", ju(link.metric)),
+            jf("scale", jn(link.scale)), jf("bias", jn(link.bias))
+        ]))
+    }
+    let compositions: Vec<Json> = []
+    for i in 0..s.compositions.len() { compositions.push(jcomposition(s.compositions[i].clone(), i)) }
+    let camera_json = Json.Null
+    if camera is .Some(c) { camera_json = jcamera(c) }
+    let payload = Json.Object([
+        jf("format", js(project_format())), jf("version", ju(project_version())),
+        jf("min_reader", ju(1)), jf("source_revision", ju(s.revision)),
+        jf("units", js("meters")), jf("axes", js("right_handed_y_up")),
+        jf("timebase", Json.Array([ju(timebase_num), ju(timebase_den)])),
+        jf("camera", camera_json),
+        jf("counters", Json.Object([
+            jf("objects", ju(s.objects.len())), jf("materials", ju(s.materials.len())),
+            jf("lights", ju(s.lights.len())), jf("cloners", ju(s.cloners.len())),
+            jf("animations", ju(s.animations.len())), jf("splines", ju(s.splines.len())),
+            jf("generators", ju(s.generators.len())), jf("compositions", ju(s.compositions.len()))
+        ])),
+        jf("assets", Json.Array(assets)),
+        jf("scene", Json.Object([
+            jf("materials", Json.Array(materials)), jf("lights", Json.Array(lights)),
+            jf("environment", environment), jf("objects", Json.Array(objects)),
+            jf("cloners", Json.Array(cloners)), jf("animations", Json.Array(animations)),
+            jf("splines", Json.Array(splines)), jf("generators", Json.Array(generators)),
+            jf("generator_links", Json.Array(links)), jf("compositions", Json.Array(compositions))
+        ]))
+    ])
+    let payload_text = payload.clone().encode()
+    let digest = project_digest(payload_text.clone())
+    // project_id is content-derived until a persistent identity asset
+    // exists; identical authored state yields the identical ID.
+    let project_id = "blood-project-${digest}"
+    let document = Json.Object([
+        jf("manifest", Json.Object([
+            jf("project_id", js(project_id.clone())), jf("digest", js(digest.clone()))
+        ])),
+        jf("payload", payload)
+    ])
+    let text = document.encode()
+    if text.len() > project_max_bytes() {
+        return project_fail("project document exceeds the 1 MiB blood-project/1 bound; split assets or raise the format bound")
+    }
+    ProjectResult {
+        ok: true, error: "", text: text, project_id: project_id, digest: digest,
+        source_revision: s.revision, revision: s.revision,
+        objects: s.objects.len(), materials: s.materials.len(), lights: s.lights.len(),
+        cloners: s.cloners.len(), animations: s.animations.len(), camera: camera
+    }
+}
+
+// --- staged decode / open ---
+
+fn dobject(value: Json, id: u64, material_count: u64) -> Option<SceneObject> {
+    if pstr(value.clone(), "type") is .Some(kind) { if kind != "object" { return .None } } else { return .None }
+    if pu64(value.clone(), "id") is .Some(found) { if found != id { return .None } } else { return .None }
+    let parent = popt(value.clone(), "parent") ?? return .None
+    if parent is .Some(p) { if p >= id { return .None } }
+    let source = popt(value.clone(), "source") ?? return .None
+    if source is .Some(src) { if src >= id { return .None } }
+    let visible = pbool(value.clone(), "visible") ?? return .None
+    let local_json = pget(value.clone(), "local") ?? return .None
+    let local = dtransform(local_json) ?? return .None
+    let material = popt(value.clone(), "material") ?? return .None
+    if material is .Some(m) { if m >= material_count { return .None } }
+    let mesh = Mesh.new()
+    let raw_vertices = parr(value.clone(), "vertices") ?? return .None
+    let flat_vertices = dflat_f64(raw_vertices) ?? return .None
+    if flat_vertices.len() % 3 != 0 || flat_vertices.len() / 3 > 2000000 { return .None }
+    let i: u64 = 0
+    while i < flat_vertices.len() {
+        mesh.add_vertex(Vec3 { x: flat_vertices[i], y: flat_vertices[i + 1], z: flat_vertices[i + 2] })
+        i += 3
+    }
+    let raw_faces = parr(value.clone(), "faces") ?? return .None
+    let flat_faces = dflat_u64(raw_faces) ?? return .None
+    if flat_faces.len() % 3 != 0 || flat_faces.len() / 3 > 2000000 { return .None }
+    let f: u64 = 0
+    while f < flat_faces.len() {
+        if mesh.add_face(Face { a: flat_faces[f], b: flat_faces[f + 1], c: flat_faces[f + 2] }).is_none() { return .None }
+        f += 3
+    }
+    let face_materials: Vec<Option<u64>> = []
+    let raw_fm = parr(value.clone(), "face_materials") ?? return .None
+    if raw_fm.len() != 0 && raw_fm.len() != mesh.face_count() { return .None }
+    for item in raw_fm {
+        if item.clone().is_null() {
+            face_materials.push(.None)
+        } else if item.clone().as_u64() is .Some(m) {
+            if m >= material_count { return .None }
+            face_materials.push(.Some(m))
+        } else { return .None }
+    }
+    let uv = duvs(parr(value.clone(), "uv") ?? return .None) ?? return .None
+    let base_uv = duvs(parr(value.clone(), "base_uv") ?? return .None) ?? return .None
+    if uv.len() != 0 && uv.len() != mesh.face_count() { return .None }
+    if base_uv.len() != 0 && base_uv.len() != mesh.face_count() { return .None }
+    let subdivision = pu64(value.clone(), "subdivision") ?? return .None
+    if subdivision > 2 { return .None }
+    let smooth = pbool(value.clone(), "smooth") ?? return .None
+    let smooth_angle = pf64(value.clone(), "smooth_angle") ?? return .None
+    let modifiers: Vec<Modifier> = []
+    let fields: Vec<Option<SpatialField>> = []
+    let modes: Vec<DeformationMode> = []
+    let raw_modifiers = parr(value.clone(), "modifiers") ?? return .None
+    for item in raw_modifiers {
+        let origin = pvec3(item.clone(), "origin") ?? return .None
+        let axis = pvec3(item.clone(), "axis") ?? return .None
+        let rate = pf64(item.clone(), "rate") ?? return .None
+        let twist = pbool(item.clone(), "twist") ?? return .None
+        let enabled = pbool(item.clone(), "enabled") ?? return .None
+        modifiers.push(Modifier { deformation: Deformer { origin: origin, axis: axis, rate: rate }, twist: twist, enabled: enabled })
+        let field_json = pget(item.clone(), "field") ?? return .None
+        if field_json.clone().is_null() {
+            fields.push(.None)
+        } else {
+            let forigin = pvec3(field_json.clone(), "origin") ?? return .None
+            let faxis = pvec3(field_json.clone(), "axis") ?? return .None
+            let radius = pf64(field_json.clone(), "radius") ?? return .None
+            let spherical = pbool(field_json, "spherical") ?? return .None
+            if radius <= 0.0 { return .None }
+            fields.push(.Some(SpatialField { origin: forigin, axis: faxis, radius: radius, spherical: spherical }))
+        }
+        let mode_json = pget(item, "mode") ?? return .None
+        let mode_kind = pu64(mode_json.clone(), "kind") ?? return .None
+        let direction = pvec3(mode_json, "direction") ?? return .None
+        if mode_kind > 2 { return .None }
+        modes.push(DeformationMode { kind: mode_kind, direction: direction })
+    }
+    let selections: Vec<MeshSelection> = []
+    let raw_selections = parr(value, "selections") ?? return .None
+    for item in raw_selections {
+        let domain = pu64(item.clone(), "domain") ?? return .None
+        let vertices = dflat_u64(parr(item.clone(), "vertices") ?? return .None) ?? return .None
+        let flat_edges = dflat_u64(parr(item.clone(), "edges") ?? return .None) ?? return .None
+        let sel_faces = dflat_u64(parr(item.clone(), "faces") ?? return .None) ?? return .None
+        let topology = pu64(item, "topology") ?? return .None
+        if flat_edges.len() % 2 != 0 { return .None }
+        let edges: Vec<SelectionEdge> = []
+        let e: u64 = 0
+        while e < flat_edges.len() {
+            edges.push(SelectionEdge { a: flat_edges[e], b: flat_edges[e + 1] })
+            e += 2
+        }
+        selections.push(MeshSelection { domain: domain, vertices: vertices, edges: edges, faces: sel_faces, topology: topology })
+    }
+    .Some(SceneObject {
+        face_materials: face_materials, packet_origins: [], packet_origin_revision: 0,
+        source: source, displacement: .None, displacement_cache: .None,
+        dirty_vertices: [], dirty_base: .None, uv: uv, uv_revision: 0,
+        local_cache: .None, mesh_revision: 0, topology_revision: 0,
+        selections: selections, base_uv: base_uv, mesh: mesh, generated: Mesh.new(),
+        subdivision: subdivision, smooth: smooth, smooth_angle: smooth_angle,
+        local: local, parent: parent, material: material, visible: visible,
+        modifiers: modifiers, fields: fields, modes: modes
+    })
+}
+
+fn dcloner(value: Json, id: u64, object_count: u64, material_count: u64) -> Option<ClonerAsset> {
+    if pu64(value.clone(), "id") is .Some(found) { if found != id { return .None } } else { return .None }
+    let source = pu64(value.clone(), "source") ?? return .None
+    if source >= object_count { return .None }
+    let seed = pu64(value.clone(), "seed") ?? return .None
+    let parent = popt(value.clone(), "parent") ?? return .None
+    if parent is .Some(p) { if p >= object_count { return .None } }
+    let instances = dflat_u64(parr(value.clone(), "instances") ?? return .None) ?? return .None
+    for i in 0..instances.len() { if instances[i] >= object_count { return .None } }
+    let active_clones = pu64(value.clone(), "active_clones") ?? return .None
+    if active_clones > instances.len() { return .None }
+    let time = pf64(value.clone(), "time") ?? return .None
+    let d = pget(value.clone(), "distribution") ?? return .None
+    let distribution = ClonerDistribution {
+        kind: pu64(d.clone(), "kind") ?? return .None,
+        count: pu64(d.clone(), "count") ?? return .None,
+        nx: pu64(d.clone(), "nx") ?? return .None,
+        ny: pu64(d.clone(), "ny") ?? return .None,
+        nz: pu64(d.clone(), "nz") ?? return .None,
+        step: pvec3(d.clone(), "step") ?? return .None,
+        center: pvec3(d.clone(), "center") ?? return .None,
+        axis: pvec3(d.clone(), "axis") ?? return .None,
+        radius: pf64(d.clone(), "radius") ?? return .None,
+        angle: pf64(d.clone(), "angle") ?? return .None,
+        object: pu64(d, "object") ?? return .None
+    }
+    if distribution.kind > 4 { return .None }
+    if (distribution.kind == 3 || distribution.kind == 4) && distribution.object >= object_count { return .None }
+    let effectors: Vec<MoEffector> = []
+    let raw_effectors = parr(value, "effectors") ?? return .None
+    for item in raw_effectors {
+        let field_json = pget(item.clone(), "field") ?? return .None
+        let material = popt(item.clone(), "material") ?? return .None
+        if material is .Some(m) { if m >= material_count { return .None } }
+        effectors.push(MoEffector {
+            kind: pu64(item.clone(), "kind") ?? return .None,
+            strength: pf64(item.clone(), "strength") ?? return .None,
+            offset: pvec3(item.clone(), "offset") ?? return .None,
+            rotation: pvec3(item.clone(), "rotation") ?? return .None,
+            scale: pvec3(item.clone(), "scale") ?? return .None,
+            color: pvec3(item.clone(), "color") ?? return .None,
+            seed: pu64(item.clone(), "seed") ?? return .None,
+            phase: pf64(item.clone(), "phase") ?? return .None,
+            phase_step: pf64(item.clone(), "phase_step") ?? return .None,
+            frequency: pf64(item, "frequency") ?? return .None,
+            field: MoField {
+                kind: pu64(field_json.clone(), "kind") ?? return .None,
+                center: pvec3(field_json.clone(), "center") ?? return .None,
+                half_extents: pvec3(field_json.clone(), "half_extents") ?? return .None,
+                radius: pf64(field_json.clone(), "radius") ?? return .None,
+                inner: pf64(field_json.clone(), "inner") ?? return .None,
+                invert: pbool(field_json.clone(), "invert") ?? return .None,
+                curve: pu64(field_json, "curve") ?? return .None
+            },
+            material: material
+        })
+    }
+    .Some(ClonerAsset {
+        spec: ClonerSpec { source: source, distribution: distribution, effectors: effectors, seed: seed },
+        parent: parent, instances: instances, active_clones: active_clones, evaluations: 1, time: time
+    })
+}
+
+fn danimation(value: Json, id: u64, object_count: u64, material_count: u64, light_count: u64) -> Option<AnimationAsset> {
+    if pu64(value.clone(), "id") is .Some(found) { if found != id { return .None } } else { return .None }
+    let time = pf64(value.clone(), "time") ?? return .None
+    let bindings: Vec<AnimBinding> = []
+    let raw_bindings = parr(value, "bindings") ?? return .None
+    for item in raw_bindings {
+        let channel = pu64(item.clone(), "channel") ?? return .None
+        let target = pu64(item.clone(), "target") ?? return .None
+        let mode = pu64(item.clone(), "mode") ?? return .None
+        let base = pf64(item.clone(), "base") ?? return .None
+        let stack_base = pf64(item.clone(), "stack_base") ?? return .None
+        if channel > 14 || mode > 1 { return .None }
+        if channel <= 5 && target >= object_count { return .None }
+        if channel >= 6 && channel <= 13 && target >= material_count { return .None }
+        if channel == 14 && target >= light_count { return .None }
+        let stack = LayerStack.new(stack_base)
+        let raw_layers = parr(item, "layers") ?? return .None
+        for layer_json in raw_layers {
+            let curve_json = pget(layer_json.clone(), "curve") ?? return .None
+            let curve = dcurve(curve_json) ?? return .None
+            let weight = pf64(layer_json.clone(), "weight") ?? return .None
+            let layer_mode = pu64(layer_json, "mode") ?? return .None
+            if AnimLayer.new(curve, weight, layer_mode) is .Some(layer) {
+                if !stack.add_layer(layer) { return .None }
+            } else { return .None }
+        }
+        bindings.push(AnimBinding { channel: channel, target: target, mode: mode, base: base, stack: stack })
+    }
+    .Some(AnimationAsset { bindings: bindings, time: time, evaluations: 0 })
+}
+
+// Parse and validate the envelope. Returns (payload, info) or a failure
+// result in info.error. Version 0 (bare payload, no manifest) migrates
+// by filling digest/timebase/camera defaults; anything newer rejects.
+fn project_parse(text: str) -> (Option<Json>, ProjectResult) {
+    if text.len() > project_max_bytes() {
+        return (.None, project_fail("project document exceeds the 1 MiB bound"))
+    }
+    let document = json_parse(text.clone()) ?? return (.None, project_fail("project document is not valid bounded JSON"))
+    // Version 0 migration fixture shape.
+    if pstr(document.clone(), "format") is .Some(format) {
+        if format == "blood-project/0" {
+            if pu64(document.clone(), "version") is .Some(version) {
+                if version == 0 {
+                    let info = project_fail("")
+                    info.ok = true
+                    info.project_id = "blood-project-migrated-v0"
+                    info.digest = project_digest(text)
+                    if pu64(document.clone(), "source_revision") is .Some(rev) { info.source_revision = rev }
+                    return (.Some(document), info)
+                }
+            }
+            return (.None, project_fail("unsupported blood-project/0 version field"))
+        }
+    }
+    let manifest = pget(document.clone(), "manifest") ?? return (.None, project_fail("missing manifest"))
+    let payload = pget(document, "payload") ?? return (.None, project_fail("missing payload"))
+    let format = pstr(payload.clone(), "format") ?? return (.None, project_fail("missing format"))
+    if format != project_format() {
+        return (.None, project_fail("unsupported project format: ${format}"))
+    }
+    let version = pu64(payload.clone(), "version") ?? return (.None, project_fail("missing version"))
+    if version > project_version() {
+        return (.None, project_fail("project version ${version} is newer than reader version 1"))
+    }
+    let min_reader = pu64(payload.clone(), "min_reader") ?? return (.None, project_fail("missing min_reader"))
+    if min_reader > project_version() {
+        return (.None, project_fail("project requires reader version ${min_reader}"))
+    }
+    let digest = pstr(manifest.clone(), "digest") ?? return (.None, project_fail("missing digest"))
+    if digest != project_digest(payload.clone().encode()) {
+        return (.None, project_fail("project digest mismatch: document is corrupt or was modified"))
+    }
+    let project_id = pstr(manifest, "project_id") ?? return (.None, project_fail("missing project_id"))
+    let info = project_fail("")
+    info.ok = true
+    info.project_id = project_id
+    info.digest = digest
+    info.source_revision = pu64(payload.clone(), "source_revision") ?? 0
+    if pget(payload.clone(), "camera") is .Some(camera_json) {
+        if !camera_json.clone().is_null() {
+            if dcamera(camera_json) is .Some(camera) {
+                info.camera = .Some(camera)
+            } else {
+                return (.None, project_fail("invalid camera record"))
+            }
+        }
+    }
+    (.Some(payload), info)
+}
+
+fn project_counts(payload: Json) -> (u64, u64, u64, u64, u64) {
+    let objects: u64 = 0
+    let materials: u64 = 0
+    let lights: u64 = 0
+    let cloners: u64 = 0
+    let animations: u64 = 0
+    if pget(payload, "scene") is .Some(scene) {
+        if parr(scene.clone(), "objects") is .Some(items) { objects = items.len() }
+        if parr(scene.clone(), "materials") is .Some(items) { materials = items.len() }
+        if parr(scene.clone(), "lights") is .Some(items) { lights = items.len() }
+        if parr(scene.clone(), "cloners") is .Some(items) { cloners = items.len() }
+        if parr(scene, "animations") is .Some(items) { animations = items.len() }
+    }
+    (objects, materials, lights, cloners, animations)
+}
+
+// Validate a project document without touching any scene.
+pub fn project_inspect(text: str) -> ProjectResult {
+    let parsed = project_parse(text)
+    if parsed.0 is .Some(payload) {
+        let counts = project_counts(payload)
+        let info = parsed.1
+        info.objects = counts.0
+        info.materials = counts.1
+        info.lights = counts.2
+        info.cloners = counts.3
+        info.animations = counts.4
+        return info
+    }
+    parsed.1
+}
+
+fn project_decode_scene(payload: Json) -> Option<Scene> {
+    let scene_json = pget(payload, "scene") ?? return .None
+    let staged = Scene.new()
+    // Materials and graphs.
+    let raw_materials = parr(scene_json.clone(), "materials") ?? return .None
+    for i in 0..raw_materials.len() {
+        let item = raw_materials[i].clone()
+        if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
+        let material_json = pget(item.clone(), "material") ?? return .None
+        let material = dmaterial(material_json) ?? return .None
+        staged.materials.push(material)
+        staged.transmissions.push(.None)
+        staged.patterns.push(.None)
+        staged.texture_bindings.push(.None)
+        staged.pattern_modes.push(0)
+        staged.material_maps.push(MaterialMaps { roughness: .None, metallic: .None, emission: .None, lod: 0.0, trilinear: false })
+        staged.normal_maps.push(NormalMaps { normal: .None, height: .None, normal_strength: 1.0, height_strength: 0.0, step: 0.001 })
+        let graph_json = pget(item, "graph") ?? return .None
+        if graph_json.clone().is_null() {
+            staged.material_graphs.push(.None)
+        } else {
+            let graph = dgraph(graph_json) ?? return .None
+            if graph.compile() is .Some(compiled) {
+                staged.material_graphs.push(.Some(compiled))
+            } else { return .None }
+        }
+    }
+    // Lights and environment.
+    let raw_lights = parr(scene_json.clone(), "lights") ?? return .None
+    for i in 0..raw_lights.len() {
+        let item = raw_lights[i].clone()
+        if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
+        let light = Light {
+            point: pbool(item.clone(), "point") ?? return .None,
+            vector: pvec3(item.clone(), "vector") ?? return .None,
+            color: pvec3(item.clone(), "color") ?? return .None,
+            intensity: pf64(item, "intensity") ?? return .None
+        }
+        if !light.valid() { return .None }
+        staged.lights.push(light)
+    }
+    let environment_json = pget(scene_json.clone(), "environment") ?? return .None
+    if !environment_json.clone().is_null() {
+        let env = Environment {
+            zenith: pvec3(environment_json.clone(), "zenith") ?? return .None,
+            horizon: pvec3(environment_json.clone(), "horizon") ?? return .None,
+            ground: pvec3(environment_json.clone(), "ground") ?? return .None,
+            intensity: pf64(environment_json, "intensity") ?? return .None
+        }
+        if !env.valid() { return .None }
+        staged.environment = .Some(env)
+    }
+    // Objects (IDs are positions; duplicates/gaps reject by sequence).
+    let raw_objects = parr(scene_json.clone(), "objects") ?? return .None
+    if raw_objects.len() > 4096 { return .None }
+    for i in 0..raw_objects.len() {
+        let object = dobject(raw_objects[i].clone(), i, staged.materials.len()) ?? return .None
+        staged.objects.push(object)
+    }
+    // Cloners, animations, splines, generators, links, compositions.
+    let raw_cloners = parr(scene_json.clone(), "cloners") ?? return .None
+    for i in 0..raw_cloners.len() {
+        let asset = dcloner(raw_cloners[i].clone(), i, staged.objects.len(), staged.materials.len()) ?? return .None
+        staged.cloners.push(asset)
+    }
+    let raw_animations = parr(scene_json.clone(), "animations") ?? return .None
+    for i in 0..raw_animations.len() {
+        let asset = danimation(raw_animations[i].clone(), i, staged.objects.len(), staged.materials.len(), staged.lights.len()) ?? return .None
+        staged.animations.push(asset)
+    }
+    let raw_splines = parr(scene_json.clone(), "splines") ?? return .None
+    for i in 0..raw_splines.len() {
+        let item = raw_splines[i].clone()
+        if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
+        let flat = dflat_f64(parr(item.clone(), "points") ?? return .None) ?? return .None
+        if flat.len() % 3 != 0 { return .None }
+        let points: Vec<Vec3> = []
+        let p: u64 = 0
+        while p < flat.len() {
+            points.push(Vec3 { x: flat[p], y: flat[p + 1], z: flat[p + 2] })
+            p += 3
+        }
+        let kind = pu64(item.clone(), "kind") ?? return .None
+        let closed = pbool(item.clone(), "closed") ?? return .None
+        let revision = pu64(item, "revision") ?? return .None
+        if Spline.new(points, kind, closed) is .Some(curve) {
+            staged.splines.push(SplineAsset { curve: move curve, revision: revision })
+        } else { return .None }
+    }
+    let raw_generators = parr(scene_json.clone(), "generators") ?? return .None
+    for i in 0..raw_generators.len() {
+        let item = raw_generators[i].clone()
+        if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
+        let object = pu64(item.clone(), "object") ?? return .None
+        if object >= staged.objects.len() { return .None }
+        let sources = dflat_u64(parr(item.clone(), "sources") ?? return .None) ?? return .None
+        for src in 0..sources.len() { if sources[src] >= staged.objects.len() { return .None } }
+        let flat_profile = dflat_f64(parr(item.clone(), "profile") ?? return .None) ?? return .None
+        if flat_profile.len() % 3 != 0 { return .None }
+        let profile: Vec<Vec3> = []
+        let p: u64 = 0
+        while p < flat_profile.len() {
+            profile.push(Vec3 { x: flat_profile[p], y: flat_profile[p + 1], z: flat_profile[p + 2] })
+            p += 3
+        }
+        let material_source = popt(item.clone(), "material_source") ?? return .None
+        if material_source is .Some(m) { if m >= staged.materials.len() { return .None } }
+        staged.generators.push(GeneratorAsset {
+            object: object,
+            spec: GeneratorSpec {
+                kind: pu64(item.clone(), "kind") ?? return .None,
+                sources: sources, profile: profile,
+                radii: dflat_f64(parr(item.clone(), "radii") ?? return .None) ?? return .None,
+                resolution: pu64(item.clone(), "resolution") ?? return .None,
+                taper: pf64(item.clone(), "taper") ?? return .None,
+                twist: pf64(item.clone(), "twist") ?? return .None,
+                offset: pvec3(item.clone(), "offset") ?? return .None,
+                up: pvec3(item.clone(), "up") ?? return .None,
+                caps: pbool(item.clone(), "caps") ?? return .None,
+                closed: pbool(item.clone(), "closed") ?? return .None,
+                angle: pf64(item.clone(), "angle") ?? return .None,
+                material_source: material_source
+            },
+            stamps: [], active: pbool(item, "active") ?? return .None, evaluations: 0
+        })
+    }
+    let raw_links = parr(scene_json.clone(), "generator_links") ?? return .None
+    for i in 0..raw_links.len() {
+        let item = raw_links[i].clone()
+        let link = GeneratorLink {
+            source: pu64(item.clone(), "source") ?? return .None,
+            target: pu64(item.clone(), "target") ?? return .None,
+            channel: pu64(item.clone(), "channel") ?? return .None,
+            metric: pu64(item.clone(), "metric") ?? return .None,
+            scale: pf64(item.clone(), "scale") ?? return .None,
+            bias: pf64(item, "bias") ?? return .None
+        }
+        if link.source >= staged.generators.len() || link.target >= staged.generators.len() { return .None }
+        staged.procedural_links.push(link)
+    }
+    let raw_compositions = parr(scene_json, "compositions") ?? return .None
+    for i in 0..raw_compositions.len() {
+        let item = raw_compositions[i].clone()
+        if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
+        let object = pu64(item.clone(), "object") ?? return .None
+        if object >= staged.objects.len() { return .None }
+        let sources = dflat_u64(parr(item.clone(), "sources") ?? return .None) ?? return .None
+        for src in 0..sources.len() { if sources[src] >= staged.objects.len() { return .None } }
+        let poses: Vec<Transform> = []
+        let raw_poses = parr(item.clone(), "poses") ?? return .None
+        for pose_json in raw_poses {
+            let pose = dtransform(pose_json.clone()) ?? return .None
+            poses.push(pose)
+        }
+        if poses.len() != sources.len() { return .None }
+        let spec = CompositionSpec { sources: sources, poses: poses, world_space: pbool(item.clone(), "world_space") ?? return .None }
+        // Sentinel stamps force a derived-packet rebuild on open.
+        let stamps: Vec<u64> = []
+        for _ in 0..spec.sources.len() { stamps.push(18446744073709551615u64) }
+        let worlds = staged.composition_worlds(spec.clone())
+        let comp_materials = staged.composition_materials(spec.clone())
+        staged.compositions.push(CompositionAsset {
+            object: object, spec: spec,
+            packet: GeometryPacket.new(), stamps: stamps, worlds: worlds, materials: comp_materials,
+            evaluations: 0, active: pbool(item, "active") ?? return .None
+        })
+    }
+    // Rebuild derived state: subdivision output, generator/composition
+    // packets and cloner instance placement at stored times. Any
+    // failure rejects the whole open; the live scene is untouched.
+    staged.revision = 1
+    for i in 0..staged.objects.len() {
+        let level = staged.objects[i].subdivision
+        if level > 0 {
+            staged.objects[i].subdivision = 0
+            if !staged.set_subdivision_level(staged.revision, i, level) { return .None }
+        }
+    }
+    if staged.generators.len() > 0 {
+        if !staged.evaluate_generator_graph(staged.revision) { return .None }
+    }
+    if staged.compositions.len() > 0 {
+        if !staged.evaluate_compositions(staged.revision) { return .None }
+    }
+    for i in 0..staged.cloners.len() {
+        let time = staged.cloners[i].time
+        if !staged.evaluate_cloner(staged.revision, i, time) { return .None }
+    }
+    if staged.evaluate_scene(staged.revision, 0.0, true).is_none() { return .None }
+    .Some(staged)
+}
+
+// Staged open: decode and evaluate a fresh scene, then swap it in
+// under the expected live revision. Failure leaves `s` untouched.
+pub fn Scene.project_open(mut s: Scene, expected: u64, text: str) -> ProjectResult {
+    if expected != s.revision {
+        return project_fail("stale expected_revision: project open rejected without mutation")
+    }
+    let parsed = project_parse(text)
+    if parsed.0 is .Some(payload) {
+        if project_decode_scene(payload.clone()) is .Some(staged) {
+            let generation = s.checkpoint_generation
+            let history_generation = s.history_generation
+            staged.revision = expected + 1
+            if parsed.1.source_revision >= staged.revision {
+                staged.revision = parsed.1.source_revision + 1
+            }
+            staged.geometry_revision = s.geometry_revision + 1
+            staged.placement_revision = s.placement_revision + 1
+            staged.checkpoint_generation = generation + 1
+            staged.history = []
+            staged.history_cursor = 0
+            staged.history_generation = history_generation + 1
+            staged.cached_bvh = .None
+            staged.cached_tlas = .None
+            staged.dirty_objects = []
+            let counts = project_counts(payload)
+            let info = parsed.1
+            info.objects = counts.0
+            info.materials = counts.1
+            info.lights = counts.2
+            info.cloners = counts.3
+            info.animations = counts.4
+            info.revision = staged.revision
+            s = move staged
+            return info
+        }
+        return project_fail("project document failed staged validation/evaluation; live scene unchanged")
+    }
+    parsed.1
+}
