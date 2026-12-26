@@ -443,6 +443,64 @@ class MographDepth2(unittest.TestCase):
             proc.wait(timeout=60)
 
 
+class Character2(unittest.TestCase):
+    """M24 slice 2 (#167) over the real serve transport."""
+
+    def test_character2_template_bvh_muscle_weights(self):
+        # M24 slice 2 (#167): template rig, BVH import as rig-pose
+        # animation, contacts, muscle, weight strokes over serve.
+        bvh = (
+            "HIERARCHY\nROOT Hips\n{\n OFFSET 0 100 0\n"
+            " CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n"
+            " JOINT Spine\n {\n  OFFSET 0 10 0\n"
+            "  CHANNELS 3 Zrotation Xrotation Yrotation\n"
+            "  JOINT Head\n  {\n   OFFSET 0 10 0\n"
+            "   CHANNELS 3 Zrotation Xrotation Yrotation\n"
+            "   End Site\n   {\n    OFFSET 0 10 0\n   }\n  }\n }\n}\n"
+            "MOTION\nFrames: 3\nFrame Time: 0.5\n"
+            "0 100 0 0 0 0 0 0 0 0 0 0\n"
+            "0 100 0 45 0 0 -45 0 0 0 0 0\n"
+            "10 95 0 45 0 0 -45 0 0 30 0 0\n")
+        def call(i, method, params):
+            return json.dumps({"jsonrpc": "2.0", "id": i,
+                               "method": method, "params": params})
+        lines = [
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [0.5, 2, 0.5],
+                  "origin": [0, 1, 0]}),
+            call(2, "rig.template",
+                 {"expected_revision": 1, "object": 0,
+                  "template": "biped", "height": 2.0}),
+            call(3, "rig.muscle",
+                 {"expected_revision": 3, "rig": 0, "joint_a": 1,
+                  "joint_b": 2, "radius": 0.4, "bulge": 0.05,
+                  "slide": 0.01}),
+            call(4, "rig.bvh_import",
+                 {"expected_revision": 4, "rig": 0, "text": bvh,
+                  "scale": 0.01, "joint_map": [0, 1, 3, 17]}),
+            call(5, "animate.evaluate",
+                 {"expected_revision": 5, "animation": 0, "time": 1.0}),
+            call(6, "rig.contacts",
+                 {"text": bvh, "joint": 0, "scale": 0.01,
+                  "height_max": 1.05, "speed_max": 1.0,
+                  "min_frames": 2, "gap_frames": 0}),
+            call(7, "rig.smooth_weights",
+                 {"expected_revision": 6, "rig": 0, "iterations": 2}),
+            call(8, "rig.inspect", {"rig": 0}),
+        ]
+        proc = run_engine(["serve"], "\n".join(lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertNotIn("error", entry, entry)
+        self.assertEqual(out[1]["result"]["joints"], 17)
+        self.assertIn("left_foot", out[1]["result"]["names"])
+        self.assertEqual(out[3]["result"]["frames"], 3)
+        self.assertEqual(out[3]["result"]["bindings"], 18)
+        self.assertEqual(len(out[5]["result"]["intervals"]), 1)
+        self.assertEqual(out[7]["result"]["muscles"], 1)
+
+
 class ProjectFileTransport(unittest.TestCase):
     """Gate A #116: authored project files across fresh processes."""
 

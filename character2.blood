@@ -1,0 +1,1113 @@
+namespace spatial
+
+// M24 character depth slice 2 (issue #167): rig-pose animation
+// channels, BVH/mocap import, muscle bulge + skin sliding,
+// pose-space deformer volumes, character templates, mirrored and
+// smoothed weight strokes, contact-interval detection, and
+// scene-object constraint targets.
+//
+// Rig-pose channels extend the animation channel space: channel
+// 30 + joint*6 + component, component 0..2 = pose rotation Euler
+// XYZ radians (q = qz*qy*qx, the rig.pose convention), 3..5 = pose
+// translation x/y/z. The binding target is the rig ID. Evaluating an
+// animation that writes rig channels re-solves each touched rig's
+// constraint stack and re-skins its output in the same atomic
+// evaluation, so render.sequence (which evaluates animations per
+// frame on a pinned clone) animates characters with no per-frame
+// agent posing -- the gap the character-short fixture documented.
+
+pub fn character2_max_muscles() -> u64 { 256 }
+pub fn character2_max_pose_volumes() -> u64 { 64 }
+pub fn character2_max_pose_samples() -> u64 { 64 }
+pub fn character2_max_bvh_frames() -> u64 { 100000 }
+pub fn character2_max_bvh_bytes() -> u64 { 16777216 }
+
+fn c2_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn c2_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn c2_length(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn c2_clamp01(v: f64) -> f64 { v.max(0.0).min(1.0) }
+fn c2_identity_q() -> Quaternion { Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+/// Animation channel for one rig joint pose component (see header).
+pub fn rig_anim_channel(joint: u64, component: u64) -> u64 {
+    30 + joint * 6 + component
+}
+pub fn rig_anim_is_rig_channel(channel: u64) -> bool { channel >= 30 }
+pub fn rig_anim_joint(channel: u64) -> u64 {
+    if channel < 30 { return 0 }
+    (channel - 30) / 6
+}
+pub fn rig_anim_component(channel: u64) -> u64 {
+    if channel < 30 { return 0 }
+    (channel - 30) % 6
+}
+
+/// Euler XYZ (q = qz*qy*qx) for a pose rotation, matching rig.pose.
+pub fn rig_pose_euler(rotation: Quaternion) -> Option<Vec3> {
+    if Transform.trs(c2_zero(), rotation, Vec3 { x: 1.0, y: 1.0, z: 1.0 }) is .Some(t) {
+        return .Some(anim_euler(t))
+    }
+    .None
+}
+
+pub fn rig_euler_quaternion(euler: Vec3) -> Option<Quaternion> {
+    if !c2_finite(euler) { return .None }
+    if Quaternion.axis_angle(Vec3 { x: 1.0, y: 0.0, z: 0.0 }, euler.x) is .Some(qx) {
+        if Quaternion.axis_angle(Vec3 { x: 0.0, y: 1.0, z: 0.0 }, euler.y) is .Some(qy) {
+            if Quaternion.axis_angle(Vec3 { x: 0.0, y: 0.0, z: 1.0 }, euler.z) is .Some(qz) {
+                return .Some(qz.compose(qy).compose(qx))
+            }
+        }
+    }
+    .None
+}
+
+// --- Muscle bulge + skin sliding -------------------------------------
+//
+// A muscle spans joint_a -> joint_b in bind space. Contraction is
+// driven by joint_b's pose rotation angle ramping 0..driver_angle
+// (the blend-shape driver convention). Vertices within `radius` of
+// the bind-space segment bulge radially outward by
+// bulge * factor * falloff * sin(pi*t) (belly profile, zero at the
+// attachments) and slide along the segment by slide * factor *
+// falloff, falloff = (1 - (d/radius)^2)^2. Deltas are bind-space,
+// applied before skinning like blend shapes, so the deformation
+// follows the limb. This is a kinematic approximation, not a
+// volume-preserving muscle simulation (documented).
+
+pub struct Muscle {
+    pub joint_a: u64
+    pub joint_b: u64
+    pub radius: f64
+    pub bulge: f64
+    pub slide: f64
+    pub driver_angle: f64
+}
+
+pub fn Muscle.valid(muscle: Muscle, joint_count: u64) -> bool {
+    if muscle.joint_a >= joint_count || muscle.joint_b >= joint_count { return false }
+    if muscle.joint_a == muscle.joint_b { return false }
+    if !(muscle.radius.is_finite() && muscle.radius > 0.0) { return false }
+    if !muscle.bulge.is_finite() || !muscle.slide.is_finite() { return false }
+    if !(muscle.driver_angle.is_finite() && muscle.driver_angle > 0.0) { return false }
+    true
+}
+
+pub fn muscle_factor(muscle: Muscle, skeleton: Skeleton) -> Option<f64> {
+    if skeleton.joint(muscle.joint_b) is .Some(joint) {
+        if char_quat_angle(joint.pose_rotation) is .Some(angle) {
+            return .Some(c2_clamp01(angle / muscle.driver_angle))
+        }
+    }
+    .None
+}
+
+fn c2_muscle_deltas(points: Vec<Vec3>, skeleton: Skeleton, muscle: Muscle) -> Option<Vec<Vec3>> {
+    if !muscle.valid(skeleton.joint_count()) { return .None }
+    let factor = muscle_factor(muscle, skeleton.clone()) ?? return .None
+    let rest_a = skeleton.joint_rest_world(muscle.joint_a) ?? return .None
+    let rest_b = skeleton.joint_rest_world(muscle.joint_b) ?? return .None
+    let a = rest_a.origin
+    let b = rest_b.origin
+    let axis = b.sub(a)
+    let axis_len = c2_length(axis)
+    if axis_len <= 0.0 { return .None }
+    let dir = axis.scale(1.0 / axis_len)
+    let deltas: Vec<Vec3> = []
+    for v in 0..points.len() {
+        let p = points[v]
+        if !c2_finite(p) { return .None }
+        let rel = p.sub(a)
+        let t = c2_clamp01(rel.dot(axis) / (axis_len * axis_len))
+        let closest = a.add(axis.scale(t))
+        let radial = p.sub(closest)
+        let d = c2_length(radial)
+        let delta = c2_zero()
+        if factor > 0.0 && d < muscle.radius {
+            let u = d / muscle.radius
+            let falloff = (1.0 - u * u) * (1.0 - u * u)
+            let belly = (std.f64.PI * t).sin()
+            if d > 0.000000000001 {
+                delta = delta.add(radial.scale(muscle.bulge * factor * falloff * belly / d))
+            }
+            delta = delta.add(dir.scale(muscle.slide * factor * falloff))
+        }
+        deltas.push(delta)
+    }
+    .Some(move deltas)
+}
+
+// --- Pose-space deformer volumes --------------------------------------
+//
+// A pose volume interpolates authored per-vertex delta sets by the
+// driver joint's pose rotation: normalized Gaussian RBF (Shepard)
+// over quaternion chord distance, exact at each sample, smooth
+// between them. An ellipsoid-ish spherical region in bind space
+// (center, radius, smooth falloff) masks where the deltas apply --
+// the "volume" an agent paints around e.g. a shoulder. Samples are
+// authored data; nothing is baked or resized silently.
+
+pub struct PoseVolumeSample {
+    pub rotation: Quaternion
+    pub deltas: Vec<Vec3>
+}
+
+pub struct PoseVolume {
+    pub driver_joint: u64
+    pub center: Vec3
+    pub radius: f64
+    pub width: f64
+    pub samples: Vec<PoseVolumeSample>
+}
+
+pub fn PoseVolume.valid(volume: PoseVolume, vertex_count: u64, joint_count: u64) -> bool {
+    if volume.driver_joint >= joint_count { return false }
+    if !c2_finite(volume.center) { return false }
+    if !(volume.radius.is_finite() && volume.radius > 0.0) { return false }
+    if !(volume.width.is_finite() && volume.width > 0.0) { return false }
+    if volume.samples.len() == 0 || volume.samples.len() > character2_max_pose_samples() { return false }
+    for i in 0..volume.samples.len() {
+        if volume.samples[i].rotation.unit().is_none() { return false }
+        if volume.samples[i].deltas.len() != vertex_count { return false }
+        for v in 0..vertex_count {
+            if !c2_finite(volume.samples[i].deltas[v]) { return false }
+        }
+        for j in 0..i {
+            let a = volume.samples[i].rotation
+            let b = volume.samples[j].rotation
+            let dot = (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).abs()
+            if dot > 0.999999999 { return false }
+        }
+    }
+    true
+}
+
+/// RBF weights for the current driver pose; sums to 1, exact (one
+/// weight 1, rest 0) when the pose equals a sample.
+pub fn pose_volume_weights(volume: PoseVolume, skeleton: Skeleton) -> Option<Vec<f64>> {
+    if volume.driver_joint >= skeleton.joint_count() { return .None }
+    if volume.samples.len() == 0 { return .None }
+    let joint = skeleton.joint(volume.driver_joint) ?? return .None
+    let current = joint.pose_rotation.unit() ?? return .None
+    let raw: Vec<f64> = []
+    let total: f64 = 0.0
+    for i in 0..volume.samples.len() {
+        let sample = volume.samples[i].rotation.unit() ?? return .None
+        let dot = (current.x * sample.x + current.y * sample.y
+            + current.z * sample.z + current.w * sample.w).abs().min(1.0)
+        // Chord distance on the unit-quaternion hemisphere, 0..sqrt(2).
+        let chord = (2.0 - 2.0 * dot).sqrt()
+        if chord < 0.000000001 {
+            let exact: Vec<f64> = []
+            for j in 0..volume.samples.len() {
+                if j == i { exact.push(1.0) } else { exact.push(0.0) }
+            }
+            return .Some(move exact)
+        }
+        let w = (0.0 - (chord / volume.width) * (chord / volume.width)).exp()
+        raw.push(w)
+        total += w
+    }
+    if !(total > 0.0) || !total.is_finite() { return .None }
+    let weights: Vec<f64> = []
+    for i in 0..raw.len() { weights.push(raw[i] / total) }
+    .Some(move weights)
+}
+
+fn c2_pose_volume_deltas(points: Vec<Vec3>, skeleton: Skeleton, volume: PoseVolume) -> Option<Vec<Vec3>> {
+    if !volume.valid(points.len(), skeleton.joint_count()) { return .None }
+    let weights = pose_volume_weights(volume.clone(), skeleton) ?? return .None
+    let deltas: Vec<Vec3> = []
+    for v in 0..points.len() {
+        let p = points[v]
+        if !c2_finite(p) { return .None }
+        let d = c2_length(p.sub(volume.center))
+        let mask: f64 = 0.0
+        if d < volume.radius {
+            let u = d / volume.radius
+            let s = 1.0 - u * u
+            mask = s * s
+        }
+        let delta = c2_zero()
+        if mask > 0.0 {
+            for i in 0..volume.samples.len() {
+                if weights[i] != 0.0 {
+                    delta = delta.add(volume.samples[i].deltas[v].scale(weights[i] * mask))
+                }
+            }
+        }
+        deltas.push(delta)
+    }
+    .Some(move deltas)
+}
+
+/// Full character deformation: blend shapes, then muscles, then pose
+/// volumes (all bind-space), then skinning. With no muscles/volumes
+/// this is exactly skin_points_shaped.
+pub fn skin_points_character(points: Vec<Vec3>, skeleton: Skeleton, weights: SkinWeights, mode: u64, shapes: Vec<BlendShape>, shape_weights: Vec<f64>, muscles: Vec<Muscle>, volumes: Vec<PoseVolume>) -> Option<Vec<Vec3>> {
+    if muscles.len() > character2_max_muscles() { return .None }
+    if volumes.len() > character2_max_pose_volumes() { return .None }
+    if muscles.len() == 0 && volumes.len() == 0 {
+        return skin_points_shaped(points, skeleton, weights, mode, shapes, shape_weights)
+    }
+    // Reuse the shaped path for validation/order by folding muscle and
+    // volume deltas into one undriven shape at weight 1.
+    let extra: Vec<Vec3> = []
+    for v in 0..points.len() { extra.push(c2_zero()) }
+    for i in 0..muscles.len() {
+        let deltas = c2_muscle_deltas(points, skeleton, muscles[i].clone()) ?? return .None
+        for v in 0..points.len() { extra[v] = extra[v].add(deltas[v]) }
+    }
+    for i in 0..volumes.len() {
+        let deltas = c2_pose_volume_deltas(points, skeleton, volumes[i].clone()) ?? return .None
+        for v in 0..points.len() { extra[v] = extra[v].add(deltas[v]) }
+    }
+    // All bind-space deltas commute, so pre-adding is order-exact and
+    // never pushes the shape count past its cap.
+    let shaped_points: Vec<Vec3> = []
+    for v in 0..points.len() { shaped_points.push(points[v].add(extra[v])) }
+    skin_points_shaped(shaped_points, skeleton, weights, mode, shapes, shape_weights)
+}
+
+// --- Character templates ----------------------------------------------
+//
+// Bundled skeleton templates (kind 0 humanoid 24 joints, 1
+// quadruped 20 joints, 2 biped 17 joints) scaled by `height`
+// (standing height for bipeds, shoulder height for the quadruped).
+// Forward is +Z, up +Y, left is +X. Names and mirror pairs are
+// returned alongside so agents can address joints by role and mirror
+// weights/poses without guessing indices. Proportions are starting
+// points the agent edits, not anatomical claims.
+
+pub struct CharacterTemplate {
+    pub skeleton: Skeleton
+    pub names: Vec<str>
+    pub mirror_left: Vec<u64>
+    pub mirror_right: Vec<u64>
+}
+
+pub fn character_template_humanoid() -> u64 { 0 }
+pub fn character_template_quadruped() -> u64 { 1 }
+pub fn character_template_biped() -> u64 { 2 }
+
+fn c2_template_joint(mut skeleton: Skeleton, mut names: Vec<str>, parent: Option<u64>, name: str, offset: Vec3) -> bool {
+    if skeleton.add_joint(parent, Transform.translation(offset), JointLimit.none()).is_none() {
+        return false
+    }
+    names.push(name.clone())
+    true
+}
+
+pub fn character_template(kind: u64, height: f64) -> Option<CharacterTemplate> {
+    if !(height.is_finite() && height > 0.0) { return .None }
+    let h = height
+    let skeleton = Skeleton.new()
+    let names: Vec<str> = []
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    if kind == 0 || kind == 2 {
+        // Torso chain.
+        if !c2_template_joint(mut skeleton, mut names, .None, "hips", Vec3 { x: 0.0, y: 0.53 * h, z: 0.0 }) { return .None }
+        if !c2_template_joint(mut skeleton, mut names, .Some(0), "spine", Vec3 { x: 0.0, y: 0.10 * h, z: 0.0 }) { return .None }
+        if !c2_template_joint(mut skeleton, mut names, .Some(1), "chest", Vec3 { x: 0.0, y: 0.12 * h, z: 0.0 }) { return .None }
+        if !c2_template_joint(mut skeleton, mut names, .Some(2), "neck", Vec3 { x: 0.0, y: 0.14 * h, z: 0.0 }) { return .None }
+        if !c2_template_joint(mut skeleton, mut names, .Some(3), "head", Vec3 { x: 0.0, y: 0.06 * h, z: 0.0 }) { return .None }
+        if kind == 0 {
+            if !c2_template_joint(mut skeleton, mut names, .Some(4), "head_end", Vec3 { x: 0.0, y: 0.13 * h, z: 0.0 }) { return .None }
+        }
+        // Arms: left then right. Humanoid adds clavicle + hand_end.
+        for side in 0..2 {
+            let sign: f64 = 1.0
+            if side == 1 { sign = -1.0 }
+            let prefix = "left_"
+            if side == 1 { prefix = "right_" }
+            let base = skeleton.joint_count()
+            let parent = 2
+            if kind == 0 {
+                if !c2_template_joint(mut skeleton, mut names, .Some(2), "${prefix}clavicle", Vec3 { x: sign * 0.05 * h, y: 0.10 * h, z: 0.0 }) { return .None }
+                parent = base
+                if !c2_template_joint(mut skeleton, mut names, .Some(parent), "${prefix}upper_arm", Vec3 { x: sign * 0.11 * h, y: 0.0, z: 0.0 }) { return .None }
+            } else {
+                if !c2_template_joint(mut skeleton, mut names, .Some(2), "${prefix}upper_arm", Vec3 { x: sign * 0.16 * h, y: 0.10 * h, z: 0.0 }) { return .None }
+            }
+            let upper = skeleton.joint_count() - 1
+            if !c2_template_joint(mut skeleton, mut names, .Some(upper), "${prefix}forearm", Vec3 { x: sign * 0.15 * h, y: 0.0, z: 0.0 }) { return .None }
+            let fore = skeleton.joint_count() - 1
+            if !c2_template_joint(mut skeleton, mut names, .Some(fore), "${prefix}hand", Vec3 { x: sign * 0.14 * h, y: 0.0, z: 0.0 }) { return .None }
+            if kind == 0 {
+                let hand = skeleton.joint_count() - 1
+                if !c2_template_joint(mut skeleton, mut names, .Some(hand), "${prefix}hand_end", Vec3 { x: sign * 0.09 * h, y: 0.0, z: 0.0 }) { return .None }
+            }
+            if side == 0 {
+                for j in base..skeleton.joint_count() { left.push(j) }
+            } else {
+                for j in base..skeleton.joint_count() { right.push(j) }
+            }
+        }
+        // Legs: left then right.
+        for side in 0..2 {
+            let sign: f64 = 1.0
+            if side == 1 { sign = -1.0 }
+            let prefix = "left_"
+            if side == 1 { prefix = "right_" }
+            let base = skeleton.joint_count()
+            if !c2_template_joint(mut skeleton, mut names, .Some(0), "${prefix}thigh", Vec3 { x: sign * 0.10 * h, y: -0.03 * h, z: 0.0 }) { return .None }
+            let thigh = skeleton.joint_count() - 1
+            if !c2_template_joint(mut skeleton, mut names, .Some(thigh), "${prefix}shin", Vec3 { x: 0.0, y: -0.24 * h, z: 0.0 }) { return .None }
+            let shin = skeleton.joint_count() - 1
+            if !c2_template_joint(mut skeleton, mut names, .Some(shin), "${prefix}foot", Vec3 { x: 0.0, y: -0.24 * h, z: 0.0 }) { return .None }
+            if kind == 0 {
+                let foot = skeleton.joint_count() - 1
+                if !c2_template_joint(mut skeleton, mut names, .Some(foot), "${prefix}toe", Vec3 { x: 0.0, y: -0.02 * h, z: 0.12 * h }) { return .None }
+            }
+            if side == 0 {
+                for j in base..skeleton.joint_count() { left.push(j) }
+            } else {
+                for j in base..skeleton.joint_count() { right.push(j) }
+            }
+        }
+    } else if kind == 1 {
+        // Quadruped: pelvis -> spine -> chest -> neck -> head (+Z),
+        // tail (-Z), four 3-joint legs.
+        if !c2_template_joint(mut skeleton, mut names, .None, "pelvis", Vec3 { x: 0.0, y: 0.92 * h, z: -0.55 * h }) { return .None }
+        if !c2_template_joint(mut skeleton, mut names, .Some(0), "spine", Vec3 { x: 0.0, y: 0.02 * h, z: 0.45 * h }) { return .None }
+        if !c2_template_joint(mut skeleton, mut names, .Some(1), "chest", Vec3 { x: 0.0, y: 0.02 * h, z: 0.45 * h }) { return .None }
+        if !c2_template_joint(mut skeleton, mut names, .Some(2), "neck", Vec3 { x: 0.0, y: 0.22 * h, z: 0.28 * h }) { return .None }
+        if !c2_template_joint(mut skeleton, mut names, .Some(3), "head", Vec3 { x: 0.0, y: 0.14 * h, z: 0.22 * h }) { return .None }
+        if !c2_template_joint(mut skeleton, mut names, .Some(4), "head_end", Vec3 { x: 0.0, y: 0.02 * h, z: 0.30 * h }) { return .None }
+        if !c2_template_joint(mut skeleton, mut names, .Some(0), "tail_1", Vec3 { x: 0.0, y: 0.04 * h, z: -0.30 * h }) { return .None }
+        if !c2_template_joint(mut skeleton, mut names, .Some(6), "tail_2", Vec3 { x: 0.0, y: -0.10 * h, z: -0.30 * h }) { return .None }
+        // Legs: front-left, front-right, back-left, back-right.
+        for leg in 0..4 {
+            let front = leg < 2
+            let sign: f64 = 1.0
+            if leg % 2 == 1 { sign = -1.0 }
+            let prefix = "front_left_"
+            if leg == 1 { prefix = "front_right_" }
+            if leg == 2 { prefix = "back_left_" }
+            if leg == 3 { prefix = "back_right_" }
+            let parent: u64 = 2
+            if !front { parent = 0 }
+            let base = skeleton.joint_count()
+            if !c2_template_joint(mut skeleton, mut names, .Some(parent), "${prefix}upper", Vec3 { x: sign * 0.14 * h, y: -0.06 * h, z: 0.0 }) { return .None }
+            let upper = skeleton.joint_count() - 1
+            if !c2_template_joint(mut skeleton, mut names, .Some(upper), "${prefix}lower", Vec3 { x: 0.0, y: -0.42 * h, z: 0.0 }) { return .None }
+            let lower = skeleton.joint_count() - 1
+            if !c2_template_joint(mut skeleton, mut names, .Some(lower), "${prefix}foot", Vec3 { x: 0.0, y: -0.42 * h, z: 0.04 * h }) { return .None }
+            if leg % 2 == 0 {
+                for j in base..skeleton.joint_count() { left.push(j) }
+            } else {
+                for j in base..skeleton.joint_count() { right.push(j) }
+            }
+        }
+    } else {
+        return .None
+    }
+    if !skeleton.valid() || names.len() != skeleton.joint_count() { return .None }
+    if left.len() != right.len() { return .None }
+    .Some(CharacterTemplate { skeleton: skeleton, names: names, mirror_left: left, mirror_right: right })
+}
+
+// --- Weight smoothing + mirroring -------------------------------------
+//
+// Smoothing is Jacobi diffusion over mesh edge adjacency:
+// w' = normalize((1-strength)*w + strength*mean(neighbors)) per
+// iteration, pruned to max_influences. Mirroring copies weights
+// across the plane x = plane_x: each vertex takes the weights of the
+// vertex nearest its mirrored position, with joint IDs remapped
+// through the mirror pairs (unpaired joints map to themselves).
+// Both are pure, deterministic, and reject invalid input atomically.
+
+fn c2_weight_map(weights: SkinWeights, vertex: u64, joint_count: u64) -> Option<Vec<f64>> {
+    let dense: Vec<f64> = []
+    for j in 0..joint_count { dense.push(0.0) }
+    let list = weights.influences(vertex)
+    for i in 0..list.len() {
+        if list[i].joint >= joint_count { return .None }
+        dense[list[i].joint] += list[i].weight
+    }
+    .Some(move dense)
+}
+
+fn c2_dense_to_weights(dense_rows: Vec<Vec<f64>>, joint_count: u64, max_influences: u64) -> Option<SkinWeights> {
+    let per_vertex: Vec<Vec<SkinInfluence>> = []
+    for v in 0..dense_rows.len() {
+        let raw: Vec<SkinInfluence> = []
+        for j in 0..joint_count {
+            if dense_rows[v][j] > 0.0 {
+                raw.push(SkinInfluence { joint: j, weight: dense_rows[v][j] })
+            }
+        }
+        if skin_normalize_influences(raw, joint_count, max_influences) is .Some(list) {
+            per_vertex.push(move list)
+        } else { return .None }
+    }
+    let weights = SkinWeights.new(move per_vertex)
+    if !weights.valid(joint_count, max_influences) { return .None }
+    .Some(weights)
+}
+
+pub fn skin_weights_smooth(mesh: Mesh, weights: SkinWeights, joint_count: u64, iterations: u64, strength: f64, max_influences: u64) -> Option<SkinWeights> {
+    if iterations == 0 || iterations > 256 { return .None }
+    if !(strength.is_finite() && strength > 0.0 && strength <= 1.0) { return .None }
+    if mesh.vertex_count() != weights.vertex_count() || mesh.vertex_count() == 0 { return .None }
+    if !weights.valid(joint_count, rig_max_influences()) { return .None }
+    let vertex_count = mesh.vertex_count()
+    let adjacency: Vec<Vec<u64>> = []
+    for v in 0..vertex_count { adjacency.push([]) }
+    for f in 0..mesh.face_count() {
+        if mesh.face(f) is .Some(face) {
+            let corners = [face.a, face.b, face.c]
+            for i in 0..3 {
+                for j in 0..3 {
+                    if i != j {
+                        let from = corners[i]
+                        let to = corners[j]
+                        if from >= vertex_count || to >= vertex_count { return .None }
+                        let seen = false
+                        for k in 0..adjacency[from].len() {
+                            if adjacency[from][k] == to { seen = true }
+                        }
+                        if !seen { adjacency[from].push(to) }
+                    }
+                }
+            }
+        } else { return .None }
+    }
+    let dense: Vec<Vec<f64>> = []
+    for v in 0..vertex_count {
+        let row = c2_weight_map(weights, v, joint_count) ?? return .None
+        dense.push(row)
+    }
+    for iteration in 0..iterations {
+        let next: Vec<Vec<f64>> = []
+        for v in 0..vertex_count {
+            let row: Vec<f64> = []
+            for j in 0..joint_count { row.push(dense[v][j] * (1.0 - strength)) }
+            if adjacency[v].len() > 0 {
+                let share = strength / adjacency[v].len().to_f64()
+                for n in 0..adjacency[v].len() {
+                    let neighbor = adjacency[v][n]
+                    for j in 0..joint_count {
+                        row[j] += dense[neighbor][j] * share
+                    }
+                }
+            } else {
+                for j in 0..joint_count { row[j] += dense[v][j] * strength }
+            }
+            next.push(row)
+        }
+        dense = move next
+    }
+    c2_dense_to_weights(dense, joint_count, max_influences)
+}
+
+pub fn skin_weights_mirror(points: Vec<Vec3>, weights: SkinWeights, joint_count: u64, plane_x: f64, mirror_left: Vec<u64>, mirror_right: Vec<u64>, max_influences: u64) -> Option<SkinWeights> {
+    if points.len() == 0 || points.len() != weights.vertex_count() { return .None }
+    if !plane_x.is_finite() { return .None }
+    if mirror_left.len() != mirror_right.len() { return .None }
+    if !weights.valid(joint_count, rig_max_influences()) { return .None }
+    let remap: Vec<u64> = []
+    for j in 0..joint_count { remap.push(j) }
+    for i in 0..mirror_left.len() {
+        if mirror_left[i] >= joint_count || mirror_right[i] >= joint_count { return .None }
+        if mirror_left[i] == mirror_right[i] { return .None }
+        remap[mirror_left[i]] = mirror_right[i]
+        remap[mirror_right[i]] = mirror_left[i]
+    }
+    for v in 0..points.len() {
+        if !c2_finite(points[v]) { return .None }
+    }
+    let dense: Vec<Vec<f64>> = []
+    for v in 0..points.len() {
+        let mirrored = Vec3 { x: 2.0 * plane_x - points[v].x, y: points[v].y, z: points[v].z }
+        let best: u64 = 0
+        let best_d = c2_length(points[0].sub(mirrored))
+        for u in 1..points.len() {
+            let d = c2_length(points[u].sub(mirrored))
+            if d < best_d {
+                best_d = d
+                best = u
+            }
+        }
+        let source = c2_weight_map(weights, best, joint_count) ?? return .None
+        let row: Vec<f64> = []
+        for j in 0..joint_count { row.push(0.0) }
+        for j in 0..joint_count {
+            row[remap[j]] += source[j]
+        }
+        dense.push(row)
+    }
+    c2_dense_to_weights(dense, joint_count, max_influences)
+}
+
+// --- Contact-interval detection ----------------------------------------
+//
+// A frame is in contact when the tracked joint is at or below
+// height_max and moving at or below speed_max (central difference,
+// one-sided at the ends). Intervals merge across gaps of at most
+// gap_frames non-contact frames and drop below min_frames. This is
+// the authored-lock replacement: detect planted intervals from
+// mocap, then pin them with point constraints.
+
+pub struct ContactInterval {
+    pub joint: u64
+    pub start_frame: u64
+    pub end_frame: u64
+    pub start_time: f64
+    pub end_time: f64
+    pub mean_position: Vec3
+}
+
+pub fn contact_intervals(positions: Vec<Vec3>, joint: u64, frame_time: f64, height_max: f64, speed_max: f64, min_frames: u64, gap_frames: u64) -> Option<Vec<ContactInterval>> {
+    if positions.len() == 0 { return .None }
+    if !(frame_time.is_finite() && frame_time > 0.0) { return .None }
+    if !height_max.is_finite() || !(speed_max.is_finite() && speed_max >= 0.0) { return .None }
+    if min_frames == 0 { return .None }
+    for i in 0..positions.len() {
+        if !c2_finite(positions[i]) { return .None }
+    }
+    let flags: Vec<bool> = []
+    for i in 0..positions.len() {
+        let speed: f64 = 0.0
+        if positions.len() == 1 {
+            speed = 0.0
+        } else if i == 0 {
+            speed = c2_length(positions[1].sub(positions[0])) / frame_time
+        } else if i == positions.len() - 1 {
+            speed = c2_length(positions[i].sub(positions[i - 1])) / frame_time
+        } else {
+            speed = c2_length(positions[i + 1].sub(positions[i - 1])) / (2.0 * frame_time)
+        }
+        flags.push(positions[i].y <= height_max && speed <= speed_max)
+    }
+    // Raw runs, then gap merge, then length filter.
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let i: u64 = 0
+    while i < positions.len() {
+        if flags[i] {
+            let start = i
+            while i < positions.len() && flags[i] { i += 1 }
+            starts.push(start)
+            ends.push(i - 1)
+        } else {
+            i += 1
+        }
+    }
+    let merged_starts: Vec<u64> = []
+    let merged_ends: Vec<u64> = []
+    for r in 0..starts.len() {
+        if merged_starts.len() > 0 {
+            let last = merged_starts.len() - 1
+            if starts[r] - merged_ends[last] - 1 <= gap_frames {
+                merged_ends[last] = ends[r]
+                continue
+            }
+        }
+        merged_starts.push(starts[r])
+        merged_ends.push(ends[r])
+    }
+    let out: Vec<ContactInterval> = []
+    for r in 0..merged_starts.len() {
+        let start = merged_starts[r]
+        let end = merged_ends[r]
+        if end - start + 1 < min_frames { continue }
+        let sum = c2_zero()
+        let count: u64 = 0
+        for f in start..end + 1 {
+            if flags[f] {
+                sum = sum.add(positions[f])
+                count += 1
+            }
+        }
+        if count == 0 { continue }
+        out.push(ContactInterval {
+            joint: joint
+            start_frame: start
+            end_frame: end
+            start_time: start.to_f64() * frame_time
+            end_time: end.to_f64() * frame_time
+            mean_position: sum.scale(1.0 / count.to_f64())
+        })
+    }
+    .Some(move out)
+}
+
+// --- BVH / mocap import -------------------------------------------------
+//
+// Bounded BVH parser: HIERARCHY with ROOT/JOINT/End Site, OFFSET,
+// CHANNELS (any subset/order of X/Y/Zposition and X/Y/Zrotation),
+// MOTION Frames/Frame Time and exact-count frame data. Rotations
+// are degrees, composed in listed channel order (q = q1*q2*q3).
+// Root position channels are absolute (pose_translation =
+// position - offset); non-root position channels are additive over
+// the offset. `scale` multiplies offsets and positions (e.g. 0.01
+// for centimeter mocap). Malformed, oversized, or non-finite input
+// rejects whole; nothing is partially imported.
+
+pub struct BvhClip {
+    pub skeleton: Skeleton
+    pub names: Vec<str>
+    pub end_sites: Vec<bool>
+    pub frame_time: f64
+    pub poses: Vec<Pose>
+}
+
+fn c2_bvh_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let inside = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 123 || b == 125 {
+            if inside {
+                out.push(text[start..i].clone())
+                inside = false
+            }
+            out.push(text[i..i + 1].clone())
+        } else if b == 32 || b == 9 || b == 10 || b == 13 {
+            if inside {
+                out.push(text[start..i].clone())
+                inside = false
+            }
+        } else if !inside {
+            start = i
+            inside = true
+        }
+    }
+    if inside { out.push(text[start..text.len()].clone()) }
+    out
+}
+
+fn c2_bvh_num(text: str) -> Option<f64> {
+    let value = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return .None }
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+fn c2_bvh_channel_code(name: str) -> Option<u64> {
+    if name == "Xposition" { return .Some(0) }
+    if name == "Yposition" { return .Some(1) }
+    if name == "Zposition" { return .Some(2) }
+    if name == "Xrotation" { return .Some(3) }
+    if name == "Yrotation" { return .Some(4) }
+    if name == "Zrotation" { return .Some(5) }
+    .None
+}
+
+pub fn bvh_parse(text: str, scale: f64) -> Option<BvhClip> {
+    if text.len() == 0 || text.len() > character2_max_bvh_bytes() { return .None }
+    if !(scale.is_finite() && scale > 0.0) { return .None }
+    let tokens = c2_bvh_tokens(text)
+    if tokens.len() < 10 { return .None }
+    let at: u64 = 0
+    if tokens[at] != "HIERARCHY" { return .None }
+    at += 1
+    let skeleton = Skeleton.new()
+    let names: Vec<str> = []
+    let end_sites: Vec<bool> = []
+    let offsets: Vec<Vec3> = []
+    let channels: Vec<Vec<u64>> = []
+    // Stack of open joint IDs; .None marks the pre-root state via a
+    // separate depth counter for braces.
+    let stack: Vec<u64> = []
+    let saw_root = false
+    while at < tokens.len() {
+        let token = tokens[at].clone()
+        if token == "MOTION" {
+            at += 1
+            break
+        }
+        if token == "ROOT" || token == "JOINT" {
+            if token == "ROOT" {
+                if saw_root || stack.len() != 0 { return .None }
+                saw_root = true
+            } else if stack.len() == 0 {
+                return .None
+            }
+            if at + 2 >= tokens.len() { return .None }
+            let name = tokens[at + 1].clone()
+            if tokens[at + 2] != "{" { return .None }
+            at += 3
+            // OFFSET is required next in well-formed BVH.
+            if at + 3 >= tokens.len() || tokens[at] != "OFFSET" { return .None }
+            let ox = c2_bvh_num(tokens[at + 1].clone()) ?? return .None
+            let oy = c2_bvh_num(tokens[at + 2].clone()) ?? return .None
+            let oz = c2_bvh_num(tokens[at + 3].clone()) ?? return .None
+            at += 4
+            let offset = Vec3 { x: ox * scale, y: oy * scale, z: oz * scale }
+            let parent: Option<u64> = .None
+            if stack.len() > 0 { parent = .Some(stack[stack.len() - 1]) }
+            if skeleton.add_joint(parent, Transform.translation(offset), JointLimit.none()).is_none() {
+                return .None
+            }
+            let id = skeleton.joint_count() - 1
+            names.push(name)
+            end_sites.push(false)
+            offsets.push(offset)
+            channels.push([])
+            stack.push(id)
+            // Optional CHANNELS line.
+            if at < tokens.len() && tokens[at] == "CHANNELS" {
+                if at + 1 >= tokens.len() { return .None }
+                let count_value = c2_bvh_num(tokens[at + 1].clone()) ?? return .None
+                if count_value < 0.0 || count_value > 6.0 || count_value != count_value.floor() { return .None }
+                let count = count_value.to_u64()
+                if at + 2 + count > tokens.len() { return .None }
+                let codes: Vec<u64> = []
+                for c in 0..count {
+                    let code = c2_bvh_channel_code(tokens[at + 2 + c].clone()) ?? return .None
+                    for prior in 0..codes.len() {
+                        if codes[prior] == code { return .None }
+                    }
+                    codes.push(code)
+                }
+                channels[id] = move codes
+                at += 2 + count
+            }
+            continue
+        }
+        if token == "End" {
+            if stack.len() == 0 { return .None }
+            if at + 2 >= tokens.len() || tokens[at + 1] != "Site" || tokens[at + 2] != "{" { return .None }
+            at += 3
+            if at + 3 >= tokens.len() || tokens[at] != "OFFSET" { return .None }
+            let ox = c2_bvh_num(tokens[at + 1].clone()) ?? return .None
+            let oy = c2_bvh_num(tokens[at + 2].clone()) ?? return .None
+            let oz = c2_bvh_num(tokens[at + 3].clone()) ?? return .None
+            at += 4
+            if at >= tokens.len() || tokens[at] != "}" { return .None }
+            at += 1
+            let offset = Vec3 { x: ox * scale, y: oy * scale, z: oz * scale }
+            let parent = stack[stack.len() - 1]
+            if skeleton.add_joint(.Some(parent), Transform.translation(offset), JointLimit.none()).is_none() {
+                return .None
+            }
+            names.push("${names[parent]}_end")
+            end_sites.push(true)
+            offsets.push(offset)
+            channels.push([])
+            continue
+        }
+        if token == "}" {
+            if stack.len() == 0 { return .None }
+            let kept: Vec<u64> = []
+            for i in 0..stack.len() - 1 { kept.push(stack[i]) }
+            stack = move kept
+            at += 1
+            continue
+        }
+        return .None
+    }
+    if !saw_root || stack.len() != 0 || skeleton.joint_count() == 0 { return .None }
+    if !skeleton.valid() { return .None }
+    // MOTION header.
+    if at + 1 >= tokens.len() || tokens[at] != "Frames:" { return .None }
+    let frames_value = c2_bvh_num(tokens[at + 1].clone()) ?? return .None
+    if frames_value < 1.0 || frames_value > character2_max_bvh_frames().to_f64()
+        || frames_value != frames_value.floor() { return .None }
+    let frame_count = frames_value.to_u64()
+    at += 2
+    if at + 2 >= tokens.len() || tokens[at] != "Frame" || tokens[at + 1] != "Time:" { return .None }
+    let frame_time = c2_bvh_num(tokens[at + 2].clone()) ?? return .None
+    if !(frame_time > 0.0) { return .None }
+    at += 3
+    let total_channels: u64 = 0
+    for j in 0..channels.len() { total_channels += channels[j].len() }
+    if total_channels == 0 { return .None }
+    if tokens.len() - at != frame_count * total_channels { return .None }
+    let poses: Vec<Pose> = []
+    for frame in 0..frame_count {
+        let rotations: Vec<Quaternion> = []
+        let translations: Vec<Vec3> = []
+        for j in 0..skeleton.joint_count() {
+            rotations.push(c2_identity_q())
+            translations.push(c2_zero())
+        }
+        for j in 0..skeleton.joint_count() {
+            let position = c2_zero()
+            let has_position = [false, false, false]
+            let rotation = c2_identity_q()
+            for c in 0..channels[j].len() {
+                let value = c2_bvh_num(tokens[at].clone()) ?? return .None
+                at += 1
+                let code = channels[j][c]
+                if code <= 2 {
+                    let scaled = value * scale
+                    if code == 0 { position.x = scaled }
+                    if code == 1 { position.y = scaled }
+                    if code == 2 { position.z = scaled }
+                    has_position[code] = true
+                } else {
+                    let axis = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+                    if code == 4 { axis = Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+                    if code == 5 { axis = Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+                    if Quaternion.axis_angle(axis, value * std.f64.PI / 180.0) is .Some(q) {
+                        rotation = rotation.compose(q)
+                    } else { return .None }
+                }
+            }
+            rotations[j] = rotation
+            if has_position[0] || has_position[1] || has_position[2] {
+                if j == 0 {
+                    // Root position is absolute world placement.
+                    let t = position
+                    if !has_position[0] { t.x = offsets[j].x }
+                    if !has_position[1] { t.y = offsets[j].y }
+                    if !has_position[2] { t.z = offsets[j].z }
+                    translations[j] = t.sub(offsets[j])
+                } else {
+                    translations[j] = position
+                }
+            }
+        }
+        poses.push(Pose { rotations: rotations, translations: translations })
+    }
+    if at != tokens.len() { return .None }
+    .Some(BvhClip {
+        skeleton: skeleton, names: names, end_sites: end_sites,
+        frame_time: frame_time, poses: poses
+    })
+}
+
+pub fn BvhClip.frame_count(clip: BvhClip) -> u64 { clip.poses.len() }
+pub fn BvhClip.joint_count(clip: BvhClip) -> u64 { clip.skeleton.joint_count() }
+pub fn BvhClip.duration(clip: BvhClip) -> f64 {
+    if clip.poses.len() == 0 { return 0.0 }
+    (clip.poses.len() - 1).to_f64() * clip.frame_time
+}
+
+/// World position of one joint at every frame (poses applied to a
+/// skeleton clone; the clip is unchanged).
+pub fn bvh_joint_positions(clip: BvhClip, joint: u64) -> Option<Vec<Vec3>> {
+    if joint >= clip.skeleton.joint_count() { return .None }
+    let skeleton = clip.skeleton.clone()
+    let out: Vec<Vec3> = []
+    for f in 0..clip.poses.len() {
+        if !skeleton.apply_pose(clip.poses[f].clone()) { return .None }
+        if skeleton.joint_world(joint) is .Some(world) {
+            out.push(world.origin)
+        } else { return .None }
+    }
+    .Some(move out)
+}
+
+pub fn bvh_contact_intervals(clip: BvhClip, joint: u64, height_max: f64, speed_max: f64, min_frames: u64, gap_frames: u64) -> Option<Vec<ContactInterval>> {
+    if bvh_joint_positions(clip.clone(), joint) is .Some(positions) {
+        return contact_intervals(positions, joint, clip.frame_time, height_max, speed_max, min_frames, gap_frames)
+    }
+    .None
+}
+
+// --- Scene-object constraint targets -----------------------------------
+//
+// A constraint with target_object set resolves its target from that
+// object's current world transform at every solve: point/aim use
+// the object origin, orient uses its world rotation, parent follows
+// position+rotation (maintain_offset captures the relative offset
+// when the constraint is added). Resolution happens on a copy, so
+// the stored constraint keeps naming the object, not a stale pose.
+
+pub fn rig_resolve_constraints(s: Scene, constraints: Vec<RigConstraint>) -> Option<Vec<RigConstraint>> {
+    let out: Vec<RigConstraint> = []
+    for i in 0..constraints.len() {
+        let constraint = constraints[i].clone()
+        if constraint.target_object is .Some(object) {
+            if object >= s.objects.len() { return .None }
+            let world = s.world(object) ?? return .None
+            constraint.target_position = world.origin
+            if rig_quat_from_basis(world.x, world.y, world.z) is .Some(q) {
+                constraint.target_rotation = q
+            } else { return .None }
+            if constraint.kind == rig_constraint_parent() && constraint.maintain_offset {
+                // Offset is stored relative to the object frame;
+                // fold it into absolute targets for the solver.
+                constraint.target_position = world.point(constraint.offset_position)
+                constraint.target_rotation = constraint.target_rotation.compose(constraint.offset_rotation)
+                constraint.maintain_offset = false
+                constraint.target_joint = .None
+            } else if constraint.kind == rig_constraint_parent() {
+                constraint.target_joint = .None
+            }
+        }
+        out.push(constraint)
+    }
+    .Some(move out)
+}
+
+/// Re-solve constraints (resolving scene-object targets) and re-skin
+/// one rig in place on a staged scene. No revision bump: callers own
+/// the transaction. Used by animation evaluation.
+pub fn Scene.rig_refresh_animated(mut s: Scene, id: u64) -> bool {
+    if id >= s.rigs.len() { return false }
+    let asset = s.rigs[id].clone()
+    let skeleton = asset.skeleton.clone()
+    if asset.constraints.len() > 0 {
+        if rig_resolve_constraints(s, asset.constraints.clone()) is .Some(resolved) {
+            if skeleton.apply_constraints(resolved).is_none() { return false }
+        } else { return false }
+    }
+    s.rigs[id].skeleton = skeleton
+    s.rigs[id].evaluations += 1
+    let committed = s.rigs[id].clone()
+    rig_refresh_output(mut s, committed)
+}
+
+// --- Scene-level character2 operations ---------------------------------
+
+pub fn Scene.rig_muscle_count(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.rigs.len() { return .None }
+    .Some(s.rigs[id].muscles.len())
+}
+
+pub fn Scene.rig_pose_volume_count(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.rigs.len() { return .None }
+    .Some(s.rigs[id].pose_volumes.len())
+}
+
+pub fn Scene.add_rig_muscle(mut s: Scene, expected: u64, id: u64, muscle: Muscle) -> Option<u64> {
+    if expected != s.revision || id >= s.rigs.len() { return .None }
+    if s.rigs[id].muscles.len() >= character2_max_muscles() { return .None }
+    if !muscle.valid(s.rigs[id].skeleton.joint_count()) { return .None }
+    let asset = s.rigs[id].clone()
+    asset.muscles.push(muscle.clone())
+    let muscle_id = asset.muscles.len() - 1
+    if char_commit_asset(mut s, expected, id, asset) {
+        return .Some(muscle_id)
+    }
+    .None
+}
+
+pub fn Scene.add_rig_pose_volume(mut s: Scene, expected: u64, id: u64, volume: PoseVolume) -> Option<u64> {
+    if expected != s.revision || id >= s.rigs.len() { return .None }
+    if s.rigs[id].pose_volumes.len() >= character2_max_pose_volumes() { return .None }
+    if !volume.valid(s.rigs[id].bind_vertices.len(), s.rigs[id].skeleton.joint_count()) { return .None }
+    let asset = s.rigs[id].clone()
+    asset.pose_volumes.push(volume.clone())
+    let volume_id = asset.pose_volumes.len() - 1
+    if char_commit_asset(mut s, expected, id, asset) {
+        return .Some(volume_id)
+    }
+    .None
+}
+
+/// Smooth a rig's weights over its source mesh adjacency as one
+/// atomic edit (weight-painting smooth stroke).
+pub fn Scene.smooth_rig_weights(mut s: Scene, expected: u64, id: u64, iterations: u64, strength: f64, max_influences: u64) -> bool {
+    if expected != s.revision || id >= s.rigs.len() { return false }
+    let asset = s.rigs[id].clone()
+    if asset.source >= s.objects.len() { return false }
+    if skin_weights_smooth(s.objects[asset.source].mesh.clone(), asset.weights.clone(), asset.skeleton.joint_count(), iterations, strength, max_influences) is .Some(smoothed) {
+        return s.set_rig_weights(expected, id, smoothed)
+    }
+    false
+}
+
+/// Mirror a rig's weights across x = plane_x (bind space) through
+/// the given joint pairs, as one atomic edit.
+pub fn Scene.mirror_rig_weights(mut s: Scene, expected: u64, id: u64, plane_x: f64, mirror_left: Vec<u64>, mirror_right: Vec<u64>, max_influences: u64) -> bool {
+    if expected != s.revision || id >= s.rigs.len() { return false }
+    let asset = s.rigs[id].clone()
+    if skin_weights_mirror(asset.bind_vertices.clone(), asset.weights.clone(), asset.skeleton.joint_count(), plane_x, mirror_left, mirror_right, max_influences) is .Some(mirrored) {
+        return s.set_rig_weights(expected, id, mirrored)
+    }
+    false
+}
+
+/// Create a rig from a bundled template with auto/geodesic weights.
+/// weights_mode: 0 auto, 1 geodesic.
+pub fn Scene.add_template_rig(mut s: Scene, expected: u64, object: u64, kind: u64, height: f64, weights_mode: u64, max_influences: u64, power: f64, skin_mode: u64) -> Option<u64> {
+    if expected != s.revision || object >= s.objects.len() { return .None }
+    if weights_mode > 1 { return .None }
+    let template = character_template(kind, height) ?? return .None
+    let computed: Option<SkinWeights> = .None
+    if weights_mode == 0 {
+        computed = skin_weights_auto(s.objects[object].mesh.clone(), template.skeleton.clone(), max_influences, power)
+    } else {
+        computed = skin_weights_geodesic(s.objects[object].mesh.clone(), template.skeleton.clone(), max_influences, power)
+    }
+    if computed is .Some(weights) {
+        return s.add_rig(expected, object, template.skeleton, weights, skin_mode)
+    }
+    .None
+}
+
+/// Import a BVH clip as rig-pose animation bindings on a new
+/// animation asset: one linear-keyed binding per mapped joint
+/// component (rotation Euler XYZ + translation), Euler series
+/// unwrapped so interpolation never spins the long way. joint_map
+/// maps clip joint -> rig joint; an entry equal to the rig joint
+/// count skips that clip joint (end sites), other entries must be
+/// distinct in-range rig joints. Returns the animation ID; one
+/// revision bump.
+pub fn Scene.import_bvh_animation(mut s: Scene, expected: u64, rig: u64, clip: BvhClip, joint_map: Vec<u64>, start_time: f64) -> Option<u64> {
+    if expected != s.revision || rig >= s.rigs.len() { return .None }
+    if !start_time.is_finite() { return .None }
+    if joint_map.len() != clip.skeleton.joint_count() { return .None }
+    if clip.poses.len() == 0 || clip.poses.len() > character2_max_bvh_frames() { return .None }
+    if !(clip.frame_time.is_finite() && clip.frame_time > 0.0) { return .None }
+    let rig_joints = s.rigs[rig].skeleton.joint_count()
+    let mapped: u64 = 0
+    for i in 0..joint_map.len() {
+        if joint_map[i] > rig_joints { return .None }
+        if joint_map[i] < rig_joints {
+            mapped += 1
+            for j in 0..i {
+                if joint_map[j] == joint_map[i] { return .None }
+            }
+        }
+    }
+    if mapped == 0 { return .None }
+    if mapped * 6 > animation_max_bindings() { return .None }
+    if clip.poses.len() * mapped * 6 > 2000000 { return .None }
+    let staged = s.clone()
+    let bindings: Vec<AnimBinding> = []
+    for cj in 0..joint_map.len() {
+        if joint_map[cj] >= rig_joints { continue }
+        let rig_joint = joint_map[cj]
+        // Per-component series with Euler unwrap.
+        let series: Vec<Vec<f64>> = [[], [], [], [], [], []]
+        for f in 0..clip.poses.len() {
+            let euler = rig_pose_euler(clip.poses[f].rotations[cj]) ?? return .None
+            let t = clip.poses[f].translations[cj]
+            if !c2_finite(t) { return .None }
+            let values = [euler.x, euler.y, euler.z, t.x, t.y, t.z]
+            for comp in 0..6 {
+                let value = values[comp]
+                if comp <= 2 && f > 0 {
+                    let previous = series[comp][f - 1]
+                    while value - previous > std.f64.PI { value -= 2.0 * std.f64.PI }
+                    while value - previous < -std.f64.PI { value += 2.0 * std.f64.PI }
+                }
+                series[comp].push(value)
+            }
+        }
+        for comp in 0..6 {
+            let curve = Curve.new()
+            for f in 0..clip.poses.len() {
+                let key = CurveKey.linear(start_time + f.to_f64() * clip.frame_time, series[comp][f])
+                if !curve.set_key(key) { return .None }
+            }
+            let stack = LayerStack.new(0.0)
+            if AnimLayer.new(curve, 1.0, 0) is .Some(layer) {
+                if !stack.add_layer(layer) { return .None }
+            } else { return .None }
+            bindings.push(AnimBinding {
+                channel: rig_anim_channel(rig_joint, comp)
+                target: rig
+                mode: 0
+                base: series[comp][0]
+                stack: stack
+                clip: .None
+            })
+        }
+    }
+    let animation_id = staged.animations.len()
+    staged.animations.push(AnimationAsset {
+        bindings: bindings, time: start_time, evaluations: 0,
+        drivers: [], constraints: [], markers: [], takes: [], active_take: .None
+    })
+    staged.revision += 1
+    s = move staged
+    .Some(animation_id)
+}
