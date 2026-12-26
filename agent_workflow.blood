@@ -17,11 +17,14 @@ namespace spatial
 //   replays its committed result after a process restart, branch and
 //   job handles keep their generation/base-revision meaning, and a
 //   tampered or cross-project journal rejects with the live session
-//   untouched. Undo/redo stacks and open streams are transient and
-//   are not journaled (documented, not hidden). A scene/job whose
+//   untouched. Slice 2 journals undo/redo stacks and streams too
+//   (additive blood-session/1 fields; older journals without them
+//   restore with empty history/streams). A scene/job whose
 //   authored state blood-project/1 cannot persist yet (cloth,
 //   soft bodies, ...) makes snapshot fail explicitly naming it.
 // - Observation streaming: stream.open pins a snapshot like a job and
+//   open streams survive journal restore with buffered chunks,
+//   checksums, ack window and pinned scene intact.
 //   stream.next produces numbered, checksummed chunks (observe rows
 //   or sequence frames) through a bounded unacked window, so a slow
 //   consumer applies backpressure instead of unbounded buffering.
@@ -395,7 +398,11 @@ pub fn http_header(request: HttpRequest, name: str) -> Option<str> {
 
 // Parse one HTTP/1.1 request. Bounded and strict: GET/POST only,
 // header block <= 16 KiB, Content-Length required for a body and the
-// body must match it exactly, chunked transfer rejects explicitly.
+// body must match it exactly, chunked transfer and Expect reject
+// explicitly, header names are RFC tokens with no space before the
+// colon, values carry no control bytes, paths carry no controls,
+// backslash or fragment, and a declared POST content type must be
+// JSON. Request-smuggling shapes fail closed, never reinterpret.
 pub fn http_parse_request(text: str) -> Option<HttpRequest> {
     let split_at: Option<u64> = .None
     let i: u64 = 0
@@ -414,6 +421,10 @@ pub fn http_parse_request(text: str) -> Option<HttpRequest> {
     if method != "GET" && method != "POST" { return .None }
     let path = parts[1].clone()
     if path.len() == 0 || path.len() > 2048 || !path.starts_with("/") { return .None }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b <= 32 || b == 127 || b == 92 || b == 35 { return .None }
+    }
     if parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0" { return .None }
     let headers: Vec<JsonField> = []
     for line_index in 1..lines.len() {
@@ -424,9 +435,24 @@ pub fn http_parse_request(text: str) -> Option<HttpRequest> {
         }
         let at = colon ?? return .None
         if at == 0 { return .None }
-        let name = lower_ascii(line[0..at].trim())
+        let raw_name = line[0..at]
+        if raw_name.len() == 0 || raw_name.len() > 128 { return .None }
+        for j in 0..raw_name.len() {
+            let b = raw_name.byte(j)
+            let token = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+                (b >= 97 && b <= 122) || b == 33 || b == 35 || b == 36 ||
+                b == 37 || b == 38 || b == 39 || b == 42 || b == 43 ||
+                b == 45 || b == 46 || b == 94 || b == 95 || b == 96 ||
+                b == 124 || b == 126
+            if !token { return .None }
+        }
+        let name = lower_ascii(raw_name)
         let value = line[at + 1..line.len()].trim()
-        if name.len() == 0 || value.len() > 4096 { return .None }
+        if value.len() > 4096 { return .None }
+        for j in 0..value.len() {
+            let b = value.byte(j)
+            if (b < 32 && b != 9) || b == 127 { return .None }
+        }
         for existing in headers {
             if existing.key == name { return .None }
         }
@@ -434,11 +460,20 @@ pub fn http_parse_request(text: str) -> Option<HttpRequest> {
     }
     let request = HttpRequest { method: method.clone(), path: path, headers: headers, body: body.clone() }
     if http_header(request.clone(), "transfer-encoding").is_some() { return .None }
+    if http_header(request.clone(), "expect").is_some() { return .None }
+    if method == "POST" {
+        if http_header(request.clone(), "content-type") is .Some(content_type) {
+            let media = lower_ascii(content_type)
+            if media != "application/json" &&
+                !media.starts_with("application/json;") { return .None }
+        }
+    }
     let declared: u64 = 0
     if http_header(request.clone(), "content-length") is .Some(text_value) {
         let parsed: Option<u64> = .None
         let acc: u64 = 0
         if text_value.len() == 0 || text_value.len() > 10 { return .None }
+        if text_value.len() > 1 && text_value.byte(0) == 48 { return .None }
         for j in 0..text_value.len() {
             let b = text_value.byte(j)
             if b < 48 || b > 57 { return .None }
@@ -498,12 +533,19 @@ pub fn http_status_text(status: u64) -> str {
     if status == 403 { return "Forbidden" }
     if status == 404 { return "Not Found" }
     if status == 405 { return "Method Not Allowed" }
+    if status == 408 { return "Request Timeout" }
+    if status == 411 { return "Length Required" }
     if status == 413 { return "Payload Too Large" }
+    if status == 414 { return "URI Too Long" }
+    if status == 415 { return "Unsupported Media Type" }
+    if status == 429 { return "Too Many Requests" }
+    if status == 431 { return "Request Header Fields Too Large" }
+    if status == 501 { return "Not Implemented" }
     "Internal Server Error"
 }
 
 pub fn http_response(status: u64, body: str) -> str {
-    "HTTP/1.1 ${status} ${http_status_text(status)}\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n${body}"
+    http_security_response(status, body, 0)
 }
 
 // --- Cost counters ---------------------------------------------------------
@@ -1105,6 +1147,65 @@ fn journal_scene_json(scene: Scene, label: str) -> (Option<Json>, Option<Protoco
     ])), .None)
 }
 
+
+fn journal_history_json(state: WorkState, label: str) -> (Option<Json>, Option<ProtocolError>, u64) {
+    let undo: Vec<Json> = []
+    for scene in state.undo {
+        let doc = journal_scene_json(scene, "${label} undo history")
+        if doc.clone().1 is .Some(e) { return (.None, .Some(e), 0) }
+        undo.push(doc.0 ?? Json.Null)
+    }
+    let redo: Vec<Json> = []
+    for scene in state.redo {
+        let doc = journal_scene_json(scene, "${label} redo history")
+        if doc.clone().1 is .Some(e) { return (.None, .Some(e), 0) }
+        redo.push(doc.0 ?? Json.Null)
+    }
+    let count = undo.len() + redo.len()
+    (.Some(Json.Object([
+        JsonField { key: "undo", value: Json.Array(undo) }
+        JsonField { key: "redo", value: Json.Array(redo) }
+    ])), .None, count)
+}
+
+fn journal_decode_history(value: Option<Json>) -> Option<(Vec<Scene>, Vec<Scene>)> {
+    if value is .None { return .Some(([], [])) }
+    let history = value ?? return .None
+    match history.clone() {
+        .Object(_) => {}
+        _ => { return .None }
+    }
+    let raw_undo = journal_array(history.clone(), "undo") ?? return .None
+    let raw_redo = journal_array(history.clone(), "redo") ?? return .None
+    if raw_undo.len() > session_undo_depth_limit() ||
+        raw_redo.len() > session_undo_depth_limit() { return .None }
+    let undo: Vec<Scene> = []
+    for raw in raw_undo {
+        undo.push(journal_decode_scene(raw) ?? return .None)
+    }
+    let redo: Vec<Scene> = []
+    for raw in raw_redo {
+        redo.push(journal_decode_scene(raw) ?? return .None)
+    }
+    .Some((undo, redo))
+}
+
+fn journal_stream_chunk_checksum(chunk: Json) -> Option<str> {
+    let kind = journal_text(chunk.clone(), "kind") ?? return .None
+    let fields: Vec<JsonField> = []
+    match chunk.clone() {
+        .Object(existing) => {
+            for field in move existing {
+                if field.key == "checksum" { continue }
+                if kind != "manifest" && field.key == "bytes" { continue }
+                fields.push(field)
+            }
+        }
+        _ => { return .None }
+    }
+    .Some(project_digest(Json.Object(fields).encode()))
+}
+
 fn job_resume_hash(job: JobState, staged_digest: str) -> str {
     project_digest("${job.method}|${json_canonical(job.params.clone()).encode()}|${job.base_revision}|${job.units_done}|${staged_digest}")
 }
@@ -1113,13 +1214,20 @@ fn execute_session_snapshot(mut session: ProtocolSession, params: Json) -> (Opti
     if check_known_fields(params.clone(), []) is .Some(e) { return (.None, .Some(e)) }
     let slots: Vec<Json> = []
     let branch_total: u64 = 0
+    let history_total: u64 = 0
     for slot in session.slots {
         let main_doc = journal_scene_json(slot.main.scene, "scene ${slot.name}")
         if main_doc.clone().1 is .Some(e) { return (.None, .Some(e)) }
+        let main_history = journal_history_json(slot.main, "scene ${slot.name}")
+        if main_history.clone().1 is .Some(e) { return (.None, .Some(e)) }
+        history_total += main_history.2
         let branches: Vec<Json> = []
         for branch in slot.branches {
             let branch_doc = journal_scene_json(branch.state.scene, "branch ${branch.name} of scene ${slot.name}")
             if branch_doc.clone().1 is .Some(e) { return (.None, .Some(e)) }
+            let branch_history = journal_history_json(branch.state, "branch ${branch.name} of scene ${slot.name}")
+            if branch_history.clone().1 is .Some(e) { return (.None, .Some(e)) }
+            history_total += branch_history.2
             branches.push(Json.Object([
                 JsonField { key: "name", value: Json.Text(branch.name.clone()) }
                 JsonField { key: "handle", value: json_number(branch.handle) }
@@ -1127,6 +1235,7 @@ fn execute_session_snapshot(mut session: ProtocolSession, params: Json) -> (Opti
                 JsonField { key: "base_revision", value: json_number(branch.base_revision) }
                 JsonField { key: "project_id", value: Json.Text(slot.project_id.clone()) }
                 JsonField { key: "state", value: branch_doc.0 ?? Json.Null }
+                JsonField { key: "history", value: branch_history.0 ?? Json.Null }
             ]))
             branch_total += 1
         }
@@ -1140,6 +1249,7 @@ fn execute_session_snapshot(mut session: ProtocolSession, params: Json) -> (Opti
             JsonField { key: "active_branch", value: active_branch }
             JsonField { key: "next_branch_handle", value: json_number(slot.next_branch_handle) }
             JsonField { key: "main", value: main_doc.0 ?? Json.Null }
+            JsonField { key: "main_history", value: main_history.0 ?? Json.Null }
             JsonField { key: "branches", value: Json.Array(branches) }
         ]))
     }
@@ -1194,6 +1304,42 @@ fn execute_session_snapshot(mut session: ProtocolSession, params: Json) -> (Opti
             JsonField { key: "pinned", value: pinned_json }
         ]))
     }
+    let streams: Vec<Json> = []
+    for stream in session.streams {
+        let pinned_doc = journal_scene_json(stream.pinned, "stream ${stream.handle} pinned (${stream.kind})")
+        if pinned_doc.clone().1 is .Some(e) { return (.None, .Some(e)) }
+        let branch_name = Json.Null
+        if stream.branch_name is .Some(name) { branch_name = Json.Text(name.clone()) }
+        let checksums: Vec<Json> = []
+        for checksum in stream.checksums {
+            checksums.push(Json.Text(checksum.clone()))
+        }
+        streams.push(Json.Object([
+            JsonField { key: "handle", value: json_number(stream.handle) }
+            JsonField { key: "kind", value: Json.Text(stream.kind.clone()) }
+            JsonField { key: "params", value: stream.params.clone() }
+            JsonField { key: "state", value: Json.Text(stream.state.clone()) }
+            JsonField { key: "slot_uid", value: json_number(stream.slot_uid) }
+            JsonField { key: "slot_name", value: Json.Text(stream.slot_name.clone()) }
+            JsonField { key: "project_id", value: Json.Text(stream.project_id.clone()) }
+            JsonField { key: "generation", value: json_number(stream.generation) }
+            JsonField { key: "branch_name", value: branch_name }
+            JsonField { key: "branch_handle", value: json_number(stream.branch_handle) }
+            JsonField { key: "base_revision", value: json_number(stream.base_revision) }
+            JsonField { key: "units_total", value: json_number(stream.units_total) }
+            JsonField { key: "units_done", value: json_number(stream.units_done) }
+            JsonField { key: "chunk_units", value: json_number(stream.chunk_units) }
+            JsonField { key: "window", value: json_number(stream.window) }
+            JsonField { key: "seq_next", value: json_number(stream.seq_next) }
+            JsonField { key: "acked_through", value: Json.Number(stream.acked_through.to_f64()) }
+            JsonField { key: "buffered", value: Json.Array(stream.buffered.clone()) }
+            JsonField { key: "checksums", value: Json.Array(checksums) }
+            JsonField { key: "bytes_total", value: json_number(stream.bytes_total) }
+            JsonField { key: "manifest_produced", value: Json.Bool(stream.manifest_produced) }
+            JsonField { key: "error_reason", value: Json.Text(stream.error_reason.clone()) }
+            JsonField { key: "pinned", value: pinned_doc.0 ?? Json.Null }
+        ]))
+    }
     let payload = Json.Object([
         JsonField { key: "format", value: Json.Text(session_journal_format()) }
         JsonField { key: "version", value: json_number(1) }
@@ -1204,6 +1350,7 @@ fn execute_session_snapshot(mut session: ProtocolSession, params: Json) -> (Opti
         JsonField { key: "slots", value: Json.Array(slots) }
         JsonField { key: "records", value: Json.Array(records) }
         JsonField { key: "jobs", value: Json.Array(jobs) }
+        JsonField { key: "streams", value: Json.Array(streams) }
         JsonField { key: "cost", value: cost_counters_json(session.cost) }
     ])
     let digest = project_digest(payload.clone().encode())
@@ -1227,6 +1374,8 @@ fn execute_session_snapshot(mut session: ProtocolSession, params: Json) -> (Opti
         JsonField { key: "branches", value: json_number(branch_total) }
         JsonField { key: "jobs", value: json_number(session.jobs.len()) }
         JsonField { key: "records", value: json_number(session.records.len()) }
+        JsonField { key: "streams", value: json_number(session.streams.len()) }
+        JsonField { key: "history_entries", value: json_number(history_total) }
         JsonField { key: "journal", value: journal }
     ])), .None)
 }
@@ -1362,10 +1511,18 @@ fn execute_session_restore(mut session: ProtocolSession, params: Json) -> (Optio
     }
     // A dirty live session is never silently replaced: restart
     // recovery restores into a fresh session, or force is explicit.
-    let dirty = session.jobs.len() > 0 || session.records.len() > 0 || session.slots.len() > 1
+    let dirty = session.jobs.len() > 0 || session.records.len() > 0 ||
+        session.slots.len() > 1 || session.streams.len() > 0
     for slot in session.slots {
-        if slot.main.scene.revision() > 0 || slot.branches.len() > 0 || slot.project_id.len() > 0 {
+        if slot.main.scene.revision() > 0 || slot.branches.len() > 0 ||
+            slot.project_id.len() > 0 || slot.main.undo.len() > 0 ||
+            slot.main.redo.len() > 0 {
             dirty = true
+        }
+        for branch in slot.branches {
+            if branch.state.undo.len() > 0 || branch.state.redo.len() > 0 {
+                dirty = true
+            }
         }
     }
     if dirty && !force {
@@ -1399,6 +1556,7 @@ fn execute_session_restore(mut session: ProtocolSession, params: Json) -> (Optio
     let restored = ProtocolSession.new()
     restored.slots = []
     let branch_total: u64 = 0
+    let history_total: u64 = 0
     for raw_slot in raw_slots {
         let uid = journal_u64(raw_slot.clone(), "uid") ?? return (.None, .Some(journal_error("journal slot is missing uid")))
         let name = journal_text(raw_slot.clone(), "name") ?? return (.None, .Some(journal_error("journal slot is missing name")))
@@ -1439,12 +1597,15 @@ fn execute_session_restore(mut session: ProtocolSession, params: Json) -> (Optio
             }
             let state_json = raw_branch.clone().field("state") ?? return (.None, .Some(journal_error("journal branch ${branch_name} is missing its document")))
             let branch_scene = journal_decode_scene(state_json) ?? return (.None, .Some(journal_error("journal branch ${branch_name} document failed staged validation; live session untouched")))
+            let branch_history = journal_decode_history(
+                raw_branch.clone().field("history")) ?? return (.None, .Some(journal_error("journal branch ${branch_name} history failed staged validation; live session untouched")))
+            history_total += branch_history.0.len() + branch_history.1.len()
             branches.push(BranchState {
                 name: branch_name
                 handle: handle
                 generation: journal_u64(raw_branch.clone(), "generation") ?? return (.None, .Some(journal_error("journal branch is missing generation")))
                 base_revision: journal_u64(raw_branch.clone(), "base_revision") ?? return (.None, .Some(journal_error("journal branch is missing base_revision")))
-                state: WorkState { scene: branch_scene, undo: [], redo: [] }
+                state: WorkState { scene: branch_scene, undo: branch_history.0, redo: branch_history.1 }
             })
             branch_total += 1
         }
@@ -1463,12 +1624,15 @@ fn execute_session_restore(mut session: ProtocolSession, params: Json) -> (Optio
                 } else { return (.None, .Some(journal_error("journal slot ${name} active_branch must be a string or null"))) }
             }
         }
+        let main_history = journal_decode_history(
+            raw_slot.clone().field("main_history")) ?? return (.None, .Some(journal_error("journal slot ${name} history failed staged validation; live session untouched")))
+        history_total += main_history.0.len() + main_history.1.len()
         restored.slots.push(SceneSlot {
             uid: uid
             name: name
             generation: generation
             project_id: project_id
-            main: WorkState { scene: main_scene, undo: [], redo: [] }
+            main: WorkState { scene: main_scene, undo: main_history.0, redo: main_history.1 }
             branches: branches
             active_branch: active_branch
             next_branch_handle: journal_u64(raw_slot.clone(), "next_branch_handle") ?? return (.None, .Some(journal_error("journal slot is missing next_branch_handle")))
@@ -1646,6 +1810,187 @@ fn execute_session_restore(mut session: ProtocolSession, params: Json) -> (Optio
         }
         restored.jobs.push(job)
     }
+    restored.streams = []
+    if payload.clone().field("streams") is .Some(raw_streams_value) {
+        let raw_streams = raw_streams_value.as_array() ?? return (.None, .Some(journal_error("journal streams must be an array")))
+        if raw_streams.len() > 256 {
+            return (.None, .Some(journal_error("journal stream count exceeds 256")))
+        }
+        let open_streams: u64 = 0
+        for raw_stream in move raw_streams {
+            let handle = journal_u64(raw_stream.clone(), "handle") ?? return (.None, .Some(journal_error("journal stream is missing handle")))
+            for existing in restored.streams {
+                if existing.handle == handle {
+                    return (.None, .Some(journal_error("journal has duplicate stream handle: ${handle}")))
+                }
+            }
+            let kind = journal_text(raw_stream.clone(), "kind") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing kind")))
+            if kind != "observe" && kind != "sequence" {
+                return (.None, .Some(journal_error("journal stream ${handle} kind is invalid: ${kind}")))
+            }
+            let state = journal_text(raw_stream.clone(), "state") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing state")))
+            if state != "open" && state != "completed" &&
+                state != "cancelled" && state != "failed" {
+                return (.None, .Some(journal_error("journal stream ${handle} state is invalid: ${state}")))
+            }
+            if state == "open" { open_streams += 1 }
+            let slot_uid = journal_u64(raw_stream.clone(), "slot_uid") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing slot_uid")))
+            let slot_project: Option<str> = .None
+            let slot_generation: u64 = 0
+            for slot in restored.slots {
+                if slot.uid == slot_uid {
+                    slot_project = .Some(slot.project_id.clone())
+                    slot_generation = slot.generation
+                }
+            }
+            let bound_project = slot_project ?? return (.None, .Some(journal_error("journal stream ${handle} targets missing slot uid ${slot_uid}")))
+            let stream_project = journal_text(raw_stream.clone(), "project_id") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing project_id")))
+            if stream_project != bound_project {
+                return (.None, .Some(journal_error("journal stream ${handle} is bound to project ${stream_project}, not slot project ${bound_project}; cross-project handles reject")))
+            }
+            let generation = journal_u64(raw_stream.clone(), "generation") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing generation")))
+            if generation > slot_generation {
+                return (.None, .Some(journal_error("journal stream ${handle} generation ${generation} is ahead of slot generation ${slot_generation}")))
+            }
+            let branch_name: Option<str> = .None
+            if raw_stream.clone().field("branch_name") is .Some(v) {
+                if !v.clone().is_null() {
+                    if v.as_text() is .Some(name) { branch_name = .Some(name) } else {
+                        return (.None, .Some(journal_error("journal stream ${handle} branch_name must be a string or null")))
+                    }
+                }
+            }
+            let branch_handle = journal_u64(raw_stream.clone(), "branch_handle") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing branch_handle")))
+            if branch_name is .Some(name) {
+                let found = false
+                for slot in restored.slots {
+                    if slot.uid == slot_uid {
+                        for branch in slot.branches {
+                            if branch.name == name && branch.handle == branch_handle { found = true }
+                        }
+                    }
+                }
+                if !found && state == "open" {
+                    return (.None, .Some(journal_error("journal stream ${handle} branch ${name}/${branch_handle} does not exist in its slot")))
+                }
+            }
+            let stream_params = raw_stream.clone().field("params") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing params")))
+            match stream_params.clone() {
+                .Object(_) => {}
+                _ => { return (.None, .Some(journal_error("journal stream ${handle} params must be an object"))) }
+            }
+            let units_total = journal_u64(raw_stream.clone(), "units_total") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing units_total")))
+            let units_done = journal_u64(raw_stream.clone(), "units_done") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing units_done")))
+            let chunk_units = journal_u64(raw_stream.clone(), "chunk_units") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing chunk_units")))
+            let window = journal_u64(raw_stream.clone(), "window") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing window")))
+            if units_done > units_total || chunk_units == 0 || chunk_units > 256 ||
+                window == 0 || window > stream_max_window() {
+                return (.None, .Some(journal_error("journal stream ${handle} progress/window fields are outside bounds")))
+            }
+            let seq_next = journal_u64(raw_stream.clone(), "seq_next") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing seq_next")))
+            let acked_through: i64 = -1
+            if raw_stream.clone().field("acked_through") is .Some(v) {
+                if v.as_f64() is .Some(n) { acked_through = n.to_i64() } else {
+                    return (.None, .Some(journal_error("journal stream ${handle} acked_through must be an integer")))
+                }
+            }
+            if acked_through < -1 || acked_through >= seq_next.to_f64().to_i64() {
+                if !(seq_next == 0 && acked_through == -1) {
+                    return (.None, .Some(journal_error("journal stream ${handle} acked_through is outside produced chunks")))
+                }
+            }
+            let raw_checksums = journal_array(raw_stream.clone(), "checksums") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing checksums")))
+            if raw_checksums.len() != seq_next {
+                return (.None, .Some(journal_error("journal stream ${handle} checksum count does not match seq_next")))
+            }
+            let checksums: Vec<str> = []
+            for raw_checksum in move raw_checksums {
+                if raw_checksum.as_text() is .Some(checksum) {
+                    if !checksum.starts_with("fnv1a64:") {
+                        return (.None, .Some(journal_error("journal stream ${handle} checksum is malformed")))
+                    }
+                    checksums.push(checksum)
+                } else {
+                    return (.None, .Some(journal_error("journal stream ${handle} checksums must be strings")))
+                }
+            }
+            let buffered = journal_array(raw_stream.clone(), "buffered") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing buffered chunks")))
+            if buffered.len() > window {
+                return (.None, .Some(journal_error("journal stream ${handle} buffered chunks exceed its window")))
+            }
+            for offset in 0..buffered.len() {
+                let chunk = buffered[offset].clone()
+                let expected_seq = acked_through + 1 + offset.to_f64().to_i64()
+                if journal_u64(chunk.clone(), "seq") is .Some(seq) {
+                    if seq.to_f64().to_i64() != expected_seq {
+                        return (.None, .Some(journal_error("journal stream ${handle} buffered chunk seq is not contiguous")))
+                    }
+                } else {
+                    return (.None, .Some(journal_error("journal stream ${handle} buffered chunk is missing seq")))
+                }
+                if journal_u64(chunk.clone(), "stream") is .Some(owner) {
+                    if owner != handle {
+                        return (.None, .Some(journal_error("journal stream ${handle} buffered chunk belongs to stream ${owner}")))
+                    }
+                } else {
+                    return (.None, .Some(journal_error("journal stream ${handle} buffered chunk is missing stream")))
+                }
+                let stored = journal_text(chunk.clone(), "checksum") ?? return (.None, .Some(journal_error("journal stream ${handle} buffered chunk is missing checksum")))
+                if stored != checksums[expected_seq.to_u64()] {
+                    return (.None, .Some(journal_error("journal stream ${handle} buffered chunk checksum does not match its manifest list")))
+                }
+                if journal_stream_chunk_checksum(chunk.clone()) is .Some(computed) {
+                    if computed != stored {
+                        return (.None, .Some(journal_error("journal stream ${handle} buffered chunk checksum mismatch; live session untouched")))
+                    }
+                } else {
+                    return (.None, .Some(journal_error("journal stream ${handle} buffered chunk is malformed")))
+                }
+            }
+            if buffered.len().to_f64().to_i64() != seq_next.to_f64().to_i64() - acked_through - 1 {
+                return (.None, .Some(journal_error("journal stream ${handle} buffered chunks do not cover the unacked range")))
+            }
+            let manifest_produced = false
+            if raw_stream.clone().field("manifest_produced") is .Some(v) {
+                if v.as_bool() is .Some(flag) { manifest_produced = flag } else {
+                    return (.None, .Some(journal_error("journal stream ${handle} manifest_produced must be boolean")))
+                }
+            }
+            if manifest_produced && units_done != units_total {
+                return (.None, .Some(journal_error("journal stream ${handle} manifest produced before all units")))
+            }
+            let pinned_json = raw_stream.clone().field("pinned") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing its pinned document")))
+            let pinned_scene = journal_decode_scene(pinned_json) ?? return (.None, .Some(journal_error("journal stream ${handle} pinned document failed validation; live session untouched")))
+            restored.streams.push(StreamState {
+                handle: handle
+                kind: kind
+                params: stream_params
+                state: state
+                slot_uid: slot_uid
+                slot_name: journal_text(raw_stream.clone(), "slot_name") ?? ""
+                project_id: stream_project
+                generation: generation
+                branch_name: branch_name
+                branch_handle: branch_handle
+                base_revision: journal_u64(raw_stream.clone(), "base_revision") ?? return (.None, .Some(journal_error("journal stream ${handle} is missing base_revision")))
+                pinned: pinned_scene
+                units_total: units_total
+                units_done: units_done
+                chunk_units: chunk_units
+                window: window
+                seq_next: seq_next
+                acked_through: acked_through
+                buffered: buffered
+                checksums: checksums
+                bytes_total: journal_u64(raw_stream.clone(), "bytes_total") ?? 0
+                manifest_produced: manifest_produced
+                error_reason: journal_text(raw_stream.clone(), "error_reason") ?? ""
+            })
+        }
+        if open_streams > stream_max_streams() {
+            return (.None, .Some(journal_error("journal open stream count exceeds 16")))
+        }
+    }
     restored.next_slot_uid = journal_u64(payload.clone(), "next_slot_uid") ?? return (.None, .Some(journal_error("journal payload is missing next_slot_uid")))
     restored.next_job_handle = journal_u64(payload.clone(), "next_job_handle") ?? return (.None, .Some(journal_error("journal payload is missing next_job_handle")))
     restored.next_stream_handle = journal_u64(payload.clone(), "next_stream_handle") ?? 1
@@ -1664,6 +2009,11 @@ fn execute_session_restore(mut session: ProtocolSession, params: Json) -> (Optio
             return (.None, .Some(journal_error("journal next_job_handle would recycle a job handle")))
         }
     }
+    for stream in restored.streams {
+        if restored.next_stream_handle <= stream.handle {
+            return (.None, .Some(journal_error("journal next_stream_handle would recycle a stream handle")))
+        }
+    }
     if payload.clone().field("cost") is .Some(cost_json) {
         restored.cost = CostCounters {
             operations: journal_u64(cost_json.clone(), "operations") ?? 0
@@ -1677,7 +2027,6 @@ fn execute_session_restore(mut session: ProtocolSession, params: Json) -> (Optio
         }
     }
     restored.cost.journal_restores += 1
-    restored.streams = []
     let summary = Json.Object([
         JsonField { key: "restored", value: Json.Bool(true) }
         JsonField { key: "format", value: Json.Text(session_journal_format()) }
@@ -1686,6 +2035,8 @@ fn execute_session_restore(mut session: ProtocolSession, params: Json) -> (Optio
         JsonField { key: "branches", value: json_number(branch_total) }
         JsonField { key: "jobs", value: json_number(restored.jobs.len()) }
         JsonField { key: "records", value: json_number(restored.records.len()) }
+        JsonField { key: "streams", value: json_number(restored.streams.len()) }
+        JsonField { key: "history_entries", value: json_number(history_total) }
         JsonField { key: "active", value: Json.Text(restored.slots[restored.active].name.clone()) }
         JsonField { key: "project_id", value: Json.Text(restored.slots[restored.active].project_id.clone()) }
         JsonField { key: "generation", value: json_number(restored.slots[restored.active].generation) }

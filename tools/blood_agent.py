@@ -21,9 +21,10 @@
 
 Engine location: $BLOOD_ENGINE, else repo-root app/blood-engine, else
 blood-engine on PATH. Exit code 1 if any response is a JSON-RPC error.
-Render/observe are not protocol operations yet; observe via
-scene.describe, object.inspect and query.raycast. `blood-engine` with
-no arguments renders the reference scene.
+Render/observe, branch/job/stream and camera-candidate operations are
+all protocol operations; run `discover` for the typed registry and
+`protocol.conformance` for the registry self-check. `blood-engine`
+with no arguments renders the reference scene.
 """
 import json
 import os
