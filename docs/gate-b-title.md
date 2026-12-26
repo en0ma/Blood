@@ -4,9 +4,9 @@ Gate B asks for a five-second broadcast title (120 frames) built by an
 external agent through generic operations, with wording/timing
 revision after reload and review of all 120 frames. This slice lands
 the frame-sequence pipeline and a runnable external fixture; it does
-not close any #172/#168 checkbox — independent/human visual review of
-the title, in-place key editing, and the 480-frame #168 acceptance
-remain open (gaps below).
+not close any #172/#168 checkbox — independent/human visual review
+of the title and the 480-frame #168 acceptance remain open
+(gaps below).
 
 ## Sequence pipeline
 
@@ -36,68 +36,89 @@ remain open (gaps below).
   bounds: 1920 frames, 33,554,432 frame-pixels-samples, one-hour
   duration cap.
 
-## Fixture (`tools/gate_b_title.py`)
+## Fixture (`tools/gate_b_title.py`, v2)
 
-External-agent example, generic ops only, two engine processes:
+External-agent example, generic ops only, two engine processes.
+V2 replaces the v1 stroke-font spline title (512 glyph-joint
+intersection defects, retime via new animation asset) with filled
+per-glyph objects and in-place revision:
 
-1. Build: backdrop/ground, cubic spline arc, `text.on_spline` title
-   "BLOOD" (372 faces, stroke font), linear cloner (9 accents) with
-   time effector, material presets, keyframed `position.y` title
-   settle (bezier) + `material.emission.r` pulse. 13 objects.
+1. Build: backdrop/ground, synthetic glyf font generated in-tool
+   (block-letter outlines, no bundled font) via `font.import`,
+   `text.create_glyphs` title "BLOOD" — five centred glyph objects
+   (pose origin at layout origin + glyph centre, authored glyph
+   record each), linear cloner (9 accents) with time effector,
+   material presets, per-glyph staggered `position.y` settle +
+   `rotation.z`/`rotation.x` in-place keys (16 bindings with the
+   emission pulse). 17 objects, `inspect.defects` == 0.
 2. Frames 0–59 as a chunked sequence job (10-frame chunks,
    cancel at 20, resume), then authored `project.save`
-   (28,363-byte document) and process exit.
+   (30,694-byte document incl. font asset + glyph records) and
+   process exit.
 3. Fresh process: `project.open` mid-sequence, frames 60–119,
    full 120 one-shot; halves concatenate to the full manifest
    digest-for-digest; scrubbed frames 119/0/90/37 match sequential;
    frame 120 is exactly t=5s.
-4. Defect: title hidden at frame 60 — digest changes, object
-   presence 9→8, material presence 4→3, title absent from object
-   AOV; repaired on a preview branch, exact frame digest restored,
-   unrelated IDs preserved through commit.
-5. Retime after reload: new animation asset on a branch changes
-   frame 30; authored source keys and mainline frame unchanged
-   after discard. (No in-place key-edit/rebind op exists yet;
-   duplicate channel/target binds reject — see gaps.)
+4. Defect: glyph O hidden at frame 60 — digest changes, object
+   presence 13→12, glyph absent from object AOV; repaired on a
+   preview branch, exact frame digest restored, unrelated IDs
+   preserved through commit.
+5. Revision after reload, in place: `animate.edit_keys` retime of
+   glyph B's settle binding on a branch changes frame 30;
+   `text.set_content` rewords glyph D→A on a branch (same object
+   ID, glyph index preserved) and changes frame 90; authored
+   source keys/wording and mainline digests unchanged after
+   discard. M16 motion blur proof: frame 12 re-rendered with a
+   180-degree shutter (1/48s, 4 temporal samples) changes digest
+   and reports motion statistics (5184 valid pixels, max
+   0.256 px); the full 120-frame manifest stays still-shutter for
+   fixture cost (temporal full sequence measured ~40 s one-shot
+   at 4 samples on this VM).
 
-Result: pass, 1000 assertions, 61 protocol ops. All 120 frame
-digests distinct; manifest digest `fnv1a64:4e55da3a1e57b829`;
+Result: pass, 1024 assertions, 90 protocol ops. All 120 frame
+digests distinct; manifest digest `fnv1a64:beead841a0d129f7`;
 hierarchy 1 build + 119 refits across the full sequence.
+
+Engine support landed with v2: `text.create_glyphs` protocol op,
+centred glyph meshes with authored glyph records serialized in
+`blood-project/1` (whole-text records byte-identical), per-glyph
+wording edit, and `rotation.x/y/z` animation channels 15–17
+(absolute Euler R = Rz·Ry·Rx, scale-preserving, idempotent;
+`gate_b_title_tests.blood` matrix).
 
 ## Measurements (shared VM, incl. IPC; not dedicated-hardware p95)
 
 | Workload | Measured |
 | --- | --- |
 | Preview size | 96×54, 1 sample, seed 7 |
-| Per-frame median | ~43 ms (min ~41, max ~77 across chunk polls) |
-| Full 120 frames one-shot | ~5.2 s |
-| Second half (60 frames, post-reopen) | ~3.9 s |
-| Whole fixture | ~13 s wall |
+| Per-frame median | ~50 ms (min ~37, max ~80 across chunk polls) |
+| Full 120 frames one-shot | ~7.4 s |
+| Second half (60 frames, post-reopen) | ~4.0 s |
+| Whole fixture | ~16 s wall |
 
 Per-frame cost is dominated by title/clone geometry shading at
-preview size, not hierarchy rebuilds (1 build + 119 refits). These
+preview size, not hierarchy rebuilds (1 build + 119 refits); v2's
+filled glyphs + bevels cost more than v1's stroke prisms. These
 are shared-hardware actuals for regression tracking, not budgets.
 
 ## Gate B assessment and gaps
 
-Passed as foundation: deterministic 120-frame/5s sequence, chunked
-job equivalence, mid-sequence authored save/reopen, seek ==
-sequential, defect detect/repair preserving IDs, retime-after-reload
-path, per-frame manifest evidence for all 120 frames.
+Passed: deterministic 120-frame/5s sequence with filled
+per-glyph title, chunked-job equivalence, mid-sequence authored
+save/reopen (font + glyph records + rotation bindings), seek ==
+sequential, defect detect/repair preserving IDs, in-place
+retime/reword after reload, defect-clean glyphs, per-frame
+manifest evidence for all 120 frames.
 
 Still open before Gate B/#172/#168 can close:
 
 - Independent/human visual review of all 120 frames (manifest
-  digests prove determinism, not title quality; stroke font is not
-  a production typeface — no font-file loading yet).
-- Wording/timing revision after reload is now a first-class edit
-  (`animate.edit_keys`/`animate.rebind`/`animate.layer`/
-  `text.set_content`, M25 #168); the fixture above still exercises
-  the older new-asset retime path and has not been re-run against
-  the in-place ops.
+  digests prove determinism, not title quality; the fixture font
+  is synthetic block letters, not a production typeface — real
+  user fonts import through the same `font.import` path).
 - #168 full acceptance: 480-frame layered clips/constraints/
   drivers, bake tolerance, curve-editor depth.
-- Motion blur / depth of field on sequence frames (camera depth is
-  M17), file-path save/open, dedicated-hardware p95 budgets.
-- Title stroke-prism joints report intersection defects
-  (512 on this fixture); glyph union is future text depth.
+- Depth of field on sequence frames and full-sequence temporal
+  rendering cost, dedicated-hardware p95 budgets.
+- Per-glyph wording edits do not reflow neighbours (advance
+  changes stay local to the edited glyph object).
