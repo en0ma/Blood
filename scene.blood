@@ -30,6 +30,16 @@ pub struct SceneObject {
     priv modes: Vec<DeformationMode>
 }
 
+// One authenticated journal entry: a committed Boolean transaction whose
+// result objects can be hidden (undo) and shown again (redo). Entries are
+// scene-held; caller receipts only reference an entry by token+generation.
+pub struct HistoryEntry {
+    priv token: u64
+    priv objects: Vec<u64>
+    priv active: bool
+    priv revision: u64
+}
+
 pub struct Scene {
     priv compositions: Vec<CompositionAsset>
     priv procedural_links: Vec<GeneratorLink>
@@ -59,10 +69,14 @@ pub struct Scene {
     priv dirty_objects: Vec<u64>
     priv bindings: Vec<ModifierBinding>
     priv checkpoint_generation: u64
+    priv history: Vec<HistoryEntry>
+    priv history_cursor: u64
+    priv history_generation: u64
+    priv history_next_token: u64
 }
 
 pub fn Scene.new() -> Scene {
-    Scene { compositions: [], procedural_links: [], splines: [], generators: [], objects: [], materials: [], transmissions: [], patterns: [], images: [], material_maps: [], normal_maps: [], texture_bindings: [], pattern_modes: [], lights: [], environment: .None, revision: 0, geometry_revision: 0, placement_revision: 0, cached_bvh: .None, cached_tlas: .None, tlas_builds: 0, tlas_refits: 0, blas_builds: 0, cache_builds: 0, cache_refits: 0, dirty_objects: [], bindings: [], checkpoint_generation: 0 }
+    Scene { compositions: [], procedural_links: [], splines: [], generators: [], objects: [], materials: [], transmissions: [], patterns: [], images: [], material_maps: [], normal_maps: [], texture_bindings: [], pattern_modes: [], lights: [], environment: .None, revision: 0, geometry_revision: 0, placement_revision: 0, cached_bvh: .None, cached_tlas: .None, tlas_builds: 0, tlas_refits: 0, blas_builds: 0, cache_builds: 0, cache_refits: 0, dirty_objects: [], bindings: [], checkpoint_generation: 0, history: [], history_cursor: 0, history_generation: 0, history_next_token: 1 }
 }
 
 /// Parents must already exist; append-only IDs prevent hierarchy cycles.
@@ -214,6 +228,46 @@ pub fn Scene.assign_material(mut s: Scene, object: u64, material: u64) -> bool {
     true
 }
 
+// Author one face's live material binding. The first per-face assignment
+// materializes bindings for every evaluated face from their current
+// effective materials, so untouched faces keep exactly what they had.
+// Bindings are keyed to the evaluated face count: a topology change that
+// alters that count invalidates them (face_material_id falls back to the
+// object material) rather than guessing a mapping. Boolean results carry
+// these bindings through split/intersection faces via packet origins.
+pub fn Scene.assign_face_material(mut s: Scene, expected: u64, object: u64, face: u64, material: Option<u64>) -> bool {
+    if expected != s.revision || object >= s.objects.len() { return false }
+    if material is .Some(m) { if m >= s.materials.len() { return false } }
+    let faces = s.evaluated_face_count(object)
+    if face >= faces || faces == 0 { return false }
+    if s.objects[object].face_materials.len() != faces {
+        let bindings: Vec<Option<u64>> = []
+        for i in 0..faces { bindings.push(s.face_material_id(object,i)) }
+        s.objects[object].face_materials = move bindings
+    }
+    s.objects[object].face_materials[face] = material
+    s.revision += 1
+    true
+}
+
+// Drop per-face bindings; every face falls back to the object material.
+pub fn Scene.clear_face_materials(mut s: Scene, expected: u64, object: u64) -> bool {
+    if expected != s.revision || object >= s.objects.len() { return false }
+    if s.objects[object].face_materials.len() != 0 {
+        s.objects[object].face_materials = []
+        s.revision += 1
+    }
+    true
+}
+
+// Effective live material of every evaluated face, in face order.
+pub fn Scene.face_materials(s: Scene, object: u64) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    if object >= s.objects.len() { return move out }
+    for i in 0..s.evaluated_face_count(object) { out.push(s.face_material_id(object,i)) }
+    move out
+}
+
 pub fn Scene.material_id(s: Scene, object: u64) -> Option<u64> {
     if object < s.objects.len() {
         return s.objects[object].material
@@ -224,7 +278,7 @@ pub fn Scene.material_id(s: Scene, object: u64) -> Option<u64> {
 // Live material binding is independent of historical source attribution.
 pub fn Scene.face_material_id(s: Scene,object: u64,face: u64) -> Option<u64> {
     if object >= s.object_count() || face >= s.evaluated_face_count(object) { return .None }
-    if s.packet_face_origin(object,face).is_some() && s.objects[object].face_materials.len() == s.evaluated_face_count(object) {
+    if s.objects[object].face_materials.len() == s.evaluated_face_count(object) && s.objects[object].face_materials.len() != 0 {
         return s.objects[object].face_materials[face]
     }
     s.material_id(object)
@@ -475,6 +529,7 @@ pub fn Scene.duplicate(mut s: Scene, expected: u64, id: u64) -> Option<u64> {
     let valid_uv = s.objects[id].uv_revision == s.objects[id].mesh_revision
     s.objects.push(SceneObject { face_materials: [], packet_origins: [], packet_origin_revision: 0, source: .None, displacement: .None, displacement_cache: .None, dirty_vertices: [], dirty_base: .None, uv: [], uv_revision: 0, local_cache: .None, mesh_revision: 0, topology_revision: 0, selections: [], base_uv: [], mesh: mesh, generated: generated, subdivision: subdivision, smooth: s.objects[id].smooth, smooth_angle: s.objects[id].smooth_angle, local: local, parent: parent, material: material, visible: visible, modifiers: modifiers, fields: fields, modes: modes })
     if valid_uv { s.objects[next].uv = move uv }
+    s.objects[next].face_materials = s.objects[id].face_materials.clone()
     s.objects[next].displacement = s.objects[id].displacement
     s.objects[next].base_uv = s.objects[id].base_uv.clone()
     s.revision += 1
@@ -4697,25 +4752,121 @@ pub fn Scene.packet_face_origin(s: Scene,object: u64,face: u64) -> Option<FaceOr
     s.objects[object].packet_origins.get_cloned(face)
 }
 
+
+// Authenticated undo/redo journal. commit_boolean and commit_boolean_batch
+// append a scene-held HistoryEntry; receipts are capabilities referencing
+// that entry by a private token+generation pair, so a caller cannot forge
+// one by constructing a struct or guessing object/revision values, and a
+// tampered clone (edited object list, revision or active flag) fails the
+// entry match. Undo hides the transaction's result objects, redo shows
+// them again; identities, provenance and face materials are retained.
+// Entries form a stack: only the newest applied entry can undo and only
+// the oldest undone entry can redo, a new commit truncates the redo tail,
+// and checkpoint rollback clears the journal and advances its generation.
+// Unrelated scene edits between commit and undo do not stale a receipt;
+// manually changing a result object's visibility does (the journal refuses
+// to guess). This is visibility undo of Boolean transactions, not general
+// document undo: other mutations are not journaled.
+pub struct HistoryReceipt {
+    pub objects: Vec<u64>
+    pub revision: u64
+    pub active: bool
+    priv token: u64
+    priv generation: u64
+}
+
+pub fn Scene.undo_depth(s: Scene) -> u64 { s.history_cursor }
+pub fn Scene.redo_depth(s: Scene) -> u64 { s.history.len()-s.history_cursor }
+
+fn Scene.record_history(mut s: Scene,move objects: Vec<u64>) -> HistoryReceipt {
+    let kept: Vec<HistoryEntry> = []
+    for i in 0..s.history_cursor { kept.push(s.history[i].clone()) }
+    s.history = move kept
+    let token = s.history_next_token
+    s.history_next_token += 1
+    s.history.push(HistoryEntry { token: token,objects: objects.clone(),active: true,revision: s.revision })
+    s.history_cursor += 1
+    HistoryReceipt { objects: move objects,revision: s.revision,active: true,token: token,generation: s.history_generation }
+}
+
+fn history_objects_equal(a: Vec<u64>,b: Vec<u64>) -> bool {
+    if a.len() != b.len() || a.len() == 0 { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+// Validate a receipt against the journal and apply the visibility flip
+// atomically on a staged clone. Returns the fresh receipt on success.
+fn Scene.toggle_history(mut s: Scene,receipt: HistoryReceipt) -> Option<HistoryReceipt> {
+    if receipt.generation != s.history_generation { return .None }
+    let index = s.history.len()
+    for i in 0..s.history.len() {
+        if s.history[i].token == receipt.token { index = i }
+    }
+    if index >= s.history.len() { return .None }
+    let entry = s.history[index].clone()
+    if entry.active != receipt.active || entry.revision != receipt.revision { return .None }
+    if !history_objects_equal(entry.objects.clone(),receipt.objects.clone()) { return .None }
+    if entry.active {
+        if index+1 != s.history_cursor { return .None }
+    } else if index != s.history_cursor { return .None }
+    let staged = s.clone()
+    for i in 0..entry.objects.len() {
+        let id = entry.objects[i]
+        if id >= staged.object_count() || staged.visible(id) != entry.active { return .None }
+        if staged.packet_face_origin(id,0).is_none() { return .None }
+        if !staged.set_visible(staged.revision(),id,!entry.active) { return .None }
+    }
+    staged.history[index].active = !entry.active
+    staged.history[index].revision = staged.revision
+    if entry.active { staged.history_cursor -= 1 } else { staged.history_cursor += 1 }
+    let fresh = HistoryReceipt { objects: entry.objects.clone(),revision: staged.revision,active: !entry.active,token: entry.token,generation: staged.history_generation }
+    s = move staged
+    .Some(move fresh)
+}
+
+pub fn Scene.toggle_history_receipt(mut s: Scene,receipt: HistoryReceipt) -> Option<HistoryReceipt> {
+    s.toggle_history(receipt)
+}
+
+// Undo the newest applied Boolean transaction. The expected revision
+// guards against acting on a scene state the caller has not seen.
+pub fn Scene.undo(mut s: Scene,expected: u64) -> Option<HistoryReceipt> {
+    if expected != s.revision || s.history_cursor == 0 { return .None }
+    let entry = s.history[s.history_cursor-1].clone()
+    s.toggle_history(HistoryReceipt { objects: entry.objects.clone(),revision: entry.revision,active: true,token: entry.token,generation: s.history_generation })
+}
+
+pub fn Scene.redo(mut s: Scene,expected: u64) -> Option<HistoryReceipt> {
+    if expected != s.revision || s.history_cursor >= s.history.len() { return .None }
+    let entry = s.history[s.history_cursor].clone()
+    s.toggle_history(HistoryReceipt { objects: entry.objects.clone(),revision: entry.revision,active: false,token: entry.token,generation: s.history_generation })
+}
+
 pub struct BooleanReceipt {
     pub object: u64
     pub revision: u64
     pub active: bool
+    priv token: u64
+    priv generation: u64
 }
 
-// A reversible visibility transaction, retaining append-only object identity.
+// A reversible, journal-authenticated Boolean transaction, retaining
+// append-only object identity. See the history journal notes above.
 pub fn Scene.commit_boolean(mut s: Scene,expected: u64,a: u64,b: u64,mode: u64,e: f64) -> Option<BooleanReceipt> {
     if s.create_boolean(expected,a,b,mode,e) is .Some(id) {
-        return .Some(BooleanReceipt { object: id,revision: s.revision(),active: true })
+        let entry = s.record_history([id])
+        return .Some(BooleanReceipt { object: id,revision: entry.revision,active: true,token: entry.token,generation: entry.generation })
     }
     .None
 }
 
 pub fn Scene.toggle_boolean_receipt(mut s: Scene,receipt: BooleanReceipt) -> Option<BooleanReceipt> {
-    if receipt.revision != s.revision() || receipt.object >= s.object_count() || s.visible(receipt.object) != receipt.active { return .None }
-    if s.packet_face_origin(receipt.object,0).is_none() { return .None }
-    if !s.set_visible(receipt.revision,receipt.object,!receipt.active) { return .None }
-    .Some(BooleanReceipt { object: receipt.object,revision: s.revision(),active: !receipt.active })
+    let capability = HistoryReceipt { objects: [receipt.object],revision: receipt.revision,active: receipt.active,token: receipt.token,generation: receipt.generation }
+    if s.toggle_history(capability) is .Some(fresh) {
+        return .Some(BooleanReceipt { object: receipt.object,revision: fresh.revision,active: fresh.active,token: fresh.token,generation: fresh.generation })
+    }
+    .None
 }
 
 test "Boolean receipt reverses visibility without recycling identity" {
@@ -4754,6 +4905,8 @@ pub struct BooleanBatchReceipt {
     pub objects: Vec<u64>
     pub revision: u64
     pub active: bool
+    priv token: u64
+    priv generation: u64
 }
 
 // Commands execute in order on a private scene snapshot. Later commands
@@ -4768,23 +4921,19 @@ pub fn Scene.commit_boolean_batch(mut s: Scene,expected: u64,commands: Vec<Boole
             ids.push(id)
         } else { return .None }
     }
-    let revision = staged.revision()
     s = move staged
-    .Some(BooleanBatchReceipt { objects: move ids,revision: revision,active: true })
+    let entry = s.record_history(ids.clone())
+    .Some(BooleanBatchReceipt { objects: move ids,revision: entry.revision,active: true,token: entry.token,generation: entry.generation })
 }
 
-// Visibility undo/redo is atomic and preserves published object identities.
+// Batch undo/redo is one journal entry: atomic, authenticated, and
+// preserves published object identities.
 pub fn Scene.toggle_boolean_batch(mut s: Scene,receipt: BooleanBatchReceipt) -> Option<BooleanBatchReceipt> {
-    if receipt.revision != s.revision() || receipt.objects.len() == 0 { return .None }
-    let staged = s.clone()
-    for i in 0..receipt.objects.len() {
-        let id = receipt.objects[i]
-        if id >= staged.object_count() || staged.visible(id) != receipt.active || staged.packet_face_origin(id,0).is_none() { return .None }
-        if !staged.set_visible(staged.revision(),id,!receipt.active) { return .None }
+    let capability = HistoryReceipt { objects: receipt.objects.clone(),revision: receipt.revision,active: receipt.active,token: receipt.token,generation: receipt.generation }
+    if s.toggle_history(capability) is .Some(fresh) {
+        return .Some(BooleanBatchReceipt { objects: fresh.objects.clone(),revision: fresh.revision,active: fresh.active,token: fresh.token,generation: fresh.generation })
     }
-    let revision = staged.revision()
-    s = move staged
-    .Some(BooleanBatchReceipt { objects: receipt.objects.clone(),revision: revision,active: !receipt.active })
+    .None
 }
 
 // A full scene checkpoint: objects, materials, lights, hierarchy,
@@ -4825,6 +4974,9 @@ pub fn Scene.rollback(mut s: Scene,expected: u64,move checkpoint: SceneCheckpoin
     restored.geometry_revision = geometry_revision+1
     restored.placement_revision = placement_revision+1
     restored.checkpoint_generation = generation+1
+    restored.history = []
+    restored.history_cursor = 0
+    restored.history_generation = s.history_generation+1
     restored.cached_bvh = .None
     restored.cached_tlas = .None
     restored.dirty_objects = []
@@ -4912,7 +5064,7 @@ test "Boolean batch resolves staged output IDs and rejects duplicate receipt IDs
             assert p.source_faces(0).len() == 12 && p.source_faces(1).len() == 12 && p.source_faces(2).len() == 12
         } else { assert false }
         let current = s.revision()
-        let invalid = BooleanBatchReceipt { objects: [3,3],revision: current,active: true }
+        let invalid = BooleanBatchReceipt { objects: [3,3],revision: current,active: true,token: 999999,generation: 999999 }
         assert s.toggle_boolean_batch(invalid).is_none()
         assert s.revision() == current && s.visible(3) && s.visible(4)
     } else { assert false }
