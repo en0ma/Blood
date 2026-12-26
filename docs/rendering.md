@@ -1,0 +1,70 @@
+# Rendering (M10)
+
+Status: sampled PBR direct-light renderer with synchronized observation
+buffers and agent protocol operations. Issue #113 stays open; this slice
+does not close any acceptance checkbox on its own.
+
+## What exists
+
+- `RenderLight` (`render_image.blood`): directional (irradiance), point
+  and spot (radiant intensity, inverse-square, smooth inner/outer cone
+  falloff) and single-sided rectangular area lights (radiance,
+  stratified sampling over the rectangle, soft shadow edges as the
+  sample budget grows). Every light is shadow-tested by ray tracing
+  against evaluated scene geometry.
+- Materials: the existing `Material` model (base color, roughness,
+  metallic, emission) shaded with GGX distribution, Smith geometry and
+  Schlick Fresnel (`Material.brdf`); dielectric F0 = 0.04, metals tint
+  F0 with the base color. Face materials, mapped normals and surface
+  material maps are honored through the scene accessors.
+- Environment: gradient environment diffuse (cosine-weighted
+  quadrature with occlusion) and mirror reflection, plus one-bounce
+  reflected radiance for directional/point lights. Background pixels
+  sample the environment when present.
+- `RenderCamera`: perspective by focal length / sensor width
+  (millimeters) or orthographic by frame width (meters), look-at pose,
+  near/far clipping.
+- `Scene.render_image(camera, lights, settings)`: deterministic seeded
+  stratified sampling (Halton offsets rotated by seed; 1 sample is the
+  pixel center), 1–64 samples/pixel, bounded total sample budget.
+  Empty light list falls back to authored scene lights.
+- Synchronized AOVs from the pixel-center ray, in row-major order:
+  object ID, material ID, face, ray-distance depth, shading and
+  geometric normals, direct-light lit/shadowed counts, plus per-pixel
+  coverage fraction from the sample set and `RenderStats`
+  (valid pixels, mean coverage/RGB, depth range).
+- Display: exposure with linear/Reinhard/filmic tone curves and sRGB
+  encoding (`DisplayTransform`), exported as PNG (in-repo encoder,
+  8-bit RGB, stored zlib blocks) or binary PPM (P6). `base64_encode`
+  provides RFC 4648 transport encoding.
+- Protocol: `render.image` returns a base64 PNG/PPM plus stats;
+  `observe.buffers` returns selected AOV arrays (`object_ids`,
+  `material_ids`, `depths`, `normals`, `coverage`, linear `rgb`).
+  Both are read-only, accept an optional `expected_revision` guard, and
+  are bounded to 256×256 pixels, 16 samples and 32 lights per request
+  so responses stay transport-sized. A fixed seed reproduces identical
+  response bytes.
+
+## Conventions
+
+- Right-handed, Y up, meters. Camera looks down its local −Z.
+- Depth is ray distance from the eye (orthographic: from the eye
+  plane), matching `Pixel.depth` in the diagnostic renderer.
+- Linear RGB is unclipped radiance; tone mapping applies only to the
+  display image, never to AOVs or stats.
+
+## Limitations
+
+- No global illumination beyond environment terms and one mirror
+  bounce; GI, volumetrics, motion blur, depth of field, render passes
+  beyond the AOV set above and denoising are M16.
+- Area lights use stratified point sampling, not LTC; spot/area
+  contribution to the one-bounce reflection term is not included
+  (direct term only).
+- Transmission/dielectric transport exists in the TLAS path
+  (`render_tlas`) but is not wired into `render_image` yet.
+- Uniform sampling only: no adaptive sampling, no denoiser, CPU only,
+  no acceleration structure in this path (brute-force trace per sample;
+  BVH/TLAS paths remain available for primary rays).
+- PNG encoder uses stored (uncompressed) zlib blocks: correct but
+  larger than a filtered/deflated encoder would produce.
