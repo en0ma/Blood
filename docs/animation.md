@@ -126,20 +126,98 @@ writers), so `text.set_content` on a glyph replaces just that
 glyph centred at its existing pose origin — neighbours do not
 reflow and animation bindings survive.
 
+## M25 slice 2: clips, drivers, constraints, takes, bake
+
+Evaluation pipeline inside `Scene.evaluate_animation` (one atomic,
+revision-guarded step): active take time map, then bindings with
+their clip maps, then drivers in dependency order, then constraints
+in dependency order. Everything except spring state is a pure
+function of time, so random-access scrubbing matches sequential
+playback (pinned over the 480-frame layered fixture in
+`animation_depth2_tests.blood`: overlapping looping/fading clips, an
+additive layer, a driver, point + orient constraints and a moving
+camera; follower pose through a rotation channel is bounded at
+1e-12 rather than bit-exact because rotation writes preserve basis
+column lengths to within ulps).
+
+- **Clip time maps/masks** (`ClipMap`, `animate.clip`): each binding
+  may carry a timeline window `[start, end]` mapped to a local range
+  with cycle mode clamp (inactive outside, resting at base), loop
+  (exact period boundary wraps to phase 0) or pingpong, an easing
+  (linear/smoothstep/ease-in/ease-out), a constant local offset
+  (reverse playback via `local_end < local_start`), fade in/out
+  envelopes per period, and a mask weight. The sampled value blends
+  toward the captured base by the mask: `base + (sample-base)*mask`.
+- **Drivers/expressions** (`AnimExpr`, `animate.driver`): a bounded
+  typed expression tree (256 nodes, depth 16) over whitelisted ops
+  only — const, time, channel read, add/sub/mul/div, neg, min/max,
+  clamp, sin/cos, abs, sqrt, pow, lerp. Dependencies are declared by
+  the read nodes; evaluation is topological, cycles (including
+  self-reads) reject at authoring time, and domain errors
+  (division by zero, sqrt of negative, non-finite intermediates)
+  reject the whole evaluation atomically. Override drivers replace
+  the slot; additive drivers add to the captured base, idempotently.
+  A slot is written by at most one binding or driver.
+- **Constraints** (`animate.constraint`): parent, point, orient,
+  aim (cardinal local axes only, up hint breaks roll) and spring.
+  Capture happens at authoring time from current world poses;
+  weight blends toward the constrained pose; the residual after
+  application is stored and reported in `animate.inspect`.
+  Constraints whose target is itself constrained run after it
+  (kind priority parent < point < orient < aim < spring breaks
+  ties); dependency cycles reject at authoring and on project open.
+  Springs integrate at fixed 1/240 substeps from a stored
+  checkpoint; evaluating backwards or jumping more than 2 s resets
+  the checkpoint to the object's current origin with zero velocity
+  (the one stateful, non-scrub-exact piece, by design).
+- **Markers and takes** (`animate.marker`, `animate.take`): sorted
+  timeline markers with next-marker lookup; takes map evaluation
+  time through `[start, end]` at a positive speed with an offset
+  (clamped into the window, monotone; reverse via clip maps). The
+  active take applies to evaluation and `animation_binding_value`.
+- **Camera channels** 18-29 (`camera.eye.*`, `camera.target.*`,
+  `camera.focal_mm`, `camera.aperture_fstop`,
+  `camera.focus_distance_m`, `camera.iso`, `camera.shift_x_mm`,
+  `camera.shift_y_mm`) bind and drive authored camera takes by ID;
+  writes revalidate the camera and reject atomically when invalid.
+- **Retargeting** (`animate.retarget`): copies selected bindings
+  into a new animation asset with an affine value transform
+  (`value*scale + offset`, baked in as multiply/additive constant
+  layers), clip maps and markers copied, destination bases captured
+  fresh, source never mutated. Rest-relative use:
+  `scale = dest_range/source_range`,
+  `offset = dest_rest - source_rest*scale`. Drivers, constraints
+  and takes do not copy; re-author them against the destination.
+- **Adaptive bake** (`animate.bake`, `AdaptiveBake`): recursive
+  subdivision until linear interpolation deviates from the source
+  by at most the tolerance at quarter-point probes, or the sample
+  budget is exhausted. The result reports the measured maximum
+  probe deviation and whether the bound was met — unmet bounds are
+  reported, never silently widened. Rotation-channel tolerance is
+  in radians.
+
+All depth data (clips, drivers, constraints incl. spring
+checkpoints, markers, takes, active take) round-trips through
+`blood-project/1` with staged validation (slot ranges, duplicate
+slots, driver/constraint acyclicity); animations without depth
+data serialize byte-identically to earlier writers.
+
 ## Limitations / remaining M06 gaps
 
 - Scalar parameter animation only: Euler rotation channels exist
   (above) but no quaternion tracks in bindings (pose `Motion`
-  still covers TRS keyframes separately), no constraints
-  (aim/parent/spring), no drivers/
-  expressions, no motion-clip library or retargeting, no timeline
-  markers/takes, and layer stacks are the only NLA blending (no clip
-  time maps/masks on bindings yet) — remaining M25 scope.
+  still covers TRS keyframes separately). Constraints, drivers,
+  clip time maps/masks, markers/takes, retargeting and adaptive
+  bake landed in M25 slice 2 (above); remaining M25 gaps include a
+  shared motion-clip library across assets, quaternion-track
+  blending with hemisphere correction, and independent review of
+  the 480-frame fixture.
 - Animation/text authored records serialize in `blood-project/1`;
   interchange formats (glTF skins/animation) remain M27.
 - Cloner effector parameters are not bindable channels yet; animate
   clone instances or re-evaluate cloners at times instead.
-- Bake cache is uniform-rate only and not stored on the scene asset.
+- Bake results (uniform or adaptive) are returned to the caller,
+  not stored on the scene asset as a cache.
 - No measured large-scene evaluation benchmark yet; the test matrix
   covers 200 bindings evaluated deterministically, and curve sampling
   is O(log keys).

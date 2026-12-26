@@ -575,11 +575,16 @@ pub struct AnimBinding {
     pub mode: u64
     priv base: f64
     pub stack: LayerStack
+    pub clip: Option<ClipMap>
 }
 
 pub fn AnimBinding.base_value(binding: AnimBinding) -> f64 { binding.base }
 
-fn anim_channel_valid(channel: u64) -> bool { channel <= 17 }
+// Channels 0..17: object position/scale/rotation, material, light.
+// Channels 18..29 (M25): camera eye.x/y/z, target.x/y/z, focal_mm,
+// aperture_fstop, focus_distance_m, iso, shift_x_mm, shift_y_mm;
+// the target is a camera take ID and writes revalidate the camera.
+fn anim_channel_valid(channel: u64) -> bool { channel <= 29 }
 
 // Rotation channels 15..17 (rotation.x/y/z, radians): absolute
 // Euler angles of the object local basis, R = Rz * Ry * Rx applied
@@ -626,6 +631,22 @@ fn anim_basis_from_euler(local: Transform, euler: Vec3) -> Transform {
 }
 
 fn anim_read_slot(s: Scene, channel: u64, target: u64) -> Option<f64> {
+    if channel >= 18 {
+        if target >= s.cameras.len() { return .None }
+        let camera = s.cameras[target]
+        if channel == 18 { return .Some(camera.eye.x) }
+        if channel == 19 { return .Some(camera.eye.y) }
+        if channel == 20 { return .Some(camera.eye.z) }
+        if channel == 21 { return .Some(camera.target.x) }
+        if channel == 22 { return .Some(camera.target.y) }
+        if channel == 23 { return .Some(camera.target.z) }
+        if channel == 24 { return .Some(camera.focal_mm) }
+        if channel == 25 { return .Some(camera.aperture_fstop) }
+        if channel == 26 { return .Some(camera.focus_distance_m) }
+        if channel == 27 { return .Some(camera.iso) }
+        if channel == 28 { return .Some(camera.shift_x_mm) }
+        return .Some(camera.shift_y_mm)
+    }
     if channel >= 15 {
         if target >= s.objects.len() { return .None }
         let euler = anim_euler(s.objects[target].local)
@@ -661,6 +682,25 @@ fn anim_read_slot(s: Scene, channel: u64, target: u64) -> Option<f64> {
 
 fn anim_write_slot(mut s: Scene, channel: u64, target: u64, value: f64) -> bool {
     if !value.is_finite() { return false }
+    if channel >= 18 {
+        if target >= s.cameras.len() { return false }
+        let camera = s.cameras[target]
+        if channel == 18 { camera.eye.x = value }
+        if channel == 19 { camera.eye.y = value }
+        if channel == 20 { camera.eye.z = value }
+        if channel == 21 { camera.target.x = value }
+        if channel == 22 { camera.target.y = value }
+        if channel == 23 { camera.target.z = value }
+        if channel == 24 { camera.focal_mm = value }
+        if channel == 25 { camera.aperture_fstop = value }
+        if channel == 26 { camera.focus_distance_m = value }
+        if channel == 27 { camera.iso = value }
+        if channel == 28 { camera.shift_x_mm = value }
+        if channel == 29 { camera.shift_y_mm = value }
+        if !camera.valid() { return false }
+        s.cameras[target] = camera
+        return true
+    }
     if channel >= 15 {
         if target >= s.objects.len() { return false }
         let local = s.objects[target].local
@@ -739,12 +779,17 @@ pub struct AnimationAsset {
     priv bindings: Vec<AnimBinding>
     priv time: f64
     priv evaluations: u64
+    priv drivers: Vec<AnimDriver>
+    priv constraints: Vec<AnimConstraint>
+    priv markers: Vec<AnimMarker>
+    priv takes: Vec<AnimTake>
+    priv active_take: Option<u64>
 }
 
 pub fn Scene.add_animation(mut s: Scene, expected: u64) -> Option<u64> {
     if expected != s.revision { return .None }
     let id = s.animations.len()
-    s.animations.push(AnimationAsset { bindings: [], time: 0.0, evaluations: 0 })
+    s.animations.push(AnimationAsset { bindings: [], time: 0.0, evaluations: 0, drivers: [], constraints: [], markers: [], takes: [], active_take: .None })
     s.revision += 1
     .Some(id)
 }
@@ -778,8 +823,12 @@ pub fn Scene.bind_animation(mut s: Scene, expected: u64, id: u64, channel: u64, 
         let existing = s.animations[id].bindings[i].clone()
         if existing.channel == channel && existing.target == target { return false }
     }
+    for i in 0..s.animations[id].drivers.len() {
+        let driver = s.animations[id].drivers[i].clone()
+        if driver.channel == channel && driver.target == target { return false }
+    }
     if anim_read_slot(s, channel, target) is .Some(base) {
-        s.animations[id].bindings.push(AnimBinding { channel: channel, target: target, mode: mode, base: base, stack: stack.clone() })
+        s.animations[id].bindings.push(AnimBinding { channel: channel, target: target, mode: mode, base: base, stack: stack.clone(), clip: .None })
         s.revision += 1
         return true
     }
@@ -794,11 +843,10 @@ pub fn Scene.animation_binding(s: Scene, id: u64, index: u64) -> Option<AnimBind
 /// Pure sampled value of one binding at `time` (base applied), without
 /// mutating the scene.
 pub fn Scene.animation_binding_value(s: Scene, id: u64, index: u64, time: f64) -> Option<f64> {
+    if !time.is_finite() { return .None }
     if s.animation_binding(id, index) is .Some(binding) {
-        if binding.stack.sample(time) is .Some(sampled) {
-            if binding.mode == 1 { return .Some(binding.base + sampled) }
-            return .Some(sampled)
-        }
+        let effective = anim2_take_time(s.animations[id].clone(), time)
+        return anim2_binding_value(binding, effective)
     }
     .None
 }
@@ -810,19 +858,21 @@ pub fn Scene.animation_binding_value(s: Scene, id: u64, index: u64, time: f64) -
 pub fn Scene.evaluate_animation(mut s: Scene, expected: u64, id: u64, time: f64) -> bool {
     if expected != s.revision || id >= s.animations.len() || !time.is_finite() { return false }
     let staged = s.clone()
+    let effective = anim2_take_time(staged.animations[id].clone(), time)
     for i in 0..staged.animations[id].bindings.len() {
         let binding = staged.animations[id].bindings[i].clone()
         let value = 0.0
-        if binding.stack.sample(time) is .Some(sampled) {
+        if anim2_binding_value(binding.clone(), effective) is .Some(sampled) {
             value = sampled
-            if binding.mode == 1 { value = binding.base + sampled }
         } else {
             return false
         }
         if !anim_write_slot(mut staged, binding.channel, binding.target, value) { return false }
-        if binding.channel <= 5 || binding.channel >= 15 { staged.mark_dirty(binding.target) }
+        if binding.channel <= 5 || (binding.channel >= 15 && binding.channel <= 17) { staged.mark_dirty(binding.target) }
     }
-    staged.animations[id].time = time
+    if !anim2_apply_drivers(mut staged, id, effective) { return false }
+    if !anim2_apply_constraints(mut staged, id, effective) { return false }
+    staged.animations[id].time = effective
     staged.animations[id].evaluations += 1
     staged.revision += 1
     staged.geometry_revision += 1
