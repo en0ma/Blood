@@ -1,0 +1,374 @@
+namespace spatial
+
+// Gate A session depth matrix (#171 branch handles/project generation,
+// #115 typed batch references): branch isolation, generation race after
+// reopen, two-commit race, batch refs success/failure atomicity,
+// idempotent replay/conflict, delete cleanup + tombstone round-trip,
+// multi-scene routing, undo/redo, determinism, rejection.
+
+fn sd_params(text: str) -> Json {
+    if json_parse(text.clone()) is .Some(v) { return v }
+    Json.Object([])
+}
+
+fn sd_exec(mut session: ProtocolSession, method: str, params: str) -> (Json, i64) {
+    let outcome = session.execute(method.clone(), sd_params(params.clone()))
+    if outcome.clone().1 is .Some(e) { return (Json.Null, e.code) }
+    if outcome.0 is .Some(result) { return (result, 0) }
+    (Json.Null, -1)
+}
+
+fn sd_u64(value: Json, key: str) -> u64 {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    999999
+}
+
+fn sd_text(value: Json, key: str) -> str {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_text() is .Some(text) { return text }
+    }
+    ""
+}
+
+fn sd_bool(value: Json, key: str) -> bool {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_bool() is .Some(flag) { return flag }
+    }
+    false
+}
+
+test "batch typed refs chain create transform inspect with alias map" {
+    let session = ProtocolSession.new()
+    let outcome = sd_exec(mut session, "transaction.batch", r#"{"expected_revision":0,"operations":[{"method":"object.create_box","as":"box","params":{"size":[2,2,2]}},{"method":"object.set_visible","params":{"object":{"$ref":"box.object","$type":"object_id"},"visible":false}},{"method":"material.preset","as":"mat","params":{"preset":"ceramic"}},{"method":"material.assign","params":{"object":{"$ref":"box.object"},"material":{"$ref":"mat.material","$type":"material_id"}}},{"method":"object.inspect","as":"seen","params":{"object":{"$ref":"box.object"}}}]}"#)
+    assert outcome.1 == 0
+    assert sd_u64(outcome.0.clone(), "revision") == 4
+    if outcome.0.clone().field("aliases") is .Some(aliases) {
+        if aliases.clone().field("box") is .Some(box) { assert sd_u64(box, "object") == 0 } else { assert false }
+        if aliases.clone().field("seen") is .Some(seen) {
+            assert sd_u64(seen.clone(), "faces") == 12
+            assert !sd_bool(seen, "visible")
+        } else { assert false }
+    } else { assert false }
+    assert session.object_count() == 1
+    assert session.revision() == 4
+}
+
+test "batch failure at each entry position rolls back ids and revision" {
+    for fail_at in 0..3 {
+        let session = ProtocolSession.new()
+        let entries = [
+            r#"{"method":"object.create_box","as":"a","params":{"size":[1,1,1]}}"#
+            r#"{"method":"object.create_box","as":"b","params":{"size":[1,1,1],"origin":[3,0,0]}}"#
+            r#"{"method":"object.set_visible","params":{"object":{"$ref":"a.object"},"visible":false}}"#
+        ]
+        let ops = ""
+        for i in 0..3 {
+            if i > 0 { ops.push(",") }
+            if i == fail_at {
+                ops.push(r#"{"method":"object.duplicate","params":{"object":99}}"#)
+            } else {
+                ops.push(entries[i].clone())
+            }
+        }
+        let outcome = sd_exec(mut session, "transaction.batch", "{\"expected_revision\":0,\"operations\":[${ops}]}")
+        assert outcome.1 == rpc_invalid_params()
+        assert session.revision() == 0
+        assert session.object_count() == 0
+        // Rolled-back IDs are reused deterministically.
+        let again = sd_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#)
+        assert again.1 == 0 && sd_u64(again.0, "object") == 0
+    }
+}
+
+test "batch ref rejection matrix leaves scene untouched" {
+    let cases = [
+        // forward reference
+        r#"{"expected_revision":0,"operations":[{"method":"object.set_visible","params":{"object":{"$ref":"later.object"},"visible":false}},{"method":"object.create_box","as":"later","params":{"size":[1,1,1]}}]}"#
+        // duplicate alias
+        r#"{"expected_revision":0,"operations":[{"method":"object.create_box","as":"x","params":{"size":[1,1,1]}},{"method":"object.create_box","as":"x","params":{"size":[1,1,1]}}]}"#
+        // unknown result field
+        r#"{"expected_revision":0,"operations":[{"method":"object.create_box","as":"x","params":{"size":[1,1,1]}},{"method":"object.set_visible","params":{"object":{"$ref":"x.nope"},"visible":false}}]}"#
+        // type mismatch: object_id field declared as material_id
+        r#"{"expected_revision":0,"operations":[{"method":"object.create_box","as":"x","params":{"size":[1,1,1]}},{"method":"material.assign","params":{"object":0,"material":{"$ref":"x.object","$type":"material_id"}}}]}"#
+        // $type without $ref
+        r#"{"expected_revision":0,"operations":[{"method":"object.create_box","params":{"size":{"$type":"array"}}}]}"#
+        // session op inside batch
+        r#"{"expected_revision":0,"operations":[{"method":"branch.create","params":{"name":"b"}}]}"#
+        // project.open inside batch
+        r#"{"expected_revision":0,"operations":[{"method":"project.open","params":{"data":"{}"}}]}"#
+        // unknown entry field
+        r#"{"expected_revision":0,"operations":[{"method":"object.create_box","bogus":1,"params":{"size":[1,1,1]}}]}"#
+    ]
+    for params in cases {
+        let session = ProtocolSession.new()
+        let outcome = sd_exec(mut session, "transaction.batch", params.clone())
+        assert outcome.1 == rpc_invalid_params()
+        assert session.revision() == 0 && session.object_count() == 0
+    }
+}
+
+test "batch explicit stale revision rejects, omitted guards staged" {
+    let session = ProtocolSession.new()
+    let stale = sd_exec(mut session, "transaction.batch", r#"{"expected_revision":0,"operations":[{"method":"object.create_box","params":{"size":[1,1,1]}},{"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1]}}]}"#)
+    assert stale.1 == rpc_stale_revision()
+    assert session.revision() == 0 && session.object_count() == 0
+    let ok = sd_exec(mut session, "transaction.batch", r#"{"expected_revision":0,"operations":[{"method":"object.create_box","as":"a","params":{"size":[1,1,1]}},{"method":"object.create_box","params":{"expected_revision":{"$ref":"a.revision","$type":"revision"},"size":[1,1,1]}}]}"#)
+    assert ok.1 == 0 && session.revision() == 2 && session.object_count() == 2
+}
+
+test "object delete cleans dependents and tombstones the id" {
+    let session = ProtocolSession.new()
+    assert sd_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[2,2,2]}"#).1 == 0
+    assert sd_exec(mut session, "object.create_box", r#"{"expected_revision":1,"size":[1,1,1],"parent":0,"origin":[0,2,0]}"#).1 == 0
+    let deleted = sd_exec(mut session, "object.delete", r#"{"expected_revision":2,"object":0}"#)
+    assert deleted.1 == 0
+    assert sd_u64(deleted.0.clone(), "live_object_count") == 1
+    if deleted.0.clone().field("cleanup") is .Some(cleanup) {
+        assert sd_u64(cleanup, "children_reparented") == 1
+    } else { assert false }
+    let inspected = sd_exec(mut session, "object.inspect", r#"{"object":0}"#)
+    assert inspected.1 == 0 && sd_bool(inspected.0, "deleted")
+    // Deleted objects reject authoring; the ID is never recycled.
+    assert sd_exec(mut session, "object.set_visible", r#"{"expected_revision":3,"object":0,"visible":true}"#).1 == rpc_invalid_params()
+    assert sd_exec(mut session, "object.delete", r#"{"expected_revision":3,"object":0}"#).1 == rpc_invalid_params()
+    let created = sd_exec(mut session, "object.create_box", r#"{"expected_revision":3,"size":[1,1,1]}"#)
+    assert created.1 == 0 && sd_u64(created.0, "object") == 2
+    // Undo restores the tombstoned object.
+    assert sd_exec(mut session, "scene.undo", "{\"expected_revision\":${session.revision()}}").1 == 0
+    assert sd_exec(mut session, "scene.undo", "{\"expected_revision\":${session.revision()}}").1 == 0
+    let restored = sd_exec(mut session, "object.inspect", r#"{"object":0}"#)
+    assert restored.1 == 0 && !sd_bool(restored.0, "deleted")
+}
+
+test "delete tombstone round-trips through project save and open" {
+    let session = ProtocolSession.new()
+    assert sd_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#).1 == 0
+    assert sd_exec(mut session, "object.create_box", r#"{"expected_revision":1,"size":[1,1,1],"origin":[3,0,0]}"#).1 == 0
+    assert sd_exec(mut session, "object.delete", r#"{"expected_revision":2,"object":0}"#).1 == 0
+    let saved = sd_exec(mut session, "project.save", r#"{}"#)
+    assert saved.1 == 0
+    let document = sd_text(saved.0.clone(), "document")
+    assert document.len() > 0
+    let fresh = ProtocolSession.new()
+    let opened = fresh.execute("project.open", Json.Object([
+        JsonField { key: "expected_revision", value: json_number(0) }
+        JsonField { key: "data", value: Json.Text(document.clone()) }
+    ]))
+    assert opened.clone().1.is_none()
+    if opened.0 is .Some(result) {
+        assert sd_u64(result.clone(), "generation") == 2
+        assert sd_text(result, "scene") == "default"
+    } else { assert false }
+    let described = sd_exec(mut fresh, "scene.describe", r#"{}"#)
+    assert sd_u64(described.0.clone(), "object_count") == 2
+    assert sd_u64(described.0.clone(), "live_object_count") == 1
+    let created = sd_exec(mut fresh, "object.create_box", "{\"expected_revision\":${fresh.revision()},\"size\":[1,1,1]}")
+    assert created.1 == 0 && sd_u64(created.0, "object") == 2
+}
+
+test "branch isolation commit and undo of commit" {
+    let session = ProtocolSession.new()
+    assert sd_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#).1 == 0
+    let branch = sd_exec(mut session, "branch.create", r#"{"name":"preview"}"#)
+    assert branch.1 == 0
+    assert sd_text(branch.0.clone(), "branch") == "preview"
+    assert sd_u64(branch.0.clone(), "generation") == 1
+    assert sd_u64(branch.0.clone(), "base_revision") == 1
+    assert sd_u64(branch.0.clone(), "handle") == 1
+    assert !sd_bool(branch.0, "stale")
+    let edited = sd_exec(mut session, "object.create_box", r#"{"branch":"preview","expected_revision":1,"size":[1,1,1],"origin":[3,0,0]}"#)
+    assert edited.1 == 0 && sd_u64(edited.0, "object") == 1
+    // Mainline untouched by branch edits.
+    assert session.revision() == 1 && session.object_count() == 1
+    let committed = sd_exec(mut session, "branch.commit", r#"{"name":"preview"}"#)
+    assert committed.1 == 0
+    assert session.object_count() == 2
+    assert sd_exec(mut session, "branch.list", r#"{}"#).0.encode().contains("\"branches\":[]")
+    // Commit is one undoable mainline step.
+    assert sd_exec(mut session, "scene.undo", "{\"expected_revision\":${session.revision()}}").1 == 0
+    assert session.object_count() == 1
+    assert sd_exec(mut session, "scene.redo", "{\"expected_revision\":${session.revision()}}").1 == 0
+    assert session.object_count() == 2
+}
+
+test "two branches race to commit second conflicts unless forced" {
+    let session = ProtocolSession.new()
+    assert sd_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#).1 == 0
+    assert sd_exec(mut session, "branch.create", r#"{"name":"a"}"#).1 == 0
+    assert sd_exec(mut session, "branch.create", r#"{"name":"b"}"#).1 == 0
+    assert sd_exec(mut session, "object.set_visible", r#"{"branch":"a","expected_revision":1,"object":0,"visible":false}"#).1 == 0
+    assert sd_exec(mut session, "object.create_box", r#"{"branch":"b","expected_revision":1,"size":[1,1,1],"origin":[3,0,0]}"#).1 == 0
+    assert sd_exec(mut session, "branch.commit", r#"{"name":"a"}"#).1 == 0
+    let raced = sd_exec(mut session, "branch.commit", r#"{"name":"b"}"#)
+    assert raced.1 == rpc_branch_conflict()
+    // Branch survives the conflict; explicit force commits it.
+    assert sd_exec(mut session, "branch.commit", r#"{"name":"b","force":true}"#).1 == 0
+    assert session.object_count() == 2
+}
+
+test "branch created before project open conflicts after generation change" {
+    let session = ProtocolSession.new()
+    assert sd_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#).1 == 0
+    assert sd_exec(mut session, "branch.create", r#"{"name":"stale"}"#).1 == 0
+    let saved = sd_exec(mut session, "project.save", r#"{}"#)
+    assert saved.1 == 0
+    let document = sd_text(saved.0.clone(), "document")
+    let opened = session.execute("project.open", Json.Object([
+        JsonField { key: "expected_revision", value: json_number(session.revision()) }
+        JsonField { key: "data", value: Json.Text(document.clone()) }
+    ]))
+    assert opened.clone().1.is_none()
+    assert session.generation() == 2
+    // Routed edits, checkout and commit all fail closed.
+    assert sd_exec(mut session, "object.create_box", r#"{"branch":"stale","expected_revision":1,"size":[1,1,1]}"#).1 == rpc_branch_conflict()
+    assert sd_exec(mut session, "branch.checkout", r#"{"name":"stale"}"#).1 == rpc_branch_conflict()
+    assert sd_exec(mut session, "branch.commit", r#"{"name":"stale","force":true}"#).1 == rpc_branch_conflict()
+    let listed = sd_exec(mut session, "branch.list", r#"{}"#)
+    assert listed.1 == 0 && listed.0.encode().contains("\"stale\":true")
+    // Discard is always allowed; a fresh branch works at generation 2.
+    assert sd_exec(mut session, "branch.discard", r#"{"name":"stale"}"#).1 == 0
+    let fresh_branch = sd_exec(mut session, "branch.create", r#"{"name":"fresh"}"#)
+    assert fresh_branch.1 == 0 && sd_u64(fresh_branch.0, "generation") == 2
+    assert sd_exec(mut session, "branch.commit", r#"{"name":"fresh","generation":1}"#).1 == rpc_branch_conflict()
+    assert sd_exec(mut session, "branch.commit", r#"{"name":"fresh","generation":2}"#).1 == 0
+}
+
+test "branch checkout routes unrouted ops and null returns to mainline" {
+    let session = ProtocolSession.new()
+    assert sd_exec(mut session, "branch.create", r#"{"name":"work","checkout":true}"#).1 == 0
+    assert sd_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#).1 == 0
+    assert session.object_count() == 1
+    assert sd_exec(mut session, "branch.checkout", r#"{"name":null}"#).1 == 0
+    assert session.object_count() == 0 && session.revision() == 0
+    assert sd_exec(mut session, "branch.commit", r#"{"name":"work"}"#).1 == 0
+    assert session.object_count() == 1
+    assert sd_exec(mut session, "branch.checkout", r#"{"name":"missing"}"#).1 == rpc_branch_not_found()
+}
+
+test "idempotency replay conflict and failed ops not recorded" {
+    let session = ProtocolSession.new()
+    let first = sd_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1],"idempotency_key":"create-1"}"#)
+    assert first.1 == 0 && sd_u64(first.0.clone(), "object") == 0
+    // Identical retry replays despite the now-stale revision guard.
+    let replay = sd_exec(mut session, "object.create_box", r#"{"size":[1,1,1],"expected_revision":0,"idempotency_key":"create-1"}"#)
+    assert replay.1 == 0 && sd_bool(replay.0.clone(), "idempotent_replay")
+    assert sd_u64(replay.0, "object") == 0
+    assert session.object_count() == 1 && session.revision() == 1
+    // Same key, different request: structured conflict, no mutation.
+    let conflict = sd_exec(mut session, "object.create_box", r#"{"expected_revision":1,"size":[2,2,2],"idempotency_key":"create-1"}"#)
+    assert conflict.1 == rpc_idempotency_conflict()
+    assert session.object_count() == 1 && session.revision() == 1
+    // Failed mutations are not recorded; the key stays usable.
+    assert sd_exec(mut session, "object.duplicate", r#"{"expected_revision":1,"object":99,"idempotency_key":"dup-1"}"#).1 == rpc_invalid_params()
+    let retried = sd_exec(mut session, "object.duplicate", r#"{"expected_revision":1,"object":0,"idempotency_key":"dup-1"}"#)
+    assert retried.1 == 0 && session.object_count() == 2
+    // Keys on reads reject.
+    assert sd_exec(mut session, "scene.describe", r#"{"idempotency_key":"read-1"}"#).1 == rpc_invalid_params()
+}
+
+test "idempotent batch and branch commit replay as one unit" {
+    let session = ProtocolSession.new()
+    let batch = r#"{"expected_revision":0,"idempotency_key":"batch-1","operations":[{"method":"object.create_box","as":"a","params":{"size":[1,1,1]}},{"method":"object.create_box","params":{"size":[1,1,1],"parent":{"$ref":"a.object"}}}]}"#
+    assert sd_exec(mut session, "transaction.batch", batch.clone()).1 == 0
+    let replay = sd_exec(mut session, "transaction.batch", batch.clone())
+    assert replay.1 == 0 && sd_bool(replay.0, "idempotent_replay")
+    assert session.object_count() == 2
+    assert sd_exec(mut session, "branch.create", r#"{"name":"b"}"#).1 == 0
+    assert sd_exec(mut session, "object.set_visible", r#"{"branch":"b","expected_revision":2,"object":0,"visible":false}"#).1 == 0
+    let commit = r#"{"name":"b","idempotency_key":"commit-1"}"#
+    assert sd_exec(mut session, "branch.commit", commit.clone()).1 == 0
+    let commit_replay = sd_exec(mut session, "branch.commit", commit.clone())
+    assert commit_replay.1 == 0 && sd_bool(commit_replay.0, "idempotent_replay")
+}
+
+test "multi-scene routing isolation and active delete rejection" {
+    let session = ProtocolSession.new()
+    assert sd_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#).1 == 0
+    assert sd_exec(mut session, "scene.create", r#"{"name":"alt"}"#).1 == 0
+    assert sd_exec(mut session, "scene.create", r#"{"name":"alt"}"#).1 == rpc_rejected()
+    assert sd_exec(mut session, "object.create_box", r#"{"scene":"alt","expected_revision":0,"size":[2,2,2]}"#).1 == 0
+    assert sd_exec(mut session, "object.create_box", r#"{"scene":"alt","expected_revision":1,"size":[1,1,1]}"#).1 == 0
+    let alt = sd_exec(mut session, "scene.describe", r#"{"scene":"alt"}"#)
+    assert sd_u64(alt.0, "object_count") == 2
+    assert session.object_count() == 1
+    assert sd_exec(mut session, "scene.describe", r#"{"scene":"missing"}"#).1 == rpc_scene_not_found()
+    assert sd_exec(mut session, "scene.delete", r#"{"name":"default"}"#).1 == rpc_rejected()
+    assert sd_exec(mut session, "scene.select", r#"{"name":"alt"}"#).1 == 0
+    assert session.object_count() == 2
+    assert sd_exec(mut session, "scene.delete", r#"{"name":"default"}"#).1 == 0
+    assert session.scene_count() == 1
+    let listed = sd_exec(mut session, "scene.list", r#"{}"#)
+    assert listed.1 == 0 && listed.0.encode().contains("\"generation\":1")
+}
+
+test "undo redo are isolated per branch" {
+    let session = ProtocolSession.new()
+    assert sd_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#).1 == 0
+    assert sd_exec(mut session, "branch.create", r#"{"name":"b","checkout":true}"#).1 == 0
+    assert sd_exec(mut session, "object.create_box", r#"{"expected_revision":1,"size":[1,1,1]}"#).1 == 0
+    assert session.object_count() == 2
+    assert sd_exec(mut session, "scene.undo", "{\"expected_revision\":${session.revision()}}").1 == 0
+    assert session.object_count() == 1
+    assert sd_exec(mut session, "branch.checkout", r#"{"name":null}"#).1 == 0
+    assert session.object_count() == 1 && session.revision() == 1
+    // Mainline undo stack holds only the mainline creation.
+    assert sd_exec(mut session, "scene.undo", r#"{"expected_revision":1}"#).1 == 0
+    assert session.object_count() == 0
+}
+
+test "session script is deterministic across sessions" {
+    let script = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"transaction.batch","params":{"expected_revision":0,"operations":[{"method":"object.create_box","as":"a","params":{"size":[1,1,1]}},{"method":"object.create_box","params":{"size":[1,1,1],"parent":{"$ref":"a.object"}}}]}"#
+        r#"{"jsonrpc":"2.0","id":2,"method":"branch.create","params":{"name":"b"}}"#
+        r#"{"jsonrpc":"2.0","id":3,"method":"object.delete","params":{"branch":"b","expected_revision":2,"object":1}}"#
+        r#"{"jsonrpc":"2.0","id":4,"method":"branch.commit","params":{"name":"b"}}"#
+        r#"{"jsonrpc":"2.0","id":5,"method":"scene.describe"}"#
+    ]
+    let first = ProtocolSession.new()
+    let second = ProtocolSession.new()
+    for line in script {
+        assert first.dispatch(line.clone()) == second.dispatch(line.clone())
+    }
+}
+
+test "stateless dispatch rejects session ops and discover advertises session" {
+    let s = Scene.new()
+    for method in ["branch.create", "scene.create", "scene.redo"] {
+        let outcome = operation_execute(mut s, method.clone(), sd_params(r#"{"name":"x","expected_revision":0}"#))
+        assert outcome.clone().1.is_some()
+    }
+    let discovered = sd_exec(mut ProtocolSession.new(), "protocol.discover", r#"{"limit":100}"#)
+    assert discovered.1 == 0
+    assert sd_text(discovered.0.clone(), "version") == "0.2"
+    let encoded = discovered.0.encode()
+    assert encoded.contains("\"typed_batch_refs\":true")
+    assert encoded.contains("\"branch.create\"")
+    assert encoded.contains("\"object.delete\"")
+    // Structured error kind/retryable ride along in JSON-RPC errors.
+    let session = ProtocolSession.new()
+    let response = session.dispatch(r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":9,"size":[1,1,1]}}"#)
+    assert response.contains("\"kind\":\"stale_revision\"")
+    assert response.contains("\"retryable\":true")
+}
+
+test "agent session smoke sequence" {
+    let session = AgentSession.new()
+    let lines = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"transaction.batch\",\"params\":{\"expected_revision\":0,\"idempotency_key\":\"smoke-batch\",\"operations\":[{\"method\":\"object.create_box\",\"as\":\"box\",\"params\":{\"size\":[1,1,1]}},{\"method\":\"object.create_box\",\"params\":{\"size\":[0.5,0.5,0.5],\"parent\":{\"$$ref\":\"box.object\",\"$$type\":\"object_id\"}}}]}}"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"branch.create\",\"params\":{\"name\":\"preview\"}}"
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"object.delete\",\"params\":{\"branch\":\"preview\",\"expected_revision\":2,\"object\":1}}"
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"branch.commit\",\"params\":{\"name\":\"preview\"}}"
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"scene.describe\"}"
+    ]
+    let last = ""
+    for line in lines {
+        last = session.handle_line(line.clone())
+        assert !last.contains("\"error\"")
+    }
+    assert last.contains("\"live_object_count\":1")
+    let replay = session.handle_line(lines[0].clone())
+    assert replay.contains("\"idempotent_replay\":true")
+    assert session.object_count() == 2
+}

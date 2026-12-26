@@ -1,0 +1,1029 @@
+namespace spatial
+
+// Gate A session depth (#171 branch handles/project generation, #115
+// typed batch references live in protocol.blood): the session layer
+// above the bare-scene registry.
+//
+// - object.delete: tombstone delete with dependent cleanup; the ID is
+//   never recycled and tombstones round-trip through project.save/open.
+// - ProtocolSession: multi-scene registry, preview branches with typed
+//   handles bound to (project_id, generation, base_revision),
+//   idempotency keys, snapshot undo/redo per working state.
+// - Project generation: every successful project.open on a scene slot
+//   advances its generation. A branch created before the open is stale
+//   afterwards: routed edits and commit fail closed with a branch
+//   conflict; only discard/list still work, so cleanup is always
+//   possible. Two branches racing to commit: the first commit moves the
+//   mainline revision, the second conflicts unless force is explicit.
+// - Idempotency: successful mutations only, fingerprinted by canonical
+//   method+scene+branch+params (key excluded). Identical retry replays
+//   the stored result without re-executing or re-checking revisions;
+//   key reuse with different input is a structured conflict. Records
+//   are in-memory (restart recovery is a later #171 step), capped FIFO.
+// - Save/open naming stays reserved for authored project documents
+//   (#116); there is no snapshot scene.save/load here.
+
+pub fn session_max_scenes() -> u64 { 32 }
+pub fn session_max_branches() -> u64 { 32 }
+pub fn session_undo_depth_limit() -> u64 { 64 }
+pub fn session_idempotency_limit() -> u64 { 1024 }
+pub fn rpc_idempotency_conflict() -> i64 { -32003 }
+pub fn rpc_scene_not_found() -> i64 { -32005 }
+pub fn rpc_branch_conflict() -> i64 { -32006 }
+pub fn rpc_branch_not_found() -> i64 { -32007 }
+
+// --- Object delete -------------------------------------------------------
+
+pub struct DeleteReport {
+    pub object: u64
+    pub children_reparented: u64
+    pub instances_detached: u64
+    pub cloners_removed: u64
+    pub rigs_removed: u64
+    pub sim_assets_removed: u64
+    pub physics_bodies_unbound: u64
+    pub animation_bindings_removed: u64
+    pub modifier_bindings_removed: u64
+    pub generator_links_removed: u64
+    pub generators_deactivated: u64
+    pub compositions_deactivated: u64
+    pub history_entries_removed: u64
+}
+
+// Delete one object atomically on a staged clone. Exactly one revision
+// step for the whole cleanup. Dependent asset IDs above a removed asset
+// renumber (object IDs never do); that is documented, not hidden.
+pub fn Scene.delete_object(mut s: Scene, expected: u64, id: u64) -> Option<DeleteReport> {
+    if expected != s.revision || !s.object_exists(id) { return .None }
+    let staged = s.clone()
+    let report = DeleteReport {
+        object: id
+        children_reparented: 0
+        instances_detached: 0
+        cloners_removed: 0
+        rigs_removed: 0
+        sim_assets_removed: 0
+        physics_bodies_unbound: 0
+        animation_bindings_removed: 0
+        modifier_bindings_removed: 0
+        generator_links_removed: 0
+        generators_deactivated: 0
+        compositions_deactivated: 0
+        history_entries_removed: 0
+    }
+    // Instances of the deleted object materialize their own geometry.
+    for i in 0..staged.objects.len() {
+        if i != id && staged.objects[i].source is .Some(source) {
+            if source == id && !staged.objects[i].deleted {
+                if staged.detach_instance(staged.revision(), i) {
+                    report.instances_detached += 1
+                } else { return .None }
+            }
+        }
+    }
+    // Children move to the deleted object's parent, world pose preserved.
+    let new_parent = staged.objects[id].parent
+    for i in 0..staged.objects.len() {
+        if i != id && !staged.objects[i].deleted {
+            if staged.objects[i].parent is .Some(p) {
+                if p == id {
+                    if staged.reparent(staged.revision(), i, new_parent) {
+                        report.children_reparented += 1
+                    } else { return .None }
+                }
+            }
+        }
+    }
+    // Cloners sourcing/distributing/parented on the object are removed;
+    // a cloner that merely lists it as an instance keeps running without it.
+    let kept_cloners: Vec<ClonerAsset> = []
+    for i in 0..staged.cloners.len() {
+        let asset = staged.cloners[i].clone()
+        let drop = asset.spec.source == id || asset.spec.distribution.object == id
+        if asset.parent is .Some(p) {
+            if p == id { drop = true }
+        }
+        if drop {
+            report.cloners_removed += 1
+        } else {
+            let kept_instances: Vec<u64> = []
+            for instance in asset.instances {
+                if instance != id { kept_instances.push(instance) }
+            }
+            asset.instances = move kept_instances
+            kept_cloners.push(move asset)
+        }
+    }
+    staged.cloners = move kept_cloners
+    // Rigs bound to the object (source or output) are removed; the output
+    // object, if it is not the deleted one, remains as static geometry.
+    let kept_rigs: Vec<RigAsset> = []
+    for i in 0..staged.rigs.len() {
+        if staged.rigs[i].source == id || staged.rigs[i].output == id {
+            report.rigs_removed += 1
+        } else { kept_rigs.push(staged.rigs[i].clone()) }
+    }
+    staged.rigs = move kept_rigs
+    let kept_cloths: Vec<ClothAsset> = []
+    for i in 0..staged.cloths.len() {
+        if staged.cloths[i].object == id {
+            report.sim_assets_removed += 1
+        } else { kept_cloths.push(staged.cloths[i].clone()) }
+    }
+    staged.cloths = move kept_cloths
+    let kept_soft: Vec<SoftBodyAsset> = []
+    for i in 0..staged.soft_bodies.len() {
+        if staged.soft_bodies[i].object == id {
+            report.sim_assets_removed += 1
+        } else { kept_soft.push(staged.soft_bodies[i].clone()) }
+    }
+    staged.soft_bodies = move kept_soft
+    // Physics bodies keep simulating, unbound from the deleted object.
+    for w in 0..staged.physics_worlds.len() {
+        for b in 0..staged.physics_worlds[w].bodies.len() {
+            if staged.physics_worlds[w].bodies[b].object is .Some(object) {
+                if object == id {
+                    staged.physics_worlds[w].bodies[b].object = .None
+                    report.physics_bodies_unbound += 1
+                }
+            }
+        }
+    }
+    // Animation bindings on object channels (0..5) targeting it are dropped.
+    for a in 0..staged.animations.len() {
+        let kept: Vec<AnimBinding> = []
+        for i in 0..staged.animations[a].bindings.len() {
+            let binding = staged.animations[a].bindings[i].clone()
+            if binding.channel <= 5 && binding.target == id {
+                report.animation_bindings_removed += 1
+            } else { kept.push(move binding) }
+        }
+        staged.animations[a].bindings = move kept
+    }
+    let kept_bindings: Vec<ModifierBinding> = []
+    for i in 0..staged.bindings.len() {
+        if staged.bindings[i].object == id {
+            report.modifier_bindings_removed += 1
+        } else { kept_bindings.push(staged.bindings[i]) }
+    }
+    staged.bindings = move kept_bindings
+    let kept_links: Vec<GeneratorLink> = []
+    for i in 0..staged.procedural_links.len() {
+        let link = staged.procedural_links[i]
+        if link.source == id || link.target == id {
+            report.generator_links_removed += 1
+        } else { kept_links.push(link) }
+    }
+    staged.procedural_links = move kept_links
+    for i in 0..staged.generators.len() {
+        if !staged.generators[i].active { continue }
+        let hit = staged.generators[i].object == id
+        for source in staged.generators[i].spec.sources {
+            if source == id { hit = true }
+        }
+        if staged.generators[i].spec.material_source is .Some(m) {
+            if m == id { hit = true }
+        }
+        if hit {
+            staged.generators[i].active = false
+            report.generators_deactivated += 1
+        }
+    }
+    for i in 0..staged.compositions.len() {
+        if !staged.compositions[i].active { continue }
+        let hit = staged.compositions[i].object == id
+        for source in staged.compositions[i].spec.sources {
+            if source == id { hit = true }
+        }
+        if hit {
+            staged.compositions[i].active = false
+            report.compositions_deactivated += 1
+        }
+    }
+    // Boolean-history entries naming the object can no longer toggle.
+    let kept_history: Vec<HistoryEntry> = []
+    for i in 0..staged.history.len() {
+        let hit = false
+        for object in staged.history[i].objects {
+            if object == id { hit = true }
+        }
+        if hit {
+            report.history_entries_removed += 1
+            if i < staged.history_cursor && staged.history_cursor > 0 {
+                staged.history_cursor -= 1
+            }
+        } else { kept_history.push(staged.history[i].clone()) }
+    }
+    staged.history = move kept_history
+    // Tombstone: slot, mesh and ID retained; authoring references cleared.
+    staged.objects[id].deleted = true
+    staged.objects[id].visible = false
+    staged.objects[id].parent = .None
+    staged.objects[id].material = .None
+    staged.objects[id].face_materials = []
+    staged.objects[id].modifiers = []
+    staged.objects[id].fields = []
+    staged.objects[id].modes = []
+    staged.objects[id].source = .None
+    staged.objects[id].local_cache = .None
+    staged.cached_bvh = .None
+    staged.cached_tlas = .None
+    staged.dirty_objects = []
+    staged.revision = expected + 1
+    staged.geometry_revision = s.geometry_revision + 1
+    staged.placement_revision = s.placement_revision + 1
+    s = move staged
+    .Some(report)
+}
+
+fn execute_object_delete(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "object"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    if required_object(s, params.clone(), "object") is .Some(id) {
+        if s.delete_object(s.revision(), id) is .Some(report) {
+            return (.Some(result_with_revision(s, [
+                JsonField { key: "object", value: json_number(report.object) }
+                JsonField { key: "deleted", value: Json.Bool(true) }
+                JsonField { key: "live_object_count", value: json_number(s.live_object_count()) }
+                JsonField { key: "cleanup", value: Json.Object([
+                    JsonField { key: "children_reparented", value: json_number(report.children_reparented) }
+                    JsonField { key: "instances_detached", value: json_number(report.instances_detached) }
+                    JsonField { key: "cloners_removed", value: json_number(report.cloners_removed) }
+                    JsonField { key: "rigs_removed", value: json_number(report.rigs_removed) }
+                    JsonField { key: "sim_assets_removed", value: json_number(report.sim_assets_removed) }
+                    JsonField { key: "physics_bodies_unbound", value: json_number(report.physics_bodies_unbound) }
+                    JsonField { key: "animation_bindings_removed", value: json_number(report.animation_bindings_removed) }
+                    JsonField { key: "modifier_bindings_removed", value: json_number(report.modifier_bindings_removed) }
+                    JsonField { key: "generator_links_removed", value: json_number(report.generator_links_removed) }
+                    JsonField { key: "generators_deactivated", value: json_number(report.generators_deactivated) }
+                    JsonField { key: "compositions_deactivated", value: json_number(report.compositions_deactivated) }
+                    JsonField { key: "history_entries_removed", value: json_number(report.history_entries_removed) }
+                ]) }
+            ])), .None)
+        }
+        return (.None, .Some(rejected("object delete rejected")))
+    }
+    (.None, .Some(invalid_params("object must be an existing object ID")))
+}
+
+// --- Protocol session ----------------------------------------------------
+
+struct WorkState {
+    priv scene: Scene
+    priv undo: Vec<Scene>
+    priv redo: Vec<Scene>
+}
+
+struct BranchState {
+    priv name: str
+    priv handle: u64
+    priv generation: u64
+    priv base_revision: u64
+    priv state: WorkState
+}
+
+struct SceneSlot {
+    priv name: str
+    priv generation: u64
+    priv project_id: str
+    priv main: WorkState
+    priv branches: Vec<BranchState>
+    priv active_branch: Option<str>
+    priv next_branch_handle: u64
+}
+
+struct IdempotencyRecord {
+    priv key: str
+    priv fingerprint: str
+    priv result: Json
+}
+
+pub struct ProtocolSession {
+    priv slots: Vec<SceneSlot>
+    priv active: u64
+    priv records: Vec<IdempotencyRecord>
+}
+
+fn work_state_new() -> WorkState {
+    WorkState { scene: Scene.new(), undo: [], redo: [] }
+}
+
+fn slot_new(name: str) -> SceneSlot {
+    SceneSlot {
+        name: name.clone(), generation: 1, project_id: "",
+        main: work_state_new(), branches: [], active_branch: .None,
+        next_branch_handle: 1
+    }
+}
+
+pub fn ProtocolSession.new() -> ProtocolSession {
+    ProtocolSession { slots: [slot_new("default")], active: 0, records: [] }
+}
+
+pub fn ProtocolSession.scene_count(session: ProtocolSession) -> u64 { session.slots.len() }
+pub fn ProtocolSession.idempotency_record_count(session: ProtocolSession) -> u64 { session.records.len() }
+pub fn ProtocolSession.active_scene_name(session: ProtocolSession) -> str { session.slots[session.active].name.clone() }
+pub fn ProtocolSession.generation(session: ProtocolSession) -> u64 { session.slots[session.active].generation }
+pub fn ProtocolSession.project_id(session: ProtocolSession) -> str { session.slots[session.active].project_id.clone() }
+
+pub fn ProtocolSession.active_branch_name(session: ProtocolSession) -> Option<str> {
+    session.slots[session.active].active_branch.clone()
+}
+
+fn active_state(slot: SceneSlot) -> WorkState {
+    if slot.active_branch is .Some(name) {
+        for branch in slot.branches {
+            if branch.name == name { return branch.state.clone() }
+        }
+    }
+    slot.main.clone()
+}
+
+pub fn ProtocolSession.revision(session: ProtocolSession) -> u64 {
+    active_state(session.slots[session.active].clone()).scene.revision()
+}
+
+pub fn ProtocolSession.object_count(session: ProtocolSession) -> u64 {
+    active_state(session.slots[session.active].clone()).scene.object_count()
+}
+
+fn valid_session_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46
+        if !ok { return false }
+    }
+    true
+}
+
+fn slot_index(session: ProtocolSession, name: str) -> Option<u64> {
+    for i in 0..session.slots.len() {
+        if session.slots[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn branch_index(slot: SceneSlot, name: str) -> Option<u64> {
+    for i in 0..slot.branches.len() {
+        if slot.branches[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn json_canonical(move value: Json) -> Json {
+    match value.clone() {
+        .Array(items) => {
+            let out: Vec<Json> = []
+            for item in move items { out.push(json_canonical(move item)) }
+            return Json.Array(out)
+        }
+        .Object(fields) => {
+            let sorted: Vec<JsonField> = []
+            for field in move fields {
+                let at = sorted.len()
+                for i in 0..sorted.len() {
+                    if at == sorted.len() && field.key < sorted[i].key { at = i }
+                }
+                let next: Vec<JsonField> = []
+                for i in 0..sorted.len() {
+                    if i == at { next.push(JsonField { key: field.key.clone(), value: json_canonical(field.value.clone()) }) }
+                    next.push(sorted[i].clone())
+                }
+                if at == sorted.len() {
+                    next.push(JsonField { key: field.key.clone(), value: json_canonical(field.value.clone()) })
+                }
+                sorted = move next
+            }
+            return Json.Object(sorted)
+        }
+        _ => { return value }
+    }
+}
+
+fn params_without(params: Json, drop_a: str, drop_b: str, drop_c: str) -> Json {
+    let kept: Vec<JsonField> = []
+    match params.clone() {
+        .Object(fields) => {
+            for field in move fields {
+                if field.key != drop_a && field.key != drop_b && field.key != drop_c {
+                    kept.push(field)
+                }
+            }
+        }
+        _ => {}
+    }
+    Json.Object(kept)
+}
+
+fn result_with_field(result: Json, key: str, value: Json) -> Json {
+    let fields: Vec<JsonField> = []
+    match result.clone() {
+        .Object(existing) => {
+            for field in move existing {
+                if field.key != key { fields.push(field) }
+            }
+        }
+        _ => {}
+    }
+    fields.push(JsonField { key: key.clone(), value: value.clone() })
+    Json.Object(fields)
+}
+
+fn push_undo(mut state: WorkState, move snapshot: Scene) {
+    state.undo.push(move snapshot)
+    while state.undo.len() > session_undo_depth_limit() {
+        let kept: Vec<Scene> = []
+        for i in 1..state.undo.len() { kept.push(state.undo[i].clone()) }
+        state.undo = move kept
+    }
+    state.redo = []
+}
+
+fn branch_handle_json(slot: SceneSlot, branch: BranchState) -> Json {
+    Json.Object([
+        JsonField { key: "branch", value: Json.Text(branch.name.clone()) }
+        JsonField { key: "handle", value: json_number(branch.handle) }
+        JsonField { key: "scene", value: Json.Text(slot.name.clone()) }
+        JsonField { key: "project_id", value: Json.Text(slot.project_id.clone()) }
+        JsonField { key: "generation", value: json_number(branch.generation) }
+        JsonField { key: "base_revision", value: json_number(branch.base_revision) }
+        JsonField { key: "revision", value: json_number(branch.state.scene.revision()) }
+        JsonField { key: "stale", value: Json.Bool(branch.generation != slot.generation) }
+    ])
+}
+
+fn stale_branch_error(slot: SceneSlot, branch: BranchState) -> ProtocolError {
+    protocol_error(rpc_branch_conflict(), "Branch conflict",
+        "branch ${branch.name} was created at project generation ${branch.generation}; current generation is ${slot.generation} (project was reopened); discard it and branch again")
+}
+
+// Execute one scene operation against a working state, recording undo
+// for committed mutations. scene.undo/redo share this routing.
+fn execute_on_state(mut state: WorkState, method: str, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if method == "scene.undo" || method == "scene.redo" {
+        if check_known_fields(params.clone(), ["expected_revision"]) is .Some(e) { return (.None, .Some(e)) }
+        if revision_guard(state.scene, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+        let is_undo = method == "scene.undo"
+        let depth = if is_undo { state.undo.len() } else { state.redo.len() }
+        if depth == 0 {
+            return (.None, .Some(rejected(if is_undo { "nothing to undo in this session" } else { "nothing to redo in this session" })))
+        }
+        let current = state.scene.clone()
+        let restored = if is_undo { state.undo[depth - 1].clone() } else { state.redo[depth - 1].clone() }
+        let kept: Vec<Scene> = []
+        for i in 0..depth - 1 {
+            if is_undo { kept.push(state.undo[i].clone()) } else { kept.push(state.redo[i].clone()) }
+        }
+        if is_undo {
+            state.undo = move kept
+            state.redo.push(move current)
+        } else {
+            state.redo = move kept
+            state.undo.push(move current)
+        }
+        let next = state.scene.revision() + 1
+        if restored.revision() >= next { next = restored.revision() + 1 }
+        restored.revision = next
+        restored.geometry_revision = state.scene.geometry_revision + 1
+        restored.placement_revision = state.scene.placement_revision + 1
+        restored.checkpoint_generation = state.scene.checkpoint_generation + 1
+        restored.history_generation = state.scene.history_generation + 1
+        restored.cached_bvh = .None
+        restored.cached_tlas = .None
+        restored.dirty_objects = []
+        state.scene = move restored
+        return (.Some(result_with_revision(state.scene, [
+            JsonField { key: "undone", value: Json.Bool(is_undo) }
+            JsonField { key: "redone", value: Json.Bool(!is_undo) }
+            JsonField { key: "undo_depth", value: json_number(state.undo.len()) }
+            JsonField { key: "redo_depth", value: json_number(state.redo.len()) }
+            JsonField { key: "object_count", value: json_number(state.scene.object_count()) }
+            JsonField { key: "live_object_count", value: json_number(state.scene.live_object_count()) }
+        ])), .None)
+    }
+    let mutates = false
+    if operation_lookup(method.clone()) is .Some(found) { mutates = found.mutates }
+    let snapshot = state.scene.clone()
+    let before = state.scene.revision()
+    let outcome = operation_execute(mut state.scene, method.clone(), params.clone())
+    if outcome.1.is_none() && mutates && state.scene.revision() != before {
+        push_undo(mut state, move snapshot)
+    }
+    outcome
+}
+
+fn slot_summary(slot: SceneSlot, active: bool) -> Json {
+    let branches: Vec<Json> = []
+    for branch in slot.branches {
+        branches.push(branch_handle_json(slot, branch))
+    }
+    let active_branch = Json.Null
+    if slot.active_branch is .Some(name) { active_branch = Json.Text(name.clone()) }
+    Json.Object([
+        JsonField { key: "name", value: Json.Text(slot.name.clone()) }
+        JsonField { key: "active", value: Json.Bool(active) }
+        JsonField { key: "generation", value: json_number(slot.generation) }
+        JsonField { key: "project_id", value: Json.Text(slot.project_id.clone()) }
+        JsonField { key: "revision", value: json_number(slot.main.scene.revision()) }
+        JsonField { key: "object_count", value: json_number(slot.main.scene.object_count()) }
+        JsonField { key: "live_object_count", value: json_number(slot.main.scene.live_object_count()) }
+        JsonField { key: "active_branch", value: active_branch }
+        JsonField { key: "branches", value: Json.Array(branches) }
+    ])
+}
+
+fn name_param(params: Json, key: str, required: bool) -> (Option<str>, Option<ProtocolError>) {
+    if params.clone().field(key) is .Some(v) {
+        if v.clone().is_null() {
+            if required { return (.None, .Some(invalid_params("${key} is required"))) }
+            return (.None, .None)
+        }
+        if v.as_text() is .Some(name) {
+            if valid_session_name(name.clone()) { return (.Some(name), .None) }
+            return (.None, .Some(invalid_params("${key} must be 1-64 chars of [A-Za-z0-9_.-]")))
+        }
+        return (.None, .Some(invalid_params("${key} must be a string")))
+    }
+    if required { return (.None, .Some(invalid_params("${key} is required"))) }
+    (.None, .None)
+}
+
+fn bool_param(params: Json, key: str, fallback: bool) -> (bool, Option<ProtocolError>) {
+    if params.clone().field(key) is .Some(v) {
+        if v.as_bool() is .Some(value) { return (value, .None) }
+        return (fallback, .Some(invalid_params("${key} must be a boolean")))
+    }
+    (fallback, .None)
+}
+
+fn is_session_op(method: str) -> bool {
+    method == "scene.create" || method == "scene.list" || method == "scene.select" ||
+    method == "scene.delete" || method == "branch.create" || method == "branch.list" ||
+    method == "branch.checkout" || method == "branch.commit" || method == "branch.discard"
+}
+
+fn session_op_mutates(method: str) -> bool {
+    method != "scene.list" && method != "branch.list"
+}
+
+// Session-registry and branch operations. `slot_at` is the routed slot;
+// routing fields (scene/idempotency_key) are already stripped by caller.
+fn execute_session_op(mut session: ProtocolSession, slot_at: u64, method: str, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if method == "scene.list" {
+        if check_known_fields(params.clone(), []) is .Some(e) { return (.None, .Some(e)) }
+        let scenes: Vec<Json> = []
+        for i in 0..session.slots.len() {
+            scenes.push(slot_summary(session.slots[i].clone(), i == session.active))
+        }
+        return (.Some(Json.Object([
+            JsonField { key: "scenes", value: Json.Array(scenes) }
+            JsonField { key: "active", value: Json.Text(session.slots[session.active].name.clone()) }
+        ])), .None)
+    }
+    if method == "scene.create" {
+        if check_known_fields(params.clone(), ["name", "select"]) is .Some(e) { return (.None, .Some(e)) }
+        let named = name_param(params.clone(), "name", true)
+        if named.1 is .Some(e) { return (.None, .Some(e)) }
+        let name = named.0 ?? return (.None, .Some(invalid_params("name is required")))
+        if slot_index(session, name.clone()).is_some() {
+            return (.None, .Some(rejected("scene ${name} already exists in this session")))
+        }
+        if session.slots.len() >= session_max_scenes() {
+            return (.None, .Some(rejected("session scene limit (32) reached")))
+        }
+        let select = bool_param(params.clone(), "select", false)
+        if select.1 is .Some(e) { return (.None, .Some(e)) }
+        session.slots.push(slot_new(name.clone()))
+        if select.0 { session.active = session.slots.len() - 1 }
+        return (.Some(slot_summary(session.slots[session.slots.len() - 1].clone(), select.0)), .None)
+    }
+    if method == "scene.select" {
+        if check_known_fields(params.clone(), ["name"]) is .Some(e) { return (.None, .Some(e)) }
+        let named = name_param(params.clone(), "name", true)
+        if named.1 is .Some(e) { return (.None, .Some(e)) }
+        let name = named.0 ?? return (.None, .Some(invalid_params("name is required")))
+        if slot_index(session, name.clone()) is .Some(index) {
+            session.active = index
+            return (.Some(slot_summary(session.slots[index].clone(), true)), .None)
+        }
+        return (.None, .Some(protocol_error(rpc_scene_not_found(), "Scene not found", "no scene named ${name} in this session")))
+    }
+    if method == "scene.delete" {
+        if check_known_fields(params.clone(), ["name"]) is .Some(e) { return (.None, .Some(e)) }
+        let named = name_param(params.clone(), "name", true)
+        if named.1 is .Some(e) { return (.None, .Some(e)) }
+        let name = named.0 ?? return (.None, .Some(invalid_params("name is required")))
+        if slot_index(session, name.clone()) is .Some(index) {
+            if index == session.active {
+                return (.None, .Some(rejected("cannot delete the active scene; select another scene first")))
+            }
+            let kept: Vec<SceneSlot> = []
+            for i in 0..session.slots.len() {
+                if i != index { kept.push(session.slots[i].clone()) }
+            }
+            session.slots = move kept
+            if session.active > index { session.active -= 1 }
+            return (.Some(Json.Object([
+                JsonField { key: "deleted_scene", value: Json.Text(name.clone()) }
+                JsonField { key: "scene_count", value: json_number(session.slots.len()) }
+            ])), .None)
+        }
+        return (.None, .Some(protocol_error(rpc_scene_not_found(), "Scene not found", "no scene named ${name} in this session")))
+    }
+    if method == "branch.list" {
+        if check_known_fields(params.clone(), []) is .Some(e) { return (.None, .Some(e)) }
+        let slot = session.slots[slot_at].clone()
+        let branches: Vec<Json> = []
+        for branch in slot.branches {
+            branches.push(branch_handle_json(slot, branch))
+        }
+        let active_branch = Json.Null
+        if slot.active_branch is .Some(name) { active_branch = Json.Text(name.clone()) }
+        return (.Some(Json.Object([
+            JsonField { key: "scene", value: Json.Text(slot.name.clone()) }
+            JsonField { key: "generation", value: json_number(slot.generation) }
+            JsonField { key: "project_id", value: Json.Text(slot.project_id.clone()) }
+            JsonField { key: "revision", value: json_number(slot.main.scene.revision()) }
+            JsonField { key: "active_branch", value: active_branch }
+            JsonField { key: "branches", value: Json.Array(branches) }
+        ])), .None)
+    }
+    if method == "branch.create" {
+        if check_known_fields(params.clone(), ["name", "expected_revision", "checkout"]) is .Some(e) { return (.None, .Some(e)) }
+        let named = name_param(params.clone(), "name", true)
+        if named.1 is .Some(e) { return (.None, .Some(e)) }
+        let name = named.0 ?? return (.None, .Some(invalid_params("name is required")))
+        let slot = session.slots[slot_at].clone()
+        if branch_index(slot.clone(), name.clone()).is_some() {
+            return (.None, .Some(rejected("branch ${name} already exists")))
+        }
+        if slot.branches.len() >= session_max_branches() {
+            return (.None, .Some(rejected("branch limit (32) reached for this scene")))
+        }
+        if revision_guard(slot.main.scene, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+        let checkout = bool_param(params.clone(), "checkout", false)
+        if checkout.1 is .Some(e) { return (.None, .Some(e)) }
+        let branch = BranchState {
+            name: name.clone()
+            handle: slot.next_branch_handle
+            generation: slot.generation
+            base_revision: slot.main.scene.revision()
+            state: WorkState { scene: slot.main.scene.clone(), undo: [], redo: [] }
+        }
+        session.slots[slot_at].next_branch_handle += 1
+        session.slots[slot_at].branches.push(branch.clone())
+        if checkout.0 { session.slots[slot_at].active_branch = .Some(name.clone()) }
+        return (.Some(branch_handle_json(session.slots[slot_at].clone(), branch)), .None)
+    }
+    if method == "branch.checkout" {
+        if check_known_fields(params.clone(), ["name"]) is .Some(e) { return (.None, .Some(e)) }
+        let named = name_param(params.clone(), "name", false)
+        if named.1 is .Some(e) { return (.None, .Some(e)) }
+        if named.0 is .Some(name) {
+            let slot = session.slots[slot_at].clone()
+            if branch_index(slot.clone(), name.clone()) is .Some(index) {
+                let branch = slot.branches[index].clone()
+                if branch.generation != slot.generation {
+                    return (.None, .Some(stale_branch_error(slot.clone(), branch)))
+                }
+                session.slots[slot_at].active_branch = .Some(name.clone())
+                return (.Some(branch_handle_json(slot.clone(), branch)), .None)
+            }
+            return (.None, .Some(protocol_error(rpc_branch_not_found(), "Branch not found", "no branch named ${name}")))
+        }
+        session.slots[slot_at].active_branch = .None
+        let slot = session.slots[slot_at].clone()
+        return (.Some(Json.Object([
+            JsonField { key: "scene", value: Json.Text(slot.name.clone()) }
+            JsonField { key: "active_branch", value: Json.Null }
+            JsonField { key: "generation", value: json_number(slot.generation) }
+            JsonField { key: "revision", value: json_number(slot.main.scene.revision()) }
+        ])), .None)
+    }
+    if method == "branch.discard" {
+        if check_known_fields(params.clone(), ["name"]) is .Some(e) { return (.None, .Some(e)) }
+        let named = name_param(params.clone(), "name", true)
+        if named.1 is .Some(e) { return (.None, .Some(e)) }
+        let name = named.0 ?? return (.None, .Some(invalid_params("name is required")))
+        let slot = session.slots[slot_at].clone()
+        if branch_index(slot.clone(), name.clone()) is .Some(index) {
+            let kept: Vec<BranchState> = []
+            for i in 0..slot.branches.len() {
+                if i != index { kept.push(slot.branches[i].clone()) }
+            }
+            session.slots[slot_at].branches = move kept
+            if session.slots[slot_at].active_branch is .Some(active) {
+                if active == name { session.slots[slot_at].active_branch = .None }
+            }
+            return (.Some(Json.Object([
+                JsonField { key: "discarded", value: Json.Text(name.clone()) }
+                JsonField { key: "revision", value: json_number(session.slots[slot_at].main.scene.revision()) }
+                JsonField { key: "generation", value: json_number(session.slots[slot_at].generation) }
+            ])), .None)
+        }
+        return (.None, .Some(protocol_error(rpc_branch_not_found(), "Branch not found", "no branch named ${name}")))
+    }
+    if method == "branch.commit" {
+        if check_known_fields(params.clone(), ["name", "force", "expected_revision", "generation"]) is .Some(e) { return (.None, .Some(e)) }
+        let named = name_param(params.clone(), "name", true)
+        if named.1 is .Some(e) { return (.None, .Some(e)) }
+        let name = named.0 ?? return (.None, .Some(invalid_params("name is required")))
+        let force = bool_param(params.clone(), "force", false)
+        if force.1 is .Some(e) { return (.None, .Some(e)) }
+        let slot = session.slots[slot_at].clone()
+        if branch_index(slot.clone(), name.clone()) is .Some(index) {
+            let branch = slot.branches[index].clone()
+            if params.clone().field("generation") is .Some(v) {
+                if v.as_u64() is .Some(expected_generation) {
+                    if expected_generation != slot.generation {
+                        return (.None, .Some(protocol_error(rpc_branch_conflict(), "Branch conflict",
+                            "handle generation ${expected_generation} does not match current project generation ${slot.generation}")))
+                    }
+                } else {
+                    return (.None, .Some(invalid_params("generation must be a non-negative integer")))
+                }
+            }
+            if branch.generation != slot.generation {
+                return (.None, .Some(stale_branch_error(slot.clone(), branch.clone())))
+            }
+            if revision_guard(slot.main.scene, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+            if slot.main.scene.revision() != branch.base_revision && !force.0 {
+                return (.None, .Some(protocol_error(rpc_branch_conflict(), "Branch conflict",
+                    "mainline moved from base revision ${branch.base_revision} to ${slot.main.scene.revision()} since branch ${name} was created; re-branch or commit with force")))
+            }
+            // Commit as one undoable mainline step under a fresh revision.
+            let snapshot = slot.main.scene.clone()
+            let committed = branch.state.scene.clone()
+            let next = slot.main.scene.revision() + 1
+            if committed.revision() >= next { next = committed.revision() + 1 }
+            committed.revision = next
+            committed.geometry_revision = slot.main.scene.geometry_revision + 1
+            committed.placement_revision = slot.main.scene.placement_revision + 1
+            committed.checkpoint_generation = slot.main.scene.checkpoint_generation + 1
+            committed.history_generation = slot.main.scene.history_generation + 1
+            committed.cached_bvh = .None
+            committed.cached_tlas = .None
+            committed.dirty_objects = []
+            session.slots[slot_at].main.scene = move committed
+            push_undo(mut session.slots[slot_at].main, move snapshot)
+            let kept: Vec<BranchState> = []
+            for i in 0..slot.branches.len() {
+                if i != index { kept.push(slot.branches[i].clone()) }
+            }
+            session.slots[slot_at].branches = move kept
+            if session.slots[slot_at].active_branch is .Some(active) {
+                if active == name { session.slots[slot_at].active_branch = .None }
+            }
+            let after = session.slots[slot_at].clone()
+            return (.Some(Json.Object([
+                JsonField { key: "committed", value: Json.Text(name.clone()) }
+                JsonField { key: "handle", value: json_number(branch.handle) }
+                JsonField { key: "generation", value: json_number(after.generation) }
+                JsonField { key: "base_revision", value: json_number(branch.base_revision) }
+                JsonField { key: "revision", value: json_number(after.main.scene.revision()) }
+                JsonField { key: "object_count", value: json_number(after.main.scene.object_count()) }
+                JsonField { key: "live_object_count", value: json_number(after.main.scene.live_object_count()) }
+            ])), .None)
+        }
+        return (.None, .Some(protocol_error(rpc_branch_not_found(), "Branch not found", "no branch named ${name}")))
+    }
+    (.None, .Some(protocol_error(rpc_method_not_found(), "Method not found", "unknown operation: ${method}")))
+}
+
+// Full session dispatch for one operation. Routing params accepted on
+// every operation: "scene" (slot name), "branch" (branch name, or null
+// for mainline; absent means the checked-out branch if any) and
+// "idempotency_key" (mutating operations). project.open always targets
+// the slot mainline and advances its generation on success.
+pub fn ProtocolSession.execute(mut session: ProtocolSession, method: str, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    match params.clone() {
+        .Object(_) => {}
+        _ => { return (.None, .Some(invalid_params("params must be an object"))) }
+    }
+    let known = is_session_op(method.clone())
+    let mutates = session_op_mutates(method.clone())
+    if operation_lookup(method.clone()) is .Some(found) {
+        known = true
+        mutates = found.mutates
+    }
+    if !known {
+        return (.None, .Some(protocol_error(rpc_method_not_found(), "Method not found", "unknown operation: ${method}")))
+    }
+    // Resolve slot.
+    let slot_at = session.active
+    if params.clone().field("scene") is .Some(v) {
+        if v.as_text() is .Some(name) {
+            if slot_index(session, name.clone()) is .Some(index) { slot_at = index } else {
+                return (.None, .Some(protocol_error(rpc_scene_not_found(), "Scene not found", "no scene named ${name} in this session")))
+            }
+        } else {
+            return (.None, .Some(invalid_params("scene must be a scene name string")))
+        }
+    }
+    // Resolve branch routing for scene operations.
+    let branch_name: Option<str> = .None
+    let branch_explicit = params.has_field("branch")
+    if branch_explicit {
+        if params.clone().field("branch") is .Some(v) {
+            if v.clone().is_null() {
+                branch_name = .None
+            } else if v.as_text() is .Some(name) {
+                if !valid_session_name(name.clone()) {
+                    return (.None, .Some(invalid_params("branch must be a branch name string or null")))
+                }
+                branch_name = .Some(name)
+            } else {
+                return (.None, .Some(invalid_params("branch must be a branch name string or null")))
+            }
+        }
+    } else if !is_session_op(method.clone()) && method != "project.open" {
+        branch_name = session.slots[slot_at].active_branch.clone()
+    }
+    if is_session_op(method.clone()) && branch_explicit {
+        return (.None, .Some(invalid_params("branch routing does not apply to ${method}; pass name instead")))
+    }
+    if method == "project.open" && branch_name.is_some() {
+        return (.None, .Some(invalid_params("project.open targets the mainline; pass branch: null")))
+    }
+    let branch_at: Option<u64> = .None
+    if branch_name is .Some(name) {
+        let slot = session.slots[slot_at].clone()
+        if branch_index(slot.clone(), name.clone()) is .Some(index) {
+            branch_at = .Some(index)
+            let branch = slot.branches[index].clone()
+            if branch.generation != slot.generation {
+                return (.None, .Some(stale_branch_error(slot.clone(), branch)))
+            }
+        } else {
+            return (.None, .Some(protocol_error(rpc_branch_not_found(), "Branch not found", "no branch named ${name}")))
+        }
+    }
+    // Idempotency: lookup before execution, record after success.
+    let idem_key: Option<str> = .None
+    if params.clone().field("idempotency_key") is .Some(v) {
+        if v.as_text() is .Some(key) {
+            if key.len() == 0 || key.len() > 128 {
+                return (.None, .Some(invalid_params("idempotency_key must be 1-128 chars")))
+            }
+            idem_key = .Some(key)
+        } else {
+            return (.None, .Some(invalid_params("idempotency_key must be a string")))
+        }
+    }
+    let fingerprint = ""
+    if idem_key is .Some(key) {
+        if !mutates {
+            return (.None, .Some(invalid_params("idempotency_key applies to mutating operations only")))
+        }
+        let slot = session.slots[slot_at].clone()
+        let branch_label = ""
+        if branch_name is .Some(name) { branch_label = name.clone() }
+        let body = params_without(params.clone(), "idempotency_key", "scene", "branch")
+        fingerprint = "${method}|${slot.name}|${branch_label}|${json_canonical(move body).encode()}"
+        for record in session.records {
+            if record.key == key {
+                if record.fingerprint == fingerprint {
+                    return (.Some(result_with_field(record.result.clone(), "idempotent_replay", Json.Bool(true))), .None)
+                }
+                return (.None, .Some(protocol_error(rpc_idempotency_conflict(), "Idempotency conflict",
+                    "idempotency_key ${key} was already used for a different request")))
+            }
+        }
+    }
+    let routed = params_without(params.clone(), "scene", "branch", "idempotency_key")
+    let outcome = (.None, .Some(rejected("unreachable")))
+    if is_session_op(method.clone()) {
+        outcome = execute_session_op(mut session, slot_at, method.clone(), routed)
+    } else if branch_at is .Some(index) {
+        outcome = execute_on_state(mut session.slots[slot_at].branches[index].state, method.clone(), routed)
+    } else {
+        outcome = execute_on_state(mut session.slots[slot_at].main, method.clone(), routed)
+    }
+    if outcome.1.is_none() {
+        // Generation/project identity bookkeeping for authored documents.
+        if method == "project.open" {
+            session.slots[slot_at].generation += 1
+            if outcome.0 is .Some(result) {
+                if result.clone().field("project_id") is .Some(v) {
+                    if v.as_text() is .Some(id) { session.slots[slot_at].project_id = id }
+                }
+                outcome = (.Some(result_with_field(result_with_field(result, "generation",
+                    json_number(session.slots[slot_at].generation)), "scene",
+                    Json.Text(session.slots[slot_at].name.clone()))), .None)
+            }
+        }
+        if method == "project.save" && branch_at.is_none() {
+            if outcome.0 is .Some(result) {
+                if result.clone().field("project_id") is .Some(v) {
+                    if v.as_text() is .Some(id) { session.slots[slot_at].project_id = id }
+                }
+            }
+        }
+        if idem_key is .Some(key) {
+            if outcome.0 is .Some(result) {
+                session.records.push(IdempotencyRecord {
+                    key: key.clone(), fingerprint: fingerprint.clone(), result: result.clone()
+                })
+                while session.records.len() > session_idempotency_limit() {
+                    let kept: Vec<IdempotencyRecord> = []
+                    for i in 1..session.records.len() { kept.push(session.records[i].clone()) }
+                    session.records = move kept
+                }
+            }
+        }
+    }
+    outcome
+}
+
+// JSON-RPC dispatch through the session (single, array, notification),
+// mirroring protocol_dispatch framing.
+pub fn ProtocolSession.dispatch(mut session: ProtocolSession, text: str) -> str {
+    if json_parse(text) is .Some(document) {
+        match document.clone() {
+            .Array(entries) => {
+                if entries.len() == 0 {
+                    return rpc_error_response(Json.Null, protocol_error(rpc_invalid_request(), "Invalid Request", "batch must not be empty"), session.revision()).encode()
+                }
+                if entries.len() > 256 {
+                    return rpc_error_response(Json.Null, protocol_error(rpc_invalid_request(), "Invalid Request", "batch exceeds the 256-entry limit"), session.revision()).encode()
+                }
+                let responses: Vec<Json> = []
+                for entry in move entries {
+                    if session_dispatch_one(mut session, entry) is .Some(response) {
+                        responses.push(response)
+                    }
+                }
+                if responses.len() == 0 { return "" }
+                return Json.Array(responses).encode()
+            }
+            _ => {
+                if session_dispatch_one(mut session, document) is .Some(response) {
+                    return response.encode()
+                }
+                return ""
+            }
+        }
+    }
+    rpc_error_response(Json.Null, protocol_error(rpc_parse_error(), "Parse error", "input is not valid JSON within protocol limits"), session.revision()).encode()
+}
+
+fn session_dispatch_one(mut session: ProtocolSession, request: Json) -> Option<Json> {
+    let is_object = false
+    match request.clone() {
+        .Object(_) => { is_object = true }
+        _ => {}
+    }
+    if !is_object {
+        return .Some(rpc_error_response(Json.Null, protocol_error(rpc_invalid_request(), "Invalid Request", "request must be an object"), session.revision()))
+    }
+    let has_id = request.has_field("id")
+    let id = Json.Null
+    if request.clone().field("id") is .Some(value) { id = value }
+    if has_id && !rpc_id_valid(id.clone()) {
+        return .Some(rpc_error_response(Json.Null, protocol_error(rpc_invalid_request(), "Invalid Request", "id must be a string, number or null"), session.revision()))
+    }
+    let version_ok = false
+    if request.clone().field("jsonrpc") is .Some(v) {
+        if v.as_text() is .Some(text) {
+            if text == "2.0" { version_ok = true }
+        }
+    }
+    if !version_ok {
+        if !has_id { return .None }
+        return .Some(rpc_error_response(id, protocol_error(rpc_invalid_request(), "Invalid Request", "jsonrpc must be \"2.0\""), session.revision()))
+    }
+    for key in request.clone().keys() {
+        if key != "jsonrpc" && key != "id" && key != "method" && key != "params" {
+            if !has_id { return .None }
+            return .Some(rpc_error_response(id, protocol_error(rpc_invalid_request(), "Invalid Request", "unknown request field: ${key}"), session.revision()))
+        }
+    }
+    let method = ""
+    if request.clone().field("method") is .Some(v) {
+        if v.as_text() is .Some(name) { method = name.clone() }
+    }
+    if method.len() == 0 {
+        if !has_id { return .None }
+        return .Some(rpc_error_response(id, protocol_error(rpc_invalid_request(), "Invalid Request", "method must be a non-empty string"), session.revision()))
+    }
+    let params = Json.Object([])
+    if request.clone().field("params") is .Some(v) {
+        match v.clone() {
+            .Object(_) => { params = v }
+            _ => {
+                if !has_id { return .None }
+                return .Some(rpc_error_response(id, invalid_params("params must be an object (named parameters only)"), session.revision()))
+            }
+        }
+    }
+    let outcome = session.execute(method, params)
+    if !has_id { return .None }
+    if outcome.1 is .Some(error) {
+        return .Some(rpc_error_response(id, error, session.revision()))
+    }
+    if outcome.0 is .Some(result) {
+        return .Some(rpc_result_response(id, result))
+    }
+    .Some(rpc_error_response(id, protocol_error(rpc_internal_error(), "Internal error", "operation produced neither result nor error"), session.revision()))
+}
