@@ -44,6 +44,12 @@ does not close any acceptance checkbox on its own.
   are bounded to 256×256 pixels, 16 samples and 32 lights per request
   so responses stay transport-sized. A fixed seed reproduces identical
   response bytes.
+- Frame sequences (Gate B): `render.sequence` renders a deterministic
+  rational-timebase frame range (animation/cloners evaluated per
+  frame on a pinned clone, cached TLAS built once and refit across
+  frames) and returns a per-frame AOV manifest with digests instead
+  of frame images; the same request runs as a frame-chunked
+  cooperative job. See `docs/gate-b-title.md`.
 
 ## Conventions
 
