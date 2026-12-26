@@ -51,8 +51,12 @@ objects report zero `inspect_defects` defects. Bevels that would
 self-intersect reject. `size` is the em size; layout supports
 Unicode codepoints through cmap, kern pairs, tracking, leading,
 word wrap and alignment. Text ops take an optional `font` ID
-(`text.measure`/`text.create`/`text.on_spline`); per-glyph meshes
-support per-glyph animation. Font assets and the text→font
+(`text.measure`/`text.create`/`text.on_spline`/`text.create_glyphs`).
+`text.create_glyphs` creates one centred object per glyph (mesh
+centred on its bounding box, pose origin at layout origin +
+centre, so rotation spins in place) with an authored glyph record
+per object for in-place wording edits and project round-trip;
+spaces produce no object. The stroke font supports the same op. Font assets and the text→font
 reference persist in `blood-project/1` (digest verified on open;
 font-free documents stay byte-identical), and wording edits after
 reopen rebuild from the stored font/style/spline placement.
@@ -81,9 +85,10 @@ punctuation, space). Missing glyphs reject.
 - `text_glyph_meshes`: one mesh per glyph for per-glyph animation.
 - `text_on_spline` / `text_glyphs_on_spline`: title text wrapped along
   a spline path; text longer than the spline rejects.
-- Scene: `Scene.add_text`, `Scene.add_text_glyphs`,
-  `Scene.add_text_on_spline`. Protocol: `text.measure`, `text.create`,
-  `text.on_spline`.
+- Scene: `Scene.add_text`, `Scene.add_text_glyphs` (centred,
+  authored glyph records), `Scene.add_text_on_spline`. Protocol:
+  `text.measure`, `text.create`, `text.create_glyphs`,
+  `text.on_spline`, `text.set_content`, `text.inspect`.
 
 ## Limitations
 

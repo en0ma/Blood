@@ -2,9 +2,11 @@
 """Gate B motion-design title fixture (external-agent example).
 
 Builds a five-second broadcast title purely through generic protocol
-operations (spline arc + text.on_spline, cloner + time effector,
-keyframed animation channels), renders 120 frames at 24 fps through
-the deterministic render.sequence pipeline, and proves:
+operations (synthetic glyf font generated in-tool + font.import +
+text.create_glyphs centred per-glyph objects, cloner + time
+effector, staggered position/rotation keyframes), renders 120
+frames at 24 fps through the deterministic render.sequence
+pipeline, and proves:
 
   * chunked sequence job (with cancel/resume) == one-shot manifest
   * authored save mid-sequence, fresh-process reopen, second half ==
@@ -12,9 +14,11 @@ the deterministic render.sequence pipeline, and proves:
   * seeking (frame 119 then 0) == sequential playback digests
   * a hidden-title defect is detected from manifest + AOV evidence
     and repaired on a preview branch preserving unrelated IDs
-  * wording/timing revision after reload: a retimed branch changes
-    frame digests while the authored source keys stay untouched,
-    and undo restores the mainline
+  * wording/timing revision after reload: in-place key retime and
+    per-glyph wording edit on branches change frame digests while
+    authored source keys/wording stay untouched after discard
+  * filled glyphs are defect-clean (inspect.defects == 0), unlike
+    the v1 stroke-font title's glyph-joint intersections
 
 Frame images are not transported; the per-frame AOV manifest
 (digests, coverage, depth range, object/material presence) is the
@@ -25,6 +29,8 @@ Exit code 0 only when every assertion passes.
 """
 
 import argparse
+import base64
+import struct
 import collections
 import hashlib
 import json
@@ -47,8 +53,10 @@ LIGHTS = [
 SEQ = dict(width=WIDTH, height=HEIGHT, samples=SAMPLES, seed=SEED,
            camera=CAMERA, lights=LIGHTS, animation=0, cloners=[0],
            fps_num=FPS_NUM, fps_den=FPS_DEN)
-REQUIRED_OPS = {"protocol.discover", "spline.create", "spline.inspect",
-                "text.measure", "text.on_spline", "object.create_box",
+REQUIRED_OPS = {"protocol.discover", "font.import", "font.inspect",
+                "text.measure", "text.create_glyphs", "text.inspect",
+                "text.set_content", "animate.edit_keys",
+                "object.create_box",
                 "material.preset", "material.assign",
                 "mograph.create_cloner", "mograph.add_effector",
                 "animate.create", "animate.bind", "animate.sample",
@@ -58,6 +66,132 @@ REQUIRED_OPS = {"protocol.discover", "spline.create", "spline.inspect",
                 "object.set_visible", "scene.describe",
                 "inspect.defects", "job.submit", "job.poll",
                 "job.cancel", "job.resume"}
+
+
+# --- Synthetic glyf font (generated in-tool, no bundled font) -----
+# Block-letter outlines for the title + wording-edit letters.
+# unitsPerEm=1000, cap height 700, advance 700 (space 300).
+_GLYPHS = {
+    ".notdef": ([[(50, 0), (550, 0), (550, 700), (50, 700)]], 700),
+    " ": ([], 300),
+    "A": ([[(0, 0), (300, 700), (600, 0)],
+           [(220, 180), (380, 180), (300, 420)]], 700),
+    "B": ([[(0, 0), (600, 0), (600, 700), (0, 700)],
+           [(150, 400), (150, 580), (450, 580), (450, 400)],
+           [(150, 120), (150, 300), (450, 300), (450, 120)]], 700),
+    "D": ([[(0, 0), (400, 0), (600, 200), (600, 500), (400, 700), (0, 700)],
+           [(150, 180), (150, 520), (350, 520), (450, 400), (450, 300),
+            (350, 180)]], 700),
+    "L": ([[(0, 0), (600, 0), (600, 180), (180, 180), (180, 700),
+            (0, 700)]], 700),
+    "O": ([[(150, 0), (450, 0), (600, 150), (600, 550), (450, 700),
+            (150, 700), (0, 550), (0, 150)],
+           [(200, 180), (200, 520), (400, 520), (400, 180)]], 700),
+    "V": ([[(0, 700), (180, 700), (300, 180), (420, 700), (600, 700),
+            (380, 0), (220, 0)]], 700),
+}
+_GLYPH_ORDER = [".notdef", " ", "A", "B", "D", "L", "O", "V"]
+_KERN = {("L", "O"): -40, ("O", "O"): -20, ("B", "L"): -20}
+
+
+def _u16(v):
+    return struct.pack(">H", v & 0xFFFF)
+
+
+def _i16(v):
+    return struct.pack(">h", v)
+
+
+def _u32(v):
+    return struct.pack(">I", v & 0xFFFFFFFF)
+
+
+def synthetic_font_base64():
+    """Minimal TrueType (glyf, cmap format 4, kern format 0)."""
+    glyphs = [_GLYPHS[name] for name in _GLYPH_ORDER]
+    # glyf + loca (long format)
+    glyf = b""
+    loca = []
+    for contours, _advance in glyphs:
+        loca.append(len(glyf))
+        if not contours:
+            continue
+        points = [pt for contour in contours for pt in contour]
+        xs = [pt[0] for pt in points]
+        ys = [pt[1] for pt in points]
+        ends = []
+        total = 0
+        for contour in contours:
+            total += len(contour)
+            ends.append(total - 1)
+        blob = _i16(len(contours)) + _i16(min(xs)) + _i16(min(ys))
+        blob += _i16(max(xs)) + _i16(max(ys))
+        for end in ends:
+            blob += _u16(end)
+        blob += _u16(0)  # instructions
+        blob += bytes([0x01] * len(points))  # on-curve, int16 deltas
+        prev = 0
+        for x in xs:
+            blob += _i16(x - prev)
+            prev = x
+        prev = 0
+        for y in ys:
+            blob += _i16(y - prev)
+            prev = y
+        if len(blob) % 2:
+            blob += b"\0"
+        glyf += blob
+    loca.append(len(glyf))
+    loca_blob = b"".join(_u32(off) for off in loca)
+    # cmap format 4: one segment per mapped char + terminator
+    mapped = sorted((ord(name), i) for i, name in enumerate(_GLYPH_ORDER)
+                    if len(name) == 1)
+    segs = [(cp, cp, gid - cp) for cp, gid in mapped]
+    segs.append((0xFFFF, 0xFFFF, 1))
+    seg_count = len(segs)
+    cmap4 = _u16(4) + _u16(16 + 8 * seg_count) + _u16(0)
+    cmap4 += _u16(seg_count * 2) + _u16(0) + _u16(0) + _u16(0)
+    cmap4 += b"".join(_u16(end) for _s, end, _d in segs)
+    cmap4 += _u16(0)
+    cmap4 += b"".join(_u16(start) for start, _e, _d in segs)
+    cmap4 += b"".join(_i16(delta) for _s, _e, delta in segs)
+    cmap4 += b"".join(_u16(0) for _ in segs)
+    cmap = _u16(0) + _u16(1) + _u16(3) + _u16(1) + _u32(12) + cmap4
+    head = bytearray(54)
+    struct.pack_into(">I", head, 12, 0x5F0F3CF5)
+    struct.pack_into(">H", head, 18, 1000)  # unitsPerEm
+    struct.pack_into(">h", head, 50, 1)  # loca long format
+    hhea = bytearray(36)
+    struct.pack_into(">h", hhea, 4, 800)
+    struct.pack_into(">h", hhea, 6, -200)
+    struct.pack_into(">H", hhea, 34, len(glyphs))
+    hmtx = b"".join(_u16(adv) + _i16(0) for _c, adv in glyphs)
+    maxp = _u32(0x00010000) + _u16(len(glyphs)) + bytes(26)
+    kern_pairs = sorted(
+        (_GLYPH_ORDER.index(a), _GLYPH_ORDER.index(b), v)
+        for (a, b), v in _KERN.items())
+    kern_sub = _u16(0) + _u16(14 + 6 * len(kern_pairs)) + _u16(0x0001)
+    kern_sub += _u16(len(kern_pairs)) + _u16(0) + _u16(0) + _u16(0)
+    for left, right, value in kern_pairs:
+        kern_sub += _u16(left) + _u16(right) + _i16(value)
+    kern = _u16(0) + _u16(1) + kern_sub
+    tables = [(b"cmap", cmap), (b"glyf", glyf), (b"head", bytes(head)),
+              (b"hhea", bytes(hhea)), (b"hmtx", hmtx),
+              (b"kern", kern), (b"loca", loca_blob), (b"maxp", maxp)]
+    offset = 12 + 16 * len(tables)
+    directory = b""
+    body = b""
+    for tag, blob in tables:
+        if offset % 4:
+            pad = 4 - offset % 4
+            body += b"\0" * pad
+            offset += pad
+        directory += tag + _u32(0) + _u32(offset) + _u32(len(blob))
+        body += blob
+        offset += len(blob)
+    header = _u32(0x00010000) + _u16(len(tables)) + _u16(0) * 3
+    return base64.b64encode(header + directory + body).decode()
+
 
 
 class FixtureFailure(Exception):
@@ -75,12 +209,12 @@ class Engine:
         self.revision = 0
         self.transcript = transcript
 
-    def call(self, op, guard=False, expect_error=None, **params):
+    def call(self, _method, guard=False, expect_error=None, **params):
         self.next_id += 1
         if guard:
             params["expected_revision"] = self.revision
         request = {"jsonrpc": "2.0", "id": self.next_id,
-                   "method": op, "params": params}
+                   "method": _method, "params": params}
         started = time.perf_counter()
         self.proc.stdin.write(json.dumps(request) + "\n")
         self.proc.stdin.flush()
@@ -88,21 +222,21 @@ class Engine:
         ms = (time.perf_counter() - started) * 1000.0
         if not line:
             raise FixtureFailure(
-                f"{op}: engine closed stdout; stderr: "
+                f"{_method}: engine closed stdout; stderr: "
                 f"{self.proc.stderr.read()[:400]}")
         response = json.loads(line)
-        self.transcript.append({"method": op, "ms": round(ms, 3)})
+        self.transcript.append({"method": _method, "ms": round(ms, 3)})
         if response.get("id") != self.next_id:
-            raise FixtureFailure(f"{op}: id mismatch {response}")
+            raise FixtureFailure(f"{_method}: id mismatch {response}")
         if "error" in response:
             code = response["error"]["code"]
             if expect_error is not None and code == expect_error:
                 return response["error"]
             raise FixtureFailure(
-                f"{op}: error {code} {response['error']}")
+                f"{_method}: error {code} {response['error']}")
         if expect_error is not None:
             raise FixtureFailure(
-                f"{op}: expected error {expect_error}, got success")
+                f"{_method}: expected error {expect_error}, got success")
         result = response["result"]
         if isinstance(result, dict) and "revision" in result:
             self.revision = result["revision"]
@@ -181,37 +315,60 @@ class Fixture:
                                size=[14, 7, 0.2], origin=[0, 2.2, -1.6])
         ground = engine.call("object.create_box", guard=True,
                              size=[14, 0.2, 8], origin=[0, -0.1, 2])
-        spline = engine.call(
-            "spline.create", guard=True, kind=2,
-            points=[[-3.2, 1.3, 0], [-1.6, 2.1, 0],
-                    [1.6, 2.1, 0], [3.2, 1.3, 0]])
-        inspected = engine.call("spline.inspect",
-                                spline=spline["spline"])
-        measured = engine.call("text.measure", text="BLOOD", size=1.4)
-        arc = inspected["length"]
+        imported = engine.call("font.import", guard=True,
+                               data_base64=synthetic_font_base64())
+        self.check(imported["font"] == 0 and imported["glyphs"] == 8
+                   and imported["mapped"] == 7
+                   and imported["kern_pairs"] == 3,
+                   f"font import {imported}")
+        font_info = engine.call("font.inspect", font=0)
+        self.check(font_info["digest"] == imported["digest"],
+                   "font digest stable")
+        measured = engine.call("text.measure", font=0, text="BLOOD",
+                               size=1.4)
         width = measured["width"]
-        self.check(0 < width < arc,
-                   f"title width {width} fits spline arc {arc}")
+        self.check(measured["glyphs"] == 5 and 3.0 < width < 6.0,
+                   f"title measure {measured}")
         title = engine.call(
-            "text.on_spline", guard=True, text="BLOOD",
-            spline=spline["spline"], size=1.4, depth=0.22,
-            stroke=0.16, segments=96, start=(arc - width) / 2.0)
-        self.check(title["faces"] > 100, "title geometry faces")
+            "text.create_glyphs", guard=True, font=0, text="BLOOD",
+            size=1.4, depth=0.22, bevel=0.03,
+            origin=[-width / 2.0, 1.05, 0])
+        glyph_ids = title["objects"]
+        self.check(glyph_ids == [2, 3, 4, 5, 6],
+                   f"glyph object IDs {glyph_ids}")
+        self.check(all(f > 20 for f in title["faces"]),
+                   f"glyph faces {title['faces']}")
+        origins = title["origins"]
+        self.check(all(origins[i][0] < origins[i + 1][0]
+                       for i in range(4)),
+                   f"glyph origins increase {origins}")
+        for i, glyph_id in enumerate(glyph_ids):
+            record = engine.call("text.inspect", object=glyph_id)
+            self.check(record["text"] == "BLOOD"[i]
+                       and record["glyph_index"] == i
+                       and record["font"] == 0,
+                       f"glyph record {i}: {record}")
         accent = engine.call("object.create_box", guard=True,
                              size=[0.22, 0.22, 0.22], origin=[0, 0.55, 0])
         self.check((backdrop["object"], ground["object"],
-                    title["object"], accent["object"]) == (0, 1, 2, 3),
+                    accent["object"]) == (0, 1, 7),
                    "authored object IDs")
 
-        for preset, target in (("rubber", 0), ("rubber", 1),
-                               ("ceramic", 2), ("brushed_metal", 3)):
-            material = engine.call("material.preset", guard=True,
-                                   preset=preset)
+        materials = {}
+        for preset in ("rubber", "ceramic", "brushed_metal"):
+            materials[preset] = engine.call(
+                "material.preset", guard=True, preset=preset)["material"]
+        for target in (0, 1):
             engine.call("material.assign", guard=True, object=target,
-                        material=material["material"])
+                        material=materials["rubber"])
+        for target in glyph_ids:
+            engine.call("material.assign", guard=True, object=target,
+                        material=materials["ceramic"])
+        engine.call("material.assign", guard=True, object=7,
+                    material=materials["brushed_metal"])
 
         cloner = engine.call("mograph.create_cloner", guard=True,
-                             source=3, distribution="linear", count=9,
+                             source=7, distribution="linear", count=9,
                              step=[0.55, 0, 0], center=[-2.2, 0, 0],
                              seed=42)
         self.check(cloner["clones"] == 9, "cloner clone count")
@@ -221,40 +378,68 @@ class Fixture:
 
         animation = engine.call("animate.create", guard=True)
         self.check(animation["animation"] == 0, "animation ID")
-        # Title rises and settles; accent material emission pulses.
+        # Per-glyph staggered settle + in-place rotation; accent
+        # material emission pulses. Binding order per glyph:
+        # position.y, rotation.z, rotation.x (indices 3i, 3i+1, 3i+2).
+        for i, glyph_id in enumerate(glyph_ids):
+            base_y = origins[i][1]
+            start = i * 0.12
+            settle = 1.25 + start
+            engine.call("animate.bind", guard=True, animation=0,
+                        channel="position.y", target=glyph_id,
+                        layers=[{"weight": 1, "mode": "override", "keys": [
+                            {"time": 0, "value": base_y - 0.55,
+                             "interp": "bezier", "out_tangent": 0},
+                            {"time": settle, "value": base_y + 0.08,
+                             "interp": "bezier"},
+                            {"time": settle + 0.75, "value": base_y,
+                             "interp": "linear"},
+                            {"time": 5, "value": base_y,
+                             "interp": "linear"}]}])
+            tilt = -0.35 if i % 2 == 0 else 0.35
+            engine.call("animate.bind", guard=True, animation=0,
+                        channel="rotation.z", target=glyph_id,
+                        layers=[{"weight": 1, "mode": "override", "keys": [
+                            {"time": 0, "value": tilt, "interp": "bezier",
+                             "out_tangent": 0},
+                            {"time": settle, "value": 0,
+                             "interp": "linear"},
+                            {"time": 5, "value": 0, "interp": "linear"}]}])
+            engine.call("animate.bind", guard=True, animation=0,
+                        channel="rotation.x", target=glyph_id,
+                        layers=[{"weight": 1, "mode": "override", "keys": [
+                            {"time": 0, "value": 0.25, "interp": "bezier",
+                             "out_tangent": 0},
+                            {"time": settle, "value": 0,
+                             "interp": "linear"},
+                            {"time": 5, "value": 0, "interp": "linear"}]}])
         engine.call("animate.bind", guard=True, animation=0,
-                    channel="position.y", target=2,
-                    layers=[{"weight": 1, "mode": "override", "keys": [
-                        {"time": 0, "value": -0.55, "interp": "bezier",
-                         "out_tangent": 0},
-                        {"time": 1.25, "value": 0.08, "interp": "bezier"},
-                        {"time": 2.5, "value": 0, "interp": "linear"},
-                        {"time": 5, "value": 0, "interp": "linear"}]}])
-        engine.call("animate.bind", guard=True, animation=0,
-                    channel="material.emission.r", target=3,
+                    channel="material.emission.r",
+                    target=materials["brushed_metal"],
                     layers=[{"weight": 1, "mode": "override", "keys": [
                         {"time": 0, "value": 0.1, "interp": "linear"},
                         {"time": 2.5, "value": 0.9, "interp": "linear"},
                         {"time": 5, "value": 0.1, "interp": "linear"}]}])
-        sampled = engine.call("animate.sample", animation=0, time=2.5)
+        sampled = engine.call("animate.sample", animation=0, time=0)
         values = [v["value"] for v in sampled["values"]]
-        self.check(abs(values[0]) < 1e-9 and abs(values[1] - 0.9) < 1e-9,
-                   f"authored keys sample at t=2.5: {values}")
+        self.check(len(values) == 16, f"binding count {len(values)}")
+        self.check(abs(values[1] - (-0.35)) < 1e-9
+                   and abs(values[2] - 0.25) < 1e-9,
+                   f"rotation keys sample at t=0: {values[:3]}")
         described = engine.call("scene.describe")
         ids = [o["object"] for o in described["objects"]]
-        self.check(ids == list(range(13)), f"object IDs {ids}")
+        self.check(ids == list(range(17)), f"object IDs {ids}")
         defects = engine.call("inspect.defects")
-        # Stroke-font prisms overlap at glyph joints (documented in
-        # docs/splines-text.md), so the title reports intersection
-        # defects; every other object must be clean.
-        others = [d for d in defects["defects"]
-                  if d.get("object") not in (2, None)]
-        self.check(others == [],
-                   f"non-title defects {others[:3]}")
-        self.evidence["title_defects"] = len(defects["defects"])
+        # Filled glyphs are watertight: the whole title scene is
+        # defect-clean (v1 stroke title reported 512 joint defects).
+        self.check(defects["defects"] == [],
+                   f"title defects {defects['defects'][:3]}")
+        self.evidence["title_defects"] = 0
         self.evidence["object_ids"] = ids
-        self.evidence["title_faces"] = title["faces"]
-        self.evidence["spline_arc_length"] = arc
+        self.evidence["glyph_ids"] = glyph_ids
+        self.evidence["glyph_faces"] = title["faces"]
+        self.evidence["glyph_origins"] = origins
+        self.evidence["font_digest"] = imported["digest"]
         self.evidence["title_width"] = width
         self.evidence["build_revision"] = engine.revision
 
@@ -320,7 +505,7 @@ class Fixture:
 
     def second_half_and_proofs(self, engine, document, first_half):
         opened = engine.call("project.open", guard=True, data=document)
-        self.check(opened["objects"] == 13
+        self.check(opened["objects"] == 17
                    and opened["animations"] == 1
                    and opened["cloners"] == 1, "reopened counts")
         described = engine.call("scene.describe")
@@ -374,7 +559,7 @@ class Fixture:
     def defect_and_repair(self, engine, full):
         frame = 60
         baseline = full["frames"][frame]
-        engine.call("object.set_visible", guard=True, object=2,
+        engine.call("object.set_visible", guard=True, object=4,
                     visible=False)
         defect_revision = engine.revision
         broken = self.sequence(engine, frame, 1)["frames"][0]
@@ -386,25 +571,25 @@ class Fixture:
                    < baseline["objects_present"],
                    "defect drops object presence")
         self.check(broken["materials_present"]
-                   < baseline["materials_present"],
-                   "defect drops title material presence")
+                   <= baseline["materials_present"],
+                   "defect does not add materials")
         described = engine.call("scene.describe")
         hidden = [o["object"] for o in described["objects"]
                   if not o["visible"]]
-        self.check(hidden == [2], f"defect object via describe {hidden}")
+        self.check(hidden == [4], f"defect object via describe {hidden}")
         observed = engine.call(
             "observe.buffers", width=WIDTH, height=HEIGHT, samples=1,
             seed=SEED, camera=CAMERA, lights=LIGHTS,
             buffers=["object_ids"])
         objects = collections.Counter(observed["object_ids"])
-        self.check(objects[2] == 0, "title absent from object AOV")
+        self.check(objects[4] == 0, "glyph absent from object AOV")
         self.check(all(objects[i] > 0 for i in (0, 1)),
                    "backdrop/ground still present")
 
         repair = engine.call("branch.create", name="repair")
         self.check(repair["base_revision"] == defect_revision,
                    "repair branch base")
-        engine.call("object.set_visible", object=2, visible=True,
+        engine.call("object.set_visible", object=4, visible=True,
                     branch="repair",
                     expected_revision=repair["base_revision"])
         fixed = engine.call("render.sequence", branch="repair",
@@ -420,7 +605,7 @@ class Fixture:
         self.check(restored["frames"][0]["digest"] == baseline["digest"],
                    "committed repair restores frame on mainline")
         self.evidence["defect"] = {
-            "object": 2, "frame": frame,
+            "object": 4, "frame": frame,
             "valid_pixels_before": baseline["valid_pixels"],
             "valid_pixels_after": broken["valid_pixels"],
             "objects_before": baseline["objects_present"],
@@ -430,45 +615,87 @@ class Fixture:
         }
 
     def retime_after_reload(self, engine, full):
-        # Wording/timing revision path: retime on a preview branch,
-        # prove frames change, source keys untouched, discard, undo
-        # path on mainline still returns the authored sequence.
-        # No in-place key-edit/rebind operation exists yet (duplicate
-        # channel/target binds reject), so a timing revision is a
-        # new animation asset on the branch; recorded as a gap.
+        # Wording/timing revision after reload, in place: retime
+        # glyph B's settle keys and reword glyph D -> A on preview
+        # branches; frames change, authored source stays untouched
+        # after discard, mainline digests unchanged.
+        sampled = engine.call("animate.sample", animation=0, time=1.25)
+        source_values = [v["value"] for v in sampled["values"]]
+
         retime = engine.call("branch.create", name="retime")
-        created = engine.call("animate.create", branch="retime",
-                              expected_revision=retime["base_revision"])
-        engine.call("animate.bind", branch="retime",
-                    expected_revision=created["revision"],
-                    animation=created["animation"],
-                    channel="position.y", target=2,
-                    layers=[{"weight": 1, "mode": "override", "keys": [
-                        {"time": 0, "value": -0.55, "interp": "linear"},
-                        {"time": 2.5, "value": 0.08, "interp": "linear"},
-                        {"time": 5, "value": 0, "interp": "linear"}]}])
+        edited = engine.call(
+            "animate.edit_keys", branch="retime",
+            expected_revision=retime["base_revision"],
+            animation=0, binding=0, op="retime", dt=0.25,
+            time_factor=1.0)
         retimed = engine.call(
             "render.sequence", branch="retime", start_frame=30,
-            frame_count=1,
-            **dict(SEQ, animation=created["animation"]))
+            frame_count=1, **SEQ)
         self.check(retimed["frames"][0]["digest"]
                    != full["frames"][30]["digest"],
-                   "retimed branch changes frame 30")
-        sampled = engine.call("animate.sample", animation=0, time=1.25)
-        source_value = sampled["values"][0]["value"]
+                   "in-place retime changes frame 30")
         engine.call("branch.discard", name="retime")
         sampled = engine.call("animate.sample", animation=0, time=1.25)
-        self.check(sampled["values"][0]["value"] == source_value,
+        self.check([v["value"] for v in sampled["values"]]
+                   == source_values,
                    "authored source keys unchanged by branch retime")
         again = self.sequence(engine, 30, 1)
         self.check(again["frames"][0]["digest"]
                    == full["frames"][30]["digest"],
                    "mainline frame unchanged after retime discard")
+
+        reword = engine.call("branch.create", name="reword")
+        changed = engine.call(
+            "text.set_content", branch="reword",
+            expected_revision=reword["base_revision"],
+            object=6, text="A")
+        self.check(changed["object"] == 6, "glyph wording edit ID")
+        record = engine.call("text.inspect", branch="reword", object=6)
+        self.check(record["text"] == "A"
+                   and record["glyph_index"] == 4,
+                   f"branch glyph record {record}")
+        reworded = engine.call(
+            "render.sequence", branch="reword", start_frame=90,
+            frame_count=1, **SEQ)
+        self.check(reworded["frames"][0]["digest"]
+                   != full["frames"][90]["digest"],
+                   "per-glyph wording edit changes frame 90")
+        engine.call("branch.discard", name="reword")
+        record = engine.call("text.inspect", object=6)
+        self.check(record["text"] == "D",
+                   "mainline wording unchanged after reword discard")
+        again = self.sequence(engine, 90, 1)
+        self.check(again["frames"][0]["digest"]
+                   == full["frames"][90]["digest"],
+                   "mainline frame unchanged after reword discard")
+        # M16 temporal motion blur on a title frame: 180-degree
+        # shutter changes the digest and reports motion statistics.
+        blurred = engine.call(
+            "render.sequence", start_frame=12, frame_count=1,
+            shutter_seconds=1.0 / 48.0, shutter_phase=0.5,
+            temporal_samples=4, **SEQ)
+        entry = blurred["frames"][0]
+        self.check(entry["digest"] != full["frames"][12]["digest"],
+                   "motion blur changes frame 12 digest")
+        self.check(entry.get("motion_valid_pixels", 0) > 0
+                   and entry.get("max_motion_px", 0) > 0,
+                   f"motion statistics {entry}")
+        self.evidence["motion_blur"] = {
+            "frame": 12, "shutter_seconds": 1.0 / 48.0,
+            "temporal_samples": 4,
+            "motion_valid_pixels": entry["motion_valid_pixels"],
+            "mean_motion_px": entry["mean_motion_px"],
+            "max_motion_px": entry["max_motion_px"],
+            "blurred_digest": entry["digest"],
+            "still_digest": full["frames"][12]["digest"],
+        }
         self.evidence["retime"] = {
             "frame": 30,
-            "source_sample_t1_25": source_value,
             "retimed_digest": retimed["frames"][0]["digest"],
             "authored_digest": full["frames"][30]["digest"],
+            "reword_frame": 90,
+            "reworded_digest": reworded["frames"][0]["digest"],
+            "authored_wording_digest": full["frames"][90]["digest"],
         }
 
     def run(self):

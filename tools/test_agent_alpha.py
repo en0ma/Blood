@@ -162,13 +162,13 @@ class CliModes(unittest.TestCase):
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 500)
         self.assertEqual(data["evidence"]["object_ids"],
-                         list(range(13)))
+                         list(range(17)))
         self.assertEqual(data["evidence"]["full"]["distinct_digests"],
                          120)
         self.assertEqual(data["evidence"]["full"]["hierarchy_builds"], 1)
         self.assertGreaterEqual(
             data["evidence"]["full"]["hierarchy_refits"], 1)
-        self.assertEqual(data["evidence"]["defect"]["object"], 2)
+        self.assertEqual(data["evidence"]["defect"]["object"], 4)
         self.assertGreater(
             data["evidence"]["timing"]["per_frame_ms_median"], 0)
         for phase in ("build", "first_half_and_save",

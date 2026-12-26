@@ -58,7 +58,12 @@ replaces the slot with the sampled stack value, `additive` adds to the
 captured base. One binding per (channel, target) per animation.
 
 Channels: object `position.x/y/z`, object `scale.x/y/z` (basis column
-length; direction preserved, value must be > 0), material
+length; direction preserved, value must be > 0), object
+`rotation.x/y/z` (absolute Euler radians, R = Rz·Ry·Rx on scaled
+columns: writing one angle reconstructs the basis at the current
+column lengths, so scale is preserved, shear is dropped, repeated
+evaluation is idempotent, and near gimbal lock rotation.x reads 0
+with the freedom folded into rotation.z), material
 `roughness`/`metallic`/`base.r/g/b` (must stay in [0, 1]),
 `emission.r/g/b` (>= 0), and `light.intensity` (>= 0). Hierarchy is
 respected: animating a parent moves children through the existing
@@ -113,14 +118,20 @@ Authored text (`text.create` / `text.on_spline`) now records a
 the authored project document. `text.set_content` rebuilds the mesh
 from that record in place: object ID, pose, parent, material and
 visibility are preserved; face materials/UVs/selections from the old
-glyph topology are cleared. Per-glyph text objects have no single
-authored record and are not content-editable yet.
+glyph topology are cleared. Per-glyph objects from
+`text.create_glyphs` each carry an authored glyph record
+(single-glyph wording, layout index, centre; serialized in
+`blood-project/1`, whole-text records byte-identical to earlier
+writers), so `text.set_content` on a glyph replaces just that
+glyph centred at its existing pose origin — neighbours do not
+reflow and animation bindings survive.
 
 ## Limitations / remaining M06 gaps
 
-- Scalar parameter animation only: no quaternion/rotation-channel
-  tracks in bindings (pose `Motion` still covers TRS keyframes
-  separately), no constraints (aim/parent/spring), no drivers/
+- Scalar parameter animation only: Euler rotation channels exist
+  (above) but no quaternion tracks in bindings (pose `Motion`
+  still covers TRS keyframes separately), no constraints
+  (aim/parent/spring), no drivers/
   expressions, no motion-clip library or retargeting, no timeline
   markers/takes, and layer stacks are the only NLA blending (no clip
   time maps/masks on bindings yet) — remaining M25 scope.
