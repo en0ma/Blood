@@ -68,11 +68,48 @@ class CliModes(unittest.TestCase):
         self.assertEqual(bad.returncode, 1)
 
     def test_examples_match_golden_output(self):
-        for name in ("district", "product", "array"):
+        for name in ("district", "product", "array", "turntable"):
             proc = run_engine(["script", os.path.join(ROOT, "examples", f"{name}.jsonl")])
             self.assertEqual(proc.returncode, 0, f"{name}: {proc.stdout} {proc.stderr}")
             with open(os.path.join(ROOT, "examples", f"{name}.expected.jsonl")) as fh:
                 self.assertEqual(proc.stdout, fh.read(), name)
+
+    def test_turntable_reopens_in_fresh_process_edit_undo(self):
+        proc = run_engine(["script", os.path.join(ROOT, "examples", "turntable.jsonl")])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        document = None
+        for line in proc.stdout.splitlines():
+            result = json.loads(line).get("result", {})
+            if "document" in result:
+                document = result["document"]
+        self.assertIsNotNone(document)
+        lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "project.open",
+                        "params": {"expected_revision": 0, "data": document}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "scene.describe"}),
+        ]
+        proc = run_engine(["serve"], "\n".join(lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertEqual(out[0]["result"]["objects"], 7)
+        self.assertEqual(out[0]["result"]["cloners"], 1)
+        self.assertEqual(out[0]["result"]["animations"], 1)
+        revision = out[1]["result"]["revision"]
+        lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "project.open",
+                        "params": {"expected_revision": 0, "data": document}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "object.set_visible",
+                        "params": {"expected_revision": revision, "object": 0,
+                                   "visible": False}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "scene.undo",
+                        "params": {"expected_revision": revision + 1}}),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "scene.describe"}),
+        ]
+        proc = run_engine(["serve"], "\n".join(lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertTrue(out[2]["result"]["undone"])
+        self.assertNotIn('"visible":false', proc.stdout.splitlines()[-1].replace(" ", ""))
 
 
 class McpAdapter(unittest.TestCase):
