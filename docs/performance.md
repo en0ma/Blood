@@ -127,21 +127,46 @@ most of its cost at 10k (~1.3 ms of the ~2 ms).
 
 ## Render/observe
 
-`render_image` traces brute force over evaluated faces; it does
-not use the geometry BVH. Cost is pixels x faces x rays
-(sample + center + shadow):
+`render_image` now traces through the TLAS/BLAS hierarchy (one
+BLAS per geometry owner, shared by linked instances; TLAS over
+placements, built once per render call): primary, shadow,
+environment-occlusion and reflection rays are all accelerated,
+and at 1 spp the center AOV ray is shared with the shading ray.
+Hits are recomputed in world space after TLAS face selection, so
+shading inputs match the brute-force reference
+(`render_image_reference`, kept as the equivalence oracle)
+bit-for-bit when both paths select the same face; only grazing
+face selection / secondary-ray occlusion can differ, bounded by
+`render_accel_tests.blood` (exact IDs/depth/normals/lit/shadowed/
+coverage; exact RGB direct-only; RGB within a few
+environment-quadrature steps with environment/reflections on
+rotated/scaled fixtures).
 
-| Operation | Median |
-| --- | ---: |
-| Render 128x128, 1 spp, 100 instances (1,200 faces) | ~2.2–2.5 s |
-| Render 64x64, 1 spp, 1k instances (12,000 faces) | ~5.2–5.9 s |
+Before acceleration (brute force, same fixtures, previous
+report): 128x128 on 100 instances ~2.2–2.5 s; 64x64 on 1k
+instances ~5.2–5.9 s; 512px on 10k extrapolated to hours.
 
-Extrapolated, a 512px preview at 10k instances is hours, versus
-the Gate C target of < 1 s to first useful preview: **missed by
-orders of magnitude** until rendering consumes the BVH/TLAS.
-This is the single largest measured gap in this report. Observe
-buffers (IDs/depth/normals) ride the same rays, so they inherit
-the cost.
+After acceleration (this slice, shared VM, median of 3,
+`-O3`, 1 spp, directional light with shadows and reflections):
+
+| Operation | Median | Peak RSS |
+| --- | ---: | ---: |
+| Render 128x128, 100 instances (1,200 faces) | ~4.5 ms | 5.3 MiB |
+| Render 64x64, 1k instances (12,000 faces) | ~2.9 ms | 4.0 MiB |
+| Render 128x128, 1k instances | ~8.5 ms | 5.9 MiB |
+| Render 128x128, 10k instances (120,000 faces) | ~79 ms | 17.2 MiB |
+| Render 512x512, 10k instances | ~0.89 s | 85 MiB |
+| TLAS/BLAS build alone, 10k instances | ~18 ms | 14.4 MiB |
+
+That is roughly 500x (128px/100) to 1900x (64px/1k) faster than
+brute force on the same fixtures, and the 512px/10k first
+preview is inside the Gate C < 1 s target on this shared VM
+(median, hierarchy construction included) — still not a
+dedicated-hardware p95. Observe buffers ride the same rays.
+Remaining render cost at 10k is per-ray TLAS traversal plus the
+~18 ms hierarchy build per render call; a cached/refit TLAS
+across renders (the scene cache exists for other paths) is the
+next step if preview latency at small sizes matters.
 
 ## Gate A fixture measurements
 
@@ -162,7 +187,7 @@ before any threshold is enforced.
 | Gate C target | Measured | Status |
 | --- | --- | --- |
 | Warm transform + evaluation p95 < 100 ms @ 10k instances | Edit + refit median ~10 ms (shared VM) | Plausible, unverified p95 |
-| First useful 512px preview < 1 s @ 10k | Brute-force render; 128px @ 100 objects already ~2.4 s | **Missed** |
+| First useful 512px preview < 1 s @ 10k | TLAS render 512x512 @ 10k median ~0.89 s incl. hierarchy build (shared VM) | Plausible, unverified p95 |
 | 10k instances / 10M evaluated triangles | 10k instances = 120k faces measured; 10M triangles not yet fixtured | Open |
 | Project save/open at gate scale | Save rejects above ~3k instances (1 MiB bound) | **Missed** |
 | 2x faster median accepted revision vs C4D | No matched comparison run | Unverified |
@@ -171,8 +196,9 @@ before any threshold is enforced.
 
 1. Profile staged project open at 1k–3k objects; publish the
    decode/validation split.
-2. Render through the geometry BVH (or TLAS/BLAS) and re-measure
-   preview at 512px / 10k instances against the reference hits.
+2. Cache/refit the render TLAS across calls and re-measure
+   preview at 512px / 10k instances as a dedicated-hardware p95
+   against the reference hits.
 3. Compact authored transform encoding and/or raise the document
    bound with asset packaging; re-measure save/open at 10k.
 4. Registry/dispatch cost per protocol operation and 100-op batch

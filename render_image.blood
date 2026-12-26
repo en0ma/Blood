@@ -20,6 +20,21 @@ namespace spatial
 //   sRGB) encoded as PNG (in-repo encoder, stored zlib blocks) or binary
 //   PPM, plus base64 for protocol transport.
 //
+// Acceleration: render_image builds the scene TLAS/BLAS hierarchy
+// (Scene.object_hierarchy: one BLAS per geometry owner, shared by
+// linked instances, TLAS over placements) once per call and traces
+// primary, shadow, environment-occlusion and reflection rays through
+// it. render_image_reference keeps the brute-force evaluated-face
+// trace as the equivalence oracle; render_image falls back to it when
+// the hierarchy cannot be built (for example a non-invertible pose),
+// preserving behavior on degenerate scenes. Tie-breaking matches the
+// reference: nearest hit, then lowest object, then lowest face.
+// Hits are recomputed in world space after TLAS face selection
+// (trace_accelerated), so shading inputs match the reference
+// bit-for-bit when both paths select the same face; only grazing
+// face selection and grazing secondary-ray occlusion can differ,
+// bounded in render_accel_tests.blood.
+//
 // Limitations (documented in docs/rendering.md): no global illumination
 // beyond environment + one mirror bounce (M16), area lights are
 // single-sided rectangles without LTC, no transmission in this path,
@@ -364,7 +379,7 @@ struct LightSample {
 // One shadow-tested direct-light evaluation. Returns (radiance added,
 // lit count, shadowed count). Area lights average stratified points so
 // occlusion edges soften with the sample budget.
-fn direct_light(s: Scene, m: Material, point: Vec3, geometric: Vec3, normal: Vec3, view: Vec3, light: RenderLight, strata: u64) -> (Vec3, u64, u64) {
+fn direct_light(s: Scene, tree: Option<SceneAcceleration>, m: Material, point: Vec3, geometric: Vec3, normal: Vec3, view: Vec3, light: RenderLight, strata: u64) -> (Vec3, u64, u64) {
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     if !light.valid() || light.intensity == 0.0 {
         return (zero, 0, 0)
@@ -428,7 +443,9 @@ fn direct_light(s: Scene, m: Material, point: Vec3, geometric: Vec3, normal: Vec
             continue
         }
         let origin = point.add(geometric.scale(0.000001))
-        if s.blocked(Ray { origin: origin, direction: evaluation.direction }, 0.000001, evaluation.distance) {
+        let shadow_ray = Ray { origin: origin, direction: evaluation.direction }
+        let occluded = if tree is .Some(accel) { accel.occluded(shadow_ray, 0.000001, evaluation.distance) } else { s.blocked(shadow_ray, 0.000001, evaluation.distance) }
+        if occluded {
             shadowed += 1
         } else if m.brdf(normal, view, evaluation.direction) is .Some(response) {
             rgb = rgb.add(multiply_rgb(response, evaluation.irradiance.scale(cosine)))
@@ -466,23 +483,35 @@ fn scene_render_lights(s: Scene, lights: Vec<RenderLight>) -> Vec<RenderLight> {
     out
 }
 
-/// Sampled PBR render with synchronized AOVs. Empty lights fall back to
-/// the scene's authored lights; no lights at all renders environment /
-/// background only. Deterministic for a fixed seed.
+/// Sampled PBR render with synchronized AOVs, accelerated through the
+/// scene TLAS/BLAS hierarchy (see module header). Empty lights fall
+/// back to the scene's authored lights; no lights at all renders
+/// environment / background only. Deterministic for a fixed seed.
 pub fn Scene.render_image(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
-    s.render_image_rows(camera, lights, settings, 0, settings.height)
+    s.render_image_impl(camera, lights, settings, true, 0, settings.height)
 }
 
-/// Render rows [y0, y1) of the full frame. Row chunks assemble into
-/// exactly the one-shot image (rays and sample offsets use full-frame
-/// coordinates), which is what makes cooperative job rendering with
-/// cancel/resume byte-identical to an uninterrupted render. The
-/// returned image height is y1 - y0; width/samples/seed are the
-/// full-frame settings.
+/// Brute-force reference render: identical shading and AOVs, tracing
+/// every evaluated face per ray. Kept as the equivalence oracle for
+/// the accelerated path and for small-scene verification.
+pub fn Scene.render_image_reference(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
+    s.render_image_impl(camera, lights, settings, false, 0, settings.height)
+}
+
+/// Render rows [y0, y1) of the full frame through the accelerated
+/// path. Row chunks assemble into exactly the one-shot image (rays
+/// and sample offsets use full-frame coordinates), which is what
+/// makes cooperative job rendering with cancel/resume byte-identical
+/// to an uninterrupted render. The returned image height is
+/// y1 - y0; width/samples/seed are the full-frame settings.
 pub fn Scene.render_image_rows(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, y0: u64, y1: u64) -> Option<RenderImage> {
     if y0 > y1 || y1 > settings.height {
         return .None
     }
+    s.render_image_impl(camera, lights, settings, true, y0, y1)
+}
+
+fn Scene.render_image_impl(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, accelerated: bool, y0: u64, y1: u64) -> Option<RenderImage> {
     if !camera.valid() || !settings.valid() || !s.visible_evaluation_valid() {
         return .None
     }
@@ -493,6 +522,9 @@ pub fn Scene.render_image_rows(s: Scene, camera: RenderCamera, lights: Vec<Rende
     }
     let active = scene_render_lights(s, lights)
     let legacy = legacy_lights(active)
+    // One hierarchy per render call; .None selects the reference trace
+    // (explicit reference renders and degenerate-scene fallback).
+    let tree: Option<SceneAcceleration> = if accelerated { s.object_hierarchy() } else { .None }
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     let pixels: Vec<Pixel> = []
     let coverage: Vec<f64> = []
@@ -504,20 +536,30 @@ pub fn Scene.render_image_rows(s: Scene, camera: RenderCamera, lights: Vec<Rende
             let hits: u64 = 0
             let lit_total: u64 = 0
             let shadowed_total: u64 = 0
+            // Synchronized AOVs come from the pixel-center ray. At
+            // one sample per pixel that ray is also the shading ray,
+            // so trace it once and share the hit.
+            let center_ray = camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let center_hit: Option<SceneHit> = .None
+            if settings.samples == 1 {
+                if center_ray is .Some(ray) {
+                    center_hit = if tree is .Some(accel) { trace_accelerated(s, accel, ray, camera.near, camera.far) } else { s.trace_ray(ray, camera.near, camera.far) }
+                }
+            }
             for sample in 0..settings.samples {
                 let offset = sample_offset(settings.seed, pixel_index, sample, settings.samples)
                 if camera.ray(settings.width, settings.height, x.to_f64() + offset.0, y.to_f64() + offset.1) is .Some(ray) {
-                    let shade = shade_ray(s, ray, camera, active, legacy, settings, strata)
+                    let shade = if settings.samples == 1 { shade_hit(s, tree, ray, camera, active, legacy, settings, strata, center_hit) } else { shade_ray(s, tree, ray, camera, active, legacy, settings, strata) }
                     sum = sum.add(shade.0)
                     if shade.1 { hits += 1 }
                     lit_total += shade.2
                     shadowed_total += shade.3
                 }
             }
-            // Synchronized AOVs come from the pixel-center ray.
             let center = Pixel { valid: false, object: 0, face: 0, depth: 0.0, normal: zero, geometric_normal: zero, rgb: zero, material: .None, direct: zero, shadowed: 0, lit: 0 }
-            if camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
-                if s.trace_ray(ray, camera.near, camera.far) is .Some(hit) {
+            if center_ray is .Some(ray) {
+                let aov_hit = if settings.samples == 1 { center_hit } else if tree is .Some(accel) { trace_accelerated(s, accel, ray, camera.near, camera.far) } else { s.trace_ray(ray, camera.near, camera.far) }
+                if aov_hit is .Some(hit) {
                     if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(unit) {
                         if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
                             let normal = unit
@@ -557,8 +599,35 @@ pub fn Scene.render_image_rows(s: Scene, camera: RenderCamera, lights: Vec<Rende
     })
 }
 
-fn shade_ray(s: Scene, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, legacy: Vec<Light>, settings: RenderSettings, strata: u64) -> (Vec3, bool, u64, u64) {
-    if s.trace_ray(ray, camera.near, camera.far) is .Some(hit) {
+// TLAS trace with world-space hit recomputation: the hierarchy
+// selects object/face, then the hit is recomputed against the
+// evaluated world triangle exactly as the brute-force trace does, so
+// t/u/v/point feeding shading and AOVs are bit-identical to the
+// reference whenever both paths select the same face. Only face
+// selection itself can differ, at grazing/tie rays.
+fn trace_accelerated(s: Scene, tree: SceneAcceleration, ray: Ray, near: f64, far: f64) -> Option<SceneHit> {
+    if tree.trace(ray, near, far) is .Some(hit) {
+        if ray.direction.unit() is .Some(direction) {
+            if s.world_triangle(hit.object, hit.face) is .Some(triangle) {
+                if triangle.intersect(Ray { origin: ray.origin, direction: direction }) is .Some(world) {
+                    if world.t >= near && world.t < far {
+                        return .Some(SceneHit { object: hit.object, face: hit.face, hit: world })
+                    }
+                }
+            }
+        }
+        return .Some(hit)
+    }
+    .None
+}
+
+fn shade_ray(s: Scene, tree: Option<SceneAcceleration>, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, legacy: Vec<Light>, settings: RenderSettings, strata: u64) -> (Vec3, bool, u64, u64) {
+    let primary = if tree is .Some(accel) { trace_accelerated(s, accel, ray, camera.near, camera.far) } else { s.trace_ray(ray, camera.near, camera.far) }
+    shade_hit(s, tree, ray, camera, lights, legacy, settings, strata, primary)
+}
+
+fn shade_hit(s: Scene, tree: Option<SceneAcceleration>, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, legacy: Vec<Light>, settings: RenderSettings, strata: u64, primary: Option<SceneHit>) -> (Vec3, bool, u64, u64) {
+    if primary is .Some(hit) {
         if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(unit) {
             if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
                 let normal = unit
@@ -580,17 +649,26 @@ fn shade_ray(s: Scene, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>,
                 let lit: u64 = 0
                 let shadowed: u64 = 0
                 for i in 0..lights.len() {
-                    let contribution = direct_light(s, material, hit.hit.point, geometric, normal, view, lights[i], strata)
+                    let contribution = direct_light(s, tree, material, hit.hit.point, geometric, normal, view, lights[i], strata)
                     rgb = rgb.add(contribution.0)
                     lit += contribution.1
                     shadowed += contribution.2
                 }
                 if settings.environment {
-                    rgb = rgb.add(s.environment_diffuse(material, hit.hit.point, geometric, normal))
-                    rgb = rgb.add(s.environment_reflection(material, hit.hit.point, geometric, normal, view))
+                    if tree is .Some(accel) {
+                        rgb = rgb.add(s.environment_diffuse_tlas(accel, material, hit.hit.point, geometric, normal))
+                        rgb = rgb.add(s.environment_reflection_tlas(accel, material, hit.hit.point, geometric, normal, view))
+                    } else {
+                        rgb = rgb.add(s.environment_diffuse(material, hit.hit.point, geometric, normal))
+                        rgb = rgb.add(s.environment_reflection(material, hit.hit.point, geometric, normal, view))
+                    }
                 }
                 if settings.reflections {
-                    rgb = rgb.add(s.reflected_radiance(material, hit.hit.point, geometric, normal, view, legacy))
+                    if tree is .Some(accel) {
+                        rgb = rgb.add(s.reflected_radiance_accelerated(accel, material, hit.hit.point, geometric, normal, view, legacy))
+                    } else {
+                        rgb = rgb.add(s.reflected_radiance(material, hit.hit.point, geometric, normal, view, legacy))
+                    }
                 }
                 return (rgb, true, lit, shadowed)
             }

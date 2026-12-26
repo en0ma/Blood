@@ -2343,18 +2343,30 @@ pub fn Scene.object_acceleration(s: Scene, object: u64) -> Option<ObjectAccelera
 }
 
 pub fn ObjectAcceleration.trace(a: ObjectAcceleration, pose: Transform, ray: Ray, near: f64, far: f64) -> Option<SceneHit> {
+    if pose.inverse() is .Some(inv) {
+        return a.trace_with_inverse(inv, ray, near, far)
+    }
+    .None
+}
+
+fn ObjectAcceleration.trace_with_inverse(a: ObjectAcceleration, inv: Transform, ray: Ray, near: f64, far: f64) -> Option<SceneHit> {
     if !near.is_finite() || !far.is_finite() || near < 0.0 || far <= near {
         return .None
     }
     if ray.direction.unit() is .Some(direction) {
-        if pose.inverse() is .Some(inv) {
-            let local = inv.vector(direction)
-            let scale = local.dot(local).sqrt()
-            if scale.is_finite() && scale > 0.0 {
-                if a.tree.trace(Ray { origin: inv.point(ray.origin), direction: local }, near * scale, far * scale) is .Some(h) {
-                    let distance = h.hit.t / scale
-                    return .Some(SceneHit { object: a.object, face: h.face, hit: Hit { t: distance, u: h.hit.u, v: h.hit.v, point: ray.origin.add(direction.scale(distance)) } })
-                }
+        let local = inv.vector(direction)
+        let scale = local.dot(local).sqrt()
+        if scale.is_finite() && scale > 0.0 {
+            // Saturate instead of overflowing: unbounded rays
+            // (far = f64.MAX, e.g. reflection traces) against
+            // downscaled placements would otherwise produce an
+            // infinite local far limit, which the BLAS trace
+            // rejects and the hit is lost entirely.
+            let local_near = if near >= std.f64.MAX / scale { std.f64.MAX } else { near * scale }
+            let local_far = if far >= std.f64.MAX / scale { std.f64.MAX } else { far * scale }
+            if a.tree.trace(Ray { origin: inv.point(ray.origin), direction: local }, local_near, local_far) is .Some(h) {
+                let distance = h.hit.t / scale
+                return .Some(SceneHit { object: a.object, face: h.face, hit: Hit { t: distance, u: h.hit.u, v: h.hit.v, point: ray.origin.add(direction.scale(distance)) } })
             }
         }
     }
@@ -2385,6 +2397,9 @@ struct ObjectPlacement {
     priv object: u64
     priv acceleration: u64
     priv pose: Transform
+    // Cached pose inverse: recomputing it per ray per candidate
+    // placement dominated TLAS traversal cost at instance scale.
+    priv inverse: Transform
     priv bounds: Bounds
 }
 
@@ -2418,15 +2433,16 @@ pub fn Scene.object_hierarchy(s: Scene) -> Option<SceneAcceleration> {
             let slot = slots[owner]
             let a = accelerations[slot]
                 if s.world(id) is .Some(pose) {
-                    if pose.inverse().is_none() {
-                        return .None
-                    }
-                    if a.world_bounds(pose) is .Some(bounds) {
-                        placements.push(ObjectPlacement { object: id, acceleration: slot, pose: pose, bounds: bounds })
-                    } else {
-                        if s.evaluated_face_count(id) > 0 {
-                            return .None
+                    if pose.inverse() is .Some(inverse) {
+                        if a.world_bounds(pose) is .Some(bounds) {
+                            placements.push(ObjectPlacement { object: id, acceleration: slot, pose: pose, inverse: inverse, bounds: bounds })
+                        } else {
+                            if s.evaluated_face_count(id) > 0 {
+                                return .None
+                            }
                         }
+                    } else {
+                        return .None
                     }
                 } else {
                     return .None
@@ -2512,7 +2528,7 @@ fn SceneAcceleration.trace_node(a: SceneAcceleration, id: u64, ray: Ray, near: f
             let p = a.placements[a.order[i]]
             if p.bounds.intersects_ray(ray, near, distance) {
                 stats.local_queries += 1
-                if a.accelerations[p.acceleration].trace(p.pose, ray, near, far) is .Some(hit) {
+                if a.accelerations[p.acceleration].trace_with_inverse(p.inverse, ray, near, far) is .Some(hit) {
                     let h = hit
                     h.object = p.object
                     let replace = h.hit.t < distance
@@ -2633,15 +2649,16 @@ pub fn Scene.object_hierarchy_cached(mut s: Scene) -> Option<SceneAcceleration> 
             let slot = slots[owner]
             let a = accelerations[slot]
                 if s.world(id) is .Some(pose) {
-                    if pose.inverse().is_none() {
-                        return .None
-                    }
-                    if a.world_bounds(pose) is .Some(bounds) {
-                        placements.push(ObjectPlacement { object: id, acceleration: slot, pose: pose, bounds: bounds })
-                    } else {
-                        if s.evaluated_face_count(id) > 0 {
-                            return .None
+                    if pose.inverse() is .Some(inverse) {
+                        if a.world_bounds(pose) is .Some(bounds) {
+                            placements.push(ObjectPlacement { object: id, acceleration: slot, pose: pose, inverse: inverse, bounds: bounds })
+                        } else {
+                            if s.evaluated_face_count(id) > 0 {
+                                return .None
+                            }
                         }
+                    } else {
+                        return .None
                     }
                 } else {
                     return .None
@@ -2758,7 +2775,9 @@ fn SceneAcceleration.refit_placements(mut a: SceneAcceleration, s: Scene) -> boo
         if s.world(id) is .Some(pose) {
             let old = a.placements[index].pose
             if !same_placement(old, pose) {
-                if pose.inverse().is_none() { return false }
+                if pose.inverse() is .Some(inverse) {
+                    a.placements[index].inverse = inverse
+                } else { return false }
                 if a.accelerations[a.placements[index].acceleration].world_bounds(pose) is .Some(bounds) {
                     a.placements[index].pose = pose
                     a.placements[index].bounds = bounds
@@ -2958,9 +2977,10 @@ fn SceneAcceleration.occluded_branch(a: SceneAcceleration, id: u64, ray: Ray, ne
     for i in node.start..node.end {
         let p = a.placements[a.order[i]]
         if p.bounds.intersects_ray(ray, near, far) {
-            if p.pose.inverse() is .Some(inv) {
-                if a.accelerations[p.acceleration].tree.occluded(Ray { origin: inv.point(ray.origin), direction: inv.vector(ray.direction) }, near, far) { return true }
-            }
+            // The local direction is deliberately unnormalized:
+            // intersection parameters then stay in world-ray
+            // units, so near/far pass through unchanged.
+            if a.accelerations[p.acceleration].tree.occluded(Ray { origin: p.inverse.point(ray.origin), direction: p.inverse.vector(ray.direction) }, near, far) { return true }
         }
     }
     false
