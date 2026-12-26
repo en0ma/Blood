@@ -87,6 +87,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/splines-text.md` — spline depth, stroke-font text, sweep/wrap and title paths (M18)
 - `docs/materials.md` — shade node graphs, procedural/image textures, presets (M15)
 - `docs/project.md` — authored project save/open, staged reopen, session undo (Gate A, M13)
+- `docs/performance.md` — scale fixtures, transaction-cost budgets and measured actuals (M26)
 - `docs/agent-alpha.md` — install/connect on-ramp
 - `docs/agent-authoring.md`, `docs/agent-protocol.md` — agent interface design and implemented protocol
 - `docs/animation.md` — curves, tangents, layers, clips and parameter bindings (M06)

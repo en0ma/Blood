@@ -1,0 +1,199 @@
+namespace spatial
+
+// M26 scale/transaction regression coverage (issue #169): fixture
+// shapes, deterministic work counters, project-size scaling, cache
+// build/refit behavior and cloner re-evaluation cost. No wall-clock
+// assertions here; timings live in performance_benchmarks.blood and
+// docs/performance.md.
+
+fn perf_scene(objects: u64) -> Scene {
+    if scale_instance_fixture(objects) is .Some(s) { return move s }
+    assert false
+    Scene.new()
+}
+
+test "scale fixtures share geometry and count evaluated faces" {
+    let counts: Vec<u64> = [1, 100, 1000]
+    for n in counts {
+        let s = perf_scene(n)
+        let report = s.scale_report()
+        assert report.objects == n
+        assert report.linked_instances == n - 1
+        assert report.geometry_owners == 1
+        assert report.evaluated_faces == 12 * n
+    }
+    if scale_unique_fixture(100) is .Some(s) {
+        let report = s.scale_report()
+        assert report.objects == 100 && report.linked_instances == 0
+        assert report.geometry_owners == 100 && report.evaluated_faces == 1200
+    } else { assert false }
+    assert scale_instance_fixture(0).is_none()
+    assert scale_instance_fixture(scale_max_objects() + 1).is_none()
+    assert scale_unique_fixture(0).is_none()
+    assert scale_cloner_fixture(0).is_none()
+    assert scale_cloner_fixture(mograph_max_clones() + 1).is_none()
+    let pose = scale_grid_pose(101)
+    assert pose.origin.x == 1.5 && pose.origin.z == 1.5
+}
+
+test "scale fixture reaches the 10k instance gate size" {
+    let s = perf_scene(10000)
+    let report = s.scale_report()
+    assert report.objects == 10000 && report.linked_instances == 9999
+    assert report.geometry_owners == 1 && report.evaluated_faces == 120000
+    if scale_cloner_fixture(10000) is .Some(cloned) {
+        let cloned_report = cloned.scale_report()
+        assert cloned_report.objects == 10001
+        assert cloned_report.linked_instances == 10000
+        assert cloned_report.evaluated_faces == 120012
+        if cloned.cloner_clone_count(0) is .Some(count) { assert count == 10000 } else { assert false }
+    } else { assert false }
+}
+
+test "project size scales linearly and round-trips at 1000 objects" {
+    let small = perf_scene(100)
+    let large = perf_scene(1000)
+    let small_bytes = scale_project_bytes(small)
+    let large_bytes = scale_project_bytes(large)
+    assert small_bytes > 0 && large_bytes > small_bytes
+    // Per-object authored cost stays in a narrow band: no quadratic
+    // record growth as instance count rises.
+    let per_small = small_bytes / 100
+    let per_large = large_bytes / 1000
+    assert per_large <= per_small + 16
+    assert per_large >= 64 && per_large <= 512
+    let saved = large.project_save(.None, 1, 24)
+    assert saved.ok && saved.text.len() == large_bytes
+    let fresh = Scene.new()
+    let opened = fresh.project_open(fresh.revision(), saved.text)
+    assert opened.ok && fresh.object_count() == 1000
+    assert fresh.scale_report().linked_instances == 999
+    // Deterministic bytes for identical authored state.
+    let again = perf_scene(1000)
+    assert scale_project_bytes(again) == large_bytes
+}
+
+test "project save at 10k instances exceeds the document bound" {
+    // Pins the current Gate C gap: 10k authored instance records do
+    // not fit the 1 MiB blood-project/1 bound, so save rejects
+    // instead of truncating. Raising/packaging the bound (M27) must
+    // update this test and docs/performance.md together.
+    let s = perf_scene(10000)
+    let saved = s.project_save(.None, 1, 24)
+    assert !saved.ok
+    assert scale_project_bytes(s) == 0
+    assert project_max_bytes() == 1048576
+}
+
+test "checkpoint rollback restores a 1000-object scene exactly" {
+    let s = perf_scene(1000)
+    let before = s.scale_report()
+    let checkpoint = s.checkpoint()
+    assert s.set_local_checked(s.revision(), 500, scale_grid_pose(0))
+    assert s.set_visible(s.revision(), 501, false)
+    assert s.revision() == before.revision + 2
+    if s.rollback(s.revision(), checkpoint) is .Some(revision) {
+        assert revision > before.revision
+    } else { assert false }
+    let after = s.scale_report()
+    assert after.objects == before.objects
+    assert after.evaluated_faces == before.evaluated_faces
+    assert s.visible(501)
+    if s.local(500) is .Some(local) {
+        assert local.origin.x == scale_grid_pose(500).origin.x
+    } else { assert false }
+}
+
+test "edit_transforms is one revision for many placement edits" {
+    let s = perf_scene(1000)
+    let edits: Vec<TransformEdit> = []
+    for i in 0..100 {
+        edits.push(TransformEdit { object: i + 1, local: scale_grid_pose(i + 1) })
+    }
+    let before = s.revision()
+    assert s.edit_transforms(before, edits)
+    assert s.revision() == before + 1
+    assert s.geometry_revision() > 0 && s.placement_revision() > 0
+}
+
+test "geometry cache builds once, refits on placement edit" {
+    let s = perf_scene(1000)
+    assert s.prepare_geometry()
+    assert s.geometry_cache_builds() == 1 && s.geometry_cache_refits() == 0
+    // Warm prepare with no edit is a no-op.
+    assert s.prepare_geometry()
+    assert s.geometry_cache_builds() == 1 && s.geometry_cache_refits() == 0
+    // One placement edit refits instead of rebuilding.
+    let pose = scale_grid_pose(500)
+    pose.origin.y = 2.0
+    assert s.set_local_checked(s.revision(), 500, pose)
+    assert s.prepare_geometry()
+    assert s.geometry_cache_builds() == 1 && s.geometry_cache_refits() == 1
+}
+
+test "cloner re-evaluation without changes is one revision and keeps the cache" {
+    if scale_cloner_fixture(1000) is .Some(s) {
+        assert s.prepare_geometry()
+        let builds = s.geometry_cache_builds()
+        let before = s.revision()
+        let first_instance = s.cloner_instance(0, 0)
+        assert s.evaluate_cloner(before, 0, 0.0)
+        // Unchanged clones must not churn per-clone revisions or
+        // invalidate the geometry cache (transaction-cost P0).
+        assert s.revision() == before + 1
+        assert s.cloner_instance(0, 0) == first_instance
+        assert s.prepare_geometry()
+        assert s.geometry_cache_builds() == builds
+    } else { assert false }
+}
+
+test "cloner seek moves clones and refits without rebuilding" {
+    if scale_cloner_fixture(1000) is .Some(s) {
+        assert s.prepare_geometry()
+        let builds = s.geometry_cache_builds()
+        let spec = ClonerSpec.new(0, ClonerDistribution.grid(10, 10, 10, Vec3 { x: 1.5, y: 1.5, z: 1.5 }, Vec3 { x: 0.5, y: 0.0, z: 0.0 }), 7)
+        assert s.set_cloner(s.revision(), 0, spec, 0.0)
+        if s.cloner_instance(0, 0) is .Some(object) {
+            if s.local(object) is .Some(local) {
+                assert (local.origin.x + 6.25).abs() < 0.000001
+            } else { assert false }
+        } else { assert false }
+        assert s.prepare_geometry()
+        assert s.geometry_cache_builds() == builds
+        assert s.geometry_cache_refits() >= 1
+    } else { assert false }
+}
+
+test "protocol batch of 100 edits commits as one atomic unit" {
+    let session = AgentSession.new()
+    let create = session.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1]}}"#)
+    assert !create.contains("\"error\"")
+    let ops = ""
+    for i in 0..100 {
+        if i > 0 { ops = "${ops}," }
+        let revision = session.revision() + i
+        ops = "${ops}{\"method\":\"object.set_visible\",\"params\":{\"expected_revision\":${revision},\"object\":0,\"visible\":true}}"
+    }
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"transaction.batch\",\"params\":{\"expected_revision\":${session.revision()},\"operations\":[${ops}]}}"
+    let before = session.revision()
+    let response = session.handle_line(line)
+    assert !response.contains("\"error\"")
+    assert session.revision() == before + 100
+    assert session.error_count() == 0
+}
+
+test "render and observe counters at stated sizes" {
+    let s = perf_scene(100)
+    let camera = RenderCamera.perspective(
+        Vec3 { x: 75.0, y: 80.0, z: 160.0 }, Vec3 { x: 75.0, y: 0.0, z: 40.0 },
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 35.0, 36.0, 0.1, 1000.0)
+    let lights: Vec<RenderLight> = []
+    lights.push(RenderLight.directional(Vec3 { x: 0.4, y: 1.0, z: 0.3 }, Vec3 { x: 1.0, y: 1.0, z: 1.0 }, 2.0))
+    if s.render_image(camera, lights, RenderSettings.default(128, 128)) is .Some(image) {
+        let stats = image.stats()
+        assert image.width == 128 && image.height == 128
+        assert stats.valid_pixels > 0 && stats.coverage > 0.0
+        assert image.object_ids().len() == 16384
+        assert image.depths().len() == 16384
+    } else { assert false }
+}
