@@ -147,6 +147,57 @@ class CliModes(unittest.TestCase):
             with open(document) as fh:
                 self.assertIn("blood-project/1", fh.read())
 
+    def test_deformer_slice2_ops(self):
+        # M19 slice 2 (#162): surface/jiggle/collision stack entries,
+        # metaball + volume generators, live array recipe.
+        def call(i, method, params=None):
+            return json.dumps({"jsonrpc": "2.0", "id": i,
+                               "method": method, "params": params or {}})
+        lines = [
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [4, 4, 4]}),
+            call(2, "object.create_box",
+                 {"expected_revision": 1, "size": [2, 2, 2]}),
+            call(3, "deform.add",
+                 {"expected_revision": 2, "object": 1, "kind": "surface",
+                  "target": 0, "rate": 1.0}),
+            call(4, "deform.add",
+                 {"expected_revision": 3, "object": 1, "kind": "jiggle",
+                  "direction": [0, 1, 0], "rate": 40.0, "amount": 0.0,
+                  "amplitude": 0.3}),
+            call(5, "deform.add",
+                 {"expected_revision": 4, "object": 1,
+                  "kind": "collision", "target": 0, "amount": 0.1,
+                  "rate": 1.0}),
+            call(6, "deform.inspect", {"object": 1}),
+            call(7, "deform.metaball",
+                 {"expected_revision": 5,
+                  "balls": [0, 0, 0, 2.0, 1.0]}),
+            call(8, "deform.array",
+                 {"expected_revision": 6, "source": 1,
+                  "counts": [2, 1, 1], "live": True}),
+            call(9, "deform.recipes"),
+            call(10, "deform.recipe_evaluate", {"expected_revision": 7}),
+            call(11, "deform.volume",
+                 {"expected_revision": 7,
+                  "sources": [{"object": 0}], "cell": 0.5}),
+            call(12, "deform.creases", {"object": 1}),
+        ]
+        proc = run_engine(["serve"], "\n".join(lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertIn("result", entry, entry)
+        self.assertEqual(out[2]["result"]["attachments"], 8)
+        kinds = [e["kind"] for e in out[5]["result"]["entries"]]
+        self.assertEqual(kinds, ["surface", "jiggle", "collision"])
+        self.assertGreater(out[6]["result"]["faces"], 50)
+        self.assertEqual(out[7]["result"]["recipe"], 0)
+        self.assertEqual(len(out[8]["result"]["recipes"]), 1)
+        self.assertFalse(out[8]["result"]["recipes"][0]["dirty"])
+        self.assertGreater(out[10]["result"]["faces"], 20)
+        self.assertEqual(out[11]["result"]["creases"], [])
+
 
     def test_gate_b_title_fixture(self):
         # Gate B (#172/#168): 120-frame 5s title, chunked sequence
