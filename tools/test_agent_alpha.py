@@ -282,8 +282,10 @@ class CliModes(unittest.TestCase):
                 data["evidence"]["sequence"]["distinct_digests"], 36)
             self.assertGreater(
                 data["evidence"]["document"]["bytes"], 1048576)
+            self.assertGreater(data["evidence"]["defect"]
+                               ["pixels_before"], 0)
             self.assertEqual(data["evidence"]["defect"]
-                             ["role_pixels_after"], 0)
+                             ["pixels_after"], 0)
             self.assertGreater(
                 data["evidence"]["renders"]["hero"]
                 ["mean_rgb_volumes"],
