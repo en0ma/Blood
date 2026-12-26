@@ -714,6 +714,58 @@ class Character2(unittest.TestCase):
         self.assertEqual(out3[1]["result"]["frames"], 2)
 
 
+    def test_camera_slice2_ops(self):
+        # M17 slice 2 (#160): slice-2 optics in camera.describe,
+        # camera.calibrate, stereo/equirect/rolling camera_output.
+        def serve(lines):
+            proc = run_engine(["serve"], "\n".join(
+                json.dumps(x) for x in lines) + "\n")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return [json.loads(x) for x in proc.stdout.splitlines()]
+        ideal, observed = [], []
+        for ix in range(5):
+            for iy in range(5):
+                x, y = -0.4 + ix * 0.2, -0.4 + iy * 0.2
+                r2 = x * x + y * y
+                scale = 1.0 - 0.1 * r2
+                ideal.append([x, y])
+                observed.append([x * scale, y * scale])
+        out = serve([
+            {"jsonrpc": "2.0", "id": 1, "method": "object.create_box",
+             "params": {"expected_revision": 0, "size": [2, 2, 2],
+                        "origin": [0, 0, -5]}},
+            {"jsonrpc": "2.0", "id": 2, "method": "camera.describe",
+             "params": {"camera": {"aperture_blades": 6,
+                                   "lateral_ca": 0.01,
+                                   "focus_breathing": 0.2,
+                                   "focus_distance_m": 1.0}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "camera.calibrate",
+             "params": {"ideal": ideal, "observed": observed}},
+            {"jsonrpc": "2.0", "id": 4, "method": "render.image",
+             "params": {"width": 16, "height": 16,
+                        "physical_camera": {"flare_strength": 0.5,
+                                            "flare_threshold": 0.05},
+                        "camera_output": "stereo_sbs",
+                        "stereo_baseline_m": 0.2}},
+            {"jsonrpc": "2.0", "id": 5, "method": "render.image",
+             "params": {"width": 32, "height": 16,
+                        "physical_camera": {},
+                        "camera_output": "equirect"}},
+            {"jsonrpc": "2.0", "id": 6, "method": "render.image",
+             "params": {"width": 16, "height": 16,
+                        "physical_camera": {"rolling_readout_s": 0.03},
+                        "camera_output": "rolling_shutter",
+                        "rolling_camera_end": {"eye": [1, 0, 0],
+                                               "target": [1, 0, -1]}}},
+        ])
+        self.assertGreater(out[1]["result"]["effective_focal_mm"], 35.0)
+        self.assertAlmostEqual(out[2]["result"]["k1"], -0.1, places=3)
+        self.assertLess(out[2]["result"]["rms"], 1e-6)
+        self.assertEqual(out[3]["result"]["width"], 32)
+        self.assertEqual(out[4]["result"]["width"], 32)
+        self.assertIn("result", out[5])
+
+
 class ProjectFileTransport(unittest.TestCase):
     """Gate A #116: authored project files across fresh processes."""
 
