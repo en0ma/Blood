@@ -49,7 +49,16 @@ does not close any acceptance checkbox on its own.
 
 - Right-handed, Y up, meters. Camera looks down its local −Z.
 - Depth is ray distance from the eye (orthographic: from the eye
-  plane), matching `Pixel.depth` in the diagnostic renderer.
+  plane), matching `Pixel.depth` in the diagnostic renderer. The existing
+  `depths`, clipping distances and depth statistics keep this convention.
+- Request `{"buffers":["axial_depths","object_ids"]}` with `observe.buffers`
+  for positive camera-axis depth in meters at pixel centers. Background
+  has depth zero and object ID -1. This optional channel is omitted by
+  default. Native callers pass the original camera to
+  `image.axial_depths(camera)`. For perspective, divide ray distance by
+  sqrt(1 + dx² + dy²) using normalized image-plane offsets. Orthographic
+  depths are unchanged. Use center IDs for validity, since sample coverage
+  can be positive when the center misses.
 - Linear RGB is unclipped radiance; tone mapping applies only to the
   display image, never to AOVs or stats.
 
