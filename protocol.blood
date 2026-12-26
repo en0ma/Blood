@@ -955,6 +955,27 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("lights", "array", false, "Same lights array as render.image")
             param("buffers", "array", false, "Subset of object_ids|material_ids|depths|axial_depths|normals|coverage|rgb (depths = ray meters, axial_depths = camera-axis meters, opt in)")
         ])
+        spec("render.sequence", false, "Render a deterministic frame sequence (Gate B): rational fps timebase, animation/cloners evaluated per frame on a pinned clone (live scene untouched), cached TLAS refit across frames, per-frame AOV manifest with digests; protocol bounds 240 frames and 4194304 frame-pixels-samples. Also a cooperative job method (unit: frames)", [
+            revision_param(false)
+            param("start_frame", "integer", false, "First frame number (default 0)")
+            param("frame_count", "integer", false, "Frames to render 1..240 (default 24)")
+            param("fps_num", "integer", false, "Frames-per-second numerator (default 24)")
+            param("fps_den", "integer", false, "Frames-per-second denominator (default 1; 24000/1001 = 23.976)")
+            param("animation", "integer|null", false, "Animation ID evaluated at each frame time")
+            param("cloners", "array", false, "Cloner IDs re-evaluated at each frame time (max 64, no duplicates)")
+            param("width", "integer", false, "Image width 1..256 (default 64)")
+            param("height", "integer", false, "Image height 1..256 (default 64)")
+            param("samples", "integer", false, "Samples per pixel 1..16, seeded stratified (default 1)")
+            param("seed", "integer", false, "Sampling seed; fixed seed reproduces identical digests (default 0)")
+            param("camera", "object", false, "Same camera object as render.image")
+            param("lights", "array", false, "Same lights array as render.image")
+            param("exposure", "number", false, "Display exposure >= 0 (default 1)")
+            param("curve", "string", false, "linear|reinhard|filmic tone curve (default filmic)")
+            param("srgb", "boolean", false, "sRGB display encoding (default true)")
+            param("background", "vec3", false, "Linear background when no environment (default dark blue)")
+            param("environment", "boolean", false, "Environment diffuse/reflection/background (default true)")
+            param("reflections", "boolean", false, "One-bounce mirror reflection (default true)")
+        ])
         spec("spline.create", true, "Create a spline asset (kind 0 linear, 1 quadratic, 2 cubic bezier, 3 catmull-rom, 4 b-spline); returns spline ID", [
             revision_param(true)
             param("points", "array", true, "Control points as [x,y,z] arrays (2..4096)")
@@ -1119,10 +1140,10 @@ pub fn operation_registry() -> Vec<OperationSpec> {
         spec("branch.discard", true, "Discard a preview branch (always allowed, including stale branches)", [
             param("name", "string", true, "Branch name")
         ])
-        spec("job.submit", true, "Submit a cooperative background job (render.image|observe.buffers|io.export|sim.step|physics.step|scene.evaluate|animate.evaluate|mograph.evaluate) pinned to the routed scene/branch snapshot and project generation; returns a typed handle with deterministic progress/cost. Mutating jobs stage on the pin and commit atomically as one undoable step only if the live target is unchanged; idempotency_key replays the original handle", [
+        spec("job.submit", true, "Submit a cooperative background job (render.image|observe.buffers|render.sequence|io.export|sim.step|physics.step|scene.evaluate|animate.evaluate|mograph.evaluate) pinned to the routed scene/branch snapshot and project generation; returns a typed handle with deterministic progress/cost. Mutating jobs stage on the pin and commit atomically as one undoable step only if the live target is unchanged; idempotency_key replays the original handle", [
             param("method", "string", true, "Job operation name (see summary)")
             param("params", "object", false, "Operation params (no scene/branch/idempotency_key routing fields; expected_revision guards the pinned revision)")
-            param("chunk_size", "integer", false, "Work units per chunk: render rows (default 8), sim/physics steps (default 16), else 1")
+            param("chunk_size", "integer", false, "Work units per chunk: render rows (default 8), sequence frames (default 4), sim/physics steps (default 16), else 1")
             param("max_units", "integer", false, "Upfront budget in work units; jobs needing more reject at submit")
         ])
         spec("job.poll", true, "Advance a job by bounded chunks (cooperative single-process execution) and return progress/cost, plus result when completed; cancelled jobs must job.resume first, stale-generation jobs fail closed", [
@@ -1390,7 +1411,7 @@ fn execute_discover(params: Json) -> (Option<Json>, Option<ProtocolError>) {
             JsonField { key: "idempotency_keys", value: Json.Bool(true) }
             JsonField { key: "typed_batch_refs", value: Json.Bool(true) }
             JsonField { key: "jobs", value: Json.Bool(true) }
-            JsonField { key: "job_methods", value: Json.Array([Json.Text("render.image"), Json.Text("observe.buffers"), Json.Text("io.export"), Json.Text("sim.step"), Json.Text("physics.step"), Json.Text("scene.evaluate"), Json.Text("animate.evaluate"), Json.Text("mograph.evaluate")]) }
+            JsonField { key: "job_methods", value: Json.Array([Json.Text("render.image"), Json.Text("observe.buffers"), Json.Text("render.sequence"), Json.Text("io.export"), Json.Text("sim.step"), Json.Text("physics.step"), Json.Text("scene.evaluate"), Json.Text("animate.evaluate"), Json.Text("mograph.evaluate")]) }
             JsonField { key: "cost_reporting", value: Json.Bool(true) }
         ]) }
         JsonField { key: "limits", value: Json.Object([
@@ -3098,6 +3119,150 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
     (.None, .Some(rejected("render rejected (invalid evaluated scene or settings)")))
 }
 
+// Gate B frame sequence (render.sequence): deterministic rational
+// timebase, per-frame animation/cloner evaluation on a pinned clone,
+// cached-TLAS refit across frames, per-frame AOV manifest digests.
+// The live scene is never mutated; the same request is a cooperative
+// job method chunked by frames (jobs.blood), with identical results.
+struct SequenceRequest {
+    priv spec: SequenceSpec
+    priv render: RenderRequest
+    priv animation: Option<u64>
+    priv cloners: Vec<u64>
+}
+
+fn sequence_param_names() -> Vec<str> {
+    ["expected_revision", "start_frame", "frame_count", "fps_num", "fps_den", "animation", "cloners", "width", "height", "samples", "seed", "camera", "lights", "exposure", "curve", "srgb", "background", "environment", "reflections"]
+}
+
+fn decode_sequence_request(s: Scene, params: Json) -> (Option<SequenceRequest>, Option<ProtocolError>) {
+    if check_known_fields(params, sequence_param_names()) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, false) is .Some(e) { return (.None, .Some(e)) }
+    let spec = SequenceSpec.new(0, 24, 24, 1)
+    if params.clone().field("start_frame") is .Some(v) {
+        if v.as_u64() is .Some(n) { spec.start_frame = n } else { return (.None, .Some(invalid_params("start_frame must be a non-negative integer"))) }
+    }
+    if params.clone().field("frame_count") is .Some(v) {
+        if v.as_u64() is .Some(n) { spec.frame_count = n } else { return (.None, .Some(invalid_params("frame_count must be a non-negative integer"))) }
+    }
+    if params.clone().field("fps_num") is .Some(v) {
+        if v.as_u64() is .Some(n) { spec.fps_num = n } else { return (.None, .Some(invalid_params("fps_num must be a non-negative integer"))) }
+    }
+    if params.clone().field("fps_den") is .Some(v) {
+        if v.as_u64() is .Some(n) { spec.fps_den = n } else { return (.None, .Some(invalid_params("fps_den must be a non-negative integer"))) }
+    }
+    if !spec.valid() || spec.frame_count > 240 {
+        return (.None, .Some(invalid_params("protocol sequence bounds: frame_count 1..240, start_frame <= 1000000, fps rational positive, duration <= 3600s")))
+    }
+    let animation: Option<u64> = .None
+    if params.clone().field("animation") is .Some(v) {
+        match v.clone() {
+            .Null => {}
+            _ => {
+                if v.as_u64() is .Some(id) {
+                    if id >= s.animation_count() { return (.None, .Some(invalid_params("animation must be an existing animation ID"))) }
+                    animation = .Some(id)
+                } else { return (.None, .Some(invalid_params("animation must be an integer ID or null"))) }
+            }
+        }
+    }
+    let cloners: Vec<u64> = []
+    if params.clone().field("cloners") is .Some(v) {
+        if v.as_array() is .Some(items) {
+            if items.len() > 64 { return (.None, .Some(invalid_params("cloners exceeds the 64-cloner protocol limit"))) }
+            for i in 0..items.len() {
+                if items[i].clone().as_u64() is .Some(id) {
+                    if id >= s.cloner_count() { return (.None, .Some(invalid_params("cloners[${i}] must be an existing cloner ID"))) }
+                    for j in 0..cloners.len() {
+                        if cloners[j] == id { return (.None, .Some(invalid_params("cloners must not contain duplicates"))) }
+                    }
+                    cloners.push(id)
+                } else { return (.None, .Some(invalid_params("cloners must be an array of integer IDs"))) }
+            }
+        } else { return (.None, .Some(invalid_params("cloners must be an array"))) }
+    }
+    // Render sub-request: copy only render fields, validated by the
+    // shared decoder exactly as render.image.
+    let render_fields: Vec<JsonField> = []
+    for name in ["expected_revision", "width", "height", "samples", "seed", "camera", "lights", "exposure", "curve", "srgb", "background", "environment", "reflections"] {
+        if params.clone().field(name) is .Some(v) {
+            render_fields.push(JsonField { key: name.clone(), value: v })
+        }
+    }
+    let decoded = decode_render_request(s, Json.Object(render_fields))
+    if decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
+    if decoded.0 is .Some(request) {
+        let settings = request.settings
+        if spec.frame_count * settings.width * settings.height * settings.samples > 4194304 {
+            return (.None, .Some(invalid_params("protocol sequence budget: frame_count * width * height * samples <= 4194304")))
+        }
+        return (.Some(SequenceRequest { spec: spec, render: request, animation: animation, cloners: cloners }), .None)
+    }
+    (.None, .Some(rejected("sequence render request rejected")))
+}
+
+fn sequence_entry_json(entry: FrameManifest) -> Json {
+    Json.Object([
+        JsonField { key: "index", value: json_number(entry.index) }
+        JsonField { key: "frame", value: json_number(entry.frame) }
+        JsonField { key: "time_num", value: json_number(entry.time_num) }
+        JsonField { key: "time_den", value: json_number(entry.time_den) }
+        JsonField { key: "time", value: Json.Number(entry.time) }
+        JsonField { key: "digest", value: Json.Text(sequence_digest_text(entry.digest)) }
+        JsonField { key: "valid_pixels", value: json_number(entry.valid_pixels) }
+        JsonField { key: "coverage", value: Json.Number(entry.coverage) }
+        JsonField { key: "mean_rgb", value: json_vec3(entry.mean_rgb) }
+        JsonField { key: "min_depth", value: Json.Number(entry.min_depth) }
+        JsonField { key: "max_depth", value: Json.Number(entry.max_depth) }
+        JsonField { key: "objects_present", value: json_number(entry.objects_present) }
+        JsonField { key: "materials_present", value: json_number(entry.materials_present) }
+        JsonField { key: "lit", value: json_number(entry.lit) }
+        JsonField { key: "shadowed", value: json_number(entry.shadowed) }
+        JsonField { key: "hierarchy_builds", value: json_number(entry.hierarchy_builds) }
+        JsonField { key: "hierarchy_refits", value: json_number(entry.hierarchy_refits) }
+    ])
+}
+
+fn sequence_result_json(revision: u64, request: SequenceRequest, frames: Vec<FrameManifest>, builds: u64, refits: u64) -> Json {
+    let entries: Vec<Json> = []
+    let total_valid: u64 = 0
+    for i in 0..frames.len() {
+        entries.push(sequence_entry_json(frames[i]))
+        total_valid += frames[i].valid_pixels
+    }
+    let settings = request.render.settings
+    Json.Object([
+        JsonField { key: "revision", value: json_number(revision) }
+        JsonField { key: "schema", value: Json.Text("blood-sequence-manifest/1") }
+        JsonField { key: "start_frame", value: json_number(request.spec.start_frame) }
+        JsonField { key: "frame_count", value: json_number(request.spec.frame_count) }
+        JsonField { key: "fps_num", value: json_number(request.spec.fps_num) }
+        JsonField { key: "fps_den", value: json_number(request.spec.fps_den) }
+        JsonField { key: "width", value: json_number(settings.width) }
+        JsonField { key: "height", value: json_number(settings.height) }
+        JsonField { key: "samples", value: json_number(settings.samples) }
+        JsonField { key: "seed", value: json_number(settings.seed) }
+        JsonField { key: "manifest_digest", value: Json.Text(sequence_digest_text(sequence_manifest_digest(frames))) }
+        JsonField { key: "total_valid_pixels", value: json_number(total_valid) }
+        JsonField { key: "hierarchy_builds", value: json_number(builds) }
+        JsonField { key: "hierarchy_refits", value: json_number(refits) }
+        JsonField { key: "frames", value: Json.Array(entries) }
+    ])
+}
+
+fn execute_render_sequence(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    let decoded = decode_sequence_request(s, params.clone())
+    if decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
+    if decoded.0 is .Some(request) {
+        let staged = s.clone()
+        let render = request.render
+        if staged.render_sequence(request.spec, render.camera, render.lights.clone(), render.settings, request.animation, request.cloners.clone()) is .Some(result) {
+            return (.Some(sequence_result_json(s.revision(), request, result.frames, result.hierarchy_builds, result.hierarchy_refits)), .None)
+        }
+    }
+    (.None, .Some(rejected("sequence rejected (invalid evaluated scene, animation/cloner evaluation, or settings)")))
+}
+
 fn execute_raycast(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
     if check_known_fields(params, ["expected_revision", "origin", "direction", "near", "far"]) is .Some(e) { return (.None, .Some(e)) }
     if revision_guard(s, params, false) is .Some(e) { return (.None, .Some(e)) }
@@ -4523,6 +4688,7 @@ fn dispatch_operation(mut s: Scene, method: str, params: Json, in_batch: bool) -
     if method == "inspect.defects" { return execute_inspect_defects(s, params) }
     if method == "render.image" { return execute_render(s, params, false) }
     if method == "observe.buffers" { return execute_render(s, params, true) }
+    if method == "render.sequence" { return execute_render_sequence(s, params) }
     if method == "uv.report" { return execute_uv_report(s, params) }
     if method == "evaluation.report" { return execute_evaluation_report(s, params) }
     if method == "mograph.inspect" { return execute_inspect_cloner(s, params) }
