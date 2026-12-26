@@ -82,28 +82,25 @@ Implemented in `interchange_depth.blood`, wired into the protocol
   physical cameras, base-colour textures (embedded PNG bufferViews +
   samplers), skins (joint nodes, inverse-bind matrices,
   `JOINTS_0`/`WEIGHTS_0`) and node animation (translation/rotation/
-  scale, LINEAR; material/light channels are reported as loss, not
-  exported). `export_gltf_external` (protocol `gltf_external`) returns
+  scale, LINEAR; material/light channels via KHR_animation_pointer in slice 2). `export_gltf_external` (protocol `gltf_external`) returns
   the JSON plus a `scene.bin` buffer payload. Import
   (`import_gltf_resources`, protocol `resources: {name: base64}`)
   resolves external buffers/images by URI or basename, rejecting
   absolute/`..`/scheme/backslash URIs, and applies cameras, textures,
   skins (inverse-bind validated against the skeleton rest pose;
   bind-pose mismatch rejects) and LINEAR/STEP animation
-  (CUBICSPLINE rejects). Import is staged-clone atomic: any failure
+  (CUBICSPLINE and material/light pointer channels in slice 2). Import is staged-clone atomic: any failure
   leaves the scene bit-identical.
 - **USDA subset.** `export_usda`/`import_usda` (protocol `usda`):
   `#usda 1.0`, metres, Y-up, Material/UsdPreviewSurface, Xform+Mesh
   with `primvars:st`, visibility, material binding and Camera
   (focal/aperture in USD tenths-of-mm). Unknown prim types and
-  non-Y upAxis reject; unknown attributes are ignored. No
-  timeSamples/authored curves yet.
+  non-Y upAxis reject; unknown attributes are ignored. timeSamples in slice 2; authored curves still bake to samples.
 - **Sampled cache.** `blood-cache/1` (`export_cache`,
   `import_cache_frame`, protocol `cache`): evaluated positions and
   per-frame origin sampled on a staged clone (live revision
   untouched), topology/materials stored once; a chosen frame
-  materializes as objects. Frame import only — no baked per-vertex
-  animation asset yet.
+  materializes as objects. Baked cache assets in slice 2.
 - **Binary PLY** (`export_ply_binary`/`import_ply_binary`, protocol
   `ply_binary`): little-endian export; import accepts LE/BE and all
   scalar types, exact-consumption checked, malformed input atomic.
@@ -113,21 +110,18 @@ Implemented in `interchange_depth.blood`, wired into the protocol
   results reject.
 - **EXR channel IO** (`exr_encode_channels`/`exr_decode_channels`):
   uncompressed scanline, arbitrary channel names/order, half/float/
-  uint, alpha and ID channels, data-window offsets. Compressed EXR
-  is not read.
+  uint, alpha and ID channels, data-window offsets. ZIP/ZIPS compressed EXR in slice 2.
 - **PNG subset** (`png_encode_rgb`/`png_decode_rgb`): stored-zlib
   encode; decode of 8-bit gray/RGB/RGBA non-interlaced with all five
-  filters and CRC verification. Compressed IDAT from other encoders
-  rejects explicitly.
+  filters and CRC verification. Compressed IDAT in slice 2.
 - **Asset library and packaging.** `AssetLibrary` registry with
   FNV-1a64 digests (`asset_digest`), safe-name validation, dedupe on
-  name+version+digest with conflict rejection, PNG-signature-checked
-  thumbnails (digest stored; no render-generated thumbnail yet),
+  name+version+digest with conflict rejection, thumbnails (render-generated in slice 2),
   deterministic dependency closure (missing/cyclic rejects), and
   `blood-package/1` manifests verified by digest/size/dependency
   closure. `Scene.package_project` externalizes image payloads and a
   `bindings.json` dependency because `blood-project/1` rejects scene
-  images; re-importing a package as a whole is not yet supported.
+  images; whole-package re-import in slice 2.
 - **Loss report and strict mode.** `io_loss_report(format)` (protocol
   `io.losses`) lists per-format losses; `io_strict_ok` is true only
   for `scene_json` and `blood-cache`. FBX import (`import_fbx`)
@@ -141,3 +135,80 @@ EXR channels, PNG subset, glTF external buffer + unsafe-URI
 rejection, glTF camera/animation/texture/skin round-trips, USDA
 round-trip, sampled cache, protocol formats/losses; malformed inputs
 assert the scene is untouched.
+
+## M27 slice 2 (issue #170)
+
+Implemented in `interchange2.blood` plus extensions to the slice-1
+glTF/USDA/PNG/EXR paths, wired into the protocol and the
+`main.blood` smoke (exit 176).
+
+- **Whole-package re-import.** `Scene.import_package(expected,
+  manifest, names, payloads)` verifies the `blood-package/1`
+  manifest (digests, sizes, dependency closure), opens the root
+  `blood-project/1` document staged, then restores externalized
+  images (PPM payloads) and `bindings.json` texture bindings.
+  Images without a bindings record reject rather than drop.
+  Failure leaves the live scene bit-identical. Protocol:
+  `io.export` format `package` (manifest + base64 `resources`,
+  optional thumbnail width/height), `io.import` format `package`.
+- **Render-generated thumbnails.** `Scene.render_thumbnail(w, h)`
+  frames the evaluated scene bounds from a fixed three-quarter
+  view, renders with key/fill lights and encodes compressed PNG;
+  deterministic bytes for a given scene.
+  `AssetLibrary.set_thumbnail_render` attaches the digest;
+  `Scene.package_project_thumbnail(w, h)` adds a `thumbnail.png`
+  asset and records it as the root thumbnail digest. Protocol:
+  `io.export` format `thumbnail`.
+- **Baked cache assets.** A `blood-cache/1` document held as a
+  named scene asset (`Scene.bake_cache_asset` from an animation,
+  `Scene.add_cache_asset` from text; unique names, identical bytes
+  dedupe, conflicts reject). `Scene.cache_asset_sample` linearly
+  interpolates origin/positions at any time (clamped);
+  `Scene.materialize_cache_asset` appends one frame as objects.
+  Assets persist verbatim, digest-checked, in `blood-project/1`
+  (omitted when empty, so older documents stay byte-identical).
+  Protocol: `io.import` format `cache` with `asset_name`.
+- **glTF CUBICSPLINE + material/light animation.** Import accepts
+  CUBICSPLINE triplets (in-tangent/value/out-tangent) for node
+  translation/rotation/scale, mapping tangents onto cubic Hermite
+  keys (Euler tangents for rotation are the numeric derivative of
+  the Euler extraction). `KHR_animation_pointer` channels animate
+  material roughness/metallic/baseColorFactor/emissiveFactor and
+  punctual light intensity; unknown pointers reject atomically.
+  `KHR_lights_punctual` lights import (directional/point; spot
+  cones import as point, the legacy Light form has no cone) and
+  export as extra root nodes shining along -Z. Export groups
+  material/light bindings into pointer channels and emits
+  CUBICSPLINE (finite-difference tangents) when authored keys are
+  cubic; `extensionsUsed` is declared. Layered/clip/driver
+  animation still bakes to sampled channels (loss-reported).
+- **USDA timeSamples.** `Scene.export_usda_animated(animation,
+  fps, times)` writes stage start/end/timeCodesPerSecond plus
+  `points.timeSamples`, `xformOp:transform.timeSamples` and
+  material input timeSamples sampled on a staged clone. Import
+  turns transform samples into position/scale/rotation bindings,
+  material samples into material bindings, and points samples
+  into a baked cache asset (`usda_points`); multi-line
+  timeSamples statements are joined. Sampled objects must share
+  frame times.
+- **Compressed PNG/EXR.** In-repo DEFLATE compressor (fixed
+  Huffman, greedy LZ77 hash chains, deterministic) behind
+  `zlib_compress`/`zlib_decompress`. PNG encode gains per-row
+  filter choice (`png_encode_rgb_compressed`, `png_encode_rgb8`);
+  decode accepts compressed IDAT (`png_decode_rgb`, and
+  `png_decode_any` adds palette, gray+alpha and 16-bit;
+  interlaced Adam7 still rejects). EXR gains ZIP (16 lines/chunk)
+  and ZIPS decode in `exr_decode_channels` (raw-chunk fallback
+  accepted) and `exr_encode_channels_compressed` encode with the
+  OpenEXR even/odd split + delta predictor transform.
+
+Evidence: `interchange2_tests.blood` (10 tests) — zlib round-trip/
+compression/corruption, compressed + palette PNG, EXR ZIP
+round-trip, package re-import with images/bindings/thumbnail and
+tamper rejection, thumbnail determinism, cache asset
+bake/sample/materialize/authored round-trip, glTF cubic +
+pointer + punctual round-trip and external CUBICSPLINE fixture,
+USDA timeSamples round-trip, protocol package/thumbnail/cache/
+animated-USDA. No acceptance checkbox closed: independent/human
+visual review, dedicated-hardware budgets (#169) and the
+cross-domain gap audit remain.

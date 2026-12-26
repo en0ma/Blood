@@ -649,6 +649,70 @@ class Character2(unittest.TestCase):
         self.assertEqual(len(out[5]["result"]["intervals"]), 1)
         self.assertEqual(out[7]["result"]["muscles"], 1)
 
+    def test_interchange_slice2_package_thumbnail_cache(self):
+        # M27 slice 2 (#170): package export/re-import across
+        # processes, thumbnail render, cache asset registration,
+        # animated USDA timeSamples -- generic ops only.
+        def serve(lines):
+            proc = run_engine(["serve"], "\n".join(
+                json.dumps(x) for x in lines) + "\n")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return [json.loads(x) for x in proc.stdout.splitlines()]
+        out = serve([
+            {"jsonrpc": "2.0", "id": 1, "method": "object.create_box",
+             "params": {"expected_revision": 0, "size": [2, 1, 1]}},
+            {"jsonrpc": "2.0", "id": 2, "method": "animate.create",
+             "params": {"expected_revision": 1}},
+            {"jsonrpc": "2.0", "id": 3, "method": "animate.bind",
+             "params": {"expected_revision": 2, "animation": 0,
+                        "channel": "position.x", "target": 0,
+                        "layers": [{"weight": 1, "mode": "override",
+                                    "keys": [{"time": 0, "value": 0},
+                                             {"time": 1, "value": 1}]}]}},
+            {"jsonrpc": "2.0", "id": 4, "method": "io.export",
+             "params": {"format": "package", "width": 32, "height": 24}},
+            {"jsonrpc": "2.0", "id": 5, "method": "io.export",
+             "params": {"format": "thumbnail", "width": 32, "height": 24}},
+            {"jsonrpc": "2.0", "id": 6, "method": "io.export",
+             "params": {"format": "usda", "animation": 0,
+                        "times": [0, 1], "fps": 24}},
+            {"jsonrpc": "2.0", "id": 7, "method": "io.export",
+             "params": {"format": "cache", "animation": 0,
+                        "times": [0, 1]}},
+        ])
+        for item in out:
+            self.assertIn("result", item, item)
+        package = out[3]["result"]
+        self.assertIn("blood-package/1", package["data"])
+        self.assertIn("thumbnail.png", package["resources"])
+        self.assertIn("project.blood.json", package["resources"])
+        self.assertTrue(out[4]["result"]["digest"].startswith("fnv1a64:"))
+        self.assertIn("timeSamples", out[5]["result"]["data"])
+        cache = out[6]["result"]["data"]
+        self.assertIn("blood-cache/1", cache)
+        # Fresh process: re-import package, register cache asset.
+        out2 = serve([
+            {"jsonrpc": "2.0", "id": 1, "method": "io.import",
+             "params": {"expected_revision": 0, "format": "package",
+                        "data": package["data"],
+                        "resources": package["resources"]}},
+        ])
+        self.assertIn("result", out2[0], out2)
+        self.assertEqual(out2[0]["result"]["objects"], 1)
+        revision = out2[0]["result"]["revision"]
+        out3 = serve([
+            {"jsonrpc": "2.0", "id": 1, "method": "io.import",
+             "params": {"expected_revision": 0, "format": "package",
+                        "data": package["data"],
+                        "resources": package["resources"]}},
+            {"jsonrpc": "2.0", "id": 2, "method": "io.import",
+             "params": {"expected_revision": revision, "format": "cache",
+                        "data": cache, "asset_name": "alpha.cache"}},
+        ])
+        self.assertIn("result", out3[1], out3)
+        self.assertEqual(out3[1]["result"]["name"], "alpha.cache")
+        self.assertEqual(out3[1]["result"]["frames"], 2)
+
 
 class ProjectFileTransport(unittest.TestCase):
     """Gate A #116: authored project files across fresh processes."""
