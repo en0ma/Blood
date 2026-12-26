@@ -90,9 +90,11 @@ Still open before Gate B/#172/#168 can close:
 - Independent/human visual review of all 120 frames (manifest
   digests prove determinism, not title quality; stroke font is not
   a production typeface — no font-file loading yet).
-- Wording revision after reload as a first-class edit (today:
-  new text/animation assets; no in-place key edit, rebind, or
-  text-content edit operation).
+- Wording/timing revision after reload is now a first-class edit
+  (`animate.edit_keys`/`animate.rebind`/`animate.layer`/
+  `text.set_content`, M25 #168); the fixture above still exercises
+  the older new-asset retime path and has not been re-run against
+  the in-place ops.
 - #168 full acceptance: 480-frame layered clips/constraints/
   drivers, bake tolerance, curve-editor depth.
 - Motion blur / depth of field on sequence frames (camera depth is
