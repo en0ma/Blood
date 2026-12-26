@@ -1,0 +1,1365 @@
+namespace spatial
+
+// M09 advanced simulation: XPBD cloth, soft bodies and particle emission
+// on one deterministic fixed-timestep particle/constraint core.
+//
+// Model: particles with inverse masses; distance constraints solved with
+// XPBD compliance (alpha, m/N; 0 = rigid) so stiffness is timestep
+// independent; substeps x iterations Gauss-Seidel projection; static
+// plane/sphere/box colliders with friction; cloth self-collision by
+// thickness projection over a uniform grid hash; soft-body volume
+// preservation as an XPBD constraint over the surface triangulation;
+// seeded particle emission (splitmix64) with lifetime, drag and
+// restitution collisions. Same inputs replay bit-identically; snapshot /
+// restore and cloth cache bake/playback are exact. Scene assets bind
+// cloth and soft bodies to mesh objects written back on step under a
+// revision guard, mirroring the M08 physics assets. See
+// docs/simulation.md for the contract and limitations.
+
+fn ss_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn ss_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn ss_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn ss_clamp(x: f64, lo: f64, hi: f64) -> f64 { x.max(lo).min(hi) }
+
+/// Constraint kinds, for diagnostics and stretch reporting.
+pub fn sim_constraint_structural() -> u64 { 0 }
+pub fn sim_constraint_shear() -> u64 { 1 }
+pub fn sim_constraint_bend() -> u64 { 2 }
+pub fn sim_constraint_volume() -> u64 { 3 }
+
+@derive(Copy)
+pub struct SimParticle {
+    pub position: Vec3
+    pub velocity: Vec3
+    pub inv_mass: f64
+}
+
+@derive(Copy)
+pub struct SimConstraint {
+    pub a: u64
+    pub b: u64
+    pub rest: f64
+    pub compliance: f64
+    pub kind: u64
+}
+
+/// Static collider for cloth / soft-body / particle systems. Reuses the
+/// M08 Collider shapes (plane, sphere, box; capsule is rejected here).
+/// `center` positions sphere/box; plane uses normal/offset. `thickness`
+/// keeps particles that far from the surface.
+@derive(Copy)
+pub struct SimCollider {
+    pub collider: Collider
+    pub center: Vec3
+    pub friction: f64
+    pub restitution: f64
+    pub thickness: f64
+}
+
+pub fn SimCollider.plane(normal: Vec3, offset: f64) -> SimCollider {
+    SimCollider { collider: Collider.plane(normal, offset), center: ss_zero(), friction: 0.5, restitution: 0.0, thickness: 0.0 }
+}
+
+pub fn SimCollider.sphere(center: Vec3, radius: f64) -> SimCollider {
+    SimCollider { collider: Collider.sphere(radius), center: center, friction: 0.5, restitution: 0.0, thickness: 0.0 }
+}
+
+pub fn SimCollider.box(center: Vec3, half: Vec3) -> SimCollider {
+    SimCollider { collider: Collider.box(half), center: center, friction: 0.5, restitution: 0.0, thickness: 0.0 }
+}
+
+pub fn SimCollider.valid(c: SimCollider) -> bool {
+    if !c.collider.valid() || c.collider.kind == 2 { return false }
+    ss_finite(c.center) && c.friction >= 0.0 && c.friction.is_finite()
+        && c.restitution >= 0.0 && c.restitution <= 1.0
+        && c.thickness >= 0.0 && c.thickness.is_finite()
+}
+
+/// Project a point out of a collider. Returns (corrected, normal, hit).
+fn ss_collide_point(c: SimCollider, p: Vec3) -> (Vec3, Vec3, bool) {
+    if c.collider.kind == 3 {
+        let n = c.collider.normal
+        let nl = ss_len(n)
+        if nl == 0.0 { return (p, ss_zero(), false) }
+        let unit = n.scale(1.0 / nl)
+        let d = unit.dot(p) - c.collider.offset / nl
+        if d < c.thickness {
+            return (p.add(unit.scale(c.thickness - d)), unit, true)
+        }
+        return (p, ss_zero(), false)
+    }
+    if c.collider.kind == 0 {
+        let delta = p.sub(c.center)
+        let d = ss_len(delta)
+        let reach = c.collider.radius + c.thickness
+        if d < reach {
+            if d < 0.000000001 {
+                return (c.center.add(Vec3 { x: 0.0, y: reach, z: 0.0 }), Vec3 { x: 0.0, y: 1.0, z: 0.0 }, true)
+            }
+            let unit = delta.scale(1.0 / d)
+            return (c.center.add(unit.scale(reach)), unit, true)
+        }
+        return (p, ss_zero(), false)
+    }
+    // Axis-aligned box: push out along the smallest penetration axis when
+    // inside, clamp to the surface shell when within thickness outside.
+    let local = p.sub(c.center)
+    let half = c.collider.half
+    let ax = local.x.abs() - half.x
+    let ay = local.y.abs() - half.y
+    let az = local.z.abs() - half.z
+    if ax < c.thickness && ay < c.thickness && az < c.thickness {
+        if ax >= ay && ax >= az {
+            let sign = if local.x >= 0.0 { 1.0 } else { -1.0 }
+            let corrected = Vec3 { x: c.center.x + sign * (half.x + c.thickness), y: p.y, z: p.z }
+            return (corrected, Vec3 { x: sign, y: 0.0, z: 0.0 }, true)
+        }
+        if ay >= az {
+            let sign = if local.y >= 0.0 { 1.0 } else { -1.0 }
+            let corrected = Vec3 { x: p.x, y: c.center.y + sign * (half.y + c.thickness), z: p.z }
+            return (corrected, Vec3 { x: 0.0, y: sign, z: 0.0 }, true)
+        }
+        let sign = if local.z >= 0.0 { 1.0 } else { -1.0 }
+        let corrected = Vec3 { x: p.x, y: p.y, z: c.center.z + sign * (half.z + c.thickness) }
+        return (corrected, Vec3 { x: 0.0, y: 0.0, z: sign }, true)
+    }
+    (p, ss_zero(), false)
+}
+
+/// XPBD particle/constraint network shared by cloth and soft bodies.
+pub struct XpbdNetwork {
+    priv particles: Vec<SimParticle>
+    priv prev: Vec<Vec3>
+    priv pins: Vec<Option<Vec3>>
+    priv constraints: Vec<SimConstraint>
+    priv colliders: Vec<SimCollider>
+    priv gravity: Vec3
+    priv wind: Vec3
+    priv wind_drag: f64
+    priv damping: f64
+    priv dt: f64
+    priv substeps: u64
+    priv iterations: u64
+    priv ticks: u64
+    priv thickness: f64
+    priv self_collision: bool
+    priv last_contacts: u64
+    priv last_max_stretch: f64
+}
+
+pub fn XpbdNetwork.new(dt: f64, gravity: Vec3) -> Option<XpbdNetwork> {
+    if !(dt > 0.0 && dt.is_finite() && ss_finite(gravity)) { return .None }
+    .Some(XpbdNetwork {
+        particles: []
+        prev: []
+        pins: []
+        constraints: []
+        colliders: []
+        gravity: gravity
+        wind: ss_zero()
+        wind_drag: 0.0
+        damping: 0.0
+        dt: dt
+        substeps: 8
+        iterations: 1
+        ticks: 0
+        thickness: 0.0
+        self_collision: false
+        last_contacts: 0
+        last_max_stretch: 0.0
+    })
+}
+
+pub fn XpbdNetwork.add_particle(mut n: XpbdNetwork, position: Vec3, mass: f64) -> Option<u64> {
+    if !ss_finite(position) || !(mass > 0.0 && mass.is_finite()) { return .None }
+    if n.particles.len() >= 65536 { return .None }
+    let id = n.particles.len()
+    n.particles.push(SimParticle { position: position, velocity: ss_zero(), inv_mass: 1.0 / mass })
+    n.prev.push(position)
+    n.pins.push(.None)
+    .Some(id)
+}
+
+pub fn XpbdNetwork.add_constraint(mut n: XpbdNetwork, a: u64, b: u64, compliance: f64, kind: u64) -> Option<u64> {
+    if a >= n.particles.len() || b >= n.particles.len() || a == b { return .None }
+    if !(compliance >= 0.0 && compliance.is_finite()) || kind > 3 { return .None }
+    let rest = ss_len(n.particles[a].position.sub(n.particles[b].position))
+    if !(rest > 0.0) { return .None }
+    let id = n.constraints.len()
+    n.constraints.push(SimConstraint { a: a, b: b, rest: rest, compliance: compliance, kind: kind })
+    .Some(id)
+}
+
+pub fn XpbdNetwork.pin(mut n: XpbdNetwork, id: u64) -> bool {
+    if id >= n.particles.len() { return false }
+    n.pins[id] = .Some(n.particles[id].position)
+    n.particles[id].velocity = ss_zero()
+    true
+}
+
+pub fn XpbdNetwork.pin_at(mut n: XpbdNetwork, id: u64, position: Vec3) -> bool {
+    if id >= n.particles.len() || !ss_finite(position) { return false }
+    n.pins[id] = .Some(position)
+    n.particles[id].position = position
+    n.prev[id] = position
+    n.particles[id].velocity = ss_zero()
+    true
+}
+
+pub fn XpbdNetwork.unpin(mut n: XpbdNetwork, id: u64) -> bool {
+    if id >= n.particles.len() { return false }
+    n.pins[id] = .None
+    true
+}
+
+pub fn XpbdNetwork.is_pinned(n: XpbdNetwork, id: u64) -> bool {
+    if id >= n.pins.len() { return false }
+    n.pins[id].is_some()
+}
+
+pub fn XpbdNetwork.add_collider(mut n: XpbdNetwork, collider: SimCollider) -> Option<u64> {
+    if !collider.valid() || n.colliders.len() >= 256 { return .None }
+    let stored = collider
+    if stored.collider.kind == 3 {
+        if stored.collider.normal.unit() is .Some(unit) {
+            let nl = ss_len(stored.collider.normal)
+            stored.collider.normal = unit
+            stored.collider.offset = stored.collider.offset / nl
+        }
+    }
+    let id = n.colliders.len()
+    n.colliders.push(stored)
+    .Some(id)
+}
+
+pub fn XpbdNetwork.set_wind(mut n: XpbdNetwork, wind: Vec3, drag: f64) -> bool {
+    if !ss_finite(wind) || !(drag >= 0.0 && drag.is_finite()) { return false }
+    n.wind = wind
+    n.wind_drag = drag
+    true
+}
+
+pub fn XpbdNetwork.set_damping(mut n: XpbdNetwork, damping: f64) -> bool {
+    if !(damping >= 0.0 && damping < 1.0) { return false }
+    n.damping = damping
+    true
+}
+
+pub fn XpbdNetwork.set_solver(mut n: XpbdNetwork, substeps: u64, iterations: u64) -> bool {
+    if substeps == 0 || substeps > 256 || iterations == 0 || iterations > 100 { return false }
+    n.substeps = substeps
+    n.iterations = iterations
+    true
+}
+
+pub fn XpbdNetwork.set_self_collision(mut n: XpbdNetwork, enabled: bool, thickness: f64) -> bool {
+    if !(thickness >= 0.0 && thickness.is_finite()) { return false }
+    n.self_collision = enabled
+    n.thickness = thickness
+    true
+}
+
+pub fn XpbdNetwork.set_velocity(mut n: XpbdNetwork, id: u64, velocity: Vec3) -> bool {
+    if id >= n.particles.len() || !ss_finite(velocity) { return false }
+    n.particles[id].velocity = velocity
+    true
+}
+
+pub fn XpbdNetwork.particle_count(n: XpbdNetwork) -> u64 { n.particles.len() }
+pub fn XpbdNetwork.constraint_count(n: XpbdNetwork) -> u64 { n.constraints.len() }
+pub fn XpbdNetwork.collider_count(n: XpbdNetwork) -> u64 { n.colliders.len() }
+pub fn XpbdNetwork.time(n: XpbdNetwork) -> f64 { n.ticks.to_f64() * n.dt }
+pub fn XpbdNetwork.ticks(n: XpbdNetwork) -> u64 { n.ticks }
+pub fn XpbdNetwork.contact_count(n: XpbdNetwork) -> u64 { n.last_contacts }
+pub fn XpbdNetwork.max_stretch(n: XpbdNetwork) -> f64 { n.last_max_stretch }
+
+pub fn XpbdNetwork.particle(n: XpbdNetwork, id: u64) -> Option<SimParticle> {
+    n.particles.get_cloned(id)
+}
+
+pub fn XpbdNetwork.positions(n: XpbdNetwork) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    for i in 0..n.particles.len() { out.push(n.particles[i].position) }
+    out
+}
+
+pub fn XpbdNetwork.kinetic_energy(n: XpbdNetwork) -> f64 {
+    let total = 0.0
+    for i in 0..n.particles.len() {
+        let p = n.particles[i]
+        if p.inv_mass > 0.0 && n.pins[i].is_none() {
+            total += 0.5 * p.velocity.dot(p.velocity) / p.inv_mass
+        }
+    }
+    total
+}
+
+pub fn XpbdNetwork.momentum(n: XpbdNetwork) -> Vec3 {
+    let total = ss_zero()
+    for i in 0..n.particles.len() {
+        let p = n.particles[i]
+        if p.inv_mass > 0.0 && n.pins[i].is_none() {
+            total = total.add(p.velocity.scale(1.0 / p.inv_mass))
+        }
+    }
+    total
+}
+
+fn ss_inv_mass(n: XpbdNetwork, id: u64) -> f64 {
+    if n.pins[id].is_some() { return 0.0 }
+    n.particles[id].inv_mass
+}
+
+/// One XPBD substep of length h. `volume` optionally carries
+/// (surface triangles, rest volume, compliance) for soft bodies.
+fn ss_substep(mut n: XpbdNetwork, h: f64, surface: Vec<Face>, rest_volume: f64, volume_compliance: f64) -> u64 {
+    let contacts: u64 = 0
+    // Predict.
+    for i in 0..n.particles.len() {
+        n.prev[i] = n.particles[i].position
+        if n.pins[i] is .Some(pin) {
+            n.particles[i].position = pin
+            n.particles[i].velocity = ss_zero()
+            continue
+        }
+        let accel = n.gravity.add(n.wind.sub(n.particles[i].velocity).scale(n.wind_drag))
+        let velocity = n.particles[i].velocity.add(accel.scale(h))
+        n.particles[i].velocity = velocity
+        n.particles[i].position = n.particles[i].position.add(velocity.scale(h))
+    }
+    // Constraint iterations (lambda reset per substep by construction:
+    // each iteration applies the full XPBD correction for its lambda
+    // increment, accumulated in a local vector).
+    let lambdas: Vec<f64> = []
+    for i in 0..n.constraints.len() { lambdas.push(0.0) }
+    let volume_lambda = 0.0
+    for iteration in 0..n.iterations {
+        for ci in 0..n.constraints.len() {
+            let c = n.constraints[ci]
+            let wa = ss_inv_mass(n, c.a)
+            let wb = ss_inv_mass(n, c.b)
+            if wa + wb == 0.0 { continue }
+            let delta = n.particles[c.a].position.sub(n.particles[c.b].position)
+            let dist = ss_len(delta)
+            if dist < 0.000000000001 { continue }
+            let grad = delta.scale(1.0 / dist)
+            let value = dist - c.rest
+            let alpha = c.compliance / (h * h)
+            let dl = (-value - alpha * lambdas[ci]) / (wa + wb + alpha)
+            lambdas[ci] += dl
+            n.particles[c.a].position = n.particles[c.a].position.add(grad.scale(wa * dl))
+            n.particles[c.b].position = n.particles[c.b].position.sub(grad.scale(wb * dl))
+        }
+        if surface.len() > 0 && rest_volume > 0.0 {
+            volume_lambda = ss_solve_volume(mut n, surface, rest_volume, volume_compliance, h, volume_lambda)
+        }
+        // Colliders + pins.
+        for i in 0..n.particles.len() {
+            if n.pins[i] is .Some(pin) {
+                n.particles[i].position = pin
+                continue
+            }
+            for k in 0..n.colliders.len() {
+                let hit = ss_collide_point(n.colliders[k], n.particles[i].position)
+                if hit.2 {
+                    contacts += 1
+                    // Friction: bleed tangential motion relative to the
+                    // substep start, proportional to the coefficient.
+                    let travel = hit.0.sub(n.prev[i])
+                    let normal_move = hit.1.scale(travel.dot(hit.1))
+                    let tangent_move = travel.sub(normal_move)
+                    let mu = ss_clamp(n.colliders[k].friction, 0.0, 1.0)
+                    n.particles[i].position = hit.0.sub(tangent_move.scale(mu))
+                }
+            }
+        }
+        if n.self_collision && n.thickness > 0.0 {
+            contacts += ss_self_collide(mut n)
+        }
+    }
+    // Velocity update + damping (damping is per fixed step, scaled to
+    // the substep fraction so solver settings do not change the feel).
+    let keep = 1.0 - n.damping * h / n.dt
+    for i in 0..n.particles.len() {
+        if n.pins[i].is_some() {
+            n.particles[i].velocity = ss_zero()
+            continue
+        }
+        let velocity = n.particles[i].position.sub(n.prev[i]).scale(keep / h)
+        n.particles[i].velocity = velocity
+    }
+    contacts
+}
+
+fn ss_surface_volume(n: XpbdNetwork, surface: Vec<Face>) -> f64 {
+    let total = 0.0
+    for i in 0..surface.len() {
+        let f = surface[i]
+        let a = n.particles[f.a].position
+        let b = n.particles[f.b].position
+        let c = n.particles[f.c].position
+        total += a.dot(b.cross(c)) / 6.0
+    }
+    total
+}
+
+fn ss_solve_volume(mut n: XpbdNetwork, surface: Vec<Face>, rest_volume: f64, compliance: f64, h: f64, lambda: f64) -> f64 {
+    let grads: Vec<Vec3> = []
+    for i in 0..n.particles.len() { grads.push(ss_zero()) }
+    for i in 0..surface.len() {
+        let f = surface[i]
+        let a = n.particles[f.a].position
+        let b = n.particles[f.b].position
+        let c = n.particles[f.c].position
+        grads[f.a] = grads[f.a].add(b.cross(c).scale(1.0 / 6.0))
+        grads[f.b] = grads[f.b].add(c.cross(a).scale(1.0 / 6.0))
+        grads[f.c] = grads[f.c].add(a.cross(b).scale(1.0 / 6.0))
+    }
+    let value = ss_surface_volume(n, surface) - rest_volume
+    let denom = 0.0
+    for i in 0..n.particles.len() {
+        denom += ss_inv_mass(n, i) * grads[i].dot(grads[i])
+    }
+    let alpha = compliance / (h * h)
+    if denom + alpha == 0.0 { return lambda }
+    let dl = (-value - alpha * lambda) / (denom + alpha)
+    for i in 0..n.particles.len() {
+        let w = ss_inv_mass(n, i)
+        if w > 0.0 {
+            n.particles[i].position = n.particles[i].position.add(grads[i].scale(w * dl))
+        }
+    }
+    lambda + dl
+}
+
+/// Thickness self-collision over a uniform grid hash. Pairs sharing a
+/// constraint are skipped (they are held at rest length by the solver).
+fn ss_self_collide(mut n: XpbdNetwork) -> u64 {
+    let contacts: u64 = 0
+    let cell = n.thickness
+    let count = n.particles.len()
+    // Bucket particle indices by hashed cell coordinate; deterministic
+    // because buckets are built and scanned in index order.
+    let keys: Vec<u64> = []
+    for i in 0..count {
+        keys.push(ss_cell_key(n.particles[i].position, cell))
+    }
+    for i in 0..count {
+        for j in (i + 1)..count {
+            let delta = n.particles[i].position.sub(n.particles[j].position)
+            if delta.x.abs() > cell || delta.y.abs() > cell || delta.z.abs() > cell { continue }
+            if !ss_cells_adjacent(keys[i], keys[j]) { continue }
+            let dist = ss_len(delta)
+            if dist >= cell || dist < 0.000000000001 { continue }
+            if ss_constrained_pair(n, i, j) { continue }
+            let wi = ss_inv_mass(n, i)
+            let wj = ss_inv_mass(n, j)
+            if wi + wj == 0.0 { continue }
+            let push = delta.scale((cell - dist) / dist / (wi + wj))
+            n.particles[i].position = n.particles[i].position.add(push.scale(wi))
+            n.particles[j].position = n.particles[j].position.sub(push.scale(wj))
+            contacts += 1
+        }
+    }
+    contacts
+}
+
+fn ss_cell_coord(value: f64, cell: f64) -> i64 {
+    (value / cell).floor().to_i64()
+}
+
+fn ss_cell_key(p: Vec3, cell: f64) -> u64 {
+    // Pack biased cell coords (21 bits each) for adjacency comparison.
+    let bias: i64 = 1048576
+    let x = ss_clamp_i(ss_cell_coord(p.x, cell) + bias, 0, 2097151).to_u64()
+    let y = ss_clamp_i(ss_cell_coord(p.y, cell) + bias, 0, 2097151).to_u64()
+    let z = ss_clamp_i(ss_cell_coord(p.z, cell) + bias, 0, 2097151).to_u64()
+    x + y * 2097152 + z * 4398046511104
+}
+
+fn ss_clamp_i(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+fn ss_cells_adjacent(a: u64, b: u64) -> bool {
+    let ax = (a % 2097152).to_i64()
+    let ay = ((a / 2097152) % 2097152).to_i64()
+    let az = (a / 4398046511104).to_i64()
+    let bx = (b % 2097152).to_i64()
+    let by = ((b / 2097152) % 2097152).to_i64()
+    let bz = (b / 4398046511104).to_i64()
+    (ax - bx).abs() <= 1 && (ay - by).abs() <= 1 && (az - bz).abs() <= 1
+}
+
+fn ss_constrained_pair(n: XpbdNetwork, a: u64, b: u64) -> bool {
+    for i in 0..n.constraints.len() {
+        let c = n.constraints[i]
+        if (c.a == a && c.b == b) || (c.a == b && c.b == a) { return true }
+    }
+    false
+}
+
+fn ss_step_network(mut n: XpbdNetwork, surface: Vec<Face>, rest_volume: f64, volume_compliance: f64) -> bool {
+    if n.particles.len() == 0 { return false }
+    let h = n.dt / n.substeps.to_f64()
+    let contacts: u64 = 0
+    for s in 0..n.substeps {
+        contacts += ss_substep(mut n, h, surface, rest_volume, volume_compliance)
+    }
+    n.last_contacts = contacts
+    let stretch = 0.0
+    for i in 0..n.constraints.len() {
+        let c = n.constraints[i]
+        if c.kind != 0 { continue }
+        let dist = ss_len(n.particles[c.a].position.sub(n.particles[c.b].position))
+        let ratio = (dist / c.rest - 1.0).abs()
+        if ratio > stretch { stretch = ratio }
+    }
+    n.last_max_stretch = stretch
+    n.ticks += 1
+    true
+}
+
+pub struct XpbdSnapshot {
+    priv particles: Vec<SimParticle>
+    priv pins: Vec<Option<Vec3>>
+    priv ticks: u64
+}
+
+pub fn XpbdNetwork.snapshot(n: XpbdNetwork) -> XpbdSnapshot {
+    XpbdSnapshot { particles: n.particles.clone(), pins: n.pins.clone(), ticks: n.ticks }
+}
+
+pub fn XpbdNetwork.restore(mut n: XpbdNetwork, snapshot: XpbdSnapshot) -> bool {
+    if snapshot.particles.len() != n.particles.len() { return false }
+    n.particles = snapshot.particles.clone()
+    n.pins = snapshot.pins.clone()
+    for i in 0..n.particles.len() { n.prev[i] = n.particles[i].position }
+    n.ticks = snapshot.ticks
+    true
+}
+
+// ---------------------------------------------------------------- cloth
+
+pub struct ClothFrame {
+    pub tick: u64
+    pub positions: Vec<Vec3>
+}
+
+pub struct Cloth {
+    priv net: XpbdNetwork
+    priv cols: u64
+    priv rows: u64
+    priv cache: Vec<ClothFrame>
+    priv recording: bool
+}
+
+/// Rectangular cloth grid. Particle (col,row) starts at
+/// origin + u*col + v*row, so u/v carry both spacing and orientation.
+/// Structural, shear and bend constraints are built with the given XPBD
+/// compliances (0 = rigid).
+pub fn Cloth.grid(cols: u64, rows: u64, origin: Vec3, u: Vec3, v: Vec3, particle_mass: f64, structural: f64, shear: f64, bend: f64, dt: f64, gravity: Vec3) -> Option<Cloth> {
+    if cols < 2 || rows < 2 || cols > 256 || rows > 256 { return .None }
+    if !ss_finite(origin) || !ss_finite(u) || !ss_finite(v) { return .None }
+    if ss_len(u) == 0.0 || ss_len(v) == 0.0 { return .None }
+    if XpbdNetwork.new(dt, gravity) is .Some(net) {
+        for row in 0..rows {
+            for col in 0..cols {
+                let p = origin.add(u.scale(col.to_f64())).add(v.scale(row.to_f64()))
+                if net.add_particle(p, particle_mass).is_none() { return .None }
+            }
+        }
+        for row in 0..rows {
+            for col in 0..cols {
+                let i = row * cols + col
+                if col + 1 < cols {
+                    if net.add_constraint(i, i + 1, structural, 0).is_none() { return .None }
+                }
+                if row + 1 < rows {
+                    if net.add_constraint(i, i + cols, structural, 0).is_none() { return .None }
+                }
+                if col + 1 < cols && row + 1 < rows {
+                    if net.add_constraint(i, i + cols + 1, shear, 1).is_none() { return .None }
+                    if net.add_constraint(i + 1, i + cols, shear, 1).is_none() { return .None }
+                }
+                if col + 2 < cols {
+                    if net.add_constraint(i, i + 2, bend, 2).is_none() { return .None }
+                }
+                if row + 2 < rows {
+                    if net.add_constraint(i, i + 2 * cols, bend, 2).is_none() { return .None }
+                }
+            }
+        }
+        return .Some(Cloth { net: move net, cols: cols, rows: rows, cache: [], recording: false })
+    }
+    .None
+}
+
+pub fn Cloth.cols(c: Cloth) -> u64 { c.cols }
+pub fn Cloth.rows(c: Cloth) -> u64 { c.rows }
+pub fn Cloth.particle_count(c: Cloth) -> u64 { c.net.particle_count() }
+pub fn Cloth.constraint_count(c: Cloth) -> u64 { c.net.constraint_count() }
+pub fn Cloth.time(c: Cloth) -> f64 { c.net.time() }
+pub fn Cloth.ticks(c: Cloth) -> u64 { c.net.ticks() }
+pub fn Cloth.contact_count(c: Cloth) -> u64 { c.net.contact_count() }
+pub fn Cloth.max_stretch(c: Cloth) -> f64 { c.net.max_stretch() }
+pub fn Cloth.kinetic_energy(c: Cloth) -> f64 { c.net.kinetic_energy() }
+pub fn Cloth.momentum(c: Cloth) -> Vec3 { c.net.momentum() }
+pub fn Cloth.positions(c: Cloth) -> Vec<Vec3> { c.net.positions() }
+
+pub fn Cloth.particle(c: Cloth, id: u64) -> Option<SimParticle> { c.net.particle(id) }
+pub fn Cloth.index(c: Cloth, col: u64, row: u64) -> Option<u64> {
+    if col >= c.cols || row >= c.rows { return .None }
+    .Some(row * c.cols + col)
+}
+pub fn Cloth.pin(mut c: Cloth, id: u64) -> bool { c.net.pin(id) }
+pub fn Cloth.pin_at(mut c: Cloth, id: u64, position: Vec3) -> bool { c.net.pin_at(id, position) }
+pub fn Cloth.unpin(mut c: Cloth, id: u64) -> bool { c.net.unpin(id) }
+pub fn Cloth.is_pinned(c: Cloth, id: u64) -> bool { c.net.is_pinned(id) }
+pub fn Cloth.add_collider(mut c: Cloth, collider: SimCollider) -> Option<u64> { c.net.add_collider(collider) }
+pub fn Cloth.set_wind(mut c: Cloth, wind: Vec3, drag: f64) -> bool { c.net.set_wind(wind, drag) }
+pub fn Cloth.set_damping(mut c: Cloth, damping: f64) -> bool { c.net.set_damping(damping) }
+pub fn Cloth.set_solver(mut c: Cloth, substeps: u64, iterations: u64) -> bool { c.net.set_solver(substeps, iterations) }
+pub fn Cloth.set_self_collision(mut c: Cloth, enabled: bool, thickness: f64) -> bool { c.net.set_self_collision(enabled, thickness) }
+pub fn Cloth.set_velocity(mut c: Cloth, id: u64, velocity: Vec3) -> bool { c.net.set_velocity(id, velocity) }
+pub fn Cloth.snapshot(c: Cloth) -> XpbdSnapshot { c.net.snapshot() }
+pub fn Cloth.restore(mut c: Cloth, snapshot: XpbdSnapshot) -> bool { c.net.restore(snapshot) }
+
+/// Pin a whole edge row (row 0 = the u edge at v=0, etc). Edge codes:
+/// 0 = row 0, 1 = last row, 2 = col 0, 3 = last col.
+pub fn Cloth.pin_edge(mut c: Cloth, edge: u64) -> bool {
+    if edge > 3 { return false }
+    for row in 0..c.rows {
+        for col in 0..c.cols {
+            let take = (edge == 0 && row == 0) || (edge == 1 && row + 1 == c.rows)
+                || (edge == 2 && col == 0) || (edge == 3 && col + 1 == c.cols)
+            if take {
+                if !c.net.pin(row * c.cols + col) { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn Cloth.step(mut c: Cloth) -> bool {
+    if !ss_step_network(mut c.net, [], 0.0, 0.0) { return false }
+    if c.recording {
+        c.cache.push(ClothFrame { tick: c.net.ticks(), positions: c.net.positions() })
+    }
+    true
+}
+
+pub fn Cloth.step_n(mut c: Cloth, steps: u64) -> bool {
+    if steps == 0 || steps > 100000 { return false }
+    for i in 0..steps {
+        if !c.step() { return false }
+    }
+    true
+}
+
+/// Bake `steps` fixed steps into the cache (replacing any previous
+/// cache), recording one frame per step. Playback reads frames back
+/// exactly; baking the same setup twice yields identical frames.
+pub fn Cloth.bake(mut c: Cloth, steps: u64) -> bool {
+    if steps == 0 || steps > 100000 { return false }
+    c.cache = []
+    c.recording = true
+    let ok = c.step_n(steps)
+    c.recording = false
+    ok
+}
+
+pub fn Cloth.cache_frames(c: Cloth) -> u64 { c.cache.len() }
+
+pub fn Cloth.cache_frame(c: Cloth, frame: u64) -> Option<ClothFrame> {
+    c.cache.get_cloned(frame)
+}
+
+pub fn Cloth.clear_cache(mut c: Cloth) -> bool {
+    c.cache = []
+    true
+}
+
+/// Current cloth surface as a triangulated mesh (positions are world
+/// space; bind with an identity object transform).
+pub fn Cloth.mesh(c: Cloth) -> Mesh {
+    let mesh = Mesh.new()
+    for i in 0..c.net.particles.len() {
+        mesh.add_vertex(c.net.particles[i].position)
+    }
+    for row in 0..(c.rows - 1) {
+        for col in 0..(c.cols - 1) {
+            let a = row * c.cols + col
+            let b = a + 1
+            let d = a + c.cols
+            let e = d + 1
+            mesh.add_face(Face { a: a, b: d, c: b })
+            mesh.add_face(Face { a: b, b: d, c: e })
+        }
+    }
+    mesh
+}
+
+// ------------------------------------------------------------ soft body
+
+pub struct SoftBody {
+    priv net: XpbdNetwork
+    priv nx: u64
+    priv ny: u64
+    priv nz: u64
+    priv surface: Vec<Face>
+    priv rest_volume: f64
+    priv volume_compliance: f64
+}
+
+fn ss_lattice_index(nx: u64, ny: u64, x: u64, y: u64, z: u64) -> u64 {
+    (z * ny + y) * nx + x
+}
+
+/// Soft body as a particle lattice filling an axis-aligned box, with
+/// structural + face-diagonal + body-diagonal distance constraints and
+/// an XPBD volume-preservation constraint over the boundary surface.
+pub fn SoftBody.box_lattice(nx: u64, ny: u64, nz: u64, center: Vec3, size: Vec3, particle_mass: f64, compliance: f64, volume_compliance: f64, dt: f64, gravity: Vec3) -> Option<SoftBody> {
+    if nx < 2 || ny < 2 || nz < 2 || nx > 32 || ny > 32 || nz > 32 { return .None }
+    if !ss_finite(center) || !ss_finite(size) { return .None }
+    if size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 { return .None }
+    if !(volume_compliance >= 0.0 && volume_compliance.is_finite()) { return .None }
+    if XpbdNetwork.new(dt, gravity) is .Some(net) {
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let p = Vec3 {
+                        x: center.x - size.x / 2.0 + size.x * x.to_f64() / (nx - 1).to_f64()
+                        y: center.y - size.y / 2.0 + size.y * y.to_f64() / (ny - 1).to_f64()
+                        z: center.z - size.z / 2.0 + size.z * z.to_f64() / (nz - 1).to_f64()
+                    }
+                    if net.add_particle(p, particle_mass).is_none() { return .None }
+                }
+            }
+        }
+        // Distance constraints to the 13 forward neighbours (axis, face
+        // diagonal, body diagonal) so the lattice resists shear.
+        let offsets: Vec<(i64, i64, i64)> = [
+            (1, 0, 0), (0, 1, 0), (0, 0, 1),
+            (1, 1, 0), (1, -1, 0), (1, 0, 1), (1, 0, -1), (0, 1, 1), (0, 1, -1),
+            (1, 1, 1), (1, 1, -1), (1, -1, 1), (1, -1, -1)
+        ]
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let i = ss_lattice_index(nx, ny, x, y, z)
+                    for k in 0..offsets.len() {
+                        let o = offsets[k]
+                        let tx = x.to_i64() + o.0
+                        let ty = y.to_i64() + o.1
+                        let tz = z.to_i64() + o.2
+                        if tx < 0 || ty < 0 || tz < 0 { continue }
+                        if tx >= nx.to_i64() || ty >= ny.to_i64() || tz >= nz.to_i64() { continue }
+                        let j = ss_lattice_index(nx, ny, tx.to_u64(), ty.to_u64(), tz.to_u64())
+                        let kind = if o.0.abs() + o.1.abs() + o.2.abs() == 1 { 0 } else { 1 }
+                        if net.add_constraint(i, j, compliance, kind).is_none() { return .None }
+                    }
+                }
+            }
+        }
+        let surface = ss_lattice_surface(nx, ny, nz)
+        let rest = ss_surface_volume(net, surface)
+        if !(rest > 0.0) { return .None }
+        return .Some(SoftBody {
+            net: move net
+            nx: nx
+            ny: ny
+            nz: nz
+            surface: surface
+            rest_volume: rest
+            volume_compliance: volume_compliance
+        })
+    }
+    .None
+}
+
+/// Boundary triangulation of the lattice with outward winding.
+fn ss_lattice_surface(nx: u64, ny: u64, nz: u64) -> Vec<Face> {
+    let faces: Vec<Face> = []
+    // z = 0 (normal -z) and z = nz-1 (normal +z)
+    for y in 0..(ny - 1) {
+        for x in 0..(nx - 1) {
+            let a = ss_lattice_index(nx, ny, x, y, 0)
+            let b = ss_lattice_index(nx, ny, x + 1, y, 0)
+            let c = ss_lattice_index(nx, ny, x, y + 1, 0)
+            let d = ss_lattice_index(nx, ny, x + 1, y + 1, 0)
+            faces.push(Face { a: a, b: c, c: b })
+            faces.push(Face { a: b, b: c, c: d })
+            let a2 = ss_lattice_index(nx, ny, x, y, nz - 1)
+            let b2 = ss_lattice_index(nx, ny, x + 1, y, nz - 1)
+            let c2 = ss_lattice_index(nx, ny, x, y + 1, nz - 1)
+            let d2 = ss_lattice_index(nx, ny, x + 1, y + 1, nz - 1)
+            faces.push(Face { a: a2, b: b2, c: c2 })
+            faces.push(Face { a: b2, b: d2, c: c2 })
+        }
+    }
+    // y = 0 (normal -y) and y = ny-1 (normal +y)
+    for z in 0..(nz - 1) {
+        for x in 0..(nx - 1) {
+            let a = ss_lattice_index(nx, ny, x, 0, z)
+            let b = ss_lattice_index(nx, ny, x + 1, 0, z)
+            let c = ss_lattice_index(nx, ny, x, 0, z + 1)
+            let d = ss_lattice_index(nx, ny, x + 1, 0, z + 1)
+            faces.push(Face { a: a, b: b, c: c })
+            faces.push(Face { a: b, b: d, c: c })
+            let a2 = ss_lattice_index(nx, ny, x, ny - 1, z)
+            let b2 = ss_lattice_index(nx, ny, x + 1, ny - 1, z)
+            let c2 = ss_lattice_index(nx, ny, x, ny - 1, z + 1)
+            let d2 = ss_lattice_index(nx, ny, x + 1, ny - 1, z + 1)
+            faces.push(Face { a: a2, b: c2, c: b2 })
+            faces.push(Face { a: b2, b: c2, c: d2 })
+        }
+    }
+    // x = 0 (normal -x) and x = nx-1 (normal +x)
+    for z in 0..(nz - 1) {
+        for y in 0..(ny - 1) {
+            let a = ss_lattice_index(nx, ny, 0, y, z)
+            let b = ss_lattice_index(nx, ny, 0, y + 1, z)
+            let c = ss_lattice_index(nx, ny, 0, y, z + 1)
+            let d = ss_lattice_index(nx, ny, 0, y + 1, z + 1)
+            faces.push(Face { a: a, b: c, c: b })
+            faces.push(Face { a: b, b: c, c: d })
+            let a2 = ss_lattice_index(nx, ny, nx - 1, y, z)
+            let b2 = ss_lattice_index(nx, ny, nx - 1, y + 1, z)
+            let c2 = ss_lattice_index(nx, ny, nx - 1, y, z + 1)
+            let d2 = ss_lattice_index(nx, ny, nx - 1, y + 1, z + 1)
+            faces.push(Face { a: a2, b: b2, c: c2 })
+            faces.push(Face { a: b2, b: d2, c: c2 })
+        }
+    }
+    faces
+}
+
+pub fn SoftBody.particle_count(b: SoftBody) -> u64 { b.net.particle_count() }
+pub fn SoftBody.constraint_count(b: SoftBody) -> u64 { b.net.constraint_count() }
+pub fn SoftBody.time(b: SoftBody) -> f64 { b.net.time() }
+pub fn SoftBody.ticks(b: SoftBody) -> u64 { b.net.ticks() }
+pub fn SoftBody.contact_count(b: SoftBody) -> u64 { b.net.contact_count() }
+pub fn SoftBody.max_stretch(b: SoftBody) -> f64 { b.net.max_stretch() }
+pub fn SoftBody.kinetic_energy(b: SoftBody) -> f64 { b.net.kinetic_energy() }
+pub fn SoftBody.positions(b: SoftBody) -> Vec<Vec3> { b.net.positions() }
+pub fn SoftBody.particle(b: SoftBody, id: u64) -> Option<SimParticle> { b.net.particle(id) }
+pub fn SoftBody.volume(b: SoftBody) -> f64 { ss_surface_volume(b.net, b.surface) }
+pub fn SoftBody.rest_volume(b: SoftBody) -> f64 { b.rest_volume }
+pub fn SoftBody.pin(mut b: SoftBody, id: u64) -> bool { b.net.pin(id) }
+pub fn SoftBody.unpin(mut b: SoftBody, id: u64) -> bool { b.net.unpin(id) }
+pub fn SoftBody.add_collider(mut b: SoftBody, collider: SimCollider) -> Option<u64> { b.net.add_collider(collider) }
+pub fn SoftBody.set_wind(mut b: SoftBody, wind: Vec3, drag: f64) -> bool { b.net.set_wind(wind, drag) }
+pub fn SoftBody.set_damping(mut b: SoftBody, damping: f64) -> bool { b.net.set_damping(damping) }
+pub fn SoftBody.set_solver(mut b: SoftBody, substeps: u64, iterations: u64) -> bool { b.net.set_solver(substeps, iterations) }
+pub fn SoftBody.set_velocity(mut b: SoftBody, id: u64, velocity: Vec3) -> bool { b.net.set_velocity(id, velocity) }
+pub fn SoftBody.snapshot(b: SoftBody) -> XpbdSnapshot { b.net.snapshot() }
+pub fn SoftBody.restore(mut b: SoftBody, snapshot: XpbdSnapshot) -> bool { b.net.restore(snapshot) }
+
+pub fn SoftBody.step(mut b: SoftBody) -> bool {
+    ss_step_network(mut b.net, b.surface, b.rest_volume, b.volume_compliance)
+}
+
+pub fn SoftBody.step_n(mut b: SoftBody, steps: u64) -> bool {
+    if steps == 0 || steps > 100000 { return false }
+    for i in 0..steps {
+        if !b.step() { return false }
+    }
+    true
+}
+
+/// Boundary surface mesh (all lattice particles as vertices).
+pub fn SoftBody.mesh(b: SoftBody) -> Mesh {
+    let mesh = Mesh.new()
+    for i in 0..b.net.particles.len() {
+        mesh.add_vertex(b.net.particles[i].position)
+    }
+    for i in 0..b.surface.len() {
+        mesh.add_face(b.surface[i])
+    }
+    mesh
+}
+
+// -------------------------------------------------------------- particles
+
+@derive(Copy)
+pub struct EmittedParticle {
+    pub id: u64
+    pub position: Vec3
+    pub velocity: Vec3
+    pub age: f64
+    pub lifetime: f64
+}
+
+pub struct ParticleSystem {
+    priv particles: Vec<EmittedParticle>
+    priv colliders: Vec<SimCollider>
+    priv origin: Vec3
+    priv direction: Vec3
+    priv speed: f64
+    priv spread: f64
+    priv rate: f64
+    priv lifetime_min: f64
+    priv lifetime_max: f64
+    priv gravity: Vec3
+    priv wind: Vec3
+    priv drag: f64
+    priv dt: f64
+    priv cap: u64
+    priv seed: u64
+    priv rng: u64
+    priv accumulator: f64
+    priv next_id: u64
+    priv emitted_total: u64
+    priv ticks: u64
+    priv last_contacts: u64
+}
+
+/// Deterministic particle emitter. `direction` need not be unit;
+/// `spread` is the cone half-angle tangent (0 = straight jet). Emission
+/// directions, speed jitter (±25%) and lifetimes come from a splitmix64
+/// stream seeded at creation, so replay is bit-identical.
+pub fn ParticleSystem.new(origin: Vec3, direction: Vec3, speed: f64, spread: f64, rate: f64, lifetime_min: f64, lifetime_max: f64, dt: f64, gravity: Vec3, seed: u64) -> Option<ParticleSystem> {
+    if !ss_finite(origin) || !ss_finite(direction) || !ss_finite(gravity) { return .None }
+    if ss_len(direction) == 0.0 { return .None }
+    if !(speed >= 0.0 && speed.is_finite()) { return .None }
+    if !(spread >= 0.0 && spread.is_finite()) { return .None }
+    if !(rate >= 0.0 && rate.is_finite()) { return .None }
+    if !(lifetime_min > 0.0 && lifetime_max >= lifetime_min && lifetime_max.is_finite()) { return .None }
+    if !(dt > 0.0 && dt.is_finite()) { return .None }
+    let unit = direction.scale(1.0 / ss_len(direction))
+    .Some(ParticleSystem {
+        particles: []
+        colliders: []
+        origin: origin
+        direction: unit
+        speed: speed
+        spread: spread
+        rate: rate
+        lifetime_min: lifetime_min
+        lifetime_max: lifetime_max
+        gravity: gravity
+        wind: ss_zero()
+        drag: 0.0
+        dt: dt
+        cap: 100000
+        seed: seed
+        rng: seed
+        accumulator: 0.0
+        next_id: 0
+        emitted_total: 0
+        ticks: 0
+        last_contacts: 0
+    })
+}
+
+fn ss_rng_next(mut state: u64) -> (u64, f64) {
+    state = state.wrapping_add(11400714819323198485u64)
+    let z = state
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931u64)
+    z = z ^ (z >> 31)
+    let unit = (z >> 11).to_f64() / 9007199254740992.0
+    (state, unit)
+}
+
+pub fn ParticleSystem.set_wind(mut s: ParticleSystem, wind: Vec3, drag: f64) -> bool {
+    if !ss_finite(wind) || !(drag >= 0.0 && drag.is_finite()) { return false }
+    s.wind = wind
+    s.drag = drag
+    true
+}
+
+pub fn ParticleSystem.set_cap(mut s: ParticleSystem, cap: u64) -> bool {
+    if cap == 0 || cap > 1000000 { return false }
+    s.cap = cap
+    true
+}
+
+pub fn ParticleSystem.set_rate(mut s: ParticleSystem, rate: f64) -> bool {
+    if !(rate >= 0.0 && rate.is_finite()) { return false }
+    s.rate = rate
+    true
+}
+
+pub fn ParticleSystem.add_collider(mut s: ParticleSystem, collider: SimCollider) -> Option<u64> {
+    if !collider.valid() || s.colliders.len() >= 256 { return .None }
+    let stored = collider
+    if stored.collider.kind == 3 {
+        if stored.collider.normal.unit() is .Some(unit) {
+            let nl = ss_len(stored.collider.normal)
+            stored.collider.normal = unit
+            stored.collider.offset = stored.collider.offset / nl
+        }
+    }
+    let id = s.colliders.len()
+    s.colliders.push(stored)
+    .Some(id)
+}
+
+pub fn ParticleSystem.alive_count(s: ParticleSystem) -> u64 { s.particles.len() }
+pub fn ParticleSystem.emitted_total(s: ParticleSystem) -> u64 { s.emitted_total }
+pub fn ParticleSystem.time(s: ParticleSystem) -> f64 { s.ticks.to_f64() * s.dt }
+pub fn ParticleSystem.ticks(s: ParticleSystem) -> u64 { s.ticks }
+pub fn ParticleSystem.contact_count(s: ParticleSystem) -> u64 { s.last_contacts }
+pub fn ParticleSystem.particle(s: ParticleSystem, index: u64) -> Option<EmittedParticle> {
+    s.particles.get_cloned(index)
+}
+
+pub fn ParticleSystem.positions(s: ParticleSystem) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    for i in 0..s.particles.len() { out.push(s.particles[i].position) }
+    out
+}
+
+fn ss_emit(mut s: ParticleSystem) {
+    // Orthonormal basis around the emission direction.
+    let helper = if s.direction.y.abs() < 0.9 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    let tangent = s.direction.cross(helper)
+    let tangent = tangent.scale(1.0 / ss_len(tangent))
+    let bitangent = s.direction.cross(tangent)
+    let draw = ss_rng_next(mut s.rng)
+    s.rng = draw.0
+    let angle = draw.1 * 2.0 * std.f64.PI
+    let draw2 = ss_rng_next(mut s.rng)
+    s.rng = draw2.0
+    let radial = s.spread * draw2.1.sqrt()
+    let draw3 = ss_rng_next(mut s.rng)
+    s.rng = draw3.0
+    let speed = s.speed * (0.75 + 0.5 * draw3.1)
+    let draw4 = ss_rng_next(mut s.rng)
+    s.rng = draw4.0
+    let lifetime = s.lifetime_min + (s.lifetime_max - s.lifetime_min) * draw4.1
+    let dir = s.direction
+        .add(tangent.scale(radial * angle.cos()))
+        .add(bitangent.scale(radial * angle.sin()))
+    let dir = dir.scale(1.0 / ss_len(dir))
+    s.particles.push(EmittedParticle {
+        id: s.next_id
+        position: s.origin
+        velocity: dir.scale(speed)
+        age: 0.0
+        lifetime: lifetime
+    })
+    s.next_id += 1
+    s.emitted_total += 1
+}
+
+pub fn ParticleSystem.step(mut s: ParticleSystem) -> bool {
+    // Emission (rate accumulator keeps long-run rate exact).
+    s.accumulator += s.rate * s.dt
+    for guard in 0..1000000 {
+        if s.accumulator < 1.0 { break }
+        s.accumulator -= 1.0
+        if s.particles.len() < s.cap {
+            ss_emit(mut s)
+        }
+    }
+    if s.accumulator >= 1.0 { s.accumulator = 0.999999 }
+    let contacts: u64 = 0
+    let kept: Vec<EmittedParticle> = []
+    for i in 0..s.particles.len() {
+        let p = s.particles[i]
+        p.age += s.dt
+        if p.age >= p.lifetime { continue }
+        let accel = s.gravity.add(s.wind.sub(p.velocity).scale(s.drag))
+        p.velocity = p.velocity.add(accel.scale(s.dt))
+        p.position = p.position.add(p.velocity.scale(s.dt))
+        for k in 0..s.colliders.len() {
+            let hit = ss_collide_point(s.colliders[k], p.position)
+            if hit.2 {
+                contacts += 1
+                p.position = hit.0
+                let vn = p.velocity.dot(hit.1)
+                if vn < 0.0 {
+                    let tangent = p.velocity.sub(hit.1.scale(vn))
+                    let mu = ss_clamp(s.colliders[k].friction, 0.0, 1.0)
+                    p.velocity = tangent.scale(1.0 - mu)
+                        .add(hit.1.scale(-vn * s.colliders[k].restitution))
+                }
+            }
+        }
+        kept.push(p)
+    }
+    s.particles = kept
+    s.last_contacts = contacts
+    s.ticks += 1
+    true
+}
+
+pub fn ParticleSystem.step_n(mut s: ParticleSystem, steps: u64) -> bool {
+    if steps == 0 || steps > 100000 { return false }
+    for i in 0..steps {
+        if !s.step() { return false }
+    }
+    true
+}
+
+pub struct ParticleSnapshot {
+    priv particles: Vec<EmittedParticle>
+    priv rng: u64
+    priv accumulator: f64
+    priv next_id: u64
+    priv emitted_total: u64
+    priv ticks: u64
+}
+
+pub fn ParticleSystem.snapshot(s: ParticleSystem) -> ParticleSnapshot {
+    ParticleSnapshot {
+        particles: s.particles.clone()
+        rng: s.rng
+        accumulator: s.accumulator
+        next_id: s.next_id
+        emitted_total: s.emitted_total
+        ticks: s.ticks
+    }
+}
+
+pub fn ParticleSystem.restore(mut s: ParticleSystem, snapshot: ParticleSnapshot) -> bool {
+    s.particles = snapshot.particles.clone()
+    s.rng = snapshot.rng
+    s.accumulator = snapshot.accumulator
+    s.next_id = snapshot.next_id
+    s.emitted_total = snapshot.emitted_total
+    s.ticks = snapshot.ticks
+    true
+}
+
+// --------------------------------------------------------- scene assets
+
+pub struct ClothAsset {
+    priv cloth: Cloth
+    priv object: u64
+}
+
+pub struct SoftBodyAsset {
+    priv body: SoftBody
+    priv object: u64
+}
+
+pub struct ParticleAsset {
+    priv system: ParticleSystem
+}
+
+fn ss_identity() -> Transform {
+    Transform {
+        x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        y: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        z: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        origin: ss_zero()
+    }
+}
+
+/// Add a cloth as a scene asset bound to a new mesh object (identity
+/// transform; particle positions are world space). Stepping writes the
+/// simulated vertices back to the same object ID.
+pub fn Scene.add_cloth(mut s: Scene, expected: u64, move cloth: Cloth) -> Option<u64> {
+    if expected != s.revision { return .None }
+    let staged = s.clone()
+    if staged.add(move cloth.mesh(), ss_identity(), .None) is .Some(object) {
+        let id = staged.cloths.len()
+        staged.cloths.push(ClothAsset { cloth: move cloth, object: object })
+        staged.revision += 1
+        s = move staged
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn Scene.cloth_count(s: Scene) -> u64 { s.cloths.len() }
+
+pub fn Scene.cloth_object(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.cloths.len() { return .None }
+    .Some(s.cloths[id].object)
+}
+
+pub fn Scene.cloth_particle(s: Scene, id: u64, particle: u64) -> Option<SimParticle> {
+    if id >= s.cloths.len() { return .None }
+    s.cloths[id].cloth.particle(particle)
+}
+
+pub fn Scene.cloth_time(s: Scene, id: u64) -> Option<f64> {
+    if id >= s.cloths.len() { return .None }
+    .Some(s.cloths[id].cloth.time())
+}
+
+pub fn Scene.cloth_max_stretch(s: Scene, id: u64) -> Option<f64> {
+    if id >= s.cloths.len() { return .None }
+    .Some(s.cloths[id].cloth.max_stretch())
+}
+
+pub fn Scene.cloth_pin_edge(mut s: Scene, expected: u64, id: u64, edge: u64) -> bool {
+    if expected != s.revision || id >= s.cloths.len() { return false }
+    let staged = s.clone()
+    if !staged.cloths[id].cloth.pin_edge(edge) { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.cloth_add_collider(mut s: Scene, expected: u64, id: u64, collider: SimCollider) -> Option<u64> {
+    if expected != s.revision || id >= s.cloths.len() { return .None }
+    let staged = s.clone()
+    if staged.cloths[id].cloth.add_collider(collider) is .Some(collider_id) {
+        staged.revision += 1
+        s = move staged
+        return .Some(collider_id)
+    }
+    .None
+}
+
+pub fn Scene.cloth_set_wind(mut s: Scene, expected: u64, id: u64, wind: Vec3, drag: f64) -> bool {
+    if expected != s.revision || id >= s.cloths.len() { return false }
+    let staged = s.clone()
+    if !staged.cloths[id].cloth.set_wind(wind, drag) { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+fn ss_write_vertices(mut s: Scene, object: u64, positions: Vec<Vec3>) -> bool {
+    if object >= s.objects.len() { return false }
+    if s.objects[object].mesh.vertex_count() != positions.len() { return false }
+    for i in 0..positions.len() {
+        if !s.objects[object].mesh.set_vertex(i, positions[i]) { return false }
+    }
+    s.objects[object].mesh_revision += 1
+    s.objects[object].local_cache = .None
+    s.cached_bvh = .None
+    s.cached_tlas = .None
+    s.dirty_objects = []
+    true
+}
+
+pub fn Scene.cloth_step(mut s: Scene, expected: u64, id: u64, steps: u64) -> bool {
+    if expected != s.revision || id >= s.cloths.len() { return false }
+    let staged = s.clone()
+    if !staged.cloths[id].cloth.step_n(steps) { return false }
+    let object = staged.cloths[id].object
+    if !ss_write_vertices(mut staged, object, staged.cloths[id].cloth.positions()) { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.cloth_bake(mut s: Scene, expected: u64, id: u64, steps: u64) -> bool {
+    if expected != s.revision || id >= s.cloths.len() { return false }
+    let staged = s.clone()
+    if !staged.cloths[id].cloth.bake(steps) { return false }
+    let object = staged.cloths[id].object
+    if !ss_write_vertices(mut staged, object, staged.cloths[id].cloth.positions()) { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.cloth_cache_frames(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.cloths.len() { return .None }
+    .Some(s.cloths[id].cloth.cache_frames())
+}
+
+/// Add a soft body as a scene asset bound to a new surface-mesh object.
+pub fn Scene.add_soft_body(mut s: Scene, expected: u64, move body: SoftBody) -> Option<u64> {
+    if expected != s.revision { return .None }
+    let staged = s.clone()
+    if staged.add(move body.mesh(), ss_identity(), .None) is .Some(object) {
+        let id = staged.soft_bodies.len()
+        staged.soft_bodies.push(SoftBodyAsset { body: move body, object: object })
+        staged.revision += 1
+        s = move staged
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn Scene.soft_body_count(s: Scene) -> u64 { s.soft_bodies.len() }
+
+pub fn Scene.soft_body_object(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.soft_bodies.len() { return .None }
+    .Some(s.soft_bodies[id].object)
+}
+
+pub fn Scene.soft_body_volume(s: Scene, id: u64) -> Option<f64> {
+    if id >= s.soft_bodies.len() { return .None }
+    .Some(s.soft_bodies[id].body.volume())
+}
+
+pub fn Scene.soft_body_time(s: Scene, id: u64) -> Option<f64> {
+    if id >= s.soft_bodies.len() { return .None }
+    .Some(s.soft_bodies[id].body.time())
+}
+
+pub fn Scene.soft_body_add_collider(mut s: Scene, expected: u64, id: u64, collider: SimCollider) -> Option<u64> {
+    if expected != s.revision || id >= s.soft_bodies.len() { return .None }
+    let staged = s.clone()
+    if staged.soft_bodies[id].body.add_collider(collider) is .Some(collider_id) {
+        staged.revision += 1
+        s = move staged
+        return .Some(collider_id)
+    }
+    .None
+}
+
+pub fn Scene.soft_body_step(mut s: Scene, expected: u64, id: u64, steps: u64) -> bool {
+    if expected != s.revision || id >= s.soft_bodies.len() { return false }
+    let staged = s.clone()
+    if !staged.soft_bodies[id].body.step_n(steps) { return false }
+    let object = staged.soft_bodies[id].object
+    if !ss_write_vertices(mut staged, object, staged.soft_bodies[id].body.positions()) { return false }
+    staged.revision += 1
+    staged.geometry_revision += 1
+    s = move staged
+    true
+}
+
+/// Add a particle system as a scene asset (point data; no mesh object).
+pub fn Scene.add_particle_system(mut s: Scene, expected: u64, move system: ParticleSystem) -> Option<u64> {
+    if expected != s.revision { return .None }
+    let staged = s.clone()
+    let id = staged.particle_systems.len()
+    staged.particle_systems.push(ParticleAsset { system: move system })
+    staged.revision += 1
+    s = move staged
+    .Some(id)
+}
+
+pub fn Scene.particle_system_count(s: Scene) -> u64 { s.particle_systems.len() }
+
+pub fn Scene.particle_alive(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.particle_systems.len() { return .None }
+    .Some(s.particle_systems[id].system.alive_count())
+}
+
+pub fn Scene.particle_time(s: Scene, id: u64) -> Option<f64> {
+    if id >= s.particle_systems.len() { return .None }
+    .Some(s.particle_systems[id].system.time())
+}
+
+pub fn Scene.particle_sample(s: Scene, id: u64, index: u64) -> Option<EmittedParticle> {
+    if id >= s.particle_systems.len() { return .None }
+    s.particle_systems[id].system.particle(index)
+}
+
+pub fn Scene.particle_add_collider(mut s: Scene, expected: u64, id: u64, collider: SimCollider) -> Option<u64> {
+    if expected != s.revision || id >= s.particle_systems.len() { return .None }
+    let staged = s.clone()
+    if staged.particle_systems[id].system.add_collider(collider) is .Some(collider_id) {
+        staged.revision += 1
+        s = move staged
+        return .Some(collider_id)
+    }
+    .None
+}
+
+pub fn Scene.particle_step(mut s: Scene, expected: u64, id: u64, steps: u64) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    let staged = s.clone()
+    if !staged.particle_systems[id].system.step_n(steps) { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}
