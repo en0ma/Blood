@@ -1521,6 +1521,95 @@ class McpAdapter(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return [json.loads(l) for l in proc.stdout.splitlines()]
 
+    def test_interchange_slice3_authored_animation_usda_primvars(self):
+        # M27 slice 3 (#170): authored animation document export/
+        # import, animated USDA camera prims + primvars, glTF
+        # extras -- generic ops only, across processes.
+        def serve(lines):
+            proc = run_engine(["serve"], "\n".join(
+                json.dumps(x) for x in lines) + "\n")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return [json.loads(x) for x in proc.stdout.splitlines()]
+        out = serve([
+            {"jsonrpc": "2.0", "id": 1, "method": "object.create_box",
+             "params": {"expected_revision": 0, "size": [1, 1, 1]}},
+            {"jsonrpc": "2.0", "id": 2, "method": "attribute.set_scalar",
+             "params": {"expected_revision": 1, "object": 0,
+                        "name": "wear", "domain": 0,
+                        "values": [0.1, None, 0.3, 0.4,
+                                   None, 0.6, 0.7, 0.8]}},
+            {"jsonrpc": "2.0", "id": 3, "method": "camera.add",
+             "params": {"expected_revision": 2,
+                        "camera": {"eye": [0, 1, 6], "target": [0, 0, 0],
+                                   "focal_mm": 35, "aperture_fstop": 4,
+                                   "iso": 200}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "animate.create",
+             "params": {"expected_revision": 3}},
+            {"jsonrpc": "2.0", "id": 5, "method": "animate.bind",
+             "params": {"expected_revision": 4, "animation": 0,
+                        "channel": "camera.focal_mm", "target": 0,
+                        "layers": [{"weight": 1, "mode": "override",
+                                    "keys": [{"time": 0, "value": 24},
+                                             {"time": 2, "value": 85}]},
+                                   {"weight": 1, "mode": "additive",
+                                    "keys": [{"time": 0, "value": 0},
+                                             {"time": 1, "value": 0.5}]}]}},
+            {"jsonrpc": "2.0", "id": 6, "method": "io.export",
+             "params": {"format": "animation", "animation": 0}},
+            {"jsonrpc": "2.0", "id": 7, "method": "io.export",
+             "params": {"format": "usda", "animation": 0,
+                        "times": [0, 2], "fps": 24}},
+            {"jsonrpc": "2.0", "id": 8, "method": "io.export",
+             "params": {"format": "gltf"}},
+            {"jsonrpc": "2.0", "id": 9, "method": "io.losses",
+             "params": {"format": "animation"}},
+        ])
+        for item in out:
+            self.assertIn("result", item, item)
+        document = out[5]["result"]["data"]
+        self.assertIn("blood-animation/1", document)
+        self.assertEqual(out[5]["result"]["bindings"], 1)
+        usda = out[6]["result"]["data"]
+        self.assertIn("def Camera", usda)
+        self.assertIn("focalLength.timeSamples", usda)
+        self.assertIn("primvars:wear", usda)
+        self.assertIn("blood:authored_wear", usda)
+        self.assertIn("blood:animation", usda)
+        self.assertIn("blood_animations", out[7]["result"]["data"])
+        # Fresh process: USDA import restores camera, attribute and
+        # the authored (two-layer) animation, not sampled bindings.
+        out2 = serve([
+            {"jsonrpc": "2.0", "id": 1, "method": "io.import",
+             "params": {"expected_revision": 0, "format": "usda",
+                        "data": usda}},
+            {"jsonrpc": "2.0", "id": 2, "method": "attribute.inspect",
+             "params": {"object": 0}},
+            {"jsonrpc": "2.0", "id": 3, "method": "camera.list",
+             "params": {}},
+        ])
+        for item in out2:
+            self.assertIn("result", item, item)
+        self.assertEqual(out2[0]["result"]["objects"], 1)
+        self.assertIn("wear", json.dumps(out2[1]["result"]))
+        self.assertIn("35", json.dumps(out2[2]["result"]))
+        # Fresh process: authored document imports onto a new box.
+        out3 = serve([
+            {"jsonrpc": "2.0", "id": 1, "method": "object.create_box",
+             "params": {"expected_revision": 0, "size": [1, 1, 1]}},
+            {"jsonrpc": "2.0", "id": 2, "method": "camera.add",
+             "params": {"expected_revision": 1,
+                        "camera": {"eye": [0, 1, 6],
+                                   "target": [0, 0, 0]}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "io.import",
+             "params": {"expected_revision": 2, "format": "animation",
+                        "data": document}},
+        ])
+        for item in out3:
+            self.assertIn("result", item, item)
+        self.assertEqual(out3[2]["result"]["animation"], 0)
+        self.assertEqual(out3[2]["result"]["bindings"], 1)
+
+
     def test_initialize_tools_and_call(self):
         out = self.run_mcp([
             {"jsonrpc": "2.0", "id": 1, "method": "initialize",

@@ -391,14 +391,20 @@ pub fn io_loss_report(format: str) -> Option<Vec<IoLoss>> {
             ixd_loss("authored_stack", "modifiers/cloners/generators bake to evaluated geometry")
             ixd_loss("material_graph", "shade graphs reduce to PBR factors + base-color texture")
             ixd_loss("camera_lens", "distortion/DoF/vignette do not transfer; focal/aspect/near/far do")
-            ixd_loss("animation_layers", "layered/clip/driver animation bakes to sampled channels; CUBICSPLINE tangents approximate Euler rotation")
+            ixd_loss("animation_layers", "authored layers/clips/drivers embed in extras.blood_animations (rig channels excluded); sampled channels remain for other consumers and CUBICSPLINE tangents approximate Euler rotation")
         ])
     }
     if format == "usda" {
         return .Some([
             ixd_loss("authored_stack", "modifiers/cloners/generators bake to evaluated geometry")
-            ixd_loss("animation", "only sampled points timeSamples transfer, not authored curves")
+            ixd_loss("animation", "authored layers/clips/drivers embed as blood:animation when slots are object/material/camera; light/rig animation and other consumers see sampled timeSamples only")
+            ixd_loss("attributes", "named attributes export as primvars when their domain matches evaluated geometry; cage attributes under subdivision/modifiers are omitted")
             ixd_loss("material_graph", "shade graphs reduce to UsdPreviewSurface factors")
+        ])
+    }
+    if format == "animation" {
+        return .Some([
+            ixd_loss("scene", "authored animation only; targets are IDs in the exporting scene and remap by offset on import")
         ])
     }
     if format == "obj" {
@@ -2078,6 +2084,7 @@ pub fn Scene.import_gltf_resources(mut s: Scene, text: str, names: Vec<str>, pay
     let order = ixd_gltf_node_order(root.clone()) ?? return .None
     let embedded = gltf_embed_resources(text, names, payloads) ?? return .None
     let staged = s.clone()
+    let first_camera = staged.camera_count()
     let report = staged.import_gltf(embedded) ?? return .None
     if !ixd_gltf_apply_cameras(mut staged, root.clone(), order.clone(), report.first_object) { return .None }
     if !ixd_gltf_apply_textures(mut staged, root.clone(), buffers.clone(), names, payloads, report.first_material) { return .None }
@@ -2085,7 +2092,26 @@ pub fn Scene.import_gltf_resources(mut s: Scene, text: str, names: Vec<str>, pay
     if !ixd_gltf_apply_skins(mut staged, root.clone(), buffers.clone(), order.clone(), report.first_object) { return .None }
     let first_light = staged.light_count()
     let light_count = ixd_gltf_apply_lights(mut staged, root.clone(), order.clone(), report.first_object) ?? return .None
-    if !ixd_gltf_apply_animations(mut staged, root.clone(), buffers, order, report.first_object, report.first_material, first_light, light_count) { return .None }
+    // Authored animation in extras.blood_animations (slice 3) is
+    // preferred over the sampled channels: layers/clips/drivers
+    // survive instead of flattening to linear keys. Malformed
+    // extras reject the whole import rather than silently falling
+    // back to samples.
+    let authored: Option<Vec<Json>> = .None
+    if root.clone().field("extras") is .Some(extras) {
+        if extras.field("blood_animations") is .Some(records) {
+            authored = .Some(records.as_array() ?? return .None)
+        }
+    }
+    if authored is .Some(records) {
+        let nodes = (root.clone().field("nodes") ?? return .None).as_array() ?? return .None
+        let object_map: Vec<u64> = []
+        for _ in 0..nodes.len() { object_map.push(0) }
+        for i in 0..order.len() { object_map[order[i]] = report.first_object + i }
+        for r in 0..records.len() {
+            if ix3_import_animation_json(mut staged, records[r].clone(), [object_map.clone(), [], [], [], []], [0, report.first_material, first_light, first_camera, 0], false).is_none() { return .None }
+        }
+    } else if !ixd_gltf_apply_animations(mut staged, root.clone(), buffers, order, report.first_object, report.first_material, first_light, light_count) { return .None }
     s = move staged
     .Some(report)
 }
@@ -2543,6 +2569,24 @@ pub fn Scene.export_gltf_depth(s: Scene) -> Option<str> {
     }
     if skins.len() > 0 { out = ixd_json_set(out, "skins", Json.Array(move skins)) }
     if animations.len() > 0 { out = ixd_json_set(out, "animations", Json.Array(move animations)) }
+    // Authored animation depth (slice 3): embed every animation
+    // asset verbatim in extras when all of them can travel (no rig
+    // channels); sampled channels above remain for other consumers.
+    if s.animation_count() > 0 {
+        let embed_all = true
+        for a in 0..s.animation_count() {
+            if !s.animation_embeddable(a, true) { embed_all = false }
+        }
+        if embed_all {
+            let records: Vec<Json> = []
+            for a in 0..s.animation_count() {
+                records.push(ix3_animation_json(s, a) ?? return .None)
+            }
+            out = ixd_json_set(out, "extras", Json.Object([
+                ixd_json_field("blood_animations", Json.Array(move records))
+            ]))
+        }
+    }
     if punctual_lights.len() > 0 {
         out = ixd_json_set(out, "extensions", Json.Object([
             ixd_json_field("KHR_lights_punctual", Json.Object([
@@ -2661,6 +2705,7 @@ pub fn Scene.export_usda(s: Scene) -> Option<str> {
             }
             out.push("            texCoord2f[] primvars:st = [${st}] (\n                interpolation = \"faceVarying\"\n            )\n")
         }
+        out.push(ix3_usda_primvars(s, i, obj.vertices.len(), obj.faces.len(), "            "))
         if obj.material is .Some(m) {
             out.push("            rel material:binding = </World/material_${m}>\n")
         }
@@ -2672,10 +2717,7 @@ pub fn Scene.export_usda(s: Scene) -> Option<str> {
         out.push("    def Camera \"camera_${i}\"\n    {\n")
         out.push("        matrix4d xformOp:transform = ((${io_num(pose.x.x)}, ${io_num(pose.x.y)}, ${io_num(pose.x.z)}, 0), (${io_num(pose.y.x)}, ${io_num(pose.y.y)}, ${io_num(pose.y.z)}, 0), (${io_num(pose.z.x)}, ${io_num(pose.z.y)}, ${io_num(pose.z.z)}, 0), (${io_num(pose.origin.x)}, ${io_num(pose.origin.y)}, ${io_num(pose.origin.z)}, 1))\n")
         out.push("        uniform token[] xformOpOrder = [\"xformOp:transform\"]\n")
-        out.push("        float focalLength = ${io_num(camera.focal_mm / 10.0)}\n")
-        out.push("        float horizontalAperture = ${io_num(camera.sensor_width_mm / 10.0)}\n")
-        out.push("        float verticalAperture = ${io_num(camera.sensor_height_mm / 10.0)}\n")
-        out.push("        float2 clippingRange = (${io_num(camera.near)}, ${io_num(camera.far)})\n")
+        out.push(ix3_usda_camera_static(camera, "        "))
         out.push("    }\n")
     }
     out.push("}\n")
@@ -2793,15 +2835,39 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
     let current_object: Option<u64> = .None
     let current_camera: Option<u64> = .None
     let pending_faces: Vec<Face> = []
-    let cam_focal: f64 = 35.0
-    let cam_aperture_h: f64 = 36.0
-    let cam_aperture_v: f64 = 24.0
-    let cam_near: f64 = 0.1
-    let cam_far: f64 = 1000.0
-    let cam_pose = io_identity()
+    // Camera fields accumulate per prim and finalize after the
+    // parse, so attribute order inside a Camera prim does not
+    // matter (slice 3: fStop/focus/target/up/iso/shift included).
+    let cam_poses: Vec<Transform> = []
+    let cam_focals: Vec<f64> = []
+    let cam_apertures_h: Vec<f64> = []
+    let cam_apertures_v: Vec<f64> = []
+    let cam_nears: Vec<f64> = []
+    let cam_fars: Vec<f64> = []
+    let cam_fstops: Vec<f64> = []
+    let cam_focus: Vec<f64> = []
+    let cam_isos: Vec<f64> = []
+    let cam_shift_x: Vec<f64> = []
+    let cam_shift_y: Vec<f64> = []
+    let cam_targets: Vec<Option<Vec3>> = []
+    let cam_ups: Vec<Option<Vec3>> = []
+    // Named-attribute primvars (slice 3), parallel vectors.
+    let pv_objects: Vec<u64> = []
+    let pv_names: Vec<str> = []
+    let pv_kinds: Vec<u64> = []
+    let pv_values: Vec<Vec<f64>> = []
+    let pv_interp: Vec<str> = []
+    let pv_authored_names: Vec<str> = []
+    let pv_authored_objects: Vec<u64> = []
+    let pv_authored_masks: Vec<Vec<bool>> = []
+    let pv_meta_names: Vec<str> = []
+    let pv_meta_objects: Vec<u64> = []
+    let pv_meta_exact: Vec<str> = []
+    let pv_meta_kinds: Vec<str> = []
+    let authored_animation: Option<str> = .None
     // timeSamples state (M27 slice 2): scalar binding samples as
-    // parallel vectors (kind 0 object / 1 material), points samples
-    // per object for the baked cache asset.
+    // parallel vectors (kind 0 object / 1 material / 2 camera),
+    // points samples per object for the baked cache asset.
     let usd_fps: f64 = 24.0
     let sample_kinds: Vec<u64> = []
     let sample_targets: Vec<u64> = []
@@ -2825,14 +2891,22 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
         if line.starts_with("def Shader") { continue }
         if line.starts_with("def Camera") {
             prim_kind = "camera"
-            current_camera = .Some(cameras.len())
-            cam_focal = 35.0
-            cam_aperture_h = 36.0
-            cam_aperture_v = 24.0
-            cam_near = 0.1
-            cam_far = 1000.0
-            cam_pose = io_identity()
-            cameras.push(PhysicalCamera.default(Vec3 { x: 0.0, y: 0.0, z: 5.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }))
+            current_camera = .Some(cam_poses.len())
+            current_object = .None
+            current_material = .None
+            cam_poses.push(io_identity())
+            cam_focals.push(35.0)
+            cam_apertures_h.push(36.0)
+            cam_apertures_v.push(24.0)
+            cam_nears.push(0.1)
+            cam_fars.push(1000.0)
+            cam_fstops.push(2.8)
+            cam_focus.push(5.0)
+            cam_isos.push(100.0)
+            cam_shift_x.push(0.0)
+            cam_shift_y.push(0.0)
+            cam_targets.push(.None)
+            cam_ups.push(.None)
             continue
         }
         if line.starts_with("def Xform") {
@@ -2856,6 +2930,7 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
             })
             current_object = .Some(objects.len() - 1)
             current_camera = .None
+            current_material = .None
             points_times.push([])
             points_data.push([])
             continue
@@ -2893,6 +2968,21 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
                     points_times[index].push(codes[k] / usd_fps)
                     points_data[index].push(move vertices)
                 }
+            } else if lhs.contains("xformOp:transform.timeSamples") && prim_kind == "camera" {
+                let index = current_camera ?? return .None
+                for k in 0..codes.len() {
+                    let values = ixd_usd_numbers(texts[k].clone()) ?? return .None
+                    if values.len() != 16 { return .None }
+                    let origin = Vec3 { x: values[12], y: values[13], z: values[14] }
+                    let channel_values: Vec<(u64, f64)> = [(18, origin.x), (19, origin.y), (20, origin.z)]
+                    for pair in channel_values {
+                        sample_kinds.push(2)
+                        sample_targets.push(index)
+                        sample_channels.push(pair.0)
+                        sample_times.push(codes[k] / usd_fps)
+                        sample_values.push(pair.1)
+                    }
+                }
             } else if lhs.contains("xformOp:transform.timeSamples") {
                 let index = current_object ?? return .None
                 for k in 0..codes.len() {
@@ -2918,6 +3008,56 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
                         sample_times.push(codes[k] / usd_fps)
                         sample_values.push(pair.1)
                     }
+                }
+            } else if lhs.contains("focalLength.timeSamples") || lhs.contains("fStop.timeSamples") || lhs.contains("focusDistance.timeSamples") || lhs.contains("blood:iso.timeSamples") || lhs.contains("blood:shiftX.timeSamples") || lhs.contains("blood:shiftY.timeSamples") || lhs.contains("blood:target.timeSamples") {
+                let index = current_camera ?? return .None
+                let channels: Vec<u64> = []
+                let scale: f64 = 1.0
+                if lhs.contains("focalLength.timeSamples") { channels = [24]; scale = 10.0 }
+                else if lhs.contains("fStop.timeSamples") { channels = [25] }
+                else if lhs.contains("focusDistance.timeSamples") { channels = [26] }
+                else if lhs.contains("blood:iso.timeSamples") { channels = [27] }
+                else if lhs.contains("blood:shiftX.timeSamples") { channels = [28] }
+                else if lhs.contains("blood:shiftY.timeSamples") { channels = [29] }
+                else { channels = [21, 22, 23] }
+                for k in 0..codes.len() {
+                    let values = ixd_usd_numbers(texts[k].clone()) ?? return .None
+                    if values.len() != channels.len() { return .None }
+                    for axis in 0..channels.len() {
+                        sample_kinds.push(2)
+                        sample_targets.push(index)
+                        sample_channels.push(channels[axis])
+                        sample_times.push(codes[k] / usd_fps)
+                        sample_values.push(values[axis] * scale)
+                    }
+                }
+            } else if lhs.contains("horizontalAperture.timeSamples") || lhs.contains("verticalAperture.timeSamples") || lhs.contains("clippingRange.timeSamples") {
+                // No animation channel carries sensor size or clip
+                // planes: constant samples fold into the static
+                // camera, varying samples reject explicitly.
+                let index = current_camera ?? return .None
+                let first: Vec<f64> = []
+                for k in 0..codes.len() {
+                    let values = ixd_usd_numbers(texts[k].clone()) ?? return .None
+                    if k == 0 {
+                        first = values.clone()
+                    } else {
+                        if values.len() != first.len() { return .None }
+                        for axis in 0..values.len() {
+                            if values[axis] != first[axis] { return .None }
+                        }
+                    }
+                }
+                if lhs.contains("horizontalAperture.timeSamples") {
+                    if first.len() != 1 { return .None }
+                    cam_apertures_h[index] = first[0] * 10.0
+                } else if lhs.contains("verticalAperture.timeSamples") {
+                    if first.len() != 1 { return .None }
+                    cam_apertures_v[index] = first[0] * 10.0
+                } else {
+                    if first.len() != 2 { return .None }
+                    cam_nears[index] = first[0]
+                    cam_fars[index] = first[1]
                 }
             } else if lhs.contains("inputs:") {
                 let index = current_material ?? return .None
@@ -2968,7 +3108,9 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
                 z: Vec3 { x: values[8], y: values[9], z: values[10] }
                 origin: Vec3 { x: values[12], y: values[13], z: values[14] }
             }
-            if prim_kind == "camera" { cam_pose = transform }
+            if prim_kind == "camera" {
+                cam_poses[current_camera ?? return .None] = transform
+            }
             else if current_object is .Some(index) { objects[index].local = transform }
         } else if lhs.contains("blood:parent") {
             let values = ixd_usd_numbers(rhs) ?? return .None
@@ -3021,6 +3163,75 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
                 })
             }
             objects[current_object ?? return .None].face_uvs = move uvs
+        } else if lhs.contains("blood:animation") {
+            if authored_animation.is_some() { return .None }
+            let parsed = json_parse(rhs.trim().clone()) ?? return .None
+            authored_animation = .Some(parsed.as_text() ?? return .None)
+        } else if lhs.contains("blood:attr_kind_") {
+            let index = current_object ?? return .None
+            let at = try { lhs.find("blood:attr_kind_")? } catch { std.NotFound { .. } => return .None }
+            let name = lhs[at + 16..lhs.len()].trim().clone()
+            let kind = if rhs.contains("\"color\"") { "color" } else if rhs.contains("\"scalar\"") { "scalar" } else { return .None }
+            pv_meta_names.push(name)
+            pv_meta_objects.push(index)
+            pv_meta_exact.push("")
+            pv_meta_kinds.push(kind)
+        } else if lhs.contains("blood:attr_") {
+            let index = current_object ?? return .None
+            let at = try { lhs.find("blood:attr_")? } catch { std.NotFound { .. } => return .None }
+            let name = lhs[at + 11..lhs.len()].trim().clone()
+            let parsed = json_parse(rhs.trim().clone()) ?? return .None
+            pv_meta_names.push(name)
+            pv_meta_objects.push(index)
+            pv_meta_exact.push(parsed.as_text() ?? return .None)
+            pv_meta_kinds.push("")
+        } else if lhs.contains("blood:authored_") {
+            let index = current_object ?? return .None
+            let at = try { lhs.find("blood:authored_")? } catch { std.NotFound { .. } => return .None }
+            let name = lhs[at + 15..lhs.len()].trim().clone()
+            let mask: Vec<bool> = []
+            let token = ""
+            for k in 0..rhs.len() + 1 {
+                let b: u64 = if k < rhs.len() { rhs.byte(k).to_u64() } else { 44 }
+                if (b >= 97 && b <= 122) {
+                    token.push(rhs[k..k + 1].clone())
+                } else {
+                    if token == "true" { mask.push(true) }
+                    else if token == "false" { mask.push(false) }
+                    else if token.len() > 0 { return .None }
+                    token = ""
+                }
+            }
+            if mask.len() == 0 { return .None }
+            pv_authored_names.push(name)
+            pv_authored_objects.push(index)
+            pv_authored_masks.push(move mask)
+        } else if lhs.contains("primvars:") {
+            let index = current_object ?? return .None
+            let at = try { lhs.find("primvars:")? } catch { std.NotFound { .. } => return .None }
+            let name = lhs[at + 9..lhs.len()].trim().clone()
+            if name.len() == 0 { return .None }
+            let kind: u64 = if lhs.contains("color3f") || lhs.contains("float3") || lhs.contains("double3") || lhs.contains("vector3f") || lhs.contains("normal3f") || lhs.contains("point3f") { 1 }
+                else if lhs.contains("float[]") || lhs.contains("double[]") { 0 }
+                else { return .None }
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() == 0 { return .None }
+            if kind == 1 && values.len() % 3 != 0 { return .None }
+            pv_objects.push(index)
+            pv_names.push(name)
+            pv_kinds.push(kind)
+            pv_values.push(move values)
+            pv_interp.push("")
+        } else if lhs.trim().starts_with("interpolation") {
+            // Interpolation metadata for the most recent primvar
+            // (or primvars:st, which needs none).
+            if pv_interp.len() > 0 {
+                if rhs.contains("\"vertex\"") { pv_interp[pv_interp.len() - 1] = "vertex" }
+                else if rhs.contains("\"faceVarying\"") { pv_interp[pv_interp.len() - 1] = "faceVarying" }
+                else if rhs.contains("\"uniform\"") { pv_interp[pv_interp.len() - 1] = "uniform" }
+                else if rhs.contains("\"constant\"") { pv_interp[pv_interp.len() - 1] = "constant" }
+                else { return .None }
+            }
         } else if lhs.contains("material:binding") {
             // </World/material_N>
             let marker = "material_"
@@ -3037,35 +3248,71 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
             objects[current_object ?? return .None].material = .Some(index.to_u64())
         } else if lhs.contains("focalLength") {
             let values = ixd_usd_numbers(rhs) ?? return .None
-            if values.len() != 1 { return .None }
-            cam_focal = values[0] * 10.0
+            if values.len() != 1 || current_camera.is_none() { return .None }
+            cam_focals[current_camera ?? return .None] = values[0] * 10.0
         } else if lhs.contains("horizontalAperture") {
             let values = ixd_usd_numbers(rhs) ?? return .None
-            if values.len() != 1 { return .None }
-            cam_aperture_h = values[0] * 10.0
+            if values.len() != 1 || current_camera.is_none() { return .None }
+            cam_apertures_h[current_camera ?? return .None] = values[0] * 10.0
         } else if lhs.contains("verticalAperture") {
             let values = ixd_usd_numbers(rhs) ?? return .None
-            if values.len() != 1 { return .None }
-            cam_aperture_v = values[0] * 10.0
+            if values.len() != 1 || current_camera.is_none() { return .None }
+            cam_apertures_v[current_camera ?? return .None] = values[0] * 10.0
         } else if lhs.contains("clippingRange") {
             let values = ixd_usd_numbers(rhs) ?? return .None
-            if values.len() != 2 { return .None }
-            cam_near = values[0]
-            cam_far = values[1]
-            if current_camera is .Some(index) {
-                let backward = cam_pose.z.unit() ?? return .None
-                let up = cam_pose.y.unit() ?? return .None
-                let physical = PhysicalCamera.default(cam_pose.origin, cam_pose.origin.sub(backward), up)
-                physical.focal_mm = cam_focal
-                physical.sensor_width_mm = cam_aperture_h
-                physical.sensor_height_mm = cam_aperture_v
-                physical.near = cam_near
-                physical.far = cam_far
-                if !physical.valid() { return .None }
-                cameras[index] = physical
-            }
+            if values.len() != 2 || current_camera.is_none() { return .None }
+            cam_nears[current_camera ?? return .None] = values[0]
+            cam_fars[current_camera ?? return .None] = values[1]
+        } else if lhs.contains("fStop") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 || current_camera.is_none() { return .None }
+            cam_fstops[current_camera ?? return .None] = values[0]
+        } else if lhs.contains("focusDistance") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 || current_camera.is_none() { return .None }
+            cam_focus[current_camera ?? return .None] = values[0]
+        } else if lhs.contains("blood:iso") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 || current_camera.is_none() { return .None }
+            cam_isos[current_camera ?? return .None] = values[0]
+        } else if lhs.contains("blood:shiftX") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 || current_camera.is_none() { return .None }
+            cam_shift_x[current_camera ?? return .None] = values[0]
+        } else if lhs.contains("blood:shiftY") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 1 || current_camera.is_none() { return .None }
+            cam_shift_y[current_camera ?? return .None] = values[0]
+        } else if lhs.contains("blood:target") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 3 || current_camera.is_none() { return .None }
+            cam_targets[current_camera ?? return .None] = .Some(Vec3 { x: values[0], y: values[1], z: values[2] })
+        } else if lhs.contains("blood:up") {
+            let values = ixd_usd_numbers(rhs) ?? return .None
+            if values.len() != 3 || current_camera.is_none() { return .None }
+            cam_ups[current_camera ?? return .None] = .Some(Vec3 { x: values[0], y: values[1], z: values[2] })
         }
         // Unknown attributes are ignored (USD extensibility).
+    }
+    // Finalize cameras now that every attribute is known.
+    for i in 0..cam_poses.len() {
+        let pose = cam_poses[i]
+        let backward = pose.z.unit() ?? return .None
+        let up = if cam_ups[i] is .Some(found) { found } else { pose.y.unit() ?? return .None }
+        let target = if cam_targets[i] is .Some(found) { found } else { pose.origin.sub(backward) }
+        let physical = PhysicalCamera.default(pose.origin, target, up)
+        physical.focal_mm = cam_focals[i]
+        physical.sensor_width_mm = cam_apertures_h[i]
+        physical.sensor_height_mm = cam_apertures_v[i]
+        physical.near = cam_nears[i]
+        physical.far = cam_fars[i]
+        physical.aperture_fstop = cam_fstops[i]
+        physical.focus_distance_m = cam_focus[i]
+        physical.iso = cam_isos[i]
+        physical.shift_x_mm = cam_shift_x[i]
+        physical.shift_y_mm = cam_shift_y[i]
+        if !physical.valid() { return .None }
+        cameras.push(physical)
     }
     if objects.len() == 0 && cameras.len() == 0 { return .None }
     for i in 0..objects.len() {
@@ -3081,12 +3328,85 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
     let cache_topology = objects.clone()
     let cache_materials = materials.clone()
     let staged = s.clone()
+    let first_camera = staged.camera_count()
     let report = staged.io_apply(IoSceneData { materials: move materials, material_names: move material_names, lights: [], objects: move objects }) ?? return .None
     for i in 0..cameras.len() {
         if staged.add_camera(staged.revision(), cameras[i]).is_none() { return .None }
     }
-    // Transform/material timeSamples -> animation bindings.
-    if sample_values.len() > 0 {
+    // Named-attribute primvars -> object attributes (slice 3).
+    // Exact name/kind from blood:attr metadata when present;
+    // domain from interpolation, inferred from element count when
+    // absent. Count mismatches and duplicates reject whole.
+    for pv in 0..pv_names.len() {
+        let object_index = pv_objects[pv]
+        let exact_name = pv_names[pv].clone()
+        let meta_kind = ""
+        for m in 0..pv_meta_names.len() {
+            if pv_meta_objects[m] == object_index && pv_meta_names[m] == pv_names[pv] {
+                if pv_meta_exact[m].len() > 0 { exact_name = pv_meta_exact[m].clone() }
+                if pv_meta_kinds[m].len() > 0 { meta_kind = pv_meta_kinds[m].clone() }
+            }
+        }
+        let kind = pv_kinds[pv]
+        if meta_kind == "scalar" && kind != 0 { return .None }
+        if meta_kind == "color" && kind != 1 { return .None }
+        for other in 0..pv {
+            if pv_objects[other] == object_index && pv_kinds[other] == kind {
+                let other_name = pv_names[other].clone()
+                for m in 0..pv_meta_names.len() {
+                    if pv_meta_objects[m] == object_index && pv_meta_names[m] == pv_names[other] && pv_meta_exact[m].len() > 0 {
+                        other_name = pv_meta_exact[m].clone()
+                    }
+                }
+                if other_name == exact_name { return .None }
+            }
+        }
+        let element_count = if kind == 0 { pv_values[pv].len() } else { pv_values[pv].len() / 3 }
+        let vertex_count = cache_topology[object_index].vertices.len()
+        let face_count = cache_topology[object_index].faces.len()
+        let domain: u64 = 0
+        if pv_interp[pv] == "vertex" { domain = 0 }
+        else if pv_interp[pv] == "faceVarying" { domain = 1 }
+        else if pv_interp[pv] == "uniform" { domain = 2 }
+        else if pv_interp[pv] == "constant" { return .None }
+        else if element_count == vertex_count { domain = 0 }
+        else if element_count == face_count * 3 { domain = 1 }
+        else if element_count == face_count { domain = 2 }
+        else { return .None }
+        let expected_count = if domain == 0 { vertex_count } else if domain == 1 { face_count * 3 } else { face_count }
+        if element_count != expected_count { return .None }
+        let mask: Vec<bool> = []
+        for m in 0..pv_authored_names.len() {
+            if pv_authored_objects[m] == object_index && pv_authored_names[m] == pv_names[pv] {
+                if mask.len() > 0 { return .None }
+                mask = pv_authored_masks[m].clone()
+            }
+        }
+        if mask.len() > 0 && mask.len() != element_count { return .None }
+        let target_object = report.first_object + object_index
+        if kind == 0 {
+            let values: Vec<Option<f64>> = []
+            for k in 0..element_count {
+                if mask.len() > 0 && !mask[k] { values.push(.None) }
+                else { values.push(.Some(pv_values[pv][k])) }
+            }
+            if !staged.set_scalar_attribute(staged.revision(), target_object, exact_name, domain, values) { return .None }
+        } else {
+            let values: Vec<Option<Vec3>> = []
+            for k in 0..element_count {
+                if mask.len() > 0 && !mask[k] { values.push(.None) }
+                else { values.push(.Some(Vec3 { x: pv_values[pv][k * 3], y: pv_values[pv][k * 3 + 1], z: pv_values[pv][k * 3 + 2] })) }
+            }
+            if !staged.set_color_attribute(staged.revision(), target_object, exact_name, domain, values) { return .None }
+        }
+    }
+    // Authored animation (slice 3) is preferred over sampled
+    // timeSamples: layers/clips/drivers reconstruct exactly.
+    // Malformed authored data rejects whole rather than falling
+    // back to samples silently.
+    if authored_animation is .Some(authored_text) {
+        if staged.import_animation_authored(authored_text, report.first_object, report.first_material, 0, first_camera, 0).is_none() { return .None }
+    } else if sample_values.len() > 0 {
         let animation_id = staged.add_animation(staged.revision()) ?? return .None
         let done: Vec<bool> = []
         for _ in 0..sample_values.len() { done.push(false) }
@@ -3102,7 +3422,9 @@ pub fn Scene.import_usda(mut s: Scene, text: str) -> Option<IoReport> {
             let stack = LayerStack.new(0.0)
             let layer = AnimLayer.new(curve, 1.0, 0) ?? return .None
             if !stack.add_layer(layer) { return .None }
-            let target = if sample_kinds[i] == 0 { report.first_object + sample_targets[i] } else { report.first_material + sample_targets[i] }
+            let target = if sample_kinds[i] == 0 { report.first_object + sample_targets[i] }
+                else if sample_kinds[i] == 1 { report.first_material + sample_targets[i] }
+                else { first_camera + sample_targets[i] }
             if !staged.bind_animation(staged.revision(), animation_id, sample_channels[i], target, 0, stack) { return .None }
         }
     }
