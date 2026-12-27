@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 208)
+        self.assertEqual(data["evidence"]["operation_count"], 211)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 208)
+        self.assertEqual(out[3]["result"]["operation_count"], 211)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2114,6 +2114,74 @@ class McpAdapter(unittest.TestCase):
         ])
         self.assertTrue(out[0]["result"]["isError"])
         self.assertEqual(out[1]["error"]["code"], -32601)
+
+
+class LoopableM35(unittest.TestCase):
+    """M35 loopable environments (#202): bind/preview/inspect."""
+
+    def test_loop_ops(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        asset = {
+            "duration_num": 5, "fps_num": 24,
+            "channels": [
+                {"name": "swell", "kind": "water", "cycles": 2,
+                 "seed": 7},
+                {"name": "gust", "kind": "wind", "cycles": 1,
+                 "seed": 3, "continuity": "velocity"},
+                {"name": "embers", "kind": "embers", "cycles": 3,
+                 "seed": 5},
+            ],
+            "water": {"components": [
+                {"direction": [1, 0.3], "wavelength": 4,
+                 "amplitude": 0.12, "cycles": 2, "seed": 7},
+                {"direction": [-0.4, 1], "wavelength": 1.7,
+                 "amplitude": 0.05, "cycles": 5, "seed": 11}],
+                "depth": 1.4, "shoreline_distance": 0.15},
+            "particles": {"count": 64, "seed": 9,
+                          "lifetime_fraction": 0.25, "preroll": 0.4},
+            "wind": {"seed": 3, "cycles": 1},
+        }
+        lines = [
+            call(1, "loop.bind", {"asset": asset}),
+            call(2, "loop.preview", {"asset": asset,
+                                     "ticks": [119, 0, 120],
+                                     "points": [[0, 0], [1.5, -0.5]]}),
+            call(3, "loop.inspect", {"asset": asset,
+                                     "retime": {"channel": "gust",
+                                                "numerator": 2,
+                                                "denominator": 1}}),
+            call(4, "loop.inspect", {"asset": asset,
+                                     "inject_seam": {"channel": "gust",
+                                                     "offset": 0.75}}),
+            call(5, "server.shutdown"),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertNotIn("error", entry, entry)
+        bound = out[0]["result"]
+        self.assertEqual(bound["frames"], 120)
+        self.assertEqual(bound["nonclosing_channels"], [])
+        self.assertTrue(bound["water_closes"])
+        self.assertTrue(bound["particles_close"])
+        frames = out[1]["result"]["frames"]
+        self.assertEqual([f["tick"] for f in frames], [119, 0, 120])
+        self.assertEqual(frames[1]["phase"], frames[2]["phase"])
+        self.assertEqual(len(frames[0]["water"]), 2)
+        self.assertIn("normal", frames[0]["water"][0])
+        self.assertGreater(len(frames[0]["particles"]), 0)
+        self.assertIn("fog", frames[0]["atmosphere"][0]["layers"])
+        report = out[2]["result"]
+        self.assertTrue(report["closes"])
+        self.assertTrue(report["three_loops_identical"])
+        self.assertEqual(report["distinct_sample_times"], 120)
+        self.assertTrue(report["shutter"]["crosses_wrap"])
+        self.assertTrue(report["retime"]["retimed_closes"])
+        self.assertFalse(out[3]["result"]["closes"])
 
 
 if __name__ == "__main__":
