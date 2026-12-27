@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 220)
+        self.assertEqual(data["evidence"]["operation_count"], 225)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 220)
+        self.assertEqual(out[3]["result"]["operation_count"], 225)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2103,7 +2103,94 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 220)
+        self.assertEqual(out[4]["result"]["operation_count"], 225)
+
+
+class ProductivityM39(unittest.TestCase):
+    """M39 agent productivity (#278): compile/solve/summary/explore/merge."""
+
+    def test_productivity_ops(self):
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params}
+        lines = [
+            call(1, "assembly.compile", {"assembly": {
+                "name": "district",
+                "parameters": [
+                    {"name": "height", "kind": "number", "default": 3,
+                     "min": 1, "max": 30},
+                    {"name": "zoning", "kind": "text",
+                     "default": "residential", "locked": True}],
+                "instances": [
+                    {"name": "tower", "template": "box",
+                     "tags": ["building", "hero"],
+                     "overrides": {"height": 12},
+                     "depends_on": ["plaza"]},
+                    {"name": "plaza", "template": "plane",
+                     "tags": ["ground"]}],
+                "selectors": [{"name": "heroes", "tags": ["hero"]}]}}),
+            call(2, "placement.solve", {
+                "subject": {"height_fraction": 0.25,
+                            "center": [0.42, 0.55]},
+                "target": {"height_fraction": 0.4,
+                           "center": [0.5, 0.5], "tolerance": 0.01},
+                "anchors": [{"name": "skyline", "locked": True}]}),
+            call(3, "placement.solve", {
+                "subject": {"height_fraction": 0.25, "locked": True},
+                "target": {"height_fraction": 0.4,
+                           "tolerance": 0.01}}),
+            call(4, "iterate.summary", {
+                "objects": [
+                    {"id": 0, "change": "added", "tags": ["hero"],
+                     "bytes": 100},
+                    {"id": 1, "change": "changed", "tags": ["bg"],
+                     "bytes": 10}],
+                "selection": {"tags": ["hero"]}}),
+            call(5, "candidate.explore", {
+                "axes": [
+                    {"name": "lighting", "values": [0.8, 1.0, 1.2],
+                     "changed_ids": [5]},
+                    {"name": "material", "values": ["matte", "gloss"]}],
+                "protected_decisions": {"material": "matte"},
+                "constraints": [{"axis": "lighting", "op": "<=",
+                                 "value": 1.0}],
+                "budget": {"max_candidates": 2}, "seed": 7}),
+            call(6, "assembly.merge", {
+                "base": {"lighting": {"intensity": 1},
+                         "framing": {"height": 0.35}},
+                "left": {"lighting": {"intensity": 1.2},
+                         "framing": {"height": 0.35}},
+                "right": {"lighting": {"intensity": 1},
+                          "framing": {"height": 0.4}}}),
+            call(7, "protocol.conformance", {}),
+        ]
+        proc = run_engine(["serve"], "\n".join(
+            json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        for item in out:
+            self.assertIn("result", item, item)
+        compiled = out[0]["result"]
+        self.assertEqual(compiled["operations"][0]["instance"], "plaza")
+        self.assertTrue(compiled["estimate"]["within_budget"])
+        self.assertFalse(compiled["executed"])
+        solved = out[1]["result"]
+        self.assertEqual(solved["status"], "solved")
+        self.assertLess(solved["height_residual_pp"], 1.0)
+        self.assertTrue(solved["anchors"][0]["preserved"])
+        self.assertEqual(out[2]["result"]["status"], "infeasible")
+        self.assertEqual(out[3]["result"]["total_selected"], 1)
+        explored = out[4]["result"]
+        self.assertEqual(len(explored["candidates"]), 2)
+        self.assertTrue(explored["ratings_external"])
+        self.assertIsNone(explored["contact_sheet"][0]["rating"])
+        merged = out[5]["result"]
+        self.assertEqual(merged["status"], "merged")
+        self.assertEqual(
+            merged["merged"]["lighting"]["intensity"], 1.2)
+        self.assertEqual(
+            merged["merged"]["framing"]["height"], 0.4)
+        self.assertEqual(out[6]["result"]["operation_count"], 225)
 
 
 class McpAdapter(unittest.TestCase):
