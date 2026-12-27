@@ -202,3 +202,4 @@ mask-centroid motion).
   the evaluated-geometry AABB, so projected extent overestimates
   non-box silhouettes. Independent visual review and
   dedicated-hardware timing remain open.
+
