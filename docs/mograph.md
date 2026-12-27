@@ -225,3 +225,4 @@ every other registry operation.
   10k evaluation is measured above; dedicated-hardware p95 budgets
   remain #169.
 - Effector offsets compose in clone-local space, not world space.
+
