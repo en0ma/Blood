@@ -1,0 +1,1685 @@
+namespace spatial
+
+// M42 multi-shot direction, storyboards and editorial continuity
+// (#282): an authored sequence above individual animations,
+// extending timelines (#168), cameras (#160) and finishing
+// (#277), with creative objectives linked from #281. The agent
+// controls story, pacing and deliberate continuity breaks; this
+// module owns exact editorial arithmetic and reporting, never
+// taste.
+//
+// The asset is a stateless descriptor, like the other M30-M41
+// slices: an ordered shot list with stable IDs, storyboard
+// panels, blocking notes, subject roles over shared scene
+// assets, shot-local overrides, camera takes, half-open source
+// ranges, timeline ticks, handles and transition curves.
+// sequence.edit applies trim / ripple-trim / reorder / move /
+// insert / remove / split / set-transition / set-override
+// operations atomically under a digest guard, validates handles,
+// missing cameras and overlaps before publishing, and returns
+// the edited asset plus an undo descriptor and the invalidated
+// ranges (changed shots plus neighbouring transitions).
+// sequence.preview maps rational sequence time to shot time
+// with half-open ranges, renders the animatic frame map from
+// storyboard panels, replaces individual previews with delivery
+// frames, resets temporal caches at hard cuts and composites
+// dissolves in linear light with curve-evaluated weights.
+// sequence.inspect reports eyelines, action-axis crossings,
+// motion direction, pose, prop state, projected scale and
+// lighting across every cut with frame pairs, uncertainty and
+// scoped exceptions: intentional violations are preserved and
+// reported as intentional, never silently fixed or hidden.
+//
+// Nothing here renders pixels, judges pacing, or closes an
+// acceptance criterion: frame maps and continuity measurements
+// are evidence for the agent and for independent review.
+
+pub fn direction_version() -> str { "m42-direction/1" }
+pub fn direction_max_shots() -> u64 { 256 }
+pub fn direction_max_preview_frames() -> u64 { 512 }
+pub fn direction_max_ticks() -> u64 { 1000000 }
+
+fn dr_finite(value: f64) -> bool {
+    value == value && value.abs() < 1.0e15
+}
+
+fn drf(key: str, value: Json) -> JsonField {
+    JsonField { key: key.clone(), value: value.clone() }
+}
+
+fn dro(fields: Vec<JsonField>) -> Json { Json.Object(fields.clone()) }
+fn drs(value: str) -> Json { Json.Text(value.clone()) }
+fn drn(value: f64) -> Json { Json.Number(value) }
+fn dru(value: u64) -> Json { json_number(value) }
+fn drb(value: bool) -> Json { Json.Bool(value) }
+fn dra(items: Vec<Json>) -> Json { Json.Array(items.clone()) }
+
+fn dr_strs(items: Vec<str>) -> Json {
+    let out: Vec<Json> = []
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(drs(items[i].clone()))
+        i += 1
+    }
+    dra(out)
+}
+
+fn dr_has(items: Vec<str>, wanted: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == wanted { return true }
+        i += 1
+    }
+    false
+}
+
+fn dr_field(obj: Json, key: str) -> Option<Json> {
+    obj.field_clone(key)
+}
+
+fn dr_opt_str(obj: Json, key: str, fallback: str) -> Option<str> {
+    if dr_field(obj, key) is .Some(value) { return value.as_text() }
+    .Some(fallback.clone())
+}
+
+fn dr_opt_f64(obj: Json, key: str, fallback: f64) -> Option<f64> {
+    if dr_field(obj, key) is .Some(value) {
+        if finite_number(value) is .Some(number) {
+            if dr_finite(number) { return .Some(number) }
+        }
+        return .None
+    }
+    .Some(fallback)
+}
+
+fn dr_opt_u64(obj: Json, key: str, fallback: u64) -> Option<u64> {
+    if dr_field(obj, key) is .Some(value) { return value.as_u64() }
+    .Some(fallback)
+}
+
+fn dr_opt_i64(obj: Json, key: str, fallback: i64) -> Option<i64> {
+    if dr_field(obj, key) is .Some(value) {
+        if finite_number(value) is .Some(number) {
+            if dr_finite(number) &&
+                number == number.floor() {
+                return .Some(number.to_i64())
+            }
+        }
+        return .None
+    }
+    .Some(fallback)
+}
+
+fn dr_str_list(obj: Json, key: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    if dr_field(obj, key) is .Some(value) {
+        let items = value.as_array() ?? return .None
+        let i: u64 = 0
+        while i < items.len() {
+            let text = items[i].clone().as_text() ?? return .None
+            out.push(text)
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+// --- Editorial arithmetic ------------------------------------------
+// Transition weight is the incoming shot's share at normalized
+// dissolve position t in [0, 1]; the outgoing share is 1 - w.
+// Compositing is in linear light, so weights apply to linear
+// radiance, never to display-encoded values.
+
+pub fn direction_transition_weight(curve: str, t: f64) -> Option<f64> {
+    if !dr_finite(t) || t < 0.0 || t > 1.0 { return .None }
+    if curve == "linear" { return .Some(t) }
+    if curve == "smooth" { return .Some(t * t * (3.0 - 2.0 * t)) }
+    if curve == "ease_in" { return .Some(t * t) }
+    if curve == "ease_out" { return .Some(1.0 - (1.0 - t) * (1.0 - t)) }
+    if curve == "hold" {
+        if t < 1.0 { return .Some(0.0) }
+        return .Some(1.0)
+    }
+    .None
+}
+
+pub fn direction_tick_seconds(tick: u64, fps_num: u64, fps_den: u64)
+    -> Option<f64> {
+    if fps_num == 0 || fps_den == 0 { return .None }
+    .Some(tick.to_f64() * fps_den.to_f64() / fps_num.to_f64())
+}
+
+// Smallest absolute difference between two headings, in degrees,
+// in [0, 180].
+pub fn direction_angle_diff(a: f64, b: f64) -> f64 {
+    if !dr_finite(a) || !dr_finite(b) { return 180.0 }
+    let diff = (a - b).abs()
+    let wrapped = diff - (diff / 360.0).floor() * 360.0
+    if wrapped > 180.0 { return 360.0 - wrapped }
+    wrapped
+}
+
+fn dr_curve_known(curve: str) -> bool {
+    curve == "linear" || curve == "smooth" || curve == "ease_in" ||
+        curve == "ease_out" || curve == "hold"
+}
+
+// --- Shot-list descriptor ------------------------------------------
+
+struct DrSubject {
+    priv role: str
+    priv asset: str
+}
+
+struct DrProp {
+    priv name: str
+    priv state: str
+}
+
+struct DrException {
+    priv kind: str
+    priv rationale: str
+}
+
+struct DrShot {
+    priv id: str
+    priv panel: str
+    priv panel_digest: str
+    priv panel_note: str
+    priv blocking: str
+    priv subjects: Vec<DrSubject>
+    priv overrides: Json
+    priv camera: str
+    priv take: u64
+    priv source_start: u64
+    priv source_end: u64
+    priv avail_start: u64
+    priv avail_end: u64
+    priv handle_in: u64
+    priv handle_out: u64
+    priv timeline_start: u64
+    priv has_timeline: bool
+    priv transition_kind: str
+    priv transition_ticks: u64
+    priv transition_curve: str
+    priv eyeline_deg: f64
+    priv axis_side: i64
+    priv motion_x: f64
+    priv motion_y: f64
+    priv pose: str
+    priv props: Vec<DrProp>
+    priv scale: f64
+    priv light_intensity: f64
+    priv light_temp_k: f64
+    priv light_key_deg: f64
+    priv uncertainty: f64
+    priv exceptions: Vec<DrException>
+}
+
+struct DrSequence {
+    priv sequence_id: str
+    priv objective_ref: str
+    priv fps_num: u64
+    priv fps_den: u64
+    priv shared_assets: Vec<str>
+    priv cameras: Vec<str>
+    priv shots: Vec<DrShot>
+}
+
+fn dr_empty_shot() -> DrShot {
+    DrShot {
+        id: "", panel: "", panel_digest: "", panel_note: "",
+        blocking: "", subjects: [], overrides: Json.Object([]),
+        camera: "", take: 1, source_start: 0, source_end: 0,
+        avail_start: 0, avail_end: 0, handle_in: 0, handle_out: 0,
+        timeline_start: 0, has_timeline: false,
+        transition_kind: "cut", transition_ticks: 0,
+        transition_curve: "linear", eyeline_deg: 0.0, axis_side: 1,
+        motion_x: 0.0, motion_y: 0.0, pose: "", props: [],
+        scale: 1.0, light_intensity: 1.0, light_temp_k: 5600.0,
+        light_key_deg: 0.0, uncertainty: 0.05, exceptions: []
+    }
+}
+
+fn dr_duration(shot: DrShot) -> u64 {
+    if shot.source_end > shot.source_start {
+        return shot.source_end - shot.source_start
+    }
+    0
+}
+
+fn dr_parse_shot(item: Json) -> (DrShot, Option<ProtocolError>) {
+    let shot = dr_empty_shot()
+    if check_known_fields(item.clone(), [
+        "id", "storyboard", "blocking", "subjects", "overrides",
+        "camera_take", "source", "handles", "timeline_start",
+        "transition_in", "continuity", "exceptions"
+    ]) is .Some(e) { return (shot, .Some(e)) }
+    shot.id = dr_opt_str(item.clone(), "id", "") ?? return (shot, .Some(invalid_params("shot id must be a string")))
+    shot.blocking = dr_opt_str(item.clone(), "blocking", "") ?? return (shot, .Some(invalid_params("blocking must be a string")))
+    if dr_field(item.clone(), "storyboard") is .Some(board) {
+        if check_known_fields(board.clone(),
+            ["panel", "digest", "note"]) is .Some(e) {
+            return (shot, .Some(e))
+        }
+        shot.panel = dr_opt_str(board.clone(), "panel", "") ?? return (shot, .Some(invalid_params("storyboard panel must be a string")))
+        shot.panel_digest = dr_opt_str(board.clone(), "digest", "") ?? return (shot, .Some(invalid_params("storyboard digest must be a string")))
+        shot.panel_note = dr_opt_str(board.clone(), "note", "") ?? return (shot, .Some(invalid_params("storyboard note must be a string")))
+    }
+    if dr_field(item.clone(), "subjects") is .Some(subjects) {
+        let entries = subjects.as_array() ?? return (shot, .Some(invalid_params("subjects must be an array")))
+        let j: u64 = 0
+        while j < entries.len() {
+            let entry = entries[j].clone()
+            if check_known_fields(entry.clone(), ["role", "asset"])
+                is .Some(e) { return (shot, .Some(e)) }
+            let role = dr_opt_str(entry.clone(), "role", "") ?? return (shot, .Some(invalid_params("subject role must be a string")))
+            let asset = dr_opt_str(entry.clone(), "asset", "") ?? return (shot, .Some(invalid_params("subject asset must be a string")))
+            shot.subjects.push(DrSubject { role: role, asset: asset })
+            j += 1
+        }
+    }
+    if dr_field(item.clone(), "overrides") is .Some(overrides) {
+        if overrides.clone().as_array() is .Some(_) {
+            return (shot, .Some(invalid_params(
+                "overrides must be an object of shot-local values")))
+        }
+        shot.overrides = overrides
+    }
+    if dr_field(item.clone(), "camera_take") is .Some(take) {
+        if check_known_fields(take.clone(), ["camera", "take"])
+            is .Some(e) { return (shot, .Some(e)) }
+        shot.camera = dr_opt_str(take.clone(), "camera", "") ?? return (shot, .Some(invalid_params("camera must be a string")))
+        shot.take = dr_opt_u64(take.clone(), "take", 1) ?? return (shot, .Some(invalid_params("take must be an integer")))
+    }
+    if dr_field(item.clone(), "source") is .Some(source) {
+        if check_known_fields(source.clone(), [
+            "start", "end", "available_start", "available_end"
+        ]) is .Some(e) { return (shot, .Some(e)) }
+        shot.source_start = dr_opt_u64(source.clone(), "start", 0) ?? return (shot, .Some(invalid_params("source start must be an integer tick")))
+        shot.source_end = dr_opt_u64(source.clone(), "end", 0) ?? return (shot, .Some(invalid_params("source end must be an integer tick")))
+        shot.avail_start = dr_opt_u64(source.clone(),
+            "available_start", shot.source_start) ?? return (shot, .Some(invalid_params("available_start must be an integer tick")))
+        shot.avail_end = dr_opt_u64(source.clone(),
+            "available_end", shot.source_end) ?? return (shot, .Some(invalid_params("available_end must be an integer tick")))
+    }
+    if dr_field(item.clone(), "handles") is .Some(handles) {
+        if check_known_fields(handles.clone(), ["in", "out"])
+            is .Some(e) { return (shot, .Some(e)) }
+        shot.handle_in = dr_opt_u64(handles.clone(), "in", 0) ?? return (shot, .Some(invalid_params("handle in must be an integer tick")))
+        shot.handle_out = dr_opt_u64(handles.clone(), "out", 0) ?? return (shot, .Some(invalid_params("handle out must be an integer tick")))
+    }
+    if dr_field(item.clone(), "timeline_start") is .Some(start) {
+        shot.timeline_start = start.as_u64() ?? return (shot, .Some(invalid_params("timeline_start must be an integer tick")))
+        shot.has_timeline = true
+    }
+    if dr_field(item.clone(), "transition_in") is .Some(trans) {
+        if check_known_fields(trans.clone(), ["kind", "ticks", "curve"])
+            is .Some(e) { return (shot, .Some(e)) }
+        shot.transition_kind = dr_opt_str(trans.clone(), "kind", "cut") ?? return (shot, .Some(invalid_params("transition kind must be a string")))
+        shot.transition_ticks = dr_opt_u64(trans.clone(), "ticks", 0) ?? return (shot, .Some(invalid_params("transition ticks must be an integer")))
+        shot.transition_curve = dr_opt_str(trans.clone(), "curve", "linear") ?? return (shot, .Some(invalid_params("transition curve must be a string")))
+    }
+    if dr_field(item.clone(), "continuity") is .Some(cont) {
+        if check_known_fields(cont.clone(), [
+            "eyeline_deg", "axis_side", "motion", "pose", "props",
+            "scale", "lighting", "uncertainty"
+        ]) is .Some(e) { return (shot, .Some(e)) }
+        shot.eyeline_deg = dr_opt_f64(cont.clone(), "eyeline_deg", 0.0) ?? return (shot, .Some(invalid_params("eyeline_deg must be finite")))
+        shot.axis_side = dr_opt_i64(cont.clone(), "axis_side", 1) ?? return (shot, .Some(invalid_params("axis_side must be -1 or 1")))
+        shot.pose = dr_opt_str(cont.clone(), "pose", "") ?? return (shot, .Some(invalid_params("pose must be a string")))
+        shot.scale = dr_opt_f64(cont.clone(), "scale", 1.0) ?? return (shot, .Some(invalid_params("scale must be finite")))
+        shot.uncertainty = dr_opt_f64(cont.clone(), "uncertainty", 0.05) ?? return (shot, .Some(invalid_params("uncertainty must be finite")))
+        if dr_field(cont.clone(), "motion") is .Some(motion) {
+            let pair = motion.as_array() ?? return (shot, .Some(invalid_params("motion must be [x, y]")))
+            if pair.len() != 2 {
+                return (shot, .Some(invalid_params("motion must be [x, y]")))
+            }
+            shot.motion_x = finite_number(pair[0].clone()) ?? return (shot, .Some(invalid_params("motion x must be finite")))
+            shot.motion_y = finite_number(pair[1].clone()) ?? return (shot, .Some(invalid_params("motion y must be finite")))
+        }
+        if dr_field(cont.clone(), "props") is .Some(props) {
+            let entries = props.as_array() ?? return (shot, .Some(invalid_params("props must be an array")))
+            let j: u64 = 0
+            while j < entries.len() {
+                let entry = entries[j].clone()
+                if check_known_fields(entry.clone(), ["name", "state"])
+                    is .Some(e) { return (shot, .Some(e)) }
+                let name = dr_opt_str(entry.clone(), "name", "") ?? return (shot, .Some(invalid_params("prop name must be a string")))
+                let state = dr_opt_str(entry.clone(), "state", "") ?? return (shot, .Some(invalid_params("prop state must be a string")))
+                shot.props.push(DrProp { name: name, state: state })
+                j += 1
+            }
+        }
+        if dr_field(cont.clone(), "lighting") is .Some(light) {
+            if check_known_fields(light.clone(),
+                ["intensity", "color_temp_k", "key_deg"]) is .Some(e) {
+                return (shot, .Some(e))
+            }
+            shot.light_intensity = dr_opt_f64(light.clone(), "intensity", 1.0) ?? return (shot, .Some(invalid_params("lighting intensity must be finite")))
+            shot.light_temp_k = dr_opt_f64(light.clone(), "color_temp_k", 5600.0) ?? return (shot, .Some(invalid_params("color_temp_k must be finite")))
+            shot.light_key_deg = dr_opt_f64(light.clone(), "key_deg", 0.0) ?? return (shot, .Some(invalid_params("key_deg must be finite")))
+        }
+    }
+    if dr_field(item.clone(), "exceptions") is .Some(exceptions) {
+        let entries = exceptions.as_array() ?? return (shot, .Some(invalid_params("exceptions must be an array")))
+        let j: u64 = 0
+        while j < entries.len() {
+            let entry = entries[j].clone()
+            if check_known_fields(entry.clone(), ["kind", "rationale"])
+                is .Some(e) { return (shot, .Some(e)) }
+            let kind = dr_opt_str(entry.clone(), "kind", "") ?? return (shot, .Some(invalid_params("exception kind must be a string")))
+            let rationale = dr_opt_str(entry.clone(), "rationale", "") ?? return (shot, .Some(invalid_params("exception rationale must be a string")))
+            shot.exceptions.push(DrException {
+                kind: kind, rationale: rationale })
+            j += 1
+        }
+    }
+    (shot, .None)
+}
+
+// Materialize timeline starts: explicit starts are kept, missing
+// starts follow the previous shot's end minus any dissolve
+// overlap. List order is editorial order.
+fn dr_materialize(input: DrSequence) -> DrSequence {
+    let seq = input.clone()
+    let i: u64 = 0
+    while i < seq.shots.len() {
+        if !seq.shots[i].has_timeline {
+            if i == 0 {
+                seq.shots[i].timeline_start = 0
+            } else {
+                let prev_end = seq.shots[i - 1].timeline_start +
+                    dr_duration(seq.shots[i - 1].clone())
+                let overlap = if seq.shots[i].transition_kind == "dissolve" {
+                    seq.shots[i].transition_ticks
+                } else { 0 }
+                if prev_end > overlap {
+                    seq.shots[i].timeline_start = prev_end - overlap
+                } else {
+                    seq.shots[i].timeline_start = 0
+                }
+            }
+            seq.shots[i].has_timeline = true
+        }
+        i += 1
+    }
+    seq
+}
+
+fn dr_parse_sequence(params: Json, key: str)
+    -> (DrSequence, Option<ProtocolError>) {
+    let seq = DrSequence {
+        sequence_id: "", objective_ref: "", fps_num: 24, fps_den: 1,
+        shared_assets: [], cameras: [], shots: []
+    }
+    let raw = dr_field(params, key.clone()) ?? return (seq, .Some(invalid_params("${key} is required")))
+    if check_known_fields(raw.clone(), [
+        "sequence_id", "objective_ref", "fps_num", "fps_den",
+        "shared_assets", "cameras", "shots"
+    ]) is .Some(e) { return (seq, .Some(e)) }
+    seq.sequence_id = dr_opt_str(raw.clone(), "sequence_id", "") ?? return (seq, .Some(invalid_params("sequence_id must be a string")))
+    seq.objective_ref = dr_opt_str(raw.clone(), "objective_ref", "") ?? return (seq, .Some(invalid_params("objective_ref must be a string")))
+    seq.fps_num = dr_opt_u64(raw.clone(), "fps_num", 24) ?? return (seq, .Some(invalid_params("fps_num must be an integer")))
+    seq.fps_den = dr_opt_u64(raw.clone(), "fps_den", 1) ?? return (seq, .Some(invalid_params("fps_den must be an integer")))
+    seq.shared_assets = dr_str_list(raw.clone(), "shared_assets") ?? return (seq, .Some(invalid_params("shared_assets must be strings")))
+    seq.cameras = dr_str_list(raw.clone(), "cameras") ?? return (seq, .Some(invalid_params("cameras must be strings")))
+    let items = dr_field(raw.clone(), "shots") ?? return (seq, .Some(invalid_params("shots is required")))
+    let list = items.as_array() ?? return (seq, .Some(invalid_params("shots must be an array")))
+    if list.len() == 0 || list.len() > direction_max_shots() {
+        return (seq, .Some(invalid_params(
+            "shots must hold 1..256 entries")))
+    }
+    let i: u64 = 0
+    while i < list.len() {
+        let parsed = dr_parse_shot(list[i].clone())
+        if parsed.1 is .Some(e) { return (seq, .Some(e)) }
+        seq.shots.push(parsed.0)
+        i += 1
+    }
+    (dr_materialize(seq), .None)
+}
+
+fn dr_shot_json(shot: DrShot) -> Json {
+    let subjects: Vec<Json> = []
+    let i: u64 = 0
+    while i < shot.subjects.len() {
+        subjects.push(dro([
+            drf("role", drs(shot.subjects[i].role.clone()))
+            drf("asset", drs(shot.subjects[i].asset.clone()))
+        ]))
+        i += 1
+    }
+    let props: Vec<Json> = []
+    let j: u64 = 0
+    while j < shot.props.len() {
+        props.push(dro([
+            drf("name", drs(shot.props[j].name.clone()))
+            drf("state", drs(shot.props[j].state.clone()))
+        ]))
+        j += 1
+    }
+    let exceptions: Vec<Json> = []
+    let k: u64 = 0
+    while k < shot.exceptions.len() {
+        exceptions.push(dro([
+            drf("kind", drs(shot.exceptions[k].kind.clone()))
+            drf("rationale", drs(shot.exceptions[k].rationale.clone()))
+        ]))
+        k += 1
+    }
+    dro([
+        drf("id", drs(shot.id.clone()))
+        drf("storyboard", dro([
+            drf("panel", drs(shot.panel.clone()))
+            drf("digest", drs(shot.panel_digest.clone()))
+            drf("note", drs(shot.panel_note.clone()))
+        ]))
+        drf("blocking", drs(shot.blocking.clone()))
+        drf("subjects", dra(subjects))
+        drf("overrides", shot.overrides.clone())
+        drf("camera_take", dro([
+            drf("camera", drs(shot.camera.clone()))
+            drf("take", dru(shot.take))
+        ]))
+        drf("source", dro([
+            drf("start", dru(shot.source_start))
+            drf("end", dru(shot.source_end))
+            drf("available_start", dru(shot.avail_start))
+            drf("available_end", dru(shot.avail_end))
+        ]))
+        drf("handles", dro([
+            drf("in", dru(shot.handle_in))
+            drf("out", dru(shot.handle_out))
+        ]))
+        drf("timeline_start", dru(shot.timeline_start))
+        drf("transition_in", dro([
+            drf("kind", drs(shot.transition_kind.clone()))
+            drf("ticks", dru(shot.transition_ticks))
+            drf("curve", drs(shot.transition_curve.clone()))
+        ]))
+        drf("continuity", dro([
+            drf("eyeline_deg", drn(shot.eyeline_deg))
+            drf("axis_side", drn(shot.axis_side.to_f64()))
+            drf("motion", dra([drn(shot.motion_x), drn(shot.motion_y)]))
+            drf("pose", drs(shot.pose.clone()))
+            drf("props", dra(props))
+            drf("scale", drn(shot.scale))
+            drf("lighting", dro([
+                drf("intensity", drn(shot.light_intensity))
+                drf("color_temp_k", drn(shot.light_temp_k))
+                drf("key_deg", drn(shot.light_key_deg))
+            ]))
+            drf("uncertainty", drn(shot.uncertainty))
+        ]))
+        drf("exceptions", dra(exceptions))
+    ])
+}
+
+fn dr_sequence_json(seq: DrSequence) -> Json {
+    let shots: Vec<Json> = []
+    let i: u64 = 0
+    while i < seq.shots.len() {
+        shots.push(dr_shot_json(seq.shots[i].clone()))
+        i += 1
+    }
+    dro([
+        drf("sequence_id", drs(seq.sequence_id.clone()))
+        drf("objective_ref", drs(seq.objective_ref.clone()))
+        drf("fps_num", dru(seq.fps_num))
+        drf("fps_den", dru(seq.fps_den))
+        drf("shared_assets", dr_strs(seq.shared_assets.clone()))
+        drf("cameras", dr_strs(seq.cameras.clone()))
+        drf("shots", dra(shots))
+    ])
+}
+
+fn dr_digest(seq: DrSequence) -> str {
+    project_digest(dr_sequence_json(seq).encode())
+}
+
+fn dr_total_ticks(seq: DrSequence) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < seq.shots.len() {
+        let end = seq.shots[i].timeline_start +
+            dr_duration(seq.shots[i].clone())
+        if end > total { total = end }
+        i += 1
+    }
+    total
+}
+
+fn dr_find(seq: DrSequence, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < seq.shots.len() {
+        if seq.shots[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+// Semantic publish validation. Errors block publishing; gaps are
+// warnings (black frames are a deliberate editorial choice an
+// agent may make, but they are always named).
+fn dr_validate(seq: DrSequence) -> (Vec<str>, Vec<str>) {
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    if seq.sequence_id.len() == 0 {
+        errors.push("sequence_id is required")
+    }
+    if seq.fps_num == 0 || seq.fps_den == 0 ||
+        seq.fps_num > 1000000 || seq.fps_den > 1000000 {
+        errors.push("fps must be a positive rational")
+    }
+    let i: u64 = 0
+    while i < seq.shots.len() {
+        let shot = seq.shots[i].clone()
+        if shot.id.len() == 0 {
+            errors.push("shot ${i} has no stable id")
+        }
+        let dup: u64 = 0
+        while dup < i {
+            if seq.shots[dup].id == shot.id && shot.id.len() > 0 {
+                errors.push("duplicate shot id: ${shot.id}")
+            }
+            dup += 1
+        }
+        if shot.panel.len() == 0 {
+            errors.push("shot ${shot.id} has no storyboard panel")
+        }
+        if shot.camera.len() == 0 {
+            errors.push("shot ${shot.id} has no camera (missing camera)")
+        } else if seq.cameras.len() > 0 &&
+            !dr_has(seq.cameras, shot.camera.clone()) {
+            errors.push(
+                "shot ${shot.id} camera ${shot.camera} is not in the sequence camera list (missing camera)")
+        }
+        if shot.take == 0 {
+            errors.push("shot ${shot.id} take must be at least 1")
+        }
+        if shot.source_end <= shot.source_start {
+            errors.push(
+                "shot ${shot.id} source range must be half-open with end after start")
+        }
+        if shot.source_end > direction_max_ticks() ||
+            shot.timeline_start > direction_max_ticks() {
+            errors.push("shot ${shot.id} ticks exceed the sequence bound")
+        }
+        if shot.avail_start > shot.source_start ||
+            shot.avail_end < shot.source_end {
+            errors.push(
+                "shot ${shot.id} source range lies outside its available range")
+        }
+        if shot.handle_in > shot.source_start - shot.avail_start ||
+            shot.handle_out > shot.avail_end - shot.source_end {
+            errors.push(
+                "shot ${shot.id} handles exceed the available source material")
+        }
+        if shot.axis_side != 1 && shot.axis_side != -1 {
+            errors.push("shot ${shot.id} axis_side must be -1 or 1")
+        }
+        if shot.scale <= 0.0 || shot.light_intensity < 0.0 ||
+            shot.light_temp_k <= 0.0 || shot.uncertainty < 0.0 ||
+            shot.uncertainty > 1.0 {
+            errors.push(
+                "shot ${shot.id} continuity scale/lighting/uncertainty out of range")
+        }
+        let s: u64 = 0
+        while s < shot.subjects.len() {
+            if shot.subjects[s].role.len() == 0 ||
+                shot.subjects[s].asset.len() == 0 {
+                errors.push(
+                    "shot ${shot.id} subject needs a role and a shared asset")
+            } else if seq.shared_assets.len() > 0 &&
+                !dr_has(seq.shared_assets,
+                    shot.subjects[s].asset.clone()) {
+                errors.push(
+                    "shot ${shot.id} subject asset ${shot.subjects[s].asset} is not a shared scene asset")
+            }
+            s += 1
+        }
+        if shot.transition_kind != "cut" &&
+            shot.transition_kind != "dissolve" {
+            errors.push(
+                "shot ${shot.id} transition kind must be cut or dissolve")
+        }
+        if !dr_curve_known(shot.transition_curve.clone()) {
+            errors.push(
+                "shot ${shot.id} transition curve must be linear|smooth|ease_in|ease_out|hold")
+        }
+        if i == 0 && shot.transition_kind == "dissolve" {
+            errors.push("the first shot cannot dissolve in from nothing")
+        }
+        if shot.transition_kind == "cut" && shot.transition_ticks != 0 {
+            errors.push(
+                "shot ${shot.id} is a hard cut but carries transition ticks")
+        }
+        if shot.transition_kind == "dissolve" {
+            if shot.transition_ticks == 0 {
+                errors.push(
+                    "shot ${shot.id} dissolve needs a positive tick count")
+            }
+            if shot.transition_ticks >= dr_duration(shot.clone()) {
+                errors.push(
+                    "shot ${shot.id} dissolve is not shorter than the shot")
+            }
+            if shot.handle_in < shot.transition_ticks {
+                errors.push(
+                    "shot ${shot.id} dissolve exceeds its incoming handle")
+            }
+            if i > 0 {
+                let prev = seq.shots[i - 1].clone()
+                if shot.transition_ticks >= dr_duration(prev.clone()) {
+                    errors.push(
+                        "shot ${shot.id} dissolve is not shorter than the previous shot")
+                }
+                if prev.handle_out < shot.transition_ticks {
+                    errors.push(
+                        "shot ${prev.id} dissolve exceeds its outgoing handle")
+                }
+            }
+        }
+        if i > 0 {
+            let prev = seq.shots[i - 1].clone()
+            let prev_end = prev.timeline_start + dr_duration(prev.clone())
+            let allowed_overlap = if shot.transition_kind == "dissolve" {
+                shot.transition_ticks
+            } else { 0 }
+            if shot.timeline_start + allowed_overlap < prev_end {
+                errors.push(
+                    "shots ${prev.id} and ${shot.id} overlap beyond their transition")
+            }
+            if shot.timeline_start > prev_end {
+                warnings.push(
+                    "gap of ${shot.timeline_start - prev_end} ticks between ${prev.id} and ${shot.id} (black frames)")
+            }
+            if shot.timeline_start < prev.timeline_start {
+                errors.push(
+                    "shot ${shot.id} starts before the previous shot on the timeline")
+            }
+        }
+        i += 1
+    }
+    (errors, warnings)
+}
+
+fn dr_shot_summary(seq: DrSequence) -> Json {
+    let out: Vec<Json> = []
+    let i: u64 = 0
+    while i < seq.shots.len() {
+        let shot = seq.shots[i].clone()
+        let duration = dr_duration(shot.clone())
+        out.push(dro([
+            drf("id", drs(shot.id.clone()))
+            drf("timeline_range", dra([
+                dru(shot.timeline_start),
+                dru(shot.timeline_start + duration)]))
+            drf("source_range", dra([
+                dru(shot.source_start), dru(shot.source_end)]))
+            drf("duration_ticks", dru(duration))
+            drf("camera", drs(shot.camera.clone()))
+            drf("take", dru(shot.take))
+            drf("storyboard_panel", drs(shot.panel.clone()))
+            drf("transition_in", dro([
+                drf("kind", drs(shot.transition_kind.clone()))
+                drf("ticks", dru(shot.transition_ticks))
+                drf("curve", drs(shot.transition_curve.clone()))
+            ]))
+        ]))
+        i += 1
+    }
+    dra(out)
+}
+
+// Changed/unchanged shot IDs and invalidated timeline ranges
+// between two versions: a changed shot invalidates its own range
+// plus the neighbouring transition zones, nothing else.
+fn dr_diff(before: DrSequence, after: DrSequence)
+    -> (Vec<str>, Vec<str>, Vec<Json>) {
+    let changed: Vec<str> = []
+    let unchanged: Vec<str> = []
+    let ranges: Vec<Json> = []
+    let i: u64 = 0
+    while i < after.shots.len() {
+        let shot = after.shots[i].clone()
+        let same = if dr_find(before, shot.id.clone())
+            is .Some(at) {
+            dr_shot_json(before.shots[at].clone()).encode() ==
+                dr_shot_json(shot.clone()).encode()
+        } else { false }
+        if same {
+            unchanged.push(shot.id.clone())
+        } else {
+            changed.push(shot.id.clone())
+            let start = if shot.timeline_start >
+                shot.transition_ticks {
+                shot.timeline_start - shot.transition_ticks
+            } else { shot.timeline_start }
+            let end = shot.timeline_start + dr_duration(shot.clone())
+            let extended_end = if i + 1 < after.shots.len() &&
+                after.shots[i + 1].transition_kind == "dissolve" {
+                end + after.shots[i + 1].transition_ticks
+            } else { end }
+            ranges.push(dro([
+                drf("shot", drs(shot.id.clone()))
+                drf("range", dra([dru(start), dru(extended_end)]))
+                drf("reason", drs(
+                    "changed shot plus neighbouring transitions"))
+            ]))
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < before.shots.len() {
+        if dr_find(after, before.shots[j].id.clone()) is .None {
+            changed.push(before.shots[j].id.clone())
+            ranges.push(dro([
+                drf("shot", drs(before.shots[j].id.clone()))
+                drf("range", dra([
+                    dru(before.shots[j].timeline_start),
+                    dru(before.shots[j].timeline_start +
+                        dr_duration(before.shots[j].clone()))]))
+                drf("reason", drs("removed shot"))
+            ]))
+        }
+        j += 1
+    }
+    (changed, unchanged, ranges)
+}
+
+fn dr_resequence(input: DrSequence) -> DrSequence {
+    let seq = input.clone()
+    let i: u64 = 0
+    while i < seq.shots.len() {
+        seq.shots[i].has_timeline = false
+        i += 1
+    }
+    dr_materialize(seq)
+}
+
+// --- sequence.edit ---------------------------------------------------
+
+fn dr_apply_op(input: DrSequence, op: Json)
+    -> (DrSequence, Option<ProtocolError>) {
+    let seq = input.clone()
+    if check_known_fields(op.clone(), [
+        "op", "shot", "source_start", "source_end", "order", "to_index",
+        "index", "new_shot", "at_source_tick", "new_id", "kind",
+        "ticks", "curve", "key", "value"
+    ]) is .Some(e) { return (seq, .Some(e)) }
+    let kind = dr_opt_str(op.clone(), "op", "") ?? return (seq, .Some(invalid_params("edit op must be a string")))
+    if kind == "trim" || kind == "ripple_trim" {
+        let id = dr_opt_str(op.clone(), "shot", "") ?? return (seq, .Some(invalid_params("trim shot must be a string")))
+        let at = dr_find(seq, id.clone()) ?? return (seq, .Some(rejected("trim names an unknown shot: ${id}")))
+        let old_duration = dr_duration(seq.shots[at].clone())
+        if dr_field(op.clone(), "source_start") is .Some(value) {
+            seq.shots[at].source_start = value.as_u64() ?? return (seq, .Some(invalid_params("source_start must be an integer tick")))
+        }
+        if dr_field(op.clone(), "source_end") is .Some(value) {
+            seq.shots[at].source_end = value.as_u64() ?? return (seq, .Some(invalid_params("source_end must be an integer tick")))
+        }
+        if kind == "ripple_trim" {
+            let new_duration = dr_duration(seq.shots[at].clone())
+            let j: u64 = at + 1
+            while j < seq.shots.len() {
+                if new_duration >= old_duration {
+                    seq.shots[j].timeline_start +=
+                        new_duration - old_duration
+                } else if seq.shots[j].timeline_start >=
+                    old_duration - new_duration {
+                    seq.shots[j].timeline_start -=
+                        old_duration - new_duration
+                } else {
+                    return (seq, .Some(rejected(
+                        "ripple trim would push a later shot before tick 0")))
+                }
+                j += 1
+            }
+        }
+        return (seq, .None)
+    }
+    if kind == "reorder" {
+        let order = dr_str_list(op.clone(), "order") ?? return (seq, .Some(invalid_params("reorder order must be shot id strings")))
+        if order.len() != seq.shots.len() {
+            return (seq, .Some(rejected(
+                "reorder must name every shot exactly once")))
+        }
+        let reordered: Vec<DrShot> = []
+        let i: u64 = 0
+        while i < order.len() {
+            let at = dr_find(seq, order[i].clone()) ?? return (seq, .Some(rejected(
+                    "reorder names an unknown shot: ${order[i]}")))
+            let dup: u64 = 0
+            while dup < reordered.len() {
+                if reordered[dup].id == order[i] {
+                    return (seq, .Some(rejected(
+                        "reorder names a shot twice: ${order[i]}")))
+                }
+                dup += 1
+            }
+            reordered.push(seq.shots[at].clone())
+            i += 1
+        }
+        seq.shots = reordered
+        return (dr_resequence(seq), .None)
+    }
+    if kind == "move" {
+        let id = dr_opt_str(op.clone(), "shot", "") ?? return (seq, .Some(invalid_params("move shot must be a string")))
+        let to_index = dr_opt_u64(op.clone(), "to_index", 0) ?? return (seq, .Some(invalid_params("to_index must be an integer")))
+        let at = dr_find(seq, id.clone()) ?? return (seq, .Some(rejected("move names an unknown shot: ${id}")))
+        if to_index >= seq.shots.len() {
+            return (seq, .Some(rejected("move to_index is out of range")))
+        }
+        let moving = seq.shots[at].clone()
+        let rest: Vec<DrShot> = []
+        let i: u64 = 0
+        while i < seq.shots.len() {
+            if i != at { rest.push(seq.shots[i].clone()) }
+            i += 1
+        }
+        let out: Vec<DrShot> = []
+        let j: u64 = 0
+        while j < rest.len() {
+            if j == to_index { out.push(moving.clone()) }
+            out.push(rest[j].clone())
+            j += 1
+        }
+        if to_index == rest.len() { out.push(moving) }
+        seq.shots = out
+        return (dr_resequence(seq), .None)
+    }
+    if kind == "insert" {
+        let index = dr_opt_u64(op.clone(), "index", seq.shots.len()) ?? return (seq, .Some(invalid_params("insert index must be an integer")))
+        let raw = dr_field(op.clone(), "new_shot") ?? return (seq, .Some(invalid_params("insert needs new_shot")))
+        let parsed = dr_parse_shot(raw)
+        if parsed.1 is .Some(e) { return (seq, .Some(e)) }
+        if index > seq.shots.len() {
+            return (seq, .Some(rejected("insert index is out of range")))
+        }
+        if dr_find(seq, parsed.0.id.clone()) is .Some(_) {
+            return (seq, .Some(rejected(
+                "insert duplicates a shot id: ${parsed.0.id}")))
+        }
+        let out: Vec<DrShot> = []
+        let i: u64 = 0
+        while i < seq.shots.len() {
+            if i == index { out.push(parsed.0.clone()) }
+            out.push(seq.shots[i].clone())
+            i += 1
+        }
+        if index == seq.shots.len() { out.push(parsed.0) }
+        seq.shots = out
+        return (dr_resequence(seq), .None)
+    }
+    if kind == "remove" {
+        let id = dr_opt_str(op.clone(), "shot", "") ?? return (seq, .Some(invalid_params("remove shot must be a string")))
+        let at = dr_find(seq, id.clone()) ?? return (seq, .Some(rejected("remove names an unknown shot: ${id}")))
+        if seq.shots.len() == 1 {
+            return (seq, .Some(rejected(
+                "a sequence keeps at least one shot")))
+        }
+        let out: Vec<DrShot> = []
+        let i: u64 = 0
+        while i < seq.shots.len() {
+            if i != at { out.push(seq.shots[i].clone()) }
+            i += 1
+        }
+        seq.shots = out
+        return (dr_resequence(seq), .None)
+    }
+    if kind == "split" {
+        let id = dr_opt_str(op.clone(), "shot", "") ?? return (seq, .Some(invalid_params("split shot must be a string")))
+        let at_tick = dr_opt_u64(op.clone(), "at_source_tick", 0) ?? return (seq, .Some(invalid_params("at_source_tick must be an integer tick")))
+        let new_id = dr_opt_str(op.clone(), "new_id", "") ?? return (seq, .Some(invalid_params("new_id must be a string")))
+        let at = dr_find(seq, id.clone()) ?? return (seq, .Some(rejected("split names an unknown shot: ${id}")))
+        if new_id.len() == 0 ||
+            dr_find(seq, new_id.clone()) is .Some(_) {
+            return (seq, .Some(rejected(
+                "split needs a fresh new_id for the second half")))
+        }
+        let original = seq.shots[at].clone()
+        if at_tick <= original.source_start ||
+            at_tick >= original.source_end {
+            return (seq, .Some(rejected(
+                "split tick must lie strictly inside the source range")))
+        }
+        let second = original.clone()
+        second.id = new_id.clone()
+        second.panel = "${original.panel}-b"
+        second.source_start = at_tick
+        second.handle_in = 0
+        second.transition_kind = "cut"
+        second.transition_ticks = 0
+        seq.shots[at].source_end = at_tick
+        seq.shots[at].handle_out = 0
+        let out: Vec<DrShot> = []
+        let i: u64 = 0
+        while i < seq.shots.len() {
+            out.push(seq.shots[i].clone())
+            if i == at { out.push(second.clone()) }
+            i += 1
+        }
+        seq.shots = out
+        return (dr_resequence(seq), .None)
+    }
+    if kind == "set_transition" {
+        let id = dr_opt_str(op.clone(), "shot", "") ?? return (seq, .Some(invalid_params("set_transition shot must be a string")))
+        let at = dr_find(seq, id.clone()) ?? return (seq, .Some(rejected(
+                "set_transition names an unknown shot: ${id}")))
+        if at == 0 {
+            // Only clearing to a hard cut is meaningful on the
+            // first shot (e.g. after a move/reorder).
+            let first_kind = dr_opt_str(op.clone(), "kind", "cut") ?? return (seq, .Some(invalid_params("transition kind must be a string")))
+            if first_kind != "cut" {
+                return (seq, .Some(rejected(
+                    "the first shot cannot dissolve in from nothing")))
+            }
+            seq.shots[at].transition_kind = "cut"
+            seq.shots[at].transition_ticks = 0
+            seq.shots[at].transition_curve =
+                dr_opt_str(op.clone(), "curve", "linear") ?? return (seq, .Some(invalid_params("transition curve must be a string")))
+            return (seq, .None)
+        }
+        let old_overlap = if seq.shots[at].transition_kind == "dissolve" {
+            seq.shots[at].transition_ticks
+        } else { 0 }
+        seq.shots[at].transition_kind =
+            dr_opt_str(op.clone(), "kind", "cut") ?? return (seq, .Some(invalid_params("transition kind must be a string")))
+        seq.shots[at].transition_ticks =
+            dr_opt_u64(op.clone(), "ticks", 0) ?? return (seq, .Some(invalid_params("transition ticks must be an integer")))
+        seq.shots[at].transition_curve =
+            dr_opt_str(op.clone(), "curve", "linear") ?? return (seq, .Some(invalid_params("transition curve must be a string")))
+        let new_overlap = if seq.shots[at].transition_kind == "dissolve" {
+            seq.shots[at].transition_ticks
+        } else { 0 }
+        let j: u64 = at
+        while j < seq.shots.len() {
+            if new_overlap >= old_overlap {
+                let delta = new_overlap - old_overlap
+                if seq.shots[j].timeline_start < delta {
+                    return (seq, .Some(rejected(
+                        "transition would push a shot before tick 0")))
+                }
+                seq.shots[j].timeline_start -= delta
+            } else {
+                seq.shots[j].timeline_start += old_overlap - new_overlap
+            }
+            j += 1
+        }
+        return (seq, .None)
+    }
+    if kind == "set_override" {
+        let id = dr_opt_str(op.clone(), "shot", "") ?? return (seq, .Some(invalid_params("set_override shot must be a string")))
+        let key = dr_opt_str(op.clone(), "key", "") ?? return (seq, .Some(invalid_params("override key must be a string")))
+        let value = dr_field(op.clone(), "value") ?? return (seq, .Some(invalid_params("set_override needs a value")))
+        let at = dr_find(seq, id.clone()) ?? return (seq, .Some(rejected(
+                "set_override names an unknown shot: ${id}")))
+        if key.len() == 0 {
+            return (seq, .Some(invalid_params("override key is required")))
+        }
+        let fields: Vec<JsonField> = []
+        let existing_keys = seq.shots[at].overrides.clone().keys()
+        let i: u64 = 0
+        while i < existing_keys.len() {
+            if existing_keys[i] != key {
+                if seq.shots[at].overrides.clone()
+                    .field_clone(existing_keys[i].clone())
+                    is .Some(existing_value) {
+                    fields.push(drf(existing_keys[i].clone(),
+                        existing_value))
+                }
+            }
+            i += 1
+        }
+        fields.push(drf(key.clone(), value))
+        seq.shots[at].overrides = dro(fields)
+        return (seq, .None)
+    }
+    (seq, .Some(invalid_params(
+        "edit op must be trim|ripple_trim|reorder|move|insert|remove|split|set_transition|set_override")))
+}
+
+fn execute_sequence_edit(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "asset", "operations", "expected_digest"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = dr_parse_sequence(params.clone(), "asset")
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let before = parsed.0
+    let before_digest = dr_digest(before.clone())
+    if dr_field(params.clone(), "expected_digest") is .Some(expected) {
+        let wanted = expected.as_text() ?? return (.None, .Some(invalid_params(
+                "expected_digest must be a string")))
+        if wanted != before_digest {
+            return (.None, .Some(rejected(
+                "stale sequence digest: the shot list changed since it was read; re-read before editing")))
+        }
+    }
+    let raw_ops = dr_field(params.clone(), "operations") ?? return (.None, .Some(invalid_params("operations is required")))
+    let ops = raw_ops.as_array() ?? return (.None, .Some(invalid_params("operations must be an array")))
+    if ops.len() == 0 || ops.len() > 64 {
+        return (.None, .Some(invalid_params(
+            "operations must hold 1..64 edits")))
+    }
+    let after = before.clone()
+    let i: u64 = 0
+    while i < ops.len() {
+        let applied = dr_apply_op(after.clone(), ops[i].clone())
+        if applied.1 is .Some(e) { return (.None, .Some(e)) }
+        after = applied.0
+        i += 1
+    }
+    let validation = dr_validate(after.clone())
+    if validation.0.len() > 0 {
+        return (.None, .Some(rejected(
+            "edit rejected before publishing: ${validation.0[0]}")))
+    }
+    let diff = dr_diff(before.clone(), after.clone())
+    let total = dr_total_ticks(after.clone())
+    (.Some(dro([
+        drf("format", drs("blood-sequence-edit/1"))
+        drf("version", drs(direction_version()))
+        drf("sequence_id", drs(after.sequence_id.clone()))
+        drf("objective_ref", drs(after.objective_ref.clone()))
+        drf("digest_before", drs(before_digest.clone()))
+        drf("digest", drs(dr_digest(after.clone())))
+        drf("asset", dr_sequence_json(after.clone()))
+        drf("shots", dr_shot_summary(after.clone()))
+        drf("shot_count", dru(after.shots.len()))
+        drf("total_ticks", dru(total))
+        drf("duration_seconds", drn(
+            direction_tick_seconds(total, after.fps_num, after.fps_den)
+                ?? 0.0))
+        drf("changed_shots", dr_strs(diff.0))
+        drf("unchanged_shots", dr_strs(diff.1))
+        drf("invalidated_ranges", dra(diff.2))
+        drf("warnings", dr_strs(validation.1))
+        drf("undo", dro([
+            drf("asset", dr_sequence_json(before.clone()))
+            drf("digest", drs(before_digest))
+            drf("note", drs(
+                "republish this asset to undo; shared scene assets were never touched, only shot-local overrides"))
+        ]))
+    ])), .None)
+}
+
+// --- sequence.preview ------------------------------------------------
+
+fn execute_sequence_preview(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "asset", "mode", "replacements",
+        "previous_asset", "sample_stride"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = dr_parse_sequence(params.clone(), "asset")
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let seq = parsed.0
+    let validation = dr_validate(seq.clone())
+    if validation.0.len() > 0 {
+        return (.None, .Some(rejected(
+            "preview rejected before publishing: ${validation.0[0]}")))
+    }
+    let mode = dr_opt_str(params.clone(), "mode", "animatic") ?? return (.None, .Some(invalid_params("mode must be a string")))
+    if mode != "animatic" && mode != "delivery" {
+        return (.None, .Some(invalid_params(
+            "mode must be animatic or delivery")))
+    }
+    // Per-shot preview source: storyboard panels for the animatic,
+    // replaced shot by shot with delivery frames as they land.
+    let kinds: Vec<str> = []
+    let digests: Vec<str> = []
+    let i: u64 = 0
+    while i < seq.shots.len() {
+        kinds.push(if mode == "delivery" { "animatic" } else { "storyboard" })
+        digests.push(seq.shots[i].panel_digest.clone())
+        i += 1
+    }
+    if dr_field(params.clone(), "replacements") is .Some(raw) {
+        let entries = raw.as_array() ?? return (.None, .Some(invalid_params("replacements must be an array")))
+        let j: u64 = 0
+        while j < entries.len() {
+            let entry = entries[j].clone()
+            if check_known_fields(entry.clone(), ["shot", "kind", "digest"])
+                is .Some(e) { return (.None, .Some(e)) }
+            let id = dr_opt_str(entry.clone(), "shot", "") ?? return (.None, .Some(invalid_params("replacement shot must be a string")))
+            let kind = dr_opt_str(entry.clone(), "kind", "") ?? return (.None, .Some(invalid_params("replacement kind must be a string")))
+            let digest = dr_opt_str(entry.clone(), "digest", "") ?? return (.None, .Some(invalid_params("replacement digest must be a string")))
+            if kind != "storyboard" && kind != "animatic" &&
+                kind != "delivery" {
+                return (.None, .Some(invalid_params(
+                    "replacement kind must be storyboard|animatic|delivery")))
+            }
+            let at = dr_find(seq, id.clone()) ?? return (.None, .Some(rejected(
+                    "replacement names an unknown shot: ${id}")))
+            kinds[at] = kind
+            digests[at] = digest
+            j += 1
+        }
+    }
+    let total = dr_total_ticks(seq.clone())
+    let stride = dr_opt_u64(params.clone(), "sample_stride", 0) ?? return (.None, .Some(invalid_params("sample_stride must be an integer")))
+    let effective_stride = if stride > 0 { stride } else if
+        total > direction_max_preview_frames() {
+        (total + direction_max_preview_frames() - 1) /
+            direction_max_preview_frames()
+    } else { 1 }
+    let frames: Vec<Json> = []
+    let cache_resets: Vec<Json> = []
+    let tick: u64 = 0
+    while tick < total {
+        let active: Vec<Json> = []
+        let k: u64 = 0
+        while k < seq.shots.len() {
+            let shot = seq.shots[k].clone()
+            let duration = dr_duration(shot.clone())
+            if tick >= shot.timeline_start &&
+                tick < shot.timeline_start + duration {
+                let weight = if shot.transition_kind == "dissolve" &&
+                    tick < shot.timeline_start + shot.transition_ticks {
+                    let position = (tick - shot.timeline_start + 1)
+                        .to_f64() / (shot.transition_ticks + 1).to_f64()
+                    direction_transition_weight(
+                        shot.transition_curve.clone(), position) ?? 0.0
+                } else if k + 1 < seq.shots.len() &&
+                    seq.shots[k + 1].transition_kind == "dissolve" &&
+                    tick >= seq.shots[k + 1].timeline_start {
+                    let next = seq.shots[k + 1].clone()
+                    let position = (tick - next.timeline_start + 1)
+                        .to_f64() / (next.transition_ticks + 1).to_f64()
+                    1.0 - (direction_transition_weight(
+                        next.transition_curve.clone(), position) ?? 0.0)
+                } else { 1.0 }
+                active.push(dro([
+                    drf("shot", drs(shot.id.clone()))
+                    drf("source_tick", dru(shot.source_start +
+                        (tick - shot.timeline_start)))
+                    drf("weight", drn(weight))
+                    drf("source_kind", drs(kinds[k].clone()))
+                    drf("digest", drs(digests[k].clone()))
+                ]))
+            }
+            k += 1
+        }
+        let reset = tick == 0 || dr_is_cut_start(seq, tick)
+        if reset { cache_resets.push(dru(tick)) }
+        frames.push(dro([
+            drf("tick", dru(tick))
+            drf("time_seconds", drn(direction_tick_seconds(
+                tick, seq.fps_num, seq.fps_den) ?? 0.0))
+            drf("time_rational", dra([
+                dru(tick * seq.fps_den), dru(seq.fps_num)]))
+            drf("active", dra(active.clone()))
+            drf("gap", drb(active.len() == 0))
+            drf("temporal_cache_reset", drb(reset))
+        ]))
+        tick += effective_stride
+    }
+    let transitions: Vec<Json> = []
+    let t: u64 = 1
+    while t < seq.shots.len() {
+        let shot = seq.shots[t].clone()
+        let mid_weight = if shot.transition_kind == "dissolve" {
+            direction_transition_weight(
+                shot.transition_curve.clone(), 0.5) ?? 0.0
+        } else { 1.0 }
+        transitions.push(dro([
+            drf("from", drs(seq.shots[t - 1].id.clone()))
+            drf("to", drs(shot.id.clone()))
+            drf("kind", drs(shot.transition_kind.clone()))
+            drf("ticks", dru(shot.transition_ticks))
+            drf("curve", drs(shot.transition_curve.clone()))
+            drf("range", dra([
+                dru(shot.timeline_start),
+                dru(shot.timeline_start + shot.transition_ticks)]))
+            drf("incoming_weight_start", drn(
+                if shot.transition_kind == "dissolve" { 0.0 } else { 1.0 }))
+            drf("incoming_weight_mid", drn(mid_weight))
+            drf("incoming_weight_end", drn(1.0))
+            drf("composite", drs("linear_light"))
+            drf("temporal_cache_reset", drb(
+                shot.transition_kind == "cut"))
+        ]))
+        t += 1
+    }
+    let invalidated: Vec<Json> = []
+    let changed: Vec<str> = []
+    let unchanged: Vec<str> = []
+    if dr_field(params.clone(), "previous_asset") is .Some(_) {
+        let previous = dr_parse_sequence(params.clone(), "previous_asset")
+        if previous.1 is .Some(e) { return (.None, .Some(e)) }
+        let diff = dr_diff(previous.0, seq.clone())
+        changed = diff.0
+        unchanged = diff.1
+        invalidated = diff.2
+    }
+    let storyboard_count: u64 = 0
+    let animatic_count: u64 = 0
+    let delivery_count: u64 = 0
+    let c: u64 = 0
+    while c < kinds.len() {
+        if kinds[c] == "storyboard" { storyboard_count += 1 }
+        if kinds[c] == "animatic" { animatic_count += 1 }
+        if kinds[c] == "delivery" { delivery_count += 1 }
+        c += 1
+    }
+    (.Some(dro([
+        drf("format", drs("blood-sequence-preview/1"))
+        drf("version", drs(direction_version()))
+        drf("sequence_id", drs(seq.sequence_id.clone()))
+        drf("digest", drs(dr_digest(seq.clone())))
+        drf("mode", drs(mode))
+        drf("fps", dra([dru(seq.fps_num), dru(seq.fps_den)]))
+        drf("total_ticks", dru(total))
+        drf("duration_seconds", drn(direction_tick_seconds(
+            total, seq.fps_num, seq.fps_den) ?? 0.0))
+        drf("sample_stride", dru(effective_stride))
+        drf("frames", dra(frames))
+        drf("transitions", dra(transitions))
+        drf("temporal_cache_resets", dra(cache_resets))
+        drf("source_kinds", dro([
+            drf("storyboard", dru(storyboard_count))
+            drf("animatic", dru(animatic_count))
+            drf("delivery", dru(delivery_count))
+        ]))
+        drf("changed_shots", dr_strs(changed))
+        drf("unchanged_shots", dr_strs(unchanged))
+        drf("invalidated_ranges", dra(invalidated))
+        drf("warnings", dr_strs(validation.1))
+        drf("note", drs(
+            "frame map only: storyboard/animatic/delivery sources are named per shot with digests; pixels render through the job system (#171)"))
+    ])), .None)
+}
+
+fn dr_is_cut_start(seq: DrSequence, tick: u64) -> bool {
+    let i: u64 = 1
+    while i < seq.shots.len() {
+        if seq.shots[i].timeline_start == tick &&
+            seq.shots[i].transition_kind == "cut" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// --- sequence.inspect ------------------------------------------------
+
+fn dr_exception_for(shot: DrShot, kind: str) -> Option<str> {
+    let i: u64 = 0
+    while i < shot.exceptions.len() {
+        if shot.exceptions[i].kind == kind &&
+            shot.exceptions[i].rationale.len() > 0 {
+            return .Some(shot.exceptions[i].rationale.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn dr_finding(cut: u64, from: DrShot, to: DrShot, kind: str,
+              status: str, measured: f64, threshold: f64,
+              detail: str) -> Json {
+    let exception = dr_exception_for(to.clone(), kind.clone()) ?? dr_exception_for(from.clone(), kind.clone()) ?? ""
+    let final_status = if status == "violation" &&
+        exception.len() > 0 {
+        "intentional_exception"
+    } else { status.clone() }
+    let uncertainty = if from.uncertainty > to.uncertainty {
+        from.uncertainty
+    } else { to.uncertainty }
+    dro([
+        drf("cut", dru(cut))
+        drf("from", drs(from.id.clone()))
+        drf("to", drs(to.id.clone()))
+        drf("kind", drs(kind))
+        drf("status", drs(final_status))
+        drf("measured", drn(measured))
+        drf("threshold", drn(threshold))
+        drf("uncertainty", drn(uncertainty))
+        drf("borderline", drb(status == "violation" &&
+            measured <= threshold * (1.0 + uncertainty)))
+        drf("frame_pair", dra([
+            dru(from.timeline_start + dr_duration(from.clone()) - 1),
+            dru(to.timeline_start)]))
+        drf("transition", drs(to.transition_kind.clone()))
+        drf("detail", drs(detail))
+        drf("exception_rationale", drs(exception))
+    ])
+}
+
+fn dr_prop_state(shot: DrShot, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < shot.props.len() {
+        if shot.props[i].name == name {
+            return .Some(shot.props[i].state.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn execute_sequence_inspect(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "asset", "thresholds", "inject",
+        "stages", "review"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = dr_parse_sequence(params.clone(), "asset")
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let seq = parsed.0
+    // Fault injection proves detection: mutate a copy, never the
+    // authored descriptor the caller handed in.
+    if dr_field(params.clone(), "inject") is .Some(raw) {
+        let entries = raw.as_array() ?? return (.None, .Some(invalid_params("inject must be an array")))
+        let j: u64 = 0
+        while j < entries.len() {
+            let entry = entries[j].clone()
+            if check_known_fields(entry.clone(), ["shot", "kind"])
+                is .Some(e) { return (.None, .Some(e)) }
+            let id = dr_opt_str(entry.clone(), "shot", "") ?? return (.None, .Some(invalid_params("inject shot must be a string")))
+            let kind = dr_opt_str(entry.clone(), "kind", "") ?? return (.None, .Some(invalid_params("inject kind must be a string")))
+            let at = dr_find(seq, id.clone()) ?? return (.None, .Some(rejected(
+                    "inject names an unknown shot: ${id}")))
+            if kind == "eyeline" {
+                seq.shots[at].eyeline_deg += 60.0
+            } else if kind == "axis" {
+                seq.shots[at].axis_side = -seq.shots[at].axis_side
+            } else if kind == "motion" {
+                seq.shots[at].motion_x = -seq.shots[at].motion_x
+                seq.shots[at].motion_y = -seq.shots[at].motion_y
+            } else if kind == "prop" {
+                if seq.shots[at].props.len() > 0 {
+                    seq.shots[at].props[0].state =
+                        "${seq.shots[at].props[0].state}-moved"
+                } else {
+                    seq.shots[at].props.push(DrProp {
+                        name: "injected-prop", state: "present" })
+                }
+            } else if kind == "scale" {
+                seq.shots[at].scale *= 2.0
+            } else if kind == "lighting" {
+                seq.shots[at].light_intensity *= 2.0
+            } else {
+                return (.None, .Some(invalid_params(
+                    "inject kind must be eyeline|axis|motion|prop|scale|lighting")))
+            }
+            j += 1
+        }
+    }
+    let eye_threshold = 30.0
+    let scale_threshold = 1.5
+    let light_threshold = 1.5
+    let temp_threshold = 800.0
+    let key_threshold = 60.0
+    if dr_field(params.clone(), "thresholds") is .Some(raw) {
+        if check_known_fields(raw.clone(), [
+            "eyeline_deg", "scale_ratio", "lighting_ratio",
+            "color_temp_k", "key_deg"
+        ]) is .Some(e) { return (.None, .Some(e)) }
+        eye_threshold = dr_opt_f64(raw.clone(), "eyeline_deg", 30.0) ?? return (.None, .Some(invalid_params("eyeline_deg threshold must be finite")))
+        scale_threshold = dr_opt_f64(raw.clone(), "scale_ratio", 1.5) ?? return (.None, .Some(invalid_params("scale_ratio threshold must be finite")))
+        light_threshold = dr_opt_f64(raw.clone(), "lighting_ratio", 1.5) ?? return (.None, .Some(invalid_params("lighting_ratio threshold must be finite")))
+        temp_threshold = dr_opt_f64(raw.clone(), "color_temp_k", 800.0) ?? return (.None, .Some(invalid_params("color_temp_k threshold must be finite")))
+        key_threshold = dr_opt_f64(raw.clone(), "key_deg", 60.0) ?? return (.None, .Some(invalid_params("key_deg threshold must be finite")))
+    }
+    let findings: Vec<Json> = []
+    let violations: u64 = 0
+    let intentional: u64 = 0
+    let cut: u64 = 1
+    while cut < seq.shots.len() {
+        let from = seq.shots[cut - 1].clone()
+        let to = seq.shots[cut].clone()
+        let eye = direction_angle_diff(from.eyeline_deg, to.eyeline_deg)
+        findings.push(dr_finding(cut, from, to,
+            "eyeline",
+            if eye > eye_threshold { "violation" } else { "pass" },
+            eye, eye_threshold,
+            "eyeline heading change across the cut, degrees"))
+        findings.push(dr_finding(cut, from, to,
+            "axis_crossing",
+            if from.axis_side != to.axis_side {
+                "violation"
+            } else { "pass" },
+            if from.axis_side != to.axis_side { 1.0 } else { 0.0 },
+            0.0,
+            "camera crossed the action axis between shots"))
+        let from_len = (from.motion_x * from.motion_x +
+            from.motion_y * from.motion_y).sqrt()
+        let to_len = (to.motion_x * to.motion_x +
+            to.motion_y * to.motion_y).sqrt()
+        let dot = if from_len > 0.0 && to_len > 0.0 {
+            (from.motion_x * to.motion_x +
+                from.motion_y * to.motion_y) / (from_len * to_len)
+        } else { 1.0 }
+        findings.push(dr_finding(cut, from, to,
+            "motion_direction",
+            if dot < 0.0 { "violation" } else { "pass" },
+            dot, 0.0,
+            "normalized screen-motion dot product across the cut"))
+        findings.push(dr_finding(cut, from, to,
+            "pose",
+            if from.pose.len() > 0 && to.pose.len() > 0 &&
+                from.pose != to.pose { "changed" } else { "pass" },
+            if from.pose == to.pose { 0.0 } else { 1.0 }, 0.0,
+            "pose ${from.pose} -> ${to.pose}"))
+        let p: u64 = 0
+        while p < from.props.len() {
+            let name = from.props[p].name.clone()
+            if dr_prop_state(to, name.clone()) is .Some(state) {
+                findings.push(dr_finding(cut, from, to,
+                    "prop",
+                    if state != from.props[p].state {
+                        "violation"
+                    } else { "pass" },
+                    if state != from.props[p].state { 1.0 } else { 0.0 },
+                    0.0,
+                    "prop ${name}: ${from.props[p].state} -> ${state}"))
+            } else {
+                findings.push(dr_finding(cut, from, to,
+                    "prop", "changed", 1.0, 0.0,
+                    "prop ${name} leaves the frame"))
+            }
+            p += 1
+        }
+        let q: u64 = 0
+        while q < to.props.len() {
+            if dr_prop_state(from, to.props[q].name.clone())
+                is .None {
+                findings.push(dr_finding(cut, from, to,
+                    "prop", "changed", 1.0, 0.0,
+                    "prop ${to.props[q].name} enters the frame"))
+            }
+            q += 1
+        }
+        let ratio = if from.scale > to.scale {
+            from.scale / to.scale
+        } else { to.scale / from.scale }
+        findings.push(dr_finding(cut, from, to,
+            "projected_scale",
+            if ratio > scale_threshold { "violation" } else { "pass" },
+            ratio, scale_threshold,
+            "projected subject scale ratio across the cut"))
+        let light_ratio = if from.light_intensity > to.light_intensity {
+            if to.light_intensity > 0.0 {
+                from.light_intensity / to.light_intensity
+            } else { 999.0 }
+        } else if from.light_intensity > 0.0 {
+            to.light_intensity / from.light_intensity
+        } else { 999.0 }
+        let temp_diff = (from.light_temp_k - to.light_temp_k).abs()
+        let key_diff = direction_angle_diff(
+            from.light_key_deg, to.light_key_deg)
+        let light_bad = light_ratio > light_threshold ||
+            temp_diff > temp_threshold || key_diff > key_threshold
+        findings.push(dr_finding(cut, from, to,
+            "lighting",
+            if light_bad { "violation" } else { "pass" },
+            light_ratio, light_threshold,
+            "intensity ratio ${light_ratio}, colour temperature shift ${temp_diff}K, key direction shift ${key_diff} degrees"))
+        cut += 1
+    }
+    let f: u64 = 0
+    while f < findings.len() {
+        if findings[f].field_clone("status") is .Some(status) {
+            if status.as_text() is .Some(text) {
+                if text == "violation" { violations += 1 }
+                if text == "intentional_exception" { intentional += 1 }
+            }
+        }
+        f += 1
+    }
+    // Storyboard / animatic / final stage comparison.
+    let stage_mismatches: Vec<str> = []
+    let stages_seen: Vec<str> = []
+    if dr_field(params.clone(), "stages") is .Some(raw) {
+        if check_known_fields(raw.clone(),
+            ["storyboard", "animatic", "final"]) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        let stage_names = ["storyboard", "animatic", "final"]
+        let si: u64 = 0
+        while si < stage_names.len() {
+            if dr_field(raw, stage_names[si].clone())
+                is .Some(entries_json) {
+                stages_seen.push(stage_names[si].clone())
+                let entries = entries_json.as_array() ?? return (.None, .Some(invalid_params(
+                        "stage entries must be an array")))
+                if entries.len() != seq.shots.len() {
+                    stage_mismatches.push(
+                        "${stage_names[si]} has ${entries.len()} shots, sequence has ${seq.shots.len()}")
+                }
+                let e: u64 = 0
+                while e < entries.len() && e < seq.shots.len() {
+                    let entry = entries[e].clone()
+                    if check_known_fields(entry.clone(),
+                        ["shot", "frames", "digest"]) is .Some(err) {
+                        return (.None, .Some(err))
+                    }
+                    let id = dr_opt_str(entry.clone(), "shot", "") ?? return (.None, .Some(invalid_params(
+                            "stage shot must be a string")))
+                    let frames = dr_opt_u64(entry.clone(), "frames", 0) ?? return (.None, .Some(invalid_params(
+                            "stage frames must be an integer")))
+                    if id != seq.shots[e].id {
+                        stage_mismatches.push(
+                            "${stage_names[si]} position ${e} is ${id}, sequence has ${seq.shots[e].id} (order changed)")
+                    }
+                    if frames != dr_duration(seq.shots[e].clone()) {
+                        stage_mismatches.push(
+                            "${stage_names[si]} shot ${id} has ${frames} frames, sequence duration is ${dr_duration(seq.shots[e].clone())}")
+                    }
+                    e += 1
+                }
+            }
+            si += 1
+        }
+    }
+    let missing_evidence: Vec<str> = []
+    if !dr_has(stages_seen.clone(), "storyboard") {
+        missing_evidence.push("storyboard stage")
+    }
+    if !dr_has(stages_seen.clone(), "animatic") {
+        missing_evidence.push("animatic stage")
+    }
+    if !dr_has(stages_seen.clone(), "final") {
+        missing_evidence.push("final playback stage")
+    }
+    let pacing_reviewer = ""
+    let playback_compared = false
+    if dr_field(params.clone(), "review") is .Some(raw) {
+        if check_known_fields(raw.clone(),
+            ["pacing_reviewer", "playback_compared"]) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        pacing_reviewer = dr_opt_str(raw.clone(), "pacing_reviewer", "") ?? return (.None, .Some(invalid_params(
+                "pacing_reviewer must be a string")))
+        if dr_field(raw.clone(), "playback_compared") is .Some(value) {
+            playback_compared = value.as_bool() ?? return (.None, .Some(invalid_params(
+                    "playback_compared must be a boolean")))
+        }
+    }
+    if pacing_reviewer.len() == 0 {
+        missing_evidence.push("independent pacing review")
+    }
+    if !playback_compared {
+        missing_evidence.push("storyboard/animatic/final playback comparison")
+    }
+    let validation = dr_validate(seq.clone())
+    let total = dr_total_ticks(seq.clone())
+    let durations: Vec<u64> = []
+    let d: u64 = 0
+    while d < seq.shots.len() {
+        durations.push(dr_duration(seq.shots[d].clone()))
+        d += 1
+    }
+    let sorted = durations.clone()
+    let a: u64 = 0
+    while a < sorted.len() {
+        let b: u64 = 0
+        while b + 1 < sorted.len() - a {
+            if sorted[b] > sorted[b + 1] {
+                let tmp = sorted[b]
+                sorted[b] = sorted[b + 1]
+                sorted[b + 1] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    let duration_sum: u64 = 0
+    let m: u64 = 0
+    while m < durations.len() {
+        duration_sum += durations[m]
+        m += 1
+    }
+    let seconds = direction_tick_seconds(total, seq.fps_num, seq.fps_den)
+        ?? 0.0
+    (.Some(dro([
+        drf("format", drs("blood-sequence-inspect/1"))
+        drf("version", drs(direction_version()))
+        drf("sequence_id", drs(seq.sequence_id.clone()))
+        drf("objective_ref", drs(seq.objective_ref.clone()))
+        drf("digest", drs(dr_digest(seq.clone())))
+        drf("shots", dr_shot_summary(seq.clone()))
+        drf("shot_count", dru(seq.shots.len()))
+        drf("total_ticks", dru(total))
+        drf("duration_seconds", drn(seconds))
+        drf("publishable", drb(validation.0.len() == 0))
+        drf("validation_errors", dr_strs(validation.0))
+        drf("warnings", dr_strs(validation.1))
+        drf("continuity", dra(findings))
+        drf("violation_count", dru(violations))
+        drf("intentional_exception_count", dru(intentional))
+        drf("pacing", dro([
+            drf("mean_shot_ticks", drn(
+                duration_sum.to_f64() / durations.len().to_f64()))
+            drf("median_shot_ticks", dru(sorted[sorted.len() / 2]))
+            drf("min_shot_ticks", dru(sorted[0]))
+            drf("max_shot_ticks", dru(sorted[sorted.len() - 1]))
+            drf("cuts_per_minute", drn(
+                if seconds > 0.0 && seq.shots.len() > 1 {
+                    (seq.shots.len() - 1).to_f64() * 60.0 / seconds
+                } else { 0.0 }))
+        ]))
+        drf("stages_seen", dr_strs(stages_seen))
+        drf("stage_mismatches", dr_strs(stage_mismatches.clone()))
+        drf("stages_match", drb(stage_mismatches.len() == 0 &&
+            stages_seen.len() == 3))
+        drf("missing_evidence", dr_strs(missing_evidence.clone()))
+        drf("acceptance_ready", drb(missing_evidence.len() == 0 &&
+            validation.0.len() == 0 && violations == 0 &&
+            stage_mismatches.len() == 0))
+        drf("note", drs(
+            "continuity measurements and pacing statistics are evidence; deliberate breaks with a scoped rationale are preserved as intentional exceptions, and independent pacing review is never replaced by these numbers"))
+    ])), .None)
+}
