@@ -153,3 +153,4 @@ cached tiles, so a regrade does not retrace unchanged passes.
 - Independent visual review of finished broadcast/commercial
   packages and dedicated-hardware timing remain open for #277
   acceptance; no checkbox is closed by this slice.
+
