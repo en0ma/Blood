@@ -60,8 +60,7 @@ Slice 2 (`font2.blood`) adds:
   adjustments. GPOS supersedes the legacy `kern` table when present.
 - **Ligatures/shaping basics**: GSUB `liga` LigatureSubst
   longest-match shaping in layout, measure and `font.shape`;
-  ZWJ/ZWNJ are consumed. This is not complex shaping: no mark
-  positioning, reordering, bidi or script itemisation.
+  ZWJ/ZWNJ are consumed. Complex shaping is slice 3 below.
 - **Variable fonts**: `fvar` axes/instances, `avar` segment maps,
   normalized coordinates, `gvar` tuple variations with packed point
   numbers/deltas and IUP interpolation for untouched points, `HVAR`
@@ -71,14 +70,58 @@ Slice 2 (`font2.blood`) adds:
   `blood-project/1` (default documents stay byte-identical).
 - **Colour fonts**: COLR v0 base/layer records with CPAL palette
   colours; `color_layers` / `color_glyph_meshes` build one mesh per
-  layer with its RGBA colour. COLR v1 paint graphs and CBDT/CBLC
-  bitmap strikes are reported by presence/version only, not rendered
-  as geometry.
+  layer with its RGBA colour. COLR v1 is slice 3 below; CBDT/CBLC
+  bitmap strikes are reported by presence/version only.
 - **Identity and hinting**: `name` table family/full/PostScript
   names; hinting bytecode (`fpgm`/`prep`/`cvt`/`gasp`) is measured
-  and reported via `hinting()` / `font.inspect`, never executed —
-  ppem raster fitting would distort the exact geometry this engine
-  guarantees.
+  and reported via `hinting()` / `font.inspect`. Execution is
+  opt-in slice 3 below; authored geometry stays exact/unhinted.
+
+Slice 3 (`font3.blood`) adds complex shaping, bidi, COLR v1 and
+hinting execution:
+
+- **Complex shaping**: canonical decomposition (Latin-1, Latin
+  Extended-A, Greek tonos, Hangul algorithmic) with stable
+  canonical mark ordering, GSUB `ccmp` single/multiple
+  substitution, GPOS `mark` MarkBasePos/MarkLigPos and `mkmk`
+  MarkMarkPos anchor positioning (ligature anchors flatten to the
+  first component), centred fallback placement when a font has no
+  anchors, zero-advance marks in layout/measure/geometry, and
+  `shape_complex` / `font.shape` with `size` returning visual-order
+  glyphs with cluster, bidi level and mark offsets. Malformed
+  mark/ccmp tables reject at import.
+- **Bidirectional layout**: UAX #9 levels and visual order
+  (`bidi_levels`, `bidi_visual_order`, `layout_directional`,
+  `font.layout` with `direction` auto/ltr/rtl): explicit
+  embeddings/isolates with overflow handling, weak W1-W7, neutral
+  N1/N2, implicit I1/I2, reorder L2, trailing-whitespace L1.
+  Bracket-pair rule N0 and glyph mirroring are not implemented;
+  brackets resolve as ordinary neutrals. Layout returns glyphs in
+  visual order with run-edge spacing; pure LTR layout is unchanged.
+  Script itemisation and Indic/Arabic joining shaping beyond
+  ccmp/mark/mkmk remain open.
+- **COLR v1 paint graphs**: all paint formats 1-32 (layers, solid,
+  linear/radial/sweep gradients, glyph/colr-glyph, transform /
+  translate / scale / rotate / skew families and their Var forms
+  through the COLR VarIndexMap/ItemVariationStore, composite
+  modes), clip lists, flattened backdrop-first by `paint_layers` /
+  `font.paint` with affine transforms in font units and gradient
+  stops; `paint_meshes` (and `color_glyph_meshes` fallback) build
+  transformed layer meshes, gradient colour sampled at the stop
+  ramp midpoint (stops remain available in the API). Malformed
+  paint graphs reject at import.
+- **Hinting execution basics**: `hint_info` / `font.hint` report
+  fpgm/prep instruction counts, cvt values and gasp ranges
+  (`gasp_behavior`); `hinted_points` runs fpgm/prep/glyph bytecode
+  in a bounded interpreter (100k steps, 8192 stack) covering
+  vectors, reference/zone points, rounding modes incl. super
+  rounding, MDAP/MIAP/MDRP/MIRP/MSIRP/ALIGNRP/IP/IUP, shifts,
+  deltas, FLIP, storage/cvt, FDEF/IDEF/CALL/LOOPCALL, control
+  flow and arithmetic, returning fitted points in pixels, fitted
+  advance and a storage snapshot. Simple glyf glyphs only;
+  composite/CFF glyph instructions are reported, not executed.
+  Hinting is opt-in measurement — it never alters authored
+  geometry.
 
 `tools/production_typeface.py` is the production-typeface fixture
 path: point it at a user-supplied typeface file (never bundled) and
@@ -106,11 +149,12 @@ reference persist in `blood-project/1` (digest verified on open;
 font-free documents stay byte-identical), and wording edits after
 reopen rebuild from the stored font/style/spline placement.
 
-Not supported: complex shaping beyond ligatures (mark positioning,
-reordering, bidi), COLR v1 paint graphs and bitmap colour strikes
-as geometry, hinting execution, point-matching composites, `gvar`
-composite-component deltas and phantom-point advance variation.
-Missing glyphs reject the whole operation; nothing is substituted.
+Not supported: script itemisation and joining shaping beyond
+ccmp/mark/mkmk/ligatures, bidi bracket pairs (N0) and mirroring,
+bitmap colour strikes as geometry, composite/CFF hinting
+execution, point-matching composites, `gvar` composite-component
+deltas and phantom-point advance variation. Missing glyphs reject
+the whole operation; nothing is substituted.
 
 ### Built-in stroke font
 
@@ -139,8 +183,9 @@ punctuation, space). Missing glyphs reject.
 ## Limitations
 
 - Outline fonts: glyf/CFF/CFF2 with collections, GPOS kerning,
-  ligature shaping and variable axes; complex shaping, COLR v1
-  paint and bitmap strikes remain open. Stroke font remains
+  complex shaping/bidi, COLR v0+v1 and variable axes; joining
+  shaping, bitmap strikes and composite hinting remain open.
+  Stroke font remains
   ASCII-only with a small kerning table. Independent/human visual
   review of a production typeface title remains open for #161
   acceptance.
