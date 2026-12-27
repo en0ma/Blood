@@ -1,0 +1,1700 @@
+namespace spatial
+
+// M31 composition depth (#196): single-frame composition.inspect and
+// candidate composition.compare on matched observation evidence.
+//
+// composition.continuity (agent_workflow3.blood) already tracks
+// framing across a shot list. This slice adds the pinned-frame
+// measurement the issue spec asks for: anchor distances (thirds /
+// center / safe-frame / custom), negative-space pockets from a mask
+// distance transform (whole frame and per requested region),
+// leading-line alignment from weighted projected edges, visual
+// hierarchy cues reported individually (coverage share, luminance
+// contrast, sharpness, projected area, motion, depth), subject
+// depth distributions and pairwise occlusion order, annotated
+// overlays retained only on request, and agent-selected constraints
+// with units/weights/tolerances split into hard constraints vs
+// preferences. Candidate comparison reports per-constraint
+// residuals and tradeoffs; there is no universal beauty score and
+// nothing is ever moved to satisfy a heuristic. Hidden, out-of-frame
+// and transmissive subjects are marked uncertain, never silently
+// passed. All coordinates are normalized, so measurements are
+// resolution-invariant up to mask rasterization.
+
+pub fn composition_depth_version() -> str { "m31-composition/1" }
+pub fn composition_max_anchors() -> u64 { 32 }
+pub fn composition_max_regions() -> u64 { 16 }
+pub fn composition_max_constraints() -> u64 { 64 }
+pub fn composition_max_candidates() -> u64 { 16 }
+
+struct CompAnchor {
+    priv name: str
+    priv kind: str
+    priv u: f64
+    priv v: f64
+}
+
+struct CompRegion {
+    priv name: str
+    priv u0: f64
+    priv v0: f64
+    priv u1: f64
+    priv v1: f64
+}
+
+struct CompConstraint {
+    priv name: str
+    priv kind: str
+    priv subject: Option<u64>
+    priv anchor: str
+    priv target: f64
+    priv tolerance: f64
+    priv weight: f64
+    priv hard: bool
+    priv unit: str
+}
+
+struct CompSubjectMeasure {
+    priv object: u64
+    priv centroid: Option<(f64, f64)>
+    priv coverage: f64
+    priv visible_fraction: Option<f64>
+    priv margin_min: Option<f64>
+    priv headroom: Option<f64>
+    priv anchor_distances: Vec<Option<f64>>
+    priv depth_median: Option<f64>
+    priv contrast: Option<f64>
+    priv sharpness: Option<f64>
+    priv motion: Option<f64>
+    priv uncertain: bool
+}
+
+struct CompFrame {
+    priv label: str
+    priv subjects: Vec<CompSubjectMeasure>
+    priv negative_clearance: f64
+    priv overlap: f64
+    priv leading_alignment: Option<f64>
+    priv report: Json
+}
+
+fn comp_num(value: Option<f64>) -> Json {
+    if value is .Some(n) { return Json.Number(n) }
+    Json.Null
+}
+
+fn comp_pair(value: Option<(f64, f64)>) -> Json {
+    if value is .Some(p) {
+        return Json.Array([Json.Number(p.0), Json.Number(p.1)])
+    }
+    Json.Null
+}
+
+fn comp_default_anchors() -> Vec<CompAnchor> {
+    [
+        CompAnchor { name: "center", kind: "center", u: 0.5, v: 0.5 }
+        CompAnchor { name: "thirds_tl", kind: "thirds",
+                     u: 1.0 / 3.0, v: 1.0 / 3.0 }
+        CompAnchor { name: "thirds_tr", kind: "thirds",
+                     u: 2.0 / 3.0, v: 1.0 / 3.0 }
+        CompAnchor { name: "thirds_bl", kind: "thirds",
+                     u: 1.0 / 3.0, v: 2.0 / 3.0 }
+        CompAnchor { name: "thirds_br", kind: "thirds",
+                     u: 2.0 / 3.0, v: 2.0 / 3.0 }
+        CompAnchor { name: "safe_tl", kind: "safe", u: 0.05, v: 0.05 }
+        CompAnchor { name: "safe_tr", kind: "safe", u: 0.95, v: 0.05 }
+        CompAnchor { name: "safe_bl", kind: "safe", u: 0.05, v: 0.95 }
+        CompAnchor { name: "safe_br", kind: "safe", u: 0.95, v: 0.95 }
+    ]
+}
+
+fn comp_parse_point(value: Json) -> Option<(f64, f64)> {
+    if value.clone().as_array() is .Some(items) {
+        if items.len() == 2 {
+            if finite_number(items[0].clone()) is .Some(u) {
+                if finite_number(items[1].clone()) is .Some(v) {
+                    if u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 {
+                        return .Some((u, v))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn comp_parse_anchors(params: Json) -> (Vec<CompAnchor>, Option<ProtocolError>) {
+    let anchors = comp_default_anchors()
+    if params.clone().field("anchors") is .Some(value) {
+        let items = value.as_array() ?? return (anchors, .Some(
+            invalid_params("anchors must be an array of {name, point}")))
+        if items.len() > composition_max_anchors() {
+            return (anchors, .Some(invalid_params(
+                "anchors must name at most 32 custom anchors")))
+        }
+        for item in move items {
+            match item.clone() {
+                .Object(_) => {}
+                _ => { return (anchors, .Some(invalid_params(
+                    "each anchor must be an object {name, point}"))) }
+            }
+            if check_known_fields(item.clone(), ["name", "point"]) is .Some(e) {
+                return (anchors, .Some(e))
+            }
+            let name = ""
+            if item.clone().field("name") is .Some(raw) {
+                if raw.as_text() is .Some(text) {
+                    if valid_session_name(text.clone()) { name = text }
+                }
+            }
+            if name.len() == 0 {
+                return (anchors, .Some(invalid_params(
+                    "anchor name must be 1-64 chars of [A-Za-z0-9_.-]")))
+            }
+            for existing in anchors {
+                if existing.name == name {
+                    return (anchors, .Some(invalid_params(
+                        "duplicate anchor name: ${name}")))
+                }
+            }
+            let point_value = item.clone().field("point") ?? return (
+                anchors, .Some(invalid_params(
+                    "anchor ${name} needs point [u,v] in normalized coordinates")))
+            let point = comp_parse_point(point_value) ?? return (
+                anchors, .Some(invalid_params(
+                    "anchor ${name} point must be [u,v] with each 0..1")))
+            anchors.push(CompAnchor {
+                name: name, kind: "custom", u: point.0, v: point.1 })
+        }
+    }
+    (anchors, .None)
+}
+
+fn comp_parse_regions(params: Json) -> (Vec<CompRegion>, Option<ProtocolError>) {
+    let regions: Vec<CompRegion> = []
+    if params.clone().field("regions") is .Some(value) {
+        let items = value.as_array() ?? return (regions, .Some(
+            invalid_params("regions must be an array of {name, rect}")))
+        if items.len() > composition_max_regions() {
+            return (regions, .Some(invalid_params(
+                "regions must name at most 16 regions")))
+        }
+        for item in move items {
+            match item.clone() {
+                .Object(_) => {}
+                _ => { return (regions, .Some(invalid_params(
+                    "each region must be an object {name, rect}"))) }
+            }
+            if check_known_fields(item.clone(), ["name", "rect"]) is .Some(e) {
+                return (regions, .Some(e))
+            }
+            let name = ""
+            if item.clone().field("name") is .Some(raw) {
+                if raw.as_text() is .Some(text) {
+                    if valid_session_name(text.clone()) { name = text }
+                }
+            }
+            if name.len() == 0 {
+                return (regions, .Some(invalid_params(
+                    "region name must be 1-64 chars of [A-Za-z0-9_.-]")))
+            }
+            for existing in regions {
+                if existing.name == name {
+                    return (regions, .Some(invalid_params(
+                        "duplicate region name: ${name}")))
+                }
+            }
+            let rect_value = item.clone().field("rect") ?? return (
+                regions, .Some(invalid_params(
+                    "region ${name} needs rect [u0,v0,u1,v1]")))
+            let rect: Vec<f64> = []
+            if rect_value.as_array() is .Some(parts) {
+                if parts.len() == 4 {
+                    for part in move parts {
+                        if finite_number(part) is .Some(n) {
+                            rect.push(n)
+                        }
+                    }
+                }
+            }
+            if rect.len() != 4 || rect[0] < 0.0 || rect[1] < 0.0 ||
+                rect[2] > 1.0 || rect[3] > 1.0 ||
+                rect[2] <= rect[0] || rect[3] <= rect[1] {
+                return (regions, .Some(invalid_params(
+                    "region ${name} rect must satisfy 0<=u0<u1<=1 and 0<=v0<v1<=1")))
+            }
+            regions.push(CompRegion {
+                name: name, u0: rect[0], v0: rect[1],
+                u1: rect[2], v1: rect[3] })
+        }
+    }
+    (regions, .None)
+}
+
+fn comp_constraint_unit(kind: str) -> str {
+    if kind == "depth_median" { return "meters" }
+    if kind == "luminance_contrast" || kind == "sharpness" {
+        return "luminance"
+    }
+    if kind == "motion" { return "frame_diagonals" }
+    "normalized"
+}
+
+fn comp_constraint_known(kind: str) -> bool {
+    kind == "anchor_distance" || kind == "coverage" ||
+        kind == "visible_fraction" || kind == "headroom" ||
+        kind == "margin_min" || kind == "depth_median" ||
+        kind == "luminance_contrast" || kind == "sharpness" ||
+        kind == "motion" || kind == "negative_clearance" ||
+        kind == "silhouette_overlap" || kind == "leading_alignment"
+}
+
+fn comp_constraint_needs_subject(kind: str) -> bool {
+    kind != "negative_clearance" && kind != "silhouette_overlap" &&
+        kind != "leading_alignment"
+}
+
+fn comp_parse_constraints(params: Json, subjects: Vec<u64>,
+                          anchors: Vec<CompAnchor>)
+    -> (Vec<CompConstraint>, Option<ProtocolError>) {
+    let constraints: Vec<CompConstraint> = []
+    if params.clone().field("constraints") is .Some(value) {
+        let items = value.as_array() ?? return (constraints, .Some(
+            invalid_params("constraints must be an array")))
+        if items.len() > composition_max_constraints() {
+            return (constraints, .Some(invalid_params(
+                "constraints must name at most 64 constraints")))
+        }
+        for item in move items {
+            match item.clone() {
+                .Object(_) => {}
+                _ => { return (constraints, .Some(invalid_params(
+                    "each constraint must be an object"))) }
+            }
+            if check_known_fields(item.clone(), [
+                "name", "kind", "subject", "anchor", "target",
+                "tolerance", "weight", "hard", "unit"
+            ]) is .Some(e) { return (constraints, .Some(e)) }
+            let name = ""
+            if item.clone().field("name") is .Some(raw) {
+                if raw.as_text() is .Some(text) {
+                    if valid_session_name(text.clone()) { name = text }
+                }
+            }
+            if name.len() == 0 {
+                return (constraints, .Some(invalid_params(
+                    "constraint name must be 1-64 chars of [A-Za-z0-9_.-]")))
+            }
+            for existing in constraints {
+                if existing.name == name {
+                    return (constraints, .Some(invalid_params(
+                        "duplicate constraint name: ${name}")))
+                }
+            }
+            let kind = ""
+            if item.clone().field("kind") is .Some(raw) {
+                if raw.as_text() is .Some(text) { kind = text }
+            }
+            if !comp_constraint_known(kind.clone()) {
+                return (constraints, .Some(invalid_params(
+                    "constraint ${name} kind is not a measured composition quantity")))
+            }
+            let subject: Option<u64> = .None
+            if item.clone().field("subject") is .Some(raw) {
+                if raw.as_u64() is .Some(id) {
+                    let known = false
+                    for wanted in subjects {
+                        if wanted == id { known = true }
+                    }
+                    if !known {
+                        return (constraints, .Some(invalid_params(
+                            "constraint ${name} subject ${id} is not a measured subject")))
+                    }
+                    subject = .Some(id)
+                } else {
+                    return (constraints, .Some(invalid_params(
+                        "constraint ${name} subject must be an object ID")))
+                }
+            }
+            if comp_constraint_needs_subject(kind.clone()) &&
+                subject.is_none() {
+                return (constraints, .Some(invalid_params(
+                    "constraint ${name} kind ${kind} needs a subject")))
+            }
+            if !comp_constraint_needs_subject(kind.clone()) &&
+                subject.is_some() {
+                return (constraints, .Some(invalid_params(
+                    "constraint ${name} kind ${kind} is frame-wide and takes no subject")))
+            }
+            let anchor = ""
+            if item.clone().field("anchor") is .Some(raw) {
+                if raw.as_text() is .Some(text) { anchor = text }
+            }
+            if kind == "anchor_distance" {
+                let known = false
+                for candidate in anchors {
+                    if candidate.name == anchor { known = true }
+                }
+                if !known {
+                    return (constraints, .Some(invalid_params(
+                        "constraint ${name} anchor must name a known anchor")))
+                }
+            } else if anchor.len() > 0 {
+                return (constraints, .Some(invalid_params(
+                    "constraint ${name} anchor only applies to anchor_distance")))
+            }
+            let target_value = item.clone().field("target") ?? return (
+                constraints, .Some(invalid_params(
+                    "constraint ${name} needs a numeric target")))
+            let target = finite_number(target_value) ?? return (
+                constraints, .Some(invalid_params(
+                    "constraint ${name} target must be a finite number")))
+            let tolerance = candidate_number(
+                item.clone(), "tolerance", 0.0, 0.0, 1000.0)
+            if tolerance.1 is .Some(e) { return (constraints, .Some(e)) }
+            let weight = candidate_number(
+                item.clone(), "weight", 1.0, 0.0, 1000.0)
+            if weight.1 is .Some(e) { return (constraints, .Some(e)) }
+            let hard = false
+            if item.clone().field("hard") is .Some(raw) {
+                if raw.as_bool() is .Some(flag) { hard = flag } else {
+                    return (constraints, .Some(invalid_params(
+                        "constraint ${name} hard must be a boolean")))
+                }
+            }
+            let unit = comp_constraint_unit(kind.clone())
+            if item.clone().field("unit") is .Some(raw) {
+                if raw.as_text() is .Some(text) {
+                    if text != unit {
+                        return (constraints, .Some(invalid_params(
+                            "constraint ${name} unit must be ${unit} for ${kind}")))
+                    }
+                } else {
+                    return (constraints, .Some(invalid_params(
+                        "constraint ${name} unit must be a string")))
+                }
+            }
+            constraints.push(CompConstraint {
+                name: name, kind: kind, subject: subject,
+                anchor: anchor, target: target,
+                tolerance: tolerance.0, weight: weight.0,
+                hard: hard, unit: unit })
+        }
+    }
+    (constraints, .None)
+}
+
+// Conflicting constraints are reported individually: two constraints
+// on the same quantity whose accepted intervals do not overlap can
+// never both be satisfied, whatever the camera does.
+fn comp_constraint_conflicts(constraints: Vec<CompConstraint>) -> Vec<Json> {
+    let conflicts: Vec<Json> = []
+    for i in 0..constraints.len() {
+        for j in i + 1..constraints.len() {
+            if constraints[i].kind == constraints[j].kind &&
+                constraints[i].subject == constraints[j].subject &&
+                constraints[i].anchor == constraints[j].anchor {
+                let low = (constraints[i].target -
+                        constraints[i].tolerance)
+                    .max(constraints[j].target -
+                        constraints[j].tolerance)
+                let high = (constraints[i].target +
+                        constraints[i].tolerance)
+                    .min(constraints[j].target +
+                        constraints[j].tolerance)
+                if low > high {
+                    conflicts.push(Json.Object([
+                        JsonField { key: "constraints", value: Json.Array([
+                            Json.Text(constraints[i].name.clone()),
+                            Json.Text(constraints[j].name.clone()) ]) }
+                        JsonField { key: "kind", value: Json.Text(constraints[i].kind.clone()) }
+                        JsonField { key: "reason", value: Json.Text(
+                            "accepted intervals do not overlap") }
+                    ]))
+                }
+            }
+        }
+    }
+    conflicts
+}
+
+// Two-pass chamfer distance transform over a mask; returns the
+// distance (pixels) to the nearest occupied pixel or frame edge for
+// every pixel. Shared by whole-frame and per-region negative space.
+fn comp_distance_transform(occupied: Vec<bool>, width: u64,
+                           height: u64) -> Vec<f64> {
+    let total = width * height
+    let dist: Vec<f64> = []
+    for i in 0..total {
+        if i < occupied.len() && occupied[i] { dist.push(0.0) }
+        else { dist.push(1.0e9) }
+    }
+    let diag = 1.4142135623730951
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * width + x
+            if x > 0 && dist[at - 1] + 1.0 < dist[at] {
+                dist[at] = dist[at - 1] + 1.0
+            }
+            if y > 0 {
+                if dist[at - width] + 1.0 < dist[at] {
+                    dist[at] = dist[at - width] + 1.0
+                }
+                if x > 0 && dist[at - width - 1] + diag < dist[at] {
+                    dist[at] = dist[at - width - 1] + diag
+                }
+                if x + 1 < width && dist[at - width + 1] + diag < dist[at] {
+                    dist[at] = dist[at - width + 1] + diag
+                }
+            }
+        }
+    }
+    let y = height
+    while y > 0 {
+        y -= 1
+        let x = width
+        while x > 0 {
+            x -= 1
+            let at = y * width + x
+            if x + 1 < width && dist[at + 1] + 1.0 < dist[at] {
+                dist[at] = dist[at + 1] + 1.0
+            }
+            if y + 1 < height {
+                if dist[at + width] + 1.0 < dist[at] {
+                    dist[at] = dist[at + width] + 1.0
+                }
+                if x + 1 < width && dist[at + width + 1] + diag < dist[at] {
+                    dist[at] = dist[at + width + 1] + diag
+                }
+                if x > 0 && dist[at + width - 1] + diag < dist[at] {
+                    dist[at] = dist[at + width - 1] + diag
+                }
+            }
+        }
+    }
+    for i in 0..total {
+        let x = i % width
+        let yy = i / width
+        let edge = x.to_f64().min(yy.to_f64())
+            .min((width - 1 - x).to_f64())
+            .min((height - 1 - yy).to_f64()) + 1.0
+        if edge < dist[i] { dist[i] = edge }
+    }
+    dist
+}
+
+fn comp_negative_space(ids: Vec<i64>, subjects: Vec<u64>,
+                       width: u64, height: u64) -> (Json, f64) {
+    let total = width * height
+    let occupied: Vec<bool> = []
+    let occupied_count: u64 = 0
+    for i in 0..total {
+        let hit = false
+        if i < ids.len() && ids[i] >= 0 {
+            for subject in subjects {
+                if ids[i] == subject.to_f64().to_i64() { hit = true }
+            }
+        }
+        if hit { occupied_count += 1 }
+        occupied.push(hit)
+    }
+    let dist = comp_distance_transform(occupied, width, height)
+    // Up to three usable pockets: greedy maxima with suppression so
+    // pockets do not all describe the same empty area.
+    let suppressed: Vec<bool> = []
+    for i in 0..total { suppressed.push(false) }
+    let pockets: Vec<Json> = []
+    let best_clearance: f64 = 0.0
+    for pocket in 0..3 {
+        let best: f64 = 0.0
+        let best_at: u64 = 0
+        for i in 0..total {
+            if !suppressed[i] && dist[i] > best {
+                best = dist[i]
+                best_at = i
+            }
+        }
+        if best <= 0.0 { break }
+        if pocket == 0 { best_clearance = best / height.to_f64() }
+        let cx = (best_at % width).to_f64() + 0.5
+        let cy = (best_at / width).to_f64() + 0.5
+        pockets.push(Json.Object([
+            JsonField { key: "centre", value: Json.Array([
+                Json.Number(cx / width.to_f64())
+                Json.Number(cy / height.to_f64()) ]) }
+            JsonField { key: "clearance", value: Json.Number(
+                best / height.to_f64()) }
+            JsonField { key: "radius", value: Json.Number(
+                best / height.to_f64()) }
+        ]))
+        for y in 0..height {
+            for x in 0..width {
+                let dx = x.to_f64() + 0.5 - cx
+                let dy = y.to_f64() + 0.5 - cy
+                if dx * dx + dy * dy <= best * best {
+                    suppressed[y * width + x] = true
+                }
+            }
+        }
+    }
+    let centre = Json.Null
+    if pockets.len() > 0 {
+        if pockets[0].clone().field("centre") is .Some(value) {
+            centre = value
+        }
+    }
+    (Json.Object([
+        JsonField { key: "subject_coverage", value: Json.Number(
+            occupied_count.to_f64() / total.to_f64()) }
+        JsonField { key: "empty_fraction", value: Json.Number(
+            1.0 - occupied_count.to_f64() / total.to_f64()) }
+        JsonField { key: "clearance", value: Json.Number(best_clearance) }
+        JsonField { key: "centre", value: centre }
+        JsonField { key: "pockets", value: Json.Array(pockets) }
+    ]), best_clearance)
+}
+
+fn comp_region_report(area: CompRegion, ids: Vec<i64>,
+                      subjects: Vec<u64>, width: u64,
+                      height: u64) -> Json {
+    let x0 = (area.u0 * width.to_f64()).floor().to_u64()
+    let y0 = (area.v0 * height.to_f64()).floor().to_u64()
+    let x1 = (area.u1 * width.to_f64()).ceil().to_u64()
+    let y1 = (area.v1 * height.to_f64()).ceil().to_u64()
+    if x1 > width { x1 = width }
+    if y1 > height { y1 = height }
+    let rw = if x1 > x0 { x1 - x0 } else { 1 }
+    let rh = if y1 > y0 { y1 - y0 } else { 1 }
+    let occupied: Vec<bool> = []
+    let occupied_count: u64 = 0
+    let per_subject: Vec<Json> = []
+    let subject_counts: Vec<u64> = []
+    for subject in subjects { subject_counts.push(0) }
+    for y in y0..y0 + rh {
+        for x in x0..x0 + rw {
+            let at = y * width + x
+            let hit = false
+            if at < ids.len() && ids[at] >= 0 {
+                for s in 0..subjects.len() {
+                    if ids[at] == subjects[s].to_f64().to_i64() {
+                        hit = true
+                        subject_counts[s] += 1
+                    }
+                }
+            }
+            if hit { occupied_count += 1 }
+            occupied.push(hit)
+        }
+    }
+    let region_pixels = (rw * rh).to_f64()
+    for s in 0..subjects.len() {
+        per_subject.push(Json.Object([
+            JsonField { key: "object", value: json_number(subjects[s]) }
+            JsonField { key: "region_coverage", value: Json.Number(
+                subject_counts[s].to_f64() / region_pixels) }
+        ]))
+    }
+    let dist = comp_distance_transform(occupied, rw, rh)
+    let best: f64 = 0.0
+    let best_at: u64 = 0
+    for i in 0..dist.len() {
+        if dist[i] > best { best = dist[i]; best_at = i }
+    }
+    Json.Object([
+        JsonField { key: "name", value: Json.Text(area.name.clone()) }
+        JsonField { key: "rect", value: Json.Array([
+            Json.Number(area.u0), Json.Number(area.v0)
+            Json.Number(area.u1), Json.Number(area.v1) ]) }
+        JsonField { key: "subject_coverage", value: Json.Number(
+            occupied_count.to_f64() / region_pixels) }
+        JsonField { key: "empty_fraction", value: Json.Number(
+            1.0 - occupied_count.to_f64() / region_pixels) }
+        JsonField { key: "clearance", value: Json.Number(
+            best / height.to_f64()) }
+        JsonField { key: "centre", value: Json.Array([
+            Json.Number((x0.to_f64() + (best_at % rw).to_f64() + 0.5) /
+                width.to_f64())
+            Json.Number((y0.to_f64() + (best_at / rw).to_f64() + 0.5) /
+                height.to_f64()) ]) }
+        JsonField { key: "subjects", value: Json.Array(per_subject) }
+    ])
+}
+
+// Weighted projected edges: object-ID boundaries and luminance
+// steps. Alignment is the weighted mean |cos| between each edge
+// segment direction and the direction from the edge to the target,
+// so 1 means every leading line points at the target. The
+// orientation histogram (8 bins over [0, pi)) is reported raw.
+fn comp_leading_lines(ids: Vec<i64>, luminance: Vec<f64>,
+                      width: u64, height: u64,
+                      target: (f64, f64), subject: Option<u64>)
+    -> (Json, Option<f64>, Vec<Json>) {
+    let bins: Vec<f64> = []
+    for i in 0..8 { bins.push(0.0) }
+    let total_weight: f64 = 0.0
+    let aligned_weight: f64 = 0.0
+    let edge_count: u64 = 0
+    let segments: Vec<Json> = []
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * width + x
+            // Right neighbour: vertical boundary segment.
+            // Down neighbour: horizontal boundary segment.
+            for step in 0..2 {
+                let nx = if step == 0 { x + 1 } else { x }
+                let ny = if step == 0 { y } else { y + 1 }
+                if nx >= width || ny >= height { continue }
+                let other = ny * width + nx
+                if at >= ids.len() || other >= ids.len() { continue }
+                if subject is .Some(wanted) {
+                    let wanted_id = wanted.to_f64().to_i64()
+                    if ids[at] != wanted_id && ids[other] != wanted_id {
+                        continue
+                    }
+                }
+                let lum_step = 0.0
+                if at < luminance.len() && other < luminance.len() {
+                    lum_step = (luminance[at] - luminance[other]).abs()
+                }
+                if ids[at] == ids[other] && lum_step < 0.05 { continue }
+                let weight = 1.0 + lum_step
+                // Segment midpoint and direction in normalized space.
+                let mx = ((x + nx).to_f64() + 1.0) / 2.0 / width.to_f64()
+                let my = ((y + ny).to_f64() + 1.0) / 2.0 / height.to_f64()
+                let dir_x = if step == 0 { 0.0 } else { 1.0 }
+                let dir_y = if step == 0 { 1.0 } else { 0.0 }
+                let to_x = target.0 - mx
+                let to_y = target.1 - my
+                let to_len = (to_x * to_x + to_y * to_y).sqrt()
+                let alignment = 0.0
+                if to_len > 1.0e-9 {
+                    alignment = ((dir_x * to_x + dir_y * to_y) / to_len)
+                        .abs()
+                }
+                total_weight += weight
+                aligned_weight += weight * alignment
+                edge_count += 1
+                let angle = dir_y.atan2(dir_x)
+                let folded = if angle < 0.0 { angle + 3.141592653589793 }
+                    else { angle }
+                let bin = (folded / 3.141592653589793 * 8.0).floor()
+                    .to_u64()
+                if bin > 7 { bin = 7 }
+                bins[bin] += weight
+                if segments.len() < 256 && edge_count % 3 == 1 {
+                    let half = 0.5 / height.to_f64()
+                    segments.push(Json.Object([
+                        JsonField { key: "from", value: Json.Array([
+                            Json.Number(mx - dir_x * half)
+                            Json.Number(my - dir_y * half) ]) }
+                        JsonField { key: "to", value: Json.Array([
+                            Json.Number(mx + dir_x * half)
+                            Json.Number(my + dir_y * half) ]) }
+                        JsonField { key: "weight", value: Json.Number(weight) }
+                        JsonField { key: "alignment", value: Json.Number(
+                            alignment) }
+                    ]))
+                }
+            }
+        }
+    }
+    let alignment_value: Option<f64> = .None
+    if total_weight > 0.0 {
+        alignment_value = .Some(aligned_weight / total_weight)
+    }
+    let histogram: Vec<Json> = []
+    for bin in bins {
+        histogram.push(Json.Number(
+            if total_weight > 0.0 { bin / total_weight } else { 0.0 }))
+    }
+    (Json.Object([
+        JsonField { key: "target", value: Json.Array([
+            Json.Number(target.0), Json.Number(target.1) ]) }
+        JsonField { key: "alignment", value: comp_num(alignment_value) }
+        JsonField { key: "edge_count", value: json_number(edge_count) }
+        JsonField { key: "total_weight", value: Json.Number(total_weight) }
+        JsonField { key: "orientation_histogram", value: Json.Array(
+            histogram) }
+        JsonField { key: "uncertain", value: Json.Bool(
+            alignment_value.is_none()) }
+    ]), alignment_value, segments)
+}
+
+fn comp_histogram_quantile(bins: Vec<u64>, total: u64, low: f64,
+                           span: f64, fraction: f64) -> f64 {
+    let wanted = fraction * total.to_f64()
+    let seen: u64 = 0
+    for bin in 0..512 {
+        seen += bins[bin]
+        if seen.to_f64() >= wanted {
+            if span == 0.0 { return low }
+            return low + (bin.to_f64() + 0.5) / 512.0 * span
+        }
+    }
+    low + span
+}
+
+fn comp_depth_distribution(depths: Vec<f64>, ids: Vec<i64>,
+                           subject: u64) -> (Json, Option<f64>) {
+    let values: Vec<f64> = []
+    for i in 0..ids.len() {
+        if ids[i] == subject.to_f64().to_i64() && i < depths.len() &&
+            depths[i] > 0.0 && depths[i].is_finite() {
+            values.push(depths[i])
+        }
+    }
+    if values.len() == 0 {
+        return (Json.Object([
+            JsonField { key: "samples", value: json_number(0) }
+            JsonField { key: "min_m", value: Json.Null }
+            JsonField { key: "p10_m", value: Json.Null }
+            JsonField { key: "median_m", value: Json.Null }
+            JsonField { key: "p90_m", value: Json.Null }
+            JsonField { key: "max_m", value: Json.Null }
+            JsonField { key: "mean_m", value: Json.Null }
+        ]), .None)
+    }
+    let low = values[0]
+    let high = values[0]
+    let sum: f64 = 0.0
+    for value in values {
+        if value < low { low = value }
+        if value > high { high = value }
+        sum += value
+    }
+    // 512-bin histogram quantiles: bounded work at any mask size,
+    // exact at the extremes, bin-width accurate in between.
+    let bins: Vec<u64> = []
+    for i in 0..512 { bins.push(0) }
+    let span = high - low
+    for value in values {
+        let bin: u64 = 0
+        if span > 0.0 {
+            bin = ((value - low) / span * 512.0).floor().to_u64()
+            if bin > 511 { bin = 511 }
+        }
+        bins[bin] += 1
+    }
+    let median = comp_histogram_quantile(bins, values.len(), low, span, 0.5)
+    (Json.Object([
+        JsonField { key: "samples", value: json_number(values.len()) }
+        JsonField { key: "min_m", value: Json.Number(low) }
+        JsonField { key: "p10_m", value: Json.Number(comp_histogram_quantile(bins, values.len(), low, span, 0.1)) }
+        JsonField { key: "median_m", value: Json.Number(median) }
+        JsonField { key: "p90_m", value: Json.Number(comp_histogram_quantile(bins, values.len(), low, span, 0.9)) }
+        JsonField { key: "max_m", value: Json.Number(high) }
+        JsonField { key: "mean_m", value: Json.Number(
+            sum / values.len().to_f64()) }
+    ]), .Some(median))
+}
+
+fn comp_occlusion_pairs(ids: Vec<i64>, isolated: Vec<Vec<i64>>,
+                        subjects: Vec<u64>) -> Vec<Json> {
+    let pairs: Vec<Json> = []
+    for i in 0..subjects.len() {
+        for j in i + 1..subjects.len() {
+            let both: u64 = 0
+            let visible_i: u64 = 0
+            let visible_j: u64 = 0
+            let visible_other: u64 = 0
+            let limit = ids.len()
+            if isolated[i].len() < limit { limit = isolated[i].len() }
+            if isolated[j].len() < limit { limit = isolated[j].len() }
+            for at in 0..limit {
+                if isolated[i][at] == subjects[i].to_f64().to_i64() &&
+                    isolated[j][at] == subjects[j].to_f64().to_i64() {
+                    both += 1
+                    if ids[at] == subjects[i].to_f64().to_i64() {
+                        visible_i += 1
+                    } else if ids[at] == subjects[j].to_f64().to_i64() {
+                        visible_j += 1
+                    } else { visible_other += 1 }
+                }
+            }
+            let occluder = Json.Null
+            if both > 0 {
+                if visible_i > visible_j {
+                    occluder = json_number(subjects[i])
+                } else if visible_j > visible_i {
+                    occluder = json_number(subjects[j])
+                }
+            }
+            pairs.push(Json.Object([
+                JsonField { key: "subjects", value: Json.Array([
+                    json_number(subjects[i]), json_number(subjects[j]) ]) }
+                JsonField { key: "overlap_pixels", value: json_number(both) }
+                JsonField { key: "overlap_fraction", value: Json.Number(
+                    if ids.len() > 0 {
+                        both.to_f64() / ids.len().to_f64()
+                    } else { 0.0 }) }
+                JsonField { key: "visible_first", value: json_number(visible_i) }
+                JsonField { key: "visible_second", value: json_number(visible_j) }
+                JsonField { key: "visible_other", value: json_number(visible_other) }
+                JsonField { key: "occluder", value: occluder }
+            ]))
+        }
+    }
+    pairs
+}
+
+struct CompFrameOptions {
+    priv anchors: Vec<CompAnchor>
+    priv regions: Vec<CompRegion>
+    priv overlay: bool
+    priv leading_target: Option<(f64, f64)>
+    priv motion: bool
+}
+
+fn comp_measure_frame(s: Scene, label: str, frame: Json,
+                      subjects: Vec<u64>, width: u64, height: u64,
+                      seed: u64, options: CompFrameOptions)
+    -> (Option<CompFrame>, Option<ProtocolError>) {
+    let buffers: Vec<Json> = [
+        Json.Text("object_ids"), Json.Text("rgb"),
+        Json.Text("depths"), Json.Text("coverage"),
+        Json.Text("visibility")
+    ]
+    if options.motion { buffers.push(Json.Text("motion_vectors")) }
+    let fields: Vec<JsonField> = [
+        JsonField { key: "width", value: json_number(width) }
+        JsonField { key: "height", value: json_number(height) }
+        JsonField { key: "samples", value: json_number(1) }
+        JsonField { key: "seed", value: json_number(seed) }
+        JsonField { key: "buffers", value: Json.Array(buffers) }
+    ]
+    for key in ["camera_id", "physical_camera", "camera", "time",
+                "animation", "cloners"] {
+        if frame.clone().field(key) is .Some(value) {
+            fields.push(JsonField { key: key.clone(), value: value })
+        }
+    }
+    if options.motion {
+        fields.push(JsonField { key: "shutter_seconds",
+                                value: Json.Number(1.0 / 48.0) })
+        fields.push(JsonField { key: "temporal_samples",
+                                value: json_number(2) })
+    }
+    let staged = s.clone()
+    let observed = operation_execute(mut staged, "observe.buffers",
+        Json.Object(fields.clone()))
+    if observed.1 is .Some(e) { return (.None, .Some(e)) }
+    let result = observed.0 ?? return (.None, .Some(rejected(
+        "composition observation produced no result")))
+    let ids = candidate_id_array(result.clone())
+    if ids.len() != width * height {
+        return (.None, .Some(rejected("composition observation size mismatch")))
+    }
+    let rgb = aw3_rgb_array(result.clone())
+    let depths = aw3_depth_array(result.clone())
+    let luminance: Vec<f64> = []
+    for pixel in rgb { luminance.push(aw3_luminance(pixel)) }
+    let coverage_buffer: Vec<f64> = []
+    if result.clone().field("coverage_buffer") is .Some(value) {
+        if value.as_array() is .Some(items) {
+            for item in move items {
+                if item.as_f64() is .Some(n) { coverage_buffer.push(n) }
+                else { coverage_buffer.push(0.0) }
+            }
+        }
+    }
+    let motion_magnitude: Vec<f64> = []
+    let motion_valid: Vec<bool> = []
+    if result.clone().field("motion_vectors") is .Some(value) {
+        if value.as_array() is .Some(items) {
+            for item in move items {
+                let magnitude = 0.0
+                if item.as_array() is .Some(pair) {
+                    if pair.len() == 2 {
+                        if pair[0].clone().as_f64() is .Some(dx) {
+                            if pair[1].clone().as_f64() is .Some(dy) {
+                                magnitude = (dx * dx + dy * dy).sqrt()
+                            }
+                        }
+                    }
+                }
+                motion_magnitude.push(magnitude)
+            }
+        }
+    }
+    if result.clone().field("motion_valid") is .Some(value) {
+        if value.as_array() is .Some(items) {
+            for item in move items {
+                if item.as_bool() is .Some(flag) {
+                    motion_valid.push(flag)
+                } else { motion_valid.push(false) }
+            }
+        }
+    }
+    let diagonal = (width.to_f64() * width.to_f64() +
+        height.to_f64() * height.to_f64()).sqrt()
+    let frame_lum: f64 = 0.0
+    for value in luminance { frame_lum += value }
+    if luminance.len() > 0 { frame_lum /= luminance.len().to_f64() }
+
+    let isolated_masks: Vec<Vec<i64>> = []
+    let measures: Vec<CompSubjectMeasure> = []
+    let subject_reports: Vec<Json> = []
+    let total_subject_pixels: u64 = 0
+    let visible_counts: Vec<u64> = []
+    for subject in subjects {
+        let count: u64 = 0
+        for id in ids {
+            if id == subject.to_f64().to_i64() { count += 1 }
+        }
+        visible_counts.push(count)
+        total_subject_pixels += count
+    }
+    for index in 0..subjects.len() {
+        let subject = subjects[index]
+        let isolated_scene = s.clone()
+        let keep: Vec<u64> = [subject]
+        let cursor = s.parent(subject)
+        while cursor is .Some(parent) {
+            keep.push(parent)
+            cursor = s.parent(parent)
+        }
+        for id in 0..isolated_scene.object_count() {
+            let kept = false
+            for wanted in keep {
+                if wanted == id { kept = true }
+            }
+            if !kept { isolated_scene.objects[id].visible = false }
+        }
+        let isolated_observed = operation_execute(
+            mut isolated_scene, "observe.buffers", Json.Object(fields.clone()))
+        if isolated_observed.1 is .Some(e) { return (.None, .Some(e)) }
+        let isolated_result = isolated_observed.0 ?? return (.None, .Some(
+            rejected("composition isolated observation produced no result")))
+        let isolated_ids = candidate_id_array(isolated_result)
+        isolated_masks.push(isolated_ids.clone())
+        let metrics = candidate_subject_metrics(
+            ids, isolated_ids, subject, width, height)
+        let centroid: Option<(f64, f64)> = .None
+        if metrics.clone().field("centroid") is .Some(value) {
+            centroid = comp_parse_point(value)
+        }
+        let coverage: f64 = 0.0
+        if metrics.clone().field("coverage") is .Some(value) {
+            if value.as_f64() is .Some(n) { coverage = n }
+        }
+        let visible_fraction: Option<f64> = .None
+        if metrics.clone().field("visible_fraction") is .Some(value) {
+            if value.as_f64() is .Some(n) { visible_fraction = .Some(n) }
+        }
+        let margin_min: Option<f64> = .None
+        let headroom: Option<f64> = .None
+        if metrics.clone().field("margins") is .Some(margins) {
+            let smallest: Option<f64> = .None
+            for key in ["left", "top", "right", "bottom"] {
+                if margins.clone().field(key) is .Some(value) {
+                    if value.as_f64() is .Some(n) {
+                        if smallest is .Some(current) {
+                            if n < current { smallest = .Some(n) }
+                        } else { smallest = .Some(n) }
+                        if key == "top" { headroom = .Some(n) }
+                    }
+                }
+            }
+            margin_min = smallest
+        }
+        let anchor_reports: Vec<Json> = []
+        let anchor_distances: Vec<Option<f64>> = []
+        let nearest_name = ""
+        let nearest_distance: Option<f64> = .None
+        for anchor in options.anchors {
+            let distance: Option<f64> = .None
+            if centroid is .Some(point) {
+                let dx = point.0 - anchor.u
+                let dy = point.1 - anchor.v
+                distance = .Some((dx * dx + dy * dy).sqrt())
+            }
+            anchor_distances.push(distance)
+            if distance is .Some(n) {
+                if nearest_distance is .Some(current) {
+                    if n < current {
+                        nearest_distance = .Some(n)
+                        nearest_name = anchor.name.clone()
+                    }
+                } else {
+                    nearest_distance = .Some(n)
+                    nearest_name = anchor.name.clone()
+                }
+            }
+            anchor_reports.push(Json.Object([
+                JsonField { key: "name", value: Json.Text(anchor.name.clone()) }
+                JsonField { key: "kind", value: Json.Text(anchor.kind.clone()) }
+                JsonField { key: "point", value: Json.Array([
+                    Json.Number(anchor.u), Json.Number(anchor.v) ]) }
+                JsonField { key: "distance", value: comp_num(distance) }
+                JsonField { key: "delta", value: comp_pair(
+                    if centroid is .Some(point) {
+                        .Some((point.0 - anchor.u, point.1 - anchor.v))
+                    } else { .None }) }
+            ]))
+        }
+        // Hierarchy cues, each reported on its own.
+        let lum_sum: f64 = 0.0
+        let gradient_sum: f64 = 0.0
+        let gradient_count: u64 = 0
+        let motion_sum: f64 = 0.0
+        let motion_count: u64 = 0
+        let partial_count: u64 = 0
+        for y in 0..height {
+            for x in 0..width {
+                let at = y * width + x
+                if ids[at] != subject.to_f64().to_i64() { continue }
+                if at < luminance.len() {
+                    lum_sum += luminance[at]
+                    if x + 1 < width && at + 1 < luminance.len() {
+                        gradient_sum +=
+                            (luminance[at] - luminance[at + 1]).abs()
+                        gradient_count += 1
+                    }
+                    if y + 1 < height && at + width < luminance.len() {
+                        gradient_sum +=
+                            (luminance[at] - luminance[at + width]).abs()
+                        gradient_count += 1
+                    }
+                }
+                if at < motion_magnitude.len() && at < motion_valid.len() &&
+                    motion_valid[at] {
+                    motion_sum += motion_magnitude[at]
+                    motion_count += 1
+                }
+                if at < coverage_buffer.len() &&
+                    coverage_buffer[at] > 0.05 &&
+                    coverage_buffer[at] < 0.95 {
+                    partial_count += 1
+                }
+            }
+        }
+        let visible = visible_counts[index]
+        let mean_lum: Option<f64> = .None
+        let contrast: Option<f64> = .None
+        if visible > 0 {
+            mean_lum = .Some(lum_sum / visible.to_f64())
+            contrast = .Some(
+                (lum_sum / visible.to_f64() - frame_lum).abs())
+        }
+        let sharpness: Option<f64> = .None
+        if gradient_count > 0 {
+            sharpness = .Some(gradient_sum / gradient_count.to_f64())
+        }
+        let motion: Option<f64> = .None
+        if motion_count > 0 {
+            motion = .Some(motion_sum / motion_count.to_f64() / diagonal)
+        }
+        let depth = comp_depth_distribution(depths, ids, subject)
+        let reasons: Vec<Json> = []
+        let isolated_pixels: u64 = 0
+        if metrics.clone().field("isolated_pixels") is .Some(value) {
+            if value.as_u64() is .Some(n) { isolated_pixels = n }
+        }
+        if visible == 0 && isolated_pixels > 0 {
+            reasons.push(Json.Text("hidden"))
+        }
+        if isolated_pixels == 0 {
+            reasons.push(Json.Text("out_of_frame_or_fully_occluded"))
+        }
+        if s.objects[subject].material is .Some(material) {
+            if s.transmission(material).is_some() {
+                reasons.push(Json.Text("transmissive_material"))
+            }
+        }
+        if options.motion && motion.is_none() {
+            reasons.push(Json.Text("motion_unavailable"))
+        }
+        if visible > 0 &&
+            partial_count.to_f64() / visible.to_f64() > 0.2 {
+            reasons.push(Json.Text("partial_coverage"))
+        }
+        let uncertain = reasons.len() > 0
+        let share: Option<f64> = .None
+        if total_subject_pixels > 0 {
+            share = .Some(
+                visible.to_f64() / total_subject_pixels.to_f64())
+        }
+        measures.push(CompSubjectMeasure {
+            object: subject, centroid: centroid, coverage: coverage,
+            visible_fraction: visible_fraction, margin_min: margin_min,
+            headroom: headroom, anchor_distances: anchor_distances,
+            depth_median: depth.1, contrast: contrast,
+            sharpness: sharpness, motion: motion,
+            uncertain: uncertain })
+        subject_reports.push(Json.Object([
+            JsonField { key: "object", value: json_number(subject) }
+            JsonField { key: "mask", value: metrics }
+            JsonField { key: "anchors", value: Json.Array(anchor_reports) }
+            JsonField { key: "nearest_anchor", value: Json.Object([
+                JsonField { key: "name", value: Json.Text(nearest_name) }
+                JsonField { key: "distance", value: comp_num(
+                    nearest_distance) } ]) }
+            JsonField { key: "hierarchy", value: Json.Object([
+                JsonField { key: "coverage_share", value: comp_num(share) }
+                JsonField { key: "projected_area", value: Json.Number(
+                    coverage) }
+                JsonField { key: "mean_luminance", value: comp_num(mean_lum) }
+                JsonField { key: "luminance_contrast", value: comp_num(
+                    contrast) }
+                JsonField { key: "sharpness", value: comp_num(sharpness) }
+                JsonField { key: "motion", value: comp_num(motion) }
+                JsonField { key: "mean_depth_m", value:
+                    depth.0.clone().field("mean_m") ?? Json.Null }
+            ]) }
+            JsonField { key: "depth_distribution", value: depth.0 }
+            JsonField { key: "uncertain", value: Json.Bool(uncertain) }
+            JsonField { key: "uncertainty_reasons", value: Json.Array(
+                reasons) }
+            JsonField { key: "mask_confidence", value: comp_num(
+                visible_fraction) }
+        ]))
+    }
+    let negative = comp_negative_space(ids, subjects, width, height)
+    let region_reports: Vec<Json> = []
+    for area in options.regions {
+        region_reports.push(comp_region_report(
+            area, ids, subjects, width, height))
+    }
+    let target = options.leading_target ?? (
+        if measures.len() > 0 && measures[0].centroid is .Some(point) {
+            point
+        } else { (0.5, 0.5) })
+    let leading = comp_leading_lines(
+        ids, luminance, width, height, target, .None)
+    let subject_leading: Vec<Json> = []
+    for subject in subjects {
+        let own = comp_leading_lines(
+            ids, luminance, width, height, target, .Some(subject))
+        subject_leading.push(Json.Object([
+            JsonField { key: "object", value: json_number(subject) }
+            JsonField { key: "leading_lines", value: own.0 }
+        ]))
+    }
+    let overlap = candidate_overlap(isolated_masks, subjects)
+    let overlay = Json.Null
+    if options.overlay {
+        let guides: Vec<Json> = []
+        for anchor in options.anchors {
+            guides.push(Json.Object([
+                JsonField { key: "name", value: Json.Text(anchor.name.clone()) }
+                JsonField { key: "kind", value: Json.Text(anchor.kind.clone()) }
+                JsonField { key: "point", value: Json.Array([
+                    Json.Number(anchor.u), Json.Number(anchor.v) ]) }
+            ]))
+        }
+        let boxes: Vec<Json> = []
+        for report in subject_reports {
+            boxes.push(Json.Object([
+                JsonField { key: "object", value:
+                    report.clone().field("object") ?? Json.Null }
+                JsonField { key: "bbox", value:
+                    (report.clone().field("mask") ?? Json.Null)
+                        .field("bbox") ?? Json.Null }
+                JsonField { key: "centroid", value:
+                    (report.clone().field("mask") ?? Json.Null)
+                        .field("centroid") ?? Json.Null }
+            ]))
+        }
+        overlay = Json.Object([
+            JsonField { key: "format", value: Json.Text(
+                "blood-composition-overlay/1") }
+            JsonField { key: "coordinate_space", value: Json.Text(
+                "normalized frame, origin top-left") }
+            JsonField { key: "guides", value: Json.Array(guides) }
+            JsonField { key: "safe_frame", value: Json.Array([
+                Json.Number(0.05), Json.Number(0.05)
+                Json.Number(0.95), Json.Number(0.95) ]) }
+            JsonField { key: "subjects", value: Json.Array(boxes) }
+            JsonField { key: "negative_space_pockets", value:
+                negative.0.clone().field("pockets") ?? Json.Array([]) }
+            JsonField { key: "leading_line_segments", value: Json.Array(
+                leading.2) }
+        ])
+    }
+    let time_value = Json.Null
+    if frame.clone().field("time") is .Some(value) { time_value = value }
+    let subject_json: Vec<Json> = []
+    for subject in subjects { subject_json.push(json_number(subject)) }
+    let report = Json.Object([
+        JsonField { key: "label", value: Json.Text(label.clone()) }
+        JsonField { key: "time", value: time_value }
+        JsonField { key: "width", value: json_number(width) }
+        JsonField { key: "height", value: json_number(height) }
+        JsonField { key: "subjects", value: Json.Array(subject_json) }
+        JsonField { key: "observation_digest", value: Json.Text(
+            project_digest(
+                (result.clone().field("object_ids") ?? Json.Null)
+                    .encode())) }
+        JsonField { key: "subject_reports", value: Json.Array(
+            subject_reports) }
+        JsonField { key: "negative_space", value: negative.0 }
+        JsonField { key: "regions", value: Json.Array(region_reports) }
+        JsonField { key: "leading_lines", value: leading.0 }
+        JsonField { key: "subject_leading_lines", value: Json.Array(
+            subject_leading) }
+        JsonField { key: "silhouette_overlap", value: Json.Number(overlap) }
+        JsonField { key: "occlusion_pairs", value: Json.Array(
+            comp_occlusion_pairs(ids, isolated_masks, subjects)) }
+        JsonField { key: "overlay_retained", value: Json.Bool(
+            options.overlay) }
+        JsonField { key: "overlay", value: overlay }
+    ])
+    (.Some(CompFrame {
+        label: label.clone(), subjects: measures,
+        negative_clearance: negative.1, overlap: overlap,
+        leading_alignment: leading.1, report: report }), .None)
+}
+
+fn comp_constraint_measured(frame: CompFrame, constraint: CompConstraint,
+                            anchors: Vec<CompAnchor>) -> Option<f64> {
+    if constraint.kind == "negative_clearance" {
+        return .Some(frame.negative_clearance)
+    }
+    if constraint.kind == "silhouette_overlap" {
+        return .Some(frame.overlap)
+    }
+    if constraint.kind == "leading_alignment" {
+        return frame.leading_alignment
+    }
+    let wanted = constraint.subject ?? return .None
+    for measure in frame.subjects {
+        if measure.object != wanted { continue }
+        if constraint.kind == "coverage" {
+            return .Some(measure.coverage)
+        }
+        if constraint.kind == "visible_fraction" {
+            return measure.visible_fraction
+        }
+        if constraint.kind == "headroom" { return measure.headroom }
+        if constraint.kind == "margin_min" { return measure.margin_min }
+        if constraint.kind == "depth_median" {
+            return measure.depth_median
+        }
+        if constraint.kind == "luminance_contrast" {
+            return measure.contrast
+        }
+        if constraint.kind == "sharpness" { return measure.sharpness }
+        if constraint.kind == "motion" { return measure.motion }
+        if constraint.kind == "anchor_distance" {
+            for index in 0..anchors.len() {
+                if anchors[index].name == constraint.anchor {
+                    if index < measure.anchor_distances.len() {
+                        return measure.anchor_distances[index]
+                    }
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+struct CompConstraintOutcome {
+    priv report: Json
+    priv hard_violations: u64
+    priv hard_excess: f64
+    priv preference_excess: f64
+    priv excesses: Vec<f64>
+}
+
+fn comp_evaluate_constraints(frame: CompFrame,
+                             constraints: Vec<CompConstraint>,
+                             anchors: Vec<CompAnchor>)
+    -> CompConstraintOutcome {
+    let reports: Vec<Json> = []
+    let excesses: Vec<f64> = []
+    let hard_violations: u64 = 0
+    let hard_excess: f64 = 0.0
+    let preference_excess: f64 = 0.0
+    for constraint in constraints {
+        let measured = comp_constraint_measured(
+            frame, constraint.clone(), anchors)
+        let residual: Option<f64> = .None
+        let excess: Option<f64> = .None
+        let satisfied = false
+        if measured is .Some(value) {
+            residual = .Some((value - constraint.target).abs())
+            let beyond = (value - constraint.target).abs() -
+                constraint.tolerance
+            excess = .Some(if beyond > 0.0 { beyond } else { 0.0 })
+            satisfied = beyond <= 0.0
+        }
+        let weighted: f64 = 0.0
+        if excess is .Some(value) {
+            weighted = constraint.weight * value
+            excesses.push(weighted)
+            if constraint.hard {
+                hard_excess += weighted
+                if !satisfied { hard_violations += 1 }
+            } else {
+                preference_excess += weighted
+            }
+        } else {
+            excesses.push(1.0e9)
+            if constraint.hard { hard_violations += 1 }
+        }
+        reports.push(Json.Object([
+            JsonField { key: "name", value: Json.Text(constraint.name.clone()) }
+            JsonField { key: "kind", value: Json.Text(constraint.kind.clone()) }
+            JsonField { key: "subject", value:
+                if constraint.subject is .Some(id) {
+                    json_number(id)
+                } else { Json.Null } }
+            JsonField { key: "anchor", value: Json.Text(
+                constraint.anchor.clone()) }
+            JsonField { key: "hard", value: Json.Bool(constraint.hard) }
+            JsonField { key: "unit", value: Json.Text(constraint.unit.clone()) }
+            JsonField { key: "target", value: Json.Number(constraint.target) }
+            JsonField { key: "tolerance", value: Json.Number(
+                constraint.tolerance) }
+            JsonField { key: "weight", value: Json.Number(constraint.weight) }
+            JsonField { key: "measured", value: comp_num(measured) }
+            JsonField { key: "residual", value: comp_num(residual) }
+            JsonField { key: "excess", value: comp_num(excess) }
+            JsonField { key: "weighted_excess", value: Json.Number(weighted) }
+            JsonField { key: "satisfied", value: Json.Bool(satisfied) }
+            JsonField { key: "uncertain", value: Json.Bool(
+                measured.is_none()) }
+        ]))
+    }
+    CompConstraintOutcome {
+        report: Json.Object([
+            JsonField { key: "constraints", value: Json.Array(reports) }
+            JsonField { key: "hard_violations", value: json_number(
+                hard_violations) }
+            JsonField { key: "hard_weighted_excess", value: Json.Number(
+                hard_excess) }
+            JsonField { key: "preference_weighted_excess", value: Json.Number(
+                preference_excess) }
+            JsonField { key: "conflicts", value: Json.Array(
+                comp_constraint_conflicts(constraints)) }
+        ]),
+        hard_violations: hard_violations, hard_excess: hard_excess,
+        preference_excess: preference_excess, excesses: excesses }
+}
+
+fn comp_frame_size(params: Json) -> (u64, u64, u64, Option<ProtocolError>) {
+    let width: u64 = 64
+    let height: u64 = 48
+    let seed: u64 = 0
+    if params.clone().field("width") is .Some(value) {
+        if value.as_u64() is .Some(n) { width = n } else {
+            return (width, height, seed, .Some(invalid_params(
+                "width must be an integer 8..256")))
+        }
+    }
+    if params.clone().field("height") is .Some(value) {
+        if value.as_u64() is .Some(n) { height = n } else {
+            return (width, height, seed, .Some(invalid_params(
+                "height must be an integer 8..256")))
+        }
+    }
+    if params.clone().field("seed") is .Some(value) {
+        if value.as_u64() is .Some(n) { seed = n } else {
+            return (width, height, seed, .Some(invalid_params(
+                "seed must be a non-negative integer")))
+        }
+    }
+    if width < 8 || width > 256 || height < 8 || height > 256 {
+        return (width, height, seed, .Some(invalid_params(
+            "width/height must be 8..256")))
+    }
+    (width, height, seed, .None)
+}
+
+fn comp_frame_options(params: Json, anchors: Vec<CompAnchor>,
+                      regions: Vec<CompRegion>)
+    -> (CompFrameOptions, Option<ProtocolError>) {
+    let overlay = false
+    if params.clone().field("overlay") is .Some(value) {
+        if value.as_bool() is .Some(flag) { overlay = flag } else {
+            return (CompFrameOptions {
+                anchors: anchors.clone(), regions: regions.clone(), overlay: false,
+                leading_target: .None, motion: false },
+                .Some(invalid_params("overlay must be a boolean")))
+        }
+    }
+    let motion = false
+    if params.clone().field("motion") is .Some(value) {
+        if value.as_bool() is .Some(flag) { motion = flag } else {
+            return (CompFrameOptions {
+                anchors: anchors.clone(), regions: regions.clone(), overlay: overlay,
+                leading_target: .None, motion: false },
+                .Some(invalid_params("motion must be a boolean")))
+        }
+    }
+    let leading_target: Option<(f64, f64)> = .None
+    if params.clone().field("leading_target") is .Some(value) {
+        let parsed = comp_parse_point(value)
+        if parsed.is_none() {
+            return (CompFrameOptions {
+                anchors: anchors.clone(), regions: regions.clone(), overlay: overlay,
+                leading_target: .None, motion: motion },
+                .Some(invalid_params(
+                    "leading_target must be [u,v] with each 0..1")))
+        }
+        leading_target = parsed
+    }
+    (CompFrameOptions {
+        anchors: anchors.clone(), regions: regions.clone(), overlay: overlay,
+        leading_target: leading_target, motion: motion }, .None)
+}
+
+fn comp_subjects_checked(s: Scene, params: Json)
+    -> (Vec<u64>, Option<ProtocolError>) {
+    let decoded = candidate_subjects(params)
+    if decoded.1 is .Some(e) { return (decoded.0, .Some(e)) }
+    for subject in decoded.0 {
+        if !s.object_exists(subject) {
+            return (decoded.0, .Some(invalid_params(
+                "subject ${subject} does not exist or is deleted")))
+        }
+    }
+    (decoded.0, .None)
+}
+
+fn execute_composition_inspect(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "subjects", "width", "height", "seed",
+        "camera_id", "physical_camera", "camera", "time", "animation",
+        "cloners", "anchors", "regions", "constraints", "overlay",
+        "leading_target", "motion"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    if params.has_field("camera_id") && params.has_field("physical_camera") {
+        return (.None, .Some(invalid_params(
+            "camera_id and physical_camera are mutually exclusive")))
+    }
+    let subjects = comp_subjects_checked(s, params.clone())
+    if subjects.1 is .Some(e) { return (.None, .Some(e)) }
+    let size = comp_frame_size(params.clone())
+    if size.3 is .Some(e) { return (.None, .Some(e)) }
+    if size.0 * size.1 * (subjects.0.len() + 1) >
+        camera_candidate_max_pixels() {
+        return (.None, .Some(invalid_params(
+            "composition measurement exceeds the pixel budget; shrink the frame or subjects")))
+    }
+    let anchors = comp_parse_anchors(params.clone())
+    if anchors.1 is .Some(e) { return (.None, .Some(e)) }
+    let regions = comp_parse_regions(params.clone())
+    if regions.1 is .Some(e) { return (.None, .Some(e)) }
+    let constraints = comp_parse_constraints(
+        params.clone(), subjects.0, anchors.0)
+    if constraints.1 is .Some(e) { return (.None, .Some(e)) }
+    let options = comp_frame_options(params.clone(), anchors.0, regions.0)
+    if options.1 is .Some(e) { return (.None, .Some(e)) }
+    let measured = comp_measure_frame(
+        s, "inspect", params.clone(), subjects.0, size.0, size.1,
+        size.2, options.0)
+    if measured.1 is .Some(e) { return (.None, .Some(e)) }
+    let frame = measured.0 ?? return (.None, .Some(rejected(
+        "composition inspection produced no frame")))
+    let outcome = comp_evaluate_constraints(
+        frame.clone(), constraints.0, anchors.0)
+    (.Some(result_with_revision(s, [
+        JsonField { key: "format", value: Json.Text(
+            "blood-composition-inspect/1") }
+        JsonField { key: "frame", value: frame.report.clone() }
+        JsonField { key: "constraint_report", value: outcome.report }
+        JsonField { key: "meaning", value: Json.Text(
+            "measured composition evidence against agent constraints; hard constraints and preferences are separate, there is no beauty score, and nothing was moved") }
+    ])), .None)
+}
+
+fn execute_composition_compare(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "subjects", "candidates", "width",
+        "height", "seed", "anchors", "regions", "constraints",
+        "overlay", "leading_target", "motion"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let subjects = comp_subjects_checked(s, params.clone())
+    if subjects.1 is .Some(e) { return (.None, .Some(e)) }
+    let size = comp_frame_size(params.clone())
+    if size.3 is .Some(e) { return (.None, .Some(e)) }
+    let anchors = comp_parse_anchors(params.clone())
+    if anchors.1 is .Some(e) { return (.None, .Some(e)) }
+    let regions = comp_parse_regions(params.clone())
+    if regions.1 is .Some(e) { return (.None, .Some(e)) }
+    let constraints = comp_parse_constraints(
+        params.clone(), subjects.0, anchors.0)
+    if constraints.1 is .Some(e) { return (.None, .Some(e)) }
+    let options = comp_frame_options(params.clone(), anchors.0, regions.0)
+    if options.1 is .Some(e) { return (.None, .Some(e)) }
+    let raw_candidates = params.clone().field("candidates") ?? return (
+        .None, .Some(invalid_params("candidates is required")))
+    let items = raw_candidates.as_array() ?? return (.None, .Some(
+        invalid_params("candidates must be an array")))
+    if items.len() < 2 || items.len() > composition_max_candidates() {
+        return (.None, .Some(invalid_params(
+            "candidates must name 2..16 candidate frames")))
+    }
+    if size.0 * size.1 * items.len() * (subjects.0.len() + 1) >
+        camera_candidate_max_pixels() * 4 {
+        return (.None, .Some(invalid_params(
+            "composition comparison exceeds the pixel budget; shrink the frame, subjects or candidate set")))
+    }
+    let frames: Vec<CompFrame> = []
+    let outcomes: Vec<CompConstraintOutcome> = []
+    let labels: Vec<str> = []
+    for index in 0..items.len() {
+        let raw = items[index].clone()
+        match raw.clone() {
+            .Object(_) => {}
+            _ => { return (.None, .Some(invalid_params(
+                "each candidate must be an object {label?, camera_id?|physical_camera?, time?, animation?, cloners?}"))) }
+        }
+        if check_known_fields(raw.clone(), [
+            "label", "camera_id", "physical_camera", "camera", "time",
+            "animation", "cloners", "width", "height"
+        ]) is .Some(e) { return (.None, .Some(e)) }
+        // Mismatched resolutions reject: residuals are only comparable
+        // on matched frame evidence.
+        for key in ["width", "height"] {
+            if raw.clone().field(key) is .Some(value) {
+                let wanted = if key == "width" { size.0 } else { size.1 }
+                if value.as_u64() is .Some(n) {
+                    if n != wanted {
+                        return (.None, .Some(invalid_params(
+                            "candidate ${key} ${n} does not match the comparison frame ${wanted}; mismatched resolutions need a mapping")))
+                    }
+                } else {
+                    return (.None, .Some(invalid_params(
+                        "candidate ${key} must be an integer")))
+                }
+            }
+        }
+        if raw.has_field("camera_id") && raw.has_field("physical_camera") {
+            return (.None, .Some(invalid_params(
+                "camera_id and physical_camera are mutually exclusive per candidate")))
+        }
+        let label = "candidate-${index}"
+        if raw.clone().field("label") is .Some(value) {
+            if value.as_text() is .Some(name) {
+                if !valid_session_name(name.clone()) {
+                    return (.None, .Some(invalid_params(
+                        "candidate label must be 1-64 chars of [A-Za-z0-9_.-]")))
+                }
+                label = name
+            } else {
+                return (.None, .Some(invalid_params(
+                    "candidate label must be a string")))
+            }
+        }
+        for seen in labels {
+            if seen == label {
+                return (.None, .Some(invalid_params(
+                    "duplicate candidate label: ${label}")))
+            }
+        }
+        labels.push(label.clone())
+        let measured = comp_measure_frame(
+            s, label, raw.clone(), subjects.0, size.0, size.1, size.2,
+            options.0)
+        if measured.1 is .Some(e) { return (.None, .Some(e)) }
+        let frame = measured.0 ?? return (.None, .Some(rejected(
+            "composition candidate produced no frame")))
+        outcomes.push(comp_evaluate_constraints(
+            frame.clone(), constraints.0, anchors.0))
+        frames.push(frame)
+    }
+    // Ranking is lexicographic over the agent's own constraints:
+    // hard violations, then hard excess, then preference excess.
+    // Per-constraint tradeoffs and the Pareto set stay exposed so a
+    // deliberate asymmetry is never hidden by the ranking.
+    let order: Vec<u64> = []
+    for index in 0..frames.len() { order.push(index) }
+    for i in 0..order.len() {
+        for j in i + 1..order.len() {
+            let a = outcomes[order[i]].clone()
+            let b = outcomes[order[j]].clone()
+            let swap = b.hard_violations < a.hard_violations ||
+                (b.hard_violations == a.hard_violations &&
+                    (b.hard_excess < a.hard_excess ||
+                        (b.hard_excess == a.hard_excess &&
+                            b.preference_excess < a.preference_excess)))
+            if swap {
+                let held = order[i]
+                order[i] = order[j]
+                order[j] = held
+            }
+        }
+    }
+    let ranking: Vec<Json> = []
+    for index in order { ranking.push(Json.Text(labels[index].clone())) }
+    let pareto: Vec<Json> = []
+    for i in 0..frames.len() {
+        let dominated = false
+        for j in 0..frames.len() {
+            if i == j { continue }
+            let all_better_or_equal = true
+            let any_better = false
+            for c in 0..constraints.0.len() {
+                if outcomes[j].excesses[c] > outcomes[i].excesses[c] {
+                    all_better_or_equal = false
+                }
+                if outcomes[j].excesses[c] < outcomes[i].excesses[c] {
+                    any_better = true
+                }
+            }
+            if all_better_or_equal && any_better { dominated = true }
+        }
+        if !dominated { pareto.push(Json.Text(labels[i].clone())) }
+    }
+    let tradeoffs: Vec<Json> = []
+    for c in 0..constraints.0.len() {
+        let best_label = ""
+        let best_excess: f64 = 1.0e18
+        let worst_excess: f64 = 0.0
+        for i in 0..frames.len() {
+            if outcomes[i].excesses[c] < best_excess {
+                best_excess = outcomes[i].excesses[c]
+                best_label = labels[i].clone()
+            }
+            if outcomes[i].excesses[c] > worst_excess {
+                worst_excess = outcomes[i].excesses[c]
+            }
+        }
+        tradeoffs.push(Json.Object([
+            JsonField { key: "constraint", value: Json.Text(
+                constraints.0[c].name.clone()) }
+            JsonField { key: "hard", value: Json.Bool(
+                constraints.0[c].hard) }
+            JsonField { key: "best_candidate", value: Json.Text(best_label) }
+            JsonField { key: "best_weighted_excess", value: Json.Number(
+                best_excess) }
+            JsonField { key: "spread", value: Json.Number(
+                worst_excess - best_excess) }
+        ]))
+    }
+    let candidate_reports: Vec<Json> = []
+    for index in 0..frames.len() {
+        candidate_reports.push(Json.Object([
+            JsonField { key: "label", value: Json.Text(labels[index].clone()) }
+            JsonField { key: "frame", value: frames[index].report.clone() }
+            JsonField { key: "constraint_report", value:
+                outcomes[index].report.clone() }
+        ]))
+    }
+    (.Some(result_with_revision(s, [
+        JsonField { key: "format", value: Json.Text(
+            "blood-composition-compare/1") }
+        JsonField { key: "width", value: json_number(size.0) }
+        JsonField { key: "height", value: json_number(size.1) }
+        JsonField { key: "candidates", value: Json.Array(
+            candidate_reports) }
+        JsonField { key: "ranking", value: Json.Array(ranking) }
+        JsonField { key: "pareto_candidates", value: Json.Array(pareto) }
+        JsonField { key: "tradeoffs", value: Json.Array(tradeoffs) }
+        JsonField { key: "conflicts", value: Json.Array(
+            comp_constraint_conflicts(constraints.0)) }
+        JsonField { key: "meaning", value: Json.Text(
+            "candidates ranked only by the agent's hard constraints then preferences on matched frame evidence; per-constraint tradeoffs and the Pareto set are exposed, there is no beauty score, and nothing was moved") }
+    ])), .None)
+}
