@@ -533,6 +533,34 @@ protocol version 0.2:
   replay/CI/artifacts, blinded professional review and
   dedicated-hardware results remain open for #279.
 
+### M42 multi-shot direction (direction.blood, #282)
+
+- **Edit/preview/inspect**: `sequence.edit` edits an authored
+  shot list (stable IDs, storyboard panels, blocking, subject
+  roles over shared assets, shot-local overrides, camera takes,
+  half-open source ranges, timeline ticks, handles, transition
+  curves) with trim, ripple-trim, reorder, move, insert,
+  remove, split, set-transition and set-override, atomically
+  under an `expected_digest` guard; handles, missing cameras
+  and overlaps validate before publishing, and the result
+  carries the edited asset, an undo descriptor, changed/
+  unchanged shots and invalidated ranges. `sequence.preview`
+  maps rational sequence time to shot time with half-open
+  ranges, builds the animatic frame map from storyboard
+  panels, replaces individual previews with delivery frames,
+  resets temporal caches at hard cuts and composites dissolves
+  in linear light. `sequence.inspect` reports eyelines,
+  action-axis crossings, motion direction, pose, prop state,
+  projected scale and lighting across every cut with frame
+  pairs, uncertainty and scoped exceptions, plus storyboard/
+  animatic/final stage comparison and pacing statistics.
+  See docs/direction.md.
+- Limits: frame maps and continuity measurements, not rendered
+  pixels or taste; the descriptor is not yet a persisted
+  authored asset, and independent pacing review plus
+  storyboard/animatic/final playback comparison remain open
+  for #282.
+
 ### M28 limitations
 
 - Journal restore replays render/sequence checkpoints by recomputing
