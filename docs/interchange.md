@@ -212,3 +212,73 @@ USDA timeSamples round-trip, protocol package/thumbnail/cache/
 animated-USDA. No acceptance checkbox closed: independent/human
 visual review, dedicated-hardware budgets (#169) and the
 cross-domain gap audit remain.
+
+## M27 slice 3 (issue #170)
+
+- **Authored animation document.** `blood-animation/1`
+  (`Scene.export_animation_authored` /
+  `Scene.import_animation_authored`) carries the full authored
+  animation — layer stacks with keys, tangents, interpolation and
+  extrapolation, clip maps, drivers, constraints, markers, takes
+  and captured bases — using the same record encoding as
+  `blood-project/1`, so the formats cannot drift. Import is
+  staged-clone atomic, takes per-kind target offsets (object /
+  material / light / camera / rig) for appended scenes, remaps
+  binding, driver, expression-dependency and constraint targets,
+  and range-checks every slot against the receiving scene;
+  malformed or out-of-range documents leave the scene untouched.
+  Protocol: `io.export`/`io.import` format `animation`.
+- **Layered animation beyond sampled export.** Sampled glTF/USDA
+  channels are still written for other tools, but when every
+  animation is embeddable the authored records ride along:
+  glTF root `extras.blood_animations` (object/material/light/
+  camera slots) and animated-USDA `custom string blood:animation`
+  (object/material/camera slots; USDA carries no lights). Import
+  prefers the authored records and skips sampled binding creation;
+  malformed embedded data rejects the whole import rather than
+  silently falling back. Rig-channel animation never embeds —
+  containers do not reconstruct rig identity — and stays sampled
+  (loss-reported). Camera channels, which sampled glTF drops,
+  survive through the extras.
+- **Animated USDA cameras.** `export_usda_animated` now writes
+  Camera prims with static lens fields plus `xformOp:transform`,
+  `focalLength`, `fStop`, `focusDistance`, `blood:iso`,
+  `blood:shiftX/Y` and `blood:target` timeSamples. Static USDA
+  cameras gain `fStop`, `focusDistance`, `blood:iso`,
+  `blood:shiftX/Y`, `blood:target` and `blood:up` for exact
+  round-trip. Import accepts camera timeSamples with or without
+  the authored block (transform origin → eye channels, focal ×10
+  to mm), attribute order inside a Camera prim no longer matters,
+  and constant aperture/clipping samples fold into the static
+  camera while varying ones reject — no animation channel carries
+  sensor size or clipping. Distortion/DoF extras (bokeh, chromatic
+  aberration, flare, vignette, anamorphic, tilt, rolling shutter)
+  do not transfer in USDA/glTF camera prims.
+- **Named-attribute export.** USDA meshes carry named attributes
+  as primvars: scalar → `float[] primvars:<name>`, color →
+  `color3f[] primvars:<name>`, interpolation vertex / faceVarying
+  / uniform for vertex / corner / face domains. The exact name,
+  kind and authored mask (when any element is unauthored; values
+  zero-filled) ride in `blood:attr_*` / `blood:attr_kind_*` /
+  `blood:authored_*` metadata, so names needing sanitization and
+  `.None` holes round-trip exactly; `st` is reserved for UVs.
+  Attributes whose domain size differs from the evaluated
+  geometry are omitted and loss-reported, never resampled. Import
+  also accepts external primvars without metadata (domain from
+  interpolation, or inferred by element count), and rejects
+  constant interpolation, count mismatches, kind mismatches and
+  duplicate name+kind atomically. glTF `_NAME` custom attributes,
+  PLY named properties and scene-JSON attributes remain open.
+
+Evidence: `interchange3_tests.blood` (12 tests) — authored
+document round-trip with layers/clip/driver/marker/take and
+evaluation sweep, import offsets and malformed atomicity,
+animated USDA camera prims with authored embed, external sampled
+camera timeSamples, aperture-sample fold/reject, primvar
+round-trip with masks and sanitized names, external primvars and
+bad-shape rejection, glTF extras beside sampled channels,
+malformed-extras rejection, light-channel embed rules, static
+camera lens round-trip, protocol animation export/import/losses.
+Production smoke: `interchange3_smoke` (exit 191). No acceptance
+checkbox closed: independent/human visual review and
+dedicated-hardware budgets (#169) remain.
