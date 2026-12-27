@@ -129,6 +129,57 @@ topology or visibility changed the identity set it returns `.None`
 and leaves the index untouched at its old revision; rebuild with
 `query_index()`.
 
+## Subject masks and ambiguous coverage (M11 acceptance depth)
+
+`perception2.blood` exposes the visible-versus-isolated masks
+#195/#196 need, through `Scene.subject_mask` and the read-only
+`observe.mask` operation (plain perspective/orthographic camera;
+physical, GI, temporal and camera-output requests reject
+explicitly). The subject is rendered in the full scene and again
+isolated (every other object hidden in a clone, ancestors kept so
+the world pose is unchanged; the live scene is not mutated), and
+each pixel is classified:
+
+- **visible** — full-scene center ray hits the subject;
+- **isolated** — center ray hits the subject alone (its silhouette);
+- **occluded** — isolated hit, full-scene center ray hits another
+  object: something is provably in front;
+- **ambiguous** — isolated hit, full-scene center ray misses but
+  sample coverage is positive: samples hit something at the
+  silhouette edge and center-ray evidence cannot attribute it;
+- **unattributed coverage** — center miss with positive coverage
+  the isolated subject does not explain.
+
+The state is one of `visible`, `partially_occluded`,
+`fully_occluded`, `cropped` (isolated silhouette touches the frame
+border), `ambiguous_only` (no visible center pixels, only ambiguous
+coverage), `not_observed` (no isolated pixels: out of frame, behind
+the camera or sub-pixel — unknown, not absent), `hidden` or
+`deleted` (authored facts; the isolated mask still measures the
+would-be silhouette). Counts, visible fraction of isolated/frame,
+bounding boxes, centroids and visible depth range accompany
+optional row-major 0/1 mask arrays.
+
+`coverage_ambiguity(image)` bounds the whole frame: the true
+covered fraction lies between the center-hit fraction and that
+plus the ambiguous fraction; no single number inside the interval
+is claimed. `Scene.subject_projection` adds frame-bound projection
+evidence — evaluated world bounds, size in meters, the eight bounds
+corners projected through the observation camera with axial depths
+(corners behind the eye plane or outside near/far are invalid,
+never clamped), corners in frame, cropped flag and projected
+extent in pixels. `observe.mask` returns all of this with the bound
+observation identity, so a repair planned from a mask is stale-
+checked like any other observation.
+
+Validated in `perception2_tests.blood`: unoccluded, fully and
+partially occluded, cropped, center-miss ambiguous (hand-built and
+real silhouette), hidden/deleted/behind-camera, off-axis tilted
+camera with axial-depth unproject round-trip, orthographic area
+against world size, and the 10m giant / 1.8m human / 0.9m goat
+fixture (world and projected scale, ground contact, occlusion,
+mask-centroid motion).
+
 ## Limitations
 
 - The protocol rebuilds the query index per call; `refit` is an
@@ -143,5 +194,11 @@ and leaves the index untouched at its old revision; rebuild with
   authored winding — run `inspect.defects` first.
 - Motion vectors are rigid-delta correspondence; deforming surfaces
   invalidate where the landing face differs rather than tracking
-  material points through deformation. Per-object coverage fractions
-  are center-ray based (sample coverage is not attributed per object).
+  material points through deformation.
+- Subject masks are center-ray classes: sample coverage inside a
+  pixel is attributed only as ambiguous/unattributed, never split
+  per object (that needs per-sample ID accumulation). Isolated
+  renders cost one extra render per subject. Bounds projection uses
+  the evaluated-geometry AABB, so projected extent overestimates
+  non-box silhouettes. Independent visual review and
+  dedicated-hardware timing remain open.
