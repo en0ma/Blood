@@ -1511,6 +1511,73 @@ class TextSlice2(unittest.TestCase):
 
 
 
+class ClothHairSlice3(unittest.TestCase):
+    """M22 slice 3 (#165): convex coupling, tear retriangulation,
+    attachment substeps, strand shading over the protocol."""
+
+    def test_cloth_hair_slice3_ops(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        lines = [
+            call(1, "garment.create",
+                 {"expected_revision": 0, "cols": 7, "rows": 7,
+                  "pin_edge": 0, "ccd": True,
+                  "tear_retriangulate": True, "tear_threshold": 1.5,
+                  "attachment_substeps": 4}),
+            call(2, "garment.add_rigid",
+                 {"expected_revision": 2, "garment": 0,
+                  "shape": "convex",
+                  "vertices": [[0.1, 1.1, 0.1], [0.5, 1.1, 0.1],
+                               [0.5, 1.5, 0.1], [0.1, 1.5, 0.1],
+                               [0.1, 1.1, 0.5], [0.5, 1.1, 0.5],
+                               [0.5, 1.5, 0.5], [0.1, 1.5, 0.5]],
+                  "faces": [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                            [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2],
+                            [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5]],
+                  "mass": 1.5, "friction": 0.5}),
+            call(3, "garment.add_rigid",
+                 {"expected_revision": 3, "garment": 0,
+                  "shape": "convex",
+                  "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 0],
+                               [0, 0, 1]],
+                  "faces": [[0, 2, 1], [0, 1, 3], [0, 3, 2]]}),
+            call(4, "garment.step",
+                 {"expected_revision": 3, "garment": 0, "steps": 30,
+                  "bake": True}),
+            call(5, "garment.inspect", {"garment": 0}),
+            call(6, "hair.create",
+                 {"expected_revision": 4,
+                  "guides": [{"face": 6,
+                              "barycentric": [0.34, 0.33, 0.33],
+                              "seed": 3, "length": 0.3}],
+                  "children_per_guide": 4,
+                  "shade_root": [0.1, 0.05, 0.02],
+                  "shade_tip": [0.8, 0.6, 0.4],
+                  "shade_roughness": 0.35}),
+            call(7, "hair.step",
+                 {"expected_revision": 6, "hair": 0, "steps": 10}),
+            call(8, "hair.inspect", {"hair": 0}),
+            call(9, "server.shutdown"),
+        ]
+        proc = run_engine(
+            ["serve"],
+            "\n".join(json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(out[1]["result"]["shape"], "convex")
+        self.assertAlmostEqual(out[1]["result"]["volume"], 0.064,
+                               places=9)
+        self.assertIn("error", out[2])  # open hull rejected
+        inspect = out[4]["result"]
+        self.assertEqual(inspect["rigid_convex"], 1)
+        self.assertEqual(inspect["attachment_substeps"], 4)
+        self.assertIn("retriangulations", inspect)
+        hair = out[7]["result"]
+        self.assertTrue(hair["shade_authored"])
+        self.assertAlmostEqual(hair["shade_roughness"], 0.35, places=9)
+
+
 class McpAdapter(unittest.TestCase):
     def run_mcp(self, messages):
         proc = subprocess.run(
