@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 211)
+        self.assertEqual(data["evidence"]["operation_count"], 214)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 211)
+        self.assertEqual(out[3]["result"]["operation_count"], 214)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2182,6 +2182,83 @@ class LoopableM35(unittest.TestCase):
         self.assertTrue(report["shutter"]["crosses_wrap"])
         self.assertTrue(report["retime"]["retimed_closes"])
         self.assertFalse(out[3]["result"]["closes"])
+
+
+class WorldM37(unittest.TestCase):
+    """M37 world building (#276): bind/build/inspect."""
+
+    def test_world_ops(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        asset = {
+            "seed": 7, "tile_size": 10, "tiles_x": 3, "tiles_y": 3,
+            "resolution": 8,
+            "terrain": {"amplitude": 2.5, "frequency": 0.06,
+                        "erosion_iterations": 6, "sea_level": -1.5},
+            "paths": {
+                "nodes": [{"id": "a", "x": 2, "z": 15},
+                          {"id": "b", "x": 15, "z": 15},
+                          {"id": "c", "x": 28, "z": 15},
+                          {"id": "d", "x": 15, "z": 3}],
+                "edges": [{"id": "m1", "from": "a", "to": "b", "width": 3},
+                          {"id": "m2", "from": "b", "to": "c", "width": 3},
+                          {"id": "br", "from": "b", "to": "d", "width": 2}],
+            },
+            "assemblies": [{
+                "name": "storefront", "kind": "storefront",
+                "x": 10, "z": 10, "width": 6, "depth": 5,
+                "sockets": [{"name": "sign", "dy": 3, "dz": 2}],
+                "parts": [
+                    {"name": "shell", "layer": "primary", "y": 2,
+                     "support_y": 0, "scale": 4, "material": "brick",
+                     "seed": 3, "footprint": 5, "triangles": 400},
+                    {"name": "awning", "layer": "tertiary",
+                     "parent": "shell", "y": 3.9, "z": 2.4,
+                     "support_y": 3.0, "scale": 0.8,
+                     "material": "canvas", "seed": 5,
+                     "footprint": 2, "triangles": 60},
+                ],
+            }],
+            "scatter": {"species": [{
+                "name": "pine", "density": 0.7, "spacing": 2.5,
+                "max_slope": 0.8, "min_elevation": -1, "seed": 11,
+                "geometry": "pine", "triangles": 220,
+                "base_scale": 3}]},
+        }
+        lines = [
+            call(1, "world.bind", {"asset": asset}),
+            call(2, "world.build", {"asset": asset}),
+            call(3, "world.build", {"asset": asset,
+                                    "reverse_tiles": True,
+                                    "instance_limit": 0}),
+            call(4, "world.inspect", {
+                "asset": asset, "repair_floating": True,
+                "path_edit": {"node": "d", "dx": 1, "dz": 0},
+                "traversal": [[2, 15], [15, 15], [28, 15]]}),
+            call(5, "server.shutdown"),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertNotIn("error", entry, entry)
+        self.assertTrue(out[0]["result"]["paths"]["required_connected"])
+        built = out[1]["result"]
+        self.assertEqual(len(built["tiles"]), 9)
+        self.assertEqual(built["border_crack_max"], 0)
+        self.assertGreater(built["instance_count"], 0)
+        self.assertEqual(built["instances_digest"],
+                         out[2]["result"]["instances_digest"])
+        report = out[3]["result"]
+        self.assertTrue(report["order_comparison"]["tile_digests_match"])
+        self.assertEqual(report["order_comparison"]["duplicate_instances"], 0)
+        self.assertEqual(report["placement_collisions"], 0)
+        self.assertTrue(
+            report["path_edit"]["unaffected_instances_match"])
+        self.assertEqual(
+            len(report["assemblies"][0]["repaired"]), 1)
 
 
 if __name__ == "__main__":
