@@ -2810,7 +2810,7 @@ class CompositingM38(unittest.TestCase):
         self.assertEqual(out[1]["result"]["vertices"], 12)
         # Closed housing has no boundary loops to bridge.
         self.assertIn("error", out[2], out[2])
-        self.assertEqual(out[3]["result"]["total"], 245)
+        self.assertEqual(out[3]["result"]["total"], 248)
         names = [op["name"] for op in out[3]["result"]["operations"]]
         for name in ("modeling.bevel", "modeling.bridge",
                      "modeling.bridge_loops"):
