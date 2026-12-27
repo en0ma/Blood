@@ -3106,6 +3106,140 @@ class MoGraphMultiSource(unittest.TestCase):
         self.assertIn("error", out[5])
 
 
+class ProtocolM12(unittest.TestCase):
+    """M12 acceptance depth (#115): the same stale-revision conflict
+    carries the same structured recovery contract on serve, CLI
+    script, MCP and HTTP adapters, recovery-then-retry succeeds on
+    each, and scene.query is bounded/paginated."""
+
+    def assert_stale_recovery(self, error):
+        self.assertEqual(error["code"], -32001)
+        data = error["data"]
+        self.assertEqual(data["kind"], "stale_revision")
+        self.assertTrue(data["retryable"])
+        self.assertEqual(data["current_revision"], 1)
+        self.assertEqual(data["recovery"]["action"],
+                         "reread_revision_and_retry")
+        self.assertTrue(data["recovery"]["retryable"])
+        self.assertIn("scene.describe", data["recovery"]["reread"])
+
+    def test_conflict_recovery_across_adapters(self):
+        create = {"jsonrpc": "2.0", "id": 1,
+                  "method": "object.create_box",
+                  "params": {"expected_revision": 0, "size": [1, 1, 1]}}
+        stale = {"jsonrpc": "2.0", "id": 2,
+                 "method": "object.create_box",
+                 "params": {"expected_revision": 0, "size": [2, 2, 2]}}
+        retry = {"jsonrpc": "2.0", "id": 3,
+                 "method": "object.create_box",
+                 "params": {"expected_revision": 1, "size": [2, 2, 2]}}
+        # serve (stdio JSON-RPC)
+        proc = run_engine(["serve"], "\n".join(
+            json.dumps(x) for x in [create, stale, retry]) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assert_stale_recovery(out[1]["error"])
+        self.assertEqual(out[2]["result"]["object"], 1)
+        # CLI script file: identical error object, identical recovery.
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "conflict.jsonl")
+            with open(script, "w") as fh:
+                fh.write("\n".join(
+                    json.dumps(x) for x in [create, stale, retry]) + "\n")
+            proc = run_engine(["script", script])
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assert_stale_recovery(out[1]["error"])
+        self.assertEqual(out[2]["result"]["object"], 1)
+        # MCP: explicit stale expected_revision surfaces the same
+        # error JSON in the tool result text; retry succeeds.
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "tools", "blood_mcp.py")],
+            input="\n".join(json.dumps(m) for m in [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"protocolVersion": "2024-11-05"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "blood_object_create_box",
+                            "arguments": {"size": [1, 1, 1]}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "blood_object_create_box",
+                            "arguments": {"size": [2, 2, 2],
+                                          "expected_revision": 0}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": {"name": "blood_object_create_box",
+                            "arguments": {"size": [2, 2, 2],
+                                          "expected_revision": 1}}},
+            ]) + "\n", text=True, capture_output=True, timeout=60,
+            env={**os.environ, "BLOOD_ENGINE": ENGINE})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertTrue(out[2]["result"]["isError"])
+        self.assert_stale_recovery(
+            json.loads(out[2]["result"]["content"][0]["text"]))
+        self.assertFalse(out[3]["result"]["isError"])
+        # HTTP: same body through the transport app with a real engine.
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import blood_http
+        from blood_mcp import Engine
+        engine = Engine([ENGINE, "serve"])
+        try:
+            app = blood_http.BloodHttp("secret-token", engine=engine)
+            headers = {"authorization": "Bearer secret-token",
+                       "content-type": "application/json"}
+            status, body = app.handle(
+                "POST", "/rpc", headers, json.dumps(create).encode())
+            self.assertEqual(status, 200, body)
+            status, body = app.handle(
+                "POST", "/rpc", headers, json.dumps(stale).encode())
+            self.assertEqual(status, 200, body)
+            self.assert_stale_recovery(body["error"])
+            status, body = app.handle(
+                "POST", "/rpc", headers, json.dumps(retry).encode())
+            self.assertEqual(body["result"]["object"], 1)
+        finally:
+            engine.close()
+
+    def test_bounded_semantic_query(self):
+        entities = [{"id": f"e{i:03d}", "scope": "film"}
+                    for i in range(300)]
+        asset = {"revision": 1,
+                 "scopes": [{"id": "film", "kind": "project"}],
+                 "entities": entities,
+                 "roles": [{"entity": e["id"], "role": "hero"}
+                           for e in entities]}
+        lines = [
+            {"jsonrpc": "2.0", "id": 1, "method": "scene.query",
+             "params": {"asset": asset, "role": "hero"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "scene.query",
+             "params": {"asset": asset, "role": "hero", "limit": 64,
+                        "offset": 256}},
+            {"jsonrpc": "2.0", "id": 3, "method": "scene.query",
+             "params": {"asset": asset, "role": "hero", "limit": 0}},
+            {"jsonrpc": "2.0", "id": 4, "method": "protocol.conformance",
+             "params": {}},
+        ]
+        proc = run_engine(["serve"], "\n".join(
+            json.dumps(x) for x in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        first = out[0]["result"]
+        self.assertEqual(first["matched_count"], 300)
+        self.assertEqual(first["returned_count"], 128)
+        self.assertTrue(first["truncated"])
+        self.assertEqual(first["next_offset"], 128)
+        page = out[1]["result"]
+        self.assertEqual(page["returned_count"], 44)
+        self.assertFalse(page["truncated"])
+        self.assertIsNone(page["next_offset"])
+        self.assertEqual(page["matched"][0]["id"], "e256")
+        self.assertIn("error", out[2])
+        checks = {c["name"]: c["passed"]
+                  for c in out[3]["result"]["checks"]}
+        self.assertTrue(checks["conflict_recovery_contract"])
+        self.assertTrue(checks["bounded_semantic_query"])
+        self.assertTrue(out[3]["result"]["conforming"])
+
+
+
 
 
 if __name__ == "__main__":
