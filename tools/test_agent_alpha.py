@@ -2638,6 +2638,30 @@ class CompositingM38(unittest.TestCase):
                      "handles": 2, "mean": [0.55, 0.42, 0.31],
                      "alpha_coverage": 0.9}],
                     "changed_cut_frame": 6}}),
+            call(4, "server.shutdown"),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertNotIn("error", entry, entry)
+        bound = out[0]["result"]
+        self.assertEqual(bound["format"], "blood-comp-bind/1")
+        self.assertEqual(len(bound["nodes"]), 5)
+        rendered = out[1]["result"]
+        self.assertEqual(rendered["format"], "blood-comp-render/1")
+        self.assertLess(rendered["tile_max_diff"], 1e-6)
+        self.assertTrue(rendered["temporal"]["used"])
+        self.assertEqual(len(rendered["rgba"]), 32)
+        report = out[2]["result"]
+        self.assertTrue(report["probes"]["hdr_preserved"])
+        self.assertTrue(report["probes"]["zero_alpha_protected"])
+        self.assertTrue(report["sequence"]["publishable"])
+        self.assertEqual(report["shots"]["problems"], [])
+        self.assertEqual(len(report["shots"]["rerender_ranges"]), 2)
+
+
 class DirectionM42(unittest.TestCase):
     """M42 multi-shot direction (#282): edit/preview/inspect."""
 
@@ -2706,20 +2730,6 @@ class DirectionM42(unittest.TestCase):
         out = [json.loads(l) for l in proc.stdout.splitlines()]
         for entry in out:
             self.assertNotIn("error", entry, entry)
-        bound = out[0]["result"]
-        self.assertEqual(bound["format"], "blood-comp-bind/1")
-        self.assertEqual(len(bound["nodes"]), 5)
-        rendered = out[1]["result"]
-        self.assertEqual(rendered["format"], "blood-comp-render/1")
-        self.assertLess(rendered["tile_max_diff"], 1e-6)
-        self.assertTrue(rendered["temporal"]["used"])
-        self.assertEqual(len(rendered["rgba"]), 32)
-        report = out[2]["result"]
-        self.assertTrue(report["probes"]["hdr_preserved"])
-        self.assertTrue(report["probes"]["zero_alpha_protected"])
-        self.assertTrue(report["sequence"]["publishable"])
-        self.assertEqual(report["shots"]["problems"], [])
-        self.assertEqual(len(report["shots"]["rerender_ranges"]), 2)
         self.assertEqual(out[0]["result"]["total_ticks"], 138)
         self.assertEqual(out[1]["result"]["total_ticks"], 126)
         self.assertIn("undo", out[1]["result"])
