@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 225)
+        self.assertEqual(data["evidence"]["operation_count"], 228)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 225)
+        self.assertEqual(out[3]["result"]["operation_count"], 228)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2103,7 +2103,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 225)
+        self.assertEqual(out[4]["result"]["operation_count"], 228)
 
 
 class ProductivityM39(unittest.TestCase):
@@ -2190,7 +2190,7 @@ class ProductivityM39(unittest.TestCase):
             merged["merged"]["lighting"]["intensity"], 1.2)
         self.assertEqual(
             merged["merged"]["framing"]["height"], 0.4)
-        self.assertEqual(out[6]["result"]["operation_count"], 225)
+        self.assertEqual(out[6]["result"]["operation_count"], 228)
 
 
 class McpAdapter(unittest.TestCase):
@@ -2470,6 +2470,63 @@ class WorldM37(unittest.TestCase):
             report["path_edit"]["unaffected_instances_match"])
         self.assertEqual(
             len(report["assemblies"][0]["repaired"]), 1)
+
+
+class QualityM40(unittest.TestCase):
+    """M40 visual quality (#279): bind/compare/inspect."""
+
+    def test_quality_ops(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        fixture = {
+            "name": "product-fixture", "domain": "product",
+            "brief_version": "brief/3", "seed": 7,
+            "engine_build": "blood-test", "renderer": "path/2",
+            "camera": "cam-main", "resolution": [1920, 1080],
+            "frames": 120, "passes": ["linear", "preview", "id"],
+            "assets": [{"name": "hero", "permission": "owned"}],
+            "expected_digest": "exp-product",
+        }
+        def frame(index, level):
+            return {"index": index, "digest": f"f{index}",
+                    "luminance": [level] * 4, "id_mask": [1, 1, 2, 2],
+                    "normals": [0, 0, 1] * 4, "assets": ["hero"],
+                    "timestamp": index}
+        frames = {"frames": [frame(i, 0.20 + 0.02 * i)
+                             for i in range(4)]}
+        lines = [
+            call(1, "quality.bind",
+                 {"asset": {"commit": "test", "fixtures": [fixture]}}),
+            call(2, "quality.compare",
+                 {"fixture": "product-fixture", "baseline": frames,
+                  "candidate": frames}),
+            call(3, "quality.compare",
+                 {"baseline": frames, "candidate": frames,
+                  "inject": ["incorrect_normals", "missing_asset",
+                             "uv_stretch", "stale_frame", "flicker",
+                             "color_mismatch"]}),
+            call(4, "quality.inspect", {}),
+            call(5, "server.shutdown"),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertNotIn("error", entry, entry)
+        self.assertEqual(out[0]["result"]["fixture_count"], 1)
+        self.assertFalse(out[0]["result"]["six_domain_complete"])
+        self.assertTrue(out[1]["result"]["passed"])
+        injected = out[2]["result"]
+        self.assertFalse(injected["passed"])
+        failed = {c["name"] for c in injected["checks"]
+                  if c["status"] == "fail"}
+        self.assertTrue({"normal_direction", "asset_presence",
+                         "uv_stretch", "stale_frame", "flicker",
+                         "delivery_colour"} <= failed)
+        self.assertFalse(out[3]["result"]["passing"])
+        self.assertIn("commit", out[3]["result"]["missing_evidence"])
 
 
 if __name__ == "__main__":
