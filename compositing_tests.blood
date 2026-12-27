@@ -1,0 +1,348 @@
+namespace spatial
+
+// M38 compositing matrix (#277): socket/graph compilation with
+// cycle and socket-kind rejection, premultiplied over/grade/LUT
+// with zero-alpha protection and ID/depth preservation, mattes
+// and masks, depth/lens/glow/blur with padded-tile equality and
+// cache keys, temporal history across cuts/gaps/disocclusion,
+// sequence checkpoint publication, shot-manifest continuity and
+// selective re-render, regrade reuse, transfer/primaries
+// conversion, grain determinism, data-window overscan, and the
+// rejection matrix (corrupt LUT, mixed timebase, missing pass).
+
+fn cmp_num(value: Json, key: str) -> f64 {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_f64() is .Some(n) { return n }
+    }
+    -1.0e18
+}
+
+fn cmp_obj(value: Json, key: str) -> Json {
+    value.clone().field(key) ?? Json.Null
+}
+
+fn cmp_arr(value: Json, key: str) -> Vec<Json> {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_array() is .Some(items) { return items }
+    }
+    []
+}
+
+fn cmp_close(a: f64, b: f64) -> bool { (a - b).abs() < 0.000001 }
+
+// 4x2 beauty + depth passes. Left half opaque red-ish HDR,
+// right half half-transparent green over nothing.
+fn cmp_asset() -> str {
+    r#"{"width":4,"height":2,"fps_num":24,"fps_den":1,"start_frame":1,"frame_count":10,"transfer":"linear","primaries":"rec709","alpha":"premultiplied","passes":[{"name":"beauty","kind":"beauty","required":true},{"name":"depth","kind":"depth","required":false}],"nodes":[{"name":"src","kind":"source","pass":"beauty"},{"name":"bg","kind":"constant","color":[0,0,1,1]},{"name":"comp","kind":"over","inputs":["src","bg"]},{"name":"graded","kind":"grade","inputs":["comp"],"p":[0,1,1,1,1,0.18]},{"name":"lut","kind":"lut","inputs":["graded"],"lut_size":5,"lut_identity":true,"p":[0,1,1]}],"output":"lut","cuts":[5]}"#
+}
+
+fn cmp_passes() -> str {
+    r#"{"beauty":{"rgba":[2,0.5,0.25,1, 2,0.5,0.25,1, 0,0.5,0,0.5, 0,0.5,0,0.5, 2,0.5,0.25,1, 2,0.5,0.25,1, 0,0.5,0,0.5, 0,0.5,0,0.5],"depth":[2,2,6,6,2,2,6,6],"id":[7,7,9,9,7,7,9,9],"motion":[0,0,0,0,1,0,1,0,0,0,0,0,1,0,1,0]},"depth":{"rgba":[0.2,0.2,0.2,1,0.2,0.2,0.2,1,0.6,0.6,0.6,1,0.6,0.6,0.6,1,0.2,0.2,0.2,1,0.2,0.2,0.2,1,0.6,0.6,0.6,1,0.6,0.6,0.6,1],"depth":[2,2,6,6,2,2,6,6]}}"#
+}
+
+test "comp bind compiles sockets and rejects bad graphs" {
+    let session = ProtocolSession.new()
+    let bound = aw_exec(mut session, "comp.bind",
+        "{\"asset\":${cmp_asset()}}")
+    assert bound.1 == 0
+    assert aw_text(bound.0.clone(), "format") == "blood-comp-bind/1"
+    assert aw_u64(bound.0.clone(), "width") == 4
+    assert cmp_arr(bound.0.clone(), "nodes").len() == 5
+    assert cmp_arr(bound.0.clone(), "passes").len() == 2
+    let passes = cmp_arr(bound.0.clone(), "passes")
+    assert aw_text(passes[1].clone(), "socket") == "depth"
+    assert aw_text(bound.0.clone(), "digest").len() > 8
+    // Cycle rejects.
+    let cyclic = aw_exec(mut session, "comp.bind",
+        r#"{"asset":{"width":2,"height":2,"passes":[],"nodes":[{"name":"a","kind":"grade","inputs":["b"]},{"name":"b","kind":"grade","inputs":["a"]}]}}"#)
+    assert cyclic.1 != 0
+    // Color image into a depth socket rejects.
+    let socket = aw_exec(mut session, "comp.bind",
+        r#"{"asset":{"width":2,"height":2,"passes":[{"name":"beauty","kind":"beauty"}],"nodes":[{"name":"src","kind":"source","pass":"beauty"},{"name":"fog","kind":"depth_fog","inputs":["src","src"]}]}}"#)
+    assert socket.1 != 0
+    // Corrupt LUT (wrong table length) rejects.
+    let lut = aw_exec(mut session, "comp.bind",
+        r#"{"asset":{"width":2,"height":2,"passes":[{"name":"beauty","kind":"beauty"}],"nodes":[{"name":"src","kind":"source","pass":"beauty"},{"name":"l","kind":"lut","inputs":["src"],"lut_size":2,"lut":[0,0,0,1,1,1]}]}}"#)
+    assert lut.1 != 0
+    // Undeclared pass and unknown kind reject.
+    let pass = aw_exec(mut session, "comp.bind",
+        r#"{"asset":{"width":2,"height":2,"passes":[],"nodes":[{"name":"src","kind":"source","pass":"nope"}]}}"#)
+    assert pass.1 != 0
+    let kind = aw_exec(mut session, "comp.bind",
+        r#"{"asset":{"width":2,"height":2,"passes":[],"nodes":[{"name":"x","kind":"warp","inputs":[]}]}}"#)
+    assert kind.1 != 0
+    // Data window not containing display rejects.
+    let window = aw_exec(mut session, "comp.bind",
+        r#"{"asset":{"width":4,"height":4,"data_window":[1,0,4,4],"passes":[],"nodes":[{"name":"c","kind":"constant","color":[1,0,0,1]}]}}"#)
+    assert window.1 != 0
+}
+
+test "comp render over grade lut preserves hdr ids and depth" {
+    let session = ProtocolSession.new()
+    let rendered = aw_exec(mut session, "comp.render",
+        "{\"asset\":${cmp_asset()},\"frame\":1,\"passes\":${cmp_passes()},\"include_aux\":true}")
+    assert rendered.1 == 0
+    assert aw_text(rendered.0.clone(), "format") ==
+        "blood-comp-render/1"
+    let rgba = cmp_arr(rendered.0.clone(), "rgba")
+    assert rgba.len() == 32
+    // Opaque HDR red survives identity grade + identity LUT
+    // (LUT domain clamps its input, so red saturates at 1).
+    assert cmp_close(rgba[0].clone().as_f64() ?? -1.0, 1.0)
+    assert cmp_close(rgba[3].clone().as_f64() ?? -1.0, 1.0)
+    // Half green over blue: (0, 0.5, 0.5, 1).
+    assert cmp_close(rgba[8].clone().as_f64() ?? -1.0, 0.0)
+    assert cmp_close(rgba[9].clone().as_f64() ?? -1.0, 0.5)
+    assert cmp_close(rgba[10].clone().as_f64() ?? -1.0, 0.5)
+    assert cmp_close(rgba[11].clone().as_f64() ?? -1.0, 1.0)
+    let ids = cmp_arr(rendered.0.clone(), "id")
+    assert cmp_close(ids[0].clone().as_f64() ?? -1.0, 7.0)
+    assert cmp_close(ids[2].clone().as_f64() ?? -1.0, 9.0)
+    let depth = cmp_arr(rendered.0.clone(), "depth")
+    assert cmp_close(depth[2].clone().as_f64() ?? -1.0, 6.0)
+    let stats = cmp_obj(rendered.0.clone(), "stats")
+    assert cmp_close(cmp_num(stats.clone(), "alpha_coverage"), 1.0)
+    assert aw_u64(stats.clone(), "distinct_ids") == 2
+    // Deterministic digest.
+    let again = aw_exec(mut session, "comp.render",
+        "{\"asset\":${cmp_asset()},\"frame\":1,\"passes\":${cmp_passes()},\"include_pixels\":false}")
+    assert aw_text(again.0.clone(), "digest") ==
+        aw_text(rendered.0.clone(), "digest")
+}
+
+test "comp zero alpha and straight alpha handling" {
+    assert comp_premultiply(5.0, 5.0, 5.0, 0.0) == (0.0, 0.0, 0.0, 0.0)
+    let over = comp_over((5.0, 5.0, 5.0, 0.0), (0.2, 0.4, 0.6, 1.0))
+    assert cmp_close(over.0, 0.2) && cmp_close(over.3, 1.0)
+    let session = ProtocolSession.new()
+    let asset = r#"{"width":2,"height":1,"alpha":"straight","passes":[{"name":"beauty","kind":"beauty"}],"nodes":[{"name":"src","kind":"source","pass":"beauty"}]}"#
+    let rendered = aw_exec(mut session, "comp.render",
+        "{\"asset\":${asset},\"passes\":{\"beauty\":{\"rgba\":[1,0,0,0.5, 9,9,9,0]}}}")
+    assert rendered.1 == 0
+    let rgba = cmp_arr(rendered.0.clone(), "rgba")
+    assert cmp_close(rgba[0].clone().as_f64() ?? -1.0, 0.5)
+    assert cmp_close(rgba[4].clone().as_f64() ?? -1.0, 0.0)
+    assert cmp_close(rgba[7].clone().as_f64() ?? -1.0, 0.0)
+}
+
+test "comp mattes masks and depth effects" {
+    // Keyer: green screen keys out, red stays.
+    let keyed = comp_key_matte((0.0, 1.0, 0.0, 1.0),
+        (0.0, 1.0, 0.0), 0.1, 0.1)
+    assert cmp_close(keyed, 0.0)
+    let kept = comp_key_matte((1.0, 0.0, 0.0, 1.0),
+        (0.0, 1.0, 0.0), 0.1, 0.1)
+    assert cmp_close(kept, 1.0)
+    let session = ProtocolSession.new()
+    let asset = r#"{"width":4,"height":2,"passes":[{"name":"beauty","kind":"beauty"}],"nodes":[{"name":"src","kind":"source","pass":"beauty"},{"name":"sel","kind":"id_matte","inputs":["src"],"p":[7,0.5]},{"name":"masked","kind":"mask_apply","inputs":["src","sel"]},{"name":"fog","kind":"depth_fog","inputs":["masked"],"p":[2,6,1],"color":[1,1,1]}]}"#
+    let rendered = aw_exec(mut session, "comp.render",
+        "{\"asset\":${asset},\"passes\":${cmp_passes()}}")
+    // depth pass undeclared in this asset: supplied extra rejects,
+    // so render with beauty only.
+    assert rendered.1 != 0
+    let beauty_only = r#"{"beauty":{"rgba":[2,0.5,0.25,1, 2,0.5,0.25,1, 0,0.5,0,0.5, 0,0.5,0,0.5, 2,0.5,0.25,1, 2,0.5,0.25,1, 0,0.5,0,0.5, 0,0.5,0,0.5],"depth":[2,2,6,6,2,2,6,6],"id":[7,7,9,9,7,7,9,9]}}"#
+    let ok = aw_exec(mut session, "comp.render",
+        "{\"asset\":${asset},\"passes\":${beauty_only}}")
+    assert ok.1 == 0
+    let rgba = cmp_arr(ok.0.clone(), "rgba")
+    // Selected id 7 at depth 2: fog factor 0, color untouched.
+    assert cmp_close(rgba[0].clone().as_f64() ?? -1.0, 2.0)
+    // Unselected id 9 masked to zero alpha.
+    assert cmp_close(rgba[11].clone().as_f64() ?? -1.0, 0.0)
+}
+
+test "comp tiled matches full and cache keys hit" {
+    let session = ProtocolSession.new()
+    let asset = r#"{"width":8,"height":8,"passes":[{"name":"beauty","kind":"beauty"}],"nodes":[{"name":"src","kind":"source","pass":"beauty"},{"name":"soft","kind":"blur","inputs":["src"],"p":[2]},{"name":"glow","kind":"glow","inputs":["soft"],"p":[0.8,2,0.5]},{"name":"lens","kind":"lens","inputs":["glow"],"p":[0.3,0.01,0.02]},{"name":"grain","kind":"grain","inputs":["lens"],"p":[0.02],"seed":42}]}"#
+    let pixels = ""
+    let i: u64 = 0
+    while i < 64 {
+        let v = (i % 8).to_f64() / 7.0
+        pixels = "${pixels}${v},${v * 0.5},0.25,1,"
+        i += 1
+    }
+    let passes = "{\"beauty\":{\"rgba\":[${pixels}0,0,0,0]}}"
+    // Trailing element above would break length; rebuild cleanly.
+    pixels = ""
+    i = 0
+    while i < 64 {
+        let v = (i % 8).to_f64() / 7.0
+        if i > 0 { pixels = "${pixels}," }
+        pixels = "${pixels}${v},${v * 0.5},0.25,1"
+        i += 1
+    }
+    passes = "{\"beauty\":{\"rgba\":[${pixels}]}}"
+    let rendered = aw_exec(mut session, "comp.render",
+        "{\"asset\":${asset},\"passes\":${passes},\"tile_size\":3,\"include_pixels\":false}")
+    assert rendered.1 == 0
+    assert cmp_num(rendered.0.clone(), "tile_max_diff") < 0.000001
+    let tiles = cmp_arr(rendered.0.clone(), "tiles")
+    assert tiles.len() == 9
+    assert aw_u64(rendered.0.clone(), "cache_hits") == 0
+    let keys = ""
+    let t: u64 = 0
+    while t < tiles.len() {
+        if t > 0 { keys = "${keys}," }
+        keys = "${keys}\"${aw_text(tiles[t].clone(), "cache_key")}\""
+        t += 1
+    }
+    let cached = aw_exec(mut session, "comp.render",
+        "{\"asset\":${asset},\"passes\":${passes},\"tile_size\":3,\"known_cache_keys\":[${keys}],\"include_pixels\":false}")
+    assert cached.1 == 0
+    assert aw_u64(cached.0.clone(), "cache_hits") == 9
+}
+
+test "comp temporal history cut gap and disocclusion" {
+    let session = ProtocolSession.new()
+    let asset = r#"{"width":2,"height":1,"start_frame":1,"frame_count":10,"cuts":[5],"passes":[{"name":"beauty","kind":"beauty"}],"nodes":[{"name":"src","kind":"source","pass":"beauty"},{"name":"temp","kind":"temporal","inputs":["src"],"p":[0.5,8,0.5]}]}"#
+    let prev = r#"{"frame":1,"passes":{"beauty":{"rgba":[0,0,0,1, 0,0,0,1],"depth":[2,2],"id":[7,7]}}}"#
+    let current = r#"{"beauty":{"rgba":[1,1,1,1, 1,1,1,1],"depth":[2,9],"id":[7,8],"motion":[0,0,0,0]}}"#
+    let blended = aw_exec(mut session, "comp.render",
+        "{\"asset\":${asset},\"frame\":2,\"passes\":${current},\"previous\":${prev}}")
+    assert blended.1 == 0
+    let rgba = cmp_arr(blended.0.clone(), "rgba")
+    // Valid pixel blends halfway; disoccluded pixel (id+depth
+    // changed) keeps current value.
+    assert cmp_close(rgba[0].clone().as_f64() ?? -1.0, 0.5)
+    assert cmp_close(rgba[4].clone().as_f64() ?? -1.0, 1.0)
+    let temporal = cmp_obj(blended.0.clone(), "temporal")
+    assert aw_bool(temporal.clone(), "used")
+    assert aw_u64(temporal.clone(), "invalid_pixels") == 1
+    // Cut frame rejects history entirely.
+    let prev4 = r#"{"frame":4,"passes":{"beauty":{"rgba":[0,0,0,1, 0,0,0,1],"depth":[2,2],"id":[7,7]}}}"#
+    let cut = aw_exec(mut session, "comp.render",
+        "{\"asset\":${asset},\"frame\":5,\"passes\":${current},\"previous\":${prev4}}")
+    assert cut.1 == 0
+    let cut_temporal = cmp_obj(cut.0.clone(), "temporal")
+    assert !aw_bool(cut_temporal.clone(), "used")
+    assert aw_text(cut_temporal.clone(), "rejected_reason") == "cut"
+    // Frame gap rejects.
+    let gap = aw_exec(mut session, "comp.render",
+        "{\"asset\":${asset},\"frame\":4,\"passes\":${current},\"previous\":${prev}}")
+    assert gap.1 == 0
+    assert aw_text(cmp_obj(gap.0.clone(), "temporal").clone(),
+        "rejected_reason") == "frame_gap"
+}
+
+test "comp sequence publication and shot handoff" {
+    let session = ProtocolSession.new()
+    let frames = ""
+    let f: u64 = 1
+    while f <= 10 {
+        if f > 1 { frames = "${frames}," }
+        frames = "${frames}{\"frame\":${f},\"transfer\":\"linear\",\"primaries\":\"rec709\",\"width\":4,\"height\":2}"
+        f += 1
+    }
+    let inspected = aw_exec(mut session, "comp.inspect",
+        "{\"asset\":${cmp_asset()},\"sequence\":{\"frames\":[${frames}],\"checkpoints\":[{\"start\":1,\"end\":5,\"complete\":true},{\"start\":6,\"end\":10,\"complete\":true}]},\"shots\":{\"manifest\":[{\"shot\":\"a\",\"start\":1,\"end\":5,\"handles\":2,\"mean\":[0.5,0.4,0.3],\"alpha_coverage\":1},{\"shot\":\"b\",\"start\":6,\"end\":10,\"handles\":2,\"mean\":[0.55,0.42,0.31],\"alpha_coverage\":0.9}],\"changed_cut_frame\":6}}")
+    assert inspected.1 == 0
+    let sequence = cmp_obj(inspected.0.clone(), "sequence")
+    assert aw_bool(sequence.clone(), "publishable")
+    assert aw_u64(sequence.clone(), "frames_present") == 10
+    let shots = cmp_obj(inspected.0.clone(), "shots")
+    assert cmp_arr(shots.clone(), "problems").len() == 0
+    assert cmp_arr(shots.clone(), "continuity").len() == 1
+    // Changed cut at 6 touches both shots with handles.
+    assert cmp_arr(shots.clone(), "rerender_ranges").len() == 2
+    let probes = cmp_obj(inspected.0.clone(), "probes")
+    assert cmp_num(probes.clone(), "identity_lut_max_error") < 0.001
+    assert aw_bool(probes.clone(), "zero_alpha_protected")
+    assert aw_bool(probes.clone(), "hdr_preserved")
+    // Missing frame + overlapping checkpoint: not publishable.
+    let broken = aw_exec(mut session, "comp.inspect",
+        "{\"asset\":${cmp_asset()},\"sequence\":{\"frames\":[{\"frame\":1}],\"checkpoints\":[{\"start\":1,\"end\":5,\"complete\":true},{\"start\":5,\"end\":10,\"complete\":false}]}}")
+    assert broken.1 == 0
+    let broken_seq = cmp_obj(broken.0.clone(), "sequence")
+    assert !aw_bool(broken_seq.clone(), "publishable")
+    assert cmp_arr(broken_seq.clone(), "missing_frames").len() == 9
+    assert cmp_arr(broken_seq.clone(),
+        "checkpoint_problems").len() > 0
+}
+
+test "comp regrade reuse and moving matte" {
+    let session = ProtocolSession.new()
+    let asset_b = r#"{"width":4,"height":2,"fps_num":24,"fps_den":1,"start_frame":1,"frame_count":10,"transfer":"linear","primaries":"rec709","alpha":"premultiplied","passes":[{"name":"beauty","kind":"beauty","required":true},{"name":"depth","kind":"depth","required":false}],"nodes":[{"name":"src","kind":"source","pass":"beauty"},{"name":"bg","kind":"constant","color":[0,0,1,1]},{"name":"comp","kind":"over","inputs":["src","bg"]},{"name":"graded","kind":"grade","inputs":["comp"],"p":[0,1,1.2,1,1,0.18]},{"name":"lut","kind":"lut","inputs":["graded"],"lut_size":5,"lut_identity":true,"p":[0,1,1]}],"output":"lut","cuts":[5]}"#
+    let matte_a = "[1,0,0,0, 1,0,0,0]"
+    let matte_b = "[0,0,1,0, 0,0,1,0]"
+    let inspected = aw_exec(mut session, "comp.inspect",
+        "{\"asset\":${cmp_asset()},\"asset_b\":${asset_b},\"matte_frames\":[${matte_a},${matte_b}]}")
+    assert inspected.1 == 0
+    let regrade = cmp_obj(inspected.0.clone(), "regrade")
+    // Source/constant/over reused; grade and downstream changed.
+    assert cmp_arr(regrade.clone(), "reused_nodes").len() == 3
+    assert cmp_arr(regrade.clone(), "changed_nodes").len() == 2
+    let matte = cmp_obj(inspected.0.clone(), "moving_matte")
+    assert cmp_close(cmp_num(matte.clone(), "max_centroid_shift"), 2.0)
+}
+
+test "comp transfer primaries grain and shuffle" {
+    // PQ and sRGB round-trips.
+    let levels: Vec<f64> = [0.0, 0.01, 0.18, 0.5, 1.0]
+    for level in levels {
+        let encoded = comp_transfer_encode("pq", level) ?? -1.0
+        let back = comp_transfer_decode("pq", encoded) ?? -1.0
+        assert (back - level).abs() < 0.0001
+        let srgb = comp_transfer_encode("srgb", level) ?? -1.0
+        let linear = comp_transfer_decode("srgb", srgb) ?? -1.0
+        assert (linear - level).abs() < 0.0001
+    }
+    assert comp_transfer_encode("bogus", 0.5).is_none()
+    // Primaries round-trip rec709 -> rec2020 -> rec709.
+    let wide = comp_convert_primaries("rec709", "rec2020",
+        0.8, 0.2, 0.1) ?? (0.0, 0.0, 0.0)
+    let back = comp_convert_primaries("rec2020", "rec709",
+        wide.0, wide.1, wide.2) ?? (0.0, 0.0, 0.0)
+    assert (back.0 - 0.8).abs() < 0.001
+    assert (back.1 - 0.2).abs() < 0.001
+    // Grain is deterministic per seed/index.
+    assert comp_seeded_unit(42, 7) == comp_seeded_unit(42, 7)
+    assert comp_seeded_unit(42, 7) != comp_seeded_unit(42, 8)
+    let session = ProtocolSession.new()
+    let asset = r#"{"width":2,"height":1,"passes":[{"name":"beauty","kind":"beauty"}],"nodes":[{"name":"src","kind":"source","pass":"beauty"},{"name":"shuf","kind":"shuffle","inputs":["src"],"mode":"bgra"}]}"#
+    let rendered = aw_exec(mut session, "comp.render",
+        "{\"asset\":${asset},\"passes\":{\"beauty\":{\"rgba\":[0.1,0.2,0.3,1, 0.4,0.5,0.6,1]}}}")
+    assert rendered.1 == 0
+    let rgba = cmp_arr(rendered.0.clone(), "rgba")
+    assert cmp_close(rgba[0].clone().as_f64() ?? -1.0, 0.3)
+    assert cmp_close(rgba[2].clone().as_f64() ?? -1.0, 0.1)
+}
+
+test "comp data window overscan and rejection matrix" {
+    let session = ProtocolSession.new()
+    // 6x4 data window, 4x2 display at offset (1,1).
+    let pixels = ""
+    let i: u64 = 0
+    while i < 24 {
+        if i > 0 { pixels = "${pixels}," }
+        let v = i.to_f64() / 24.0
+        pixels = "${pixels}${v},0,0,1"
+        i += 1
+    }
+    let asset = r#"{"width":4,"height":2,"data_window":[-1,-1,6,4],"passes":[{"name":"beauty","kind":"beauty"}],"nodes":[{"name":"src","kind":"source","pass":"beauty"}]}"#
+    let rendered = aw_exec(mut session, "comp.render",
+        "{\"asset\":${asset},\"passes\":{\"beauty\":{\"rgba\":[${pixels}]}}}")
+    assert rendered.1 == 0
+    let rgba = cmp_arr(rendered.0.clone(), "rgba")
+    assert rgba.len() == 32
+    // Display (0,0) is data (1,1) = index 7.
+    assert cmp_close(rgba[0].clone().as_f64() ?? -1.0, 7.0 / 24.0)
+    // Mixed timebase rejects.
+    let mixed = aw_exec(mut session, "comp.render",
+        "{\"asset\":${cmp_asset()},\"frame\":1,\"fps_num\":25,\"fps_den\":1,\"passes\":${cmp_passes()}}")
+    assert mixed.1 != 0
+    // Missing required pass rejects.
+    let missing = aw_exec(mut session, "comp.render",
+        "{\"asset\":${cmp_asset()},\"frame\":1,\"passes\":{}}")
+    assert missing.1 != 0
+    // Frame outside range rejects.
+    let outside = aw_exec(mut session, "comp.render",
+        "{\"asset\":${cmp_asset()},\"frame\":99,\"passes\":${cmp_passes()}}")
+    assert outside.1 != 0
+    // Wrong rgba length rejects.
+    let short = aw_exec(mut session, "comp.render",
+        "{\"asset\":${cmp_asset()},\"frame\":1,\"passes\":{\"beauty\":{\"rgba\":[1,0,0,1]}}}")
+    assert short.1 != 0
+    assert http_role_allows("reader", "comp.bind")
+    assert http_role_allows("reader", "comp.render")
+    assert http_role_allows("reader", "comp.inspect")
+}

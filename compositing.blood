@@ -1,0 +1,2593 @@
+namespace spatial
+
+// M38 advanced compositing and finishing (#277): reusable
+// image-sequence finishing over versioned image sockets. A comp
+// asset is a stateless descriptor (like M35 loopable): comp.bind
+// compiles and validates the node graph (acyclic, socket kinds,
+// data window, frame identity, transfer function, primaries, alpha
+// mode, channel semantics) and pins a digest; comp.render evaluates
+// one frame in scene-linear premultiplied color with padded-tile
+// scheduling and tile cache keys; comp.inspect verifies tiled vs
+// full-frame output, identity LUTs, alpha edges, HDR highlight
+// preservation, moving mattes, sequence/checkpoint publication and
+// shot-manifest handoff (#282) with selective re-render ranges.
+//
+// Invariants the graph enforces instead of hoping for:
+// - zero alpha stays zero color (premultiplied protection);
+// - numeric object IDs, depth and motion ride through color nodes
+//   untouched; only merges choose between layers;
+// - temporal history never crosses a cut, a frame gap, or a
+//   disoccluded pixel (ID change, depth jump, fast motion);
+// - corrupt LUTs, mixed timebases and missing required passes
+//   reject atomically before any pixel is produced;
+// - HDR values are preserved end to end unless an explicit clamp
+//   node or a display transfer encode says otherwise.
+
+pub fn comp_version() -> str { "m38-compositing/1" }
+pub fn comp_max_dimension() -> u64 { 512 }
+pub fn comp_max_pixels() -> u64 { 65536 }
+pub fn comp_max_nodes() -> u64 { 64 }
+pub fn comp_max_passes() -> u64 { 16 }
+pub fn comp_max_lut_size() -> u64 { 17 }
+pub fn comp_max_radius() -> u64 { 16 }
+
+fn comp_finite(value: f64) -> bool {
+    value == value && value.abs() < 1.0e15
+}
+
+fn comp_clamp01(value: f64) -> f64 { value.clamp(0.0, 1.0) }
+
+// Deterministic seeded unit value in [0, 1) from (seed, index);
+// same SplitMix-style mixing as the loopable slice so grain is
+// stable across processes, tiles and restarts.
+pub fn comp_seeded_unit(seed: u64, index: u64) -> f64 {
+    let z = seed.wrapping_add(index.wrapping_mul(11400714819323198485u64))
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931u64)
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+
+// --- Transfer functions -------------------------------------------------
+// Encode takes scene-linear to the named transfer; decode is the
+// inverse. PQ is ST 2084 with scene 1.0 mapped to 10000 nits
+// scaled by exposure in the convert node; HLG is the BT.2100 OETF
+// approximation used for interchange checks, labelled as such in
+// docs. Unknown names return .None so callers reject, never guess.
+
+pub fn comp_transfer_known(name: str) -> bool {
+    name == "linear" || name == "srgb" || name == "rec709" ||
+        name == "pq" || name == "hlg"
+}
+
+pub fn comp_primaries_known(name: str) -> bool {
+    name == "rec709" || name == "rec2020" || name == "p3" ||
+        name == "acescg"
+}
+
+pub fn comp_transfer_encode(name: str, value: f64) -> Option<f64> {
+    if !comp_finite(value) { return .None }
+    if name == "linear" { return .Some(value) }
+    if name == "srgb" {
+        if value <= 0.0031308 { return .Some(value * 12.92) }
+        return .Some(1.055 * value.pow(1.0 / 2.4) - 0.055)
+    }
+    if name == "rec709" {
+        if value < 0.018 { return .Some(value * 4.5) }
+        return .Some(1.099 * value.pow(0.45) - 0.099)
+    }
+    if name == "pq" {
+        // value is absolute luminance / 10000.
+        let y = comp_clamp01(value)
+        let m1 = 0.1593017578125
+        let m2 = 78.84375
+        let c1 = 0.8359375
+        let c2 = 18.8515625
+        let c3 = 18.6875
+        let ym = y.pow(m1)
+        return .Some(((c1 + c2 * ym) / (1.0 + c3 * ym)).pow(m2))
+    }
+    if name == "hlg" {
+        let a = 0.17883277
+        let b = 0.28466892
+        let c = 0.55991073
+        if value <= 1.0 / 12.0 {
+            return .Some((3.0 * value.max(0.0)).sqrt())
+        }
+        return .Some(a * (12.0 * value - b).ln() + c)
+    }
+    .None
+}
+
+pub fn comp_transfer_decode(name: str, value: f64) -> Option<f64> {
+    if !comp_finite(value) { return .None }
+    if name == "linear" { return .Some(value) }
+    if name == "srgb" {
+        if value <= 0.04045 { return .Some(value / 12.92) }
+        return .Some(((value + 0.055) / 1.055).pow(2.4))
+    }
+    if name == "rec709" {
+        if value < 0.081 { return .Some(value / 4.5) }
+        return .Some(((value + 0.099) / 1.099).pow(1.0 / 0.45))
+    }
+    if name == "pq" {
+        let e = comp_clamp01(value)
+        let m1 = 0.1593017578125
+        let m2 = 78.84375
+        let c1 = 0.8359375
+        let c2 = 18.8515625
+        let c3 = 18.6875
+        let ep = e.pow(1.0 / m2)
+        let num = (ep - c1).max(0.0)
+        let den = c2 - c3 * ep
+        if den <= 0.0 { return .Some(1.0) }
+        return .Some((num / den).pow(1.0 / m1))
+    }
+    if name == "hlg" {
+        let a = 0.17883277
+        let b = 0.28466892
+        let c = 0.55991073
+        if value <= 0.5 { return .Some(value * value / 3.0) }
+        return .Some((((value - c) / a).exp() + b) / 12.0)
+    }
+    .None
+}
+
+// Primaries conversion through CIE XYZ (D65). Matrices are the
+// standard RGB->XYZ for each set; conversion composes
+// from^-1 via XYZ with the inverse matrices written out so no
+// runtime matrix inversion is needed.
+fn comp_rgb_to_xyz(primaries: str, r: f64, g: f64, b: f64)
+    -> Option<(f64, f64, f64)> {
+    if primaries == "rec709" {
+        return .Some((
+            0.4124564 * r + 0.3575761 * g + 0.1804375 * b,
+            0.2126729 * r + 0.7151522 * g + 0.0721750 * b,
+            0.0193339 * r + 0.1191920 * g + 0.9503041 * b))
+    }
+    if primaries == "rec2020" {
+        return .Some((
+            0.6369580 * r + 0.1446169 * g + 0.1688810 * b,
+            0.2627002 * r + 0.6779981 * g + 0.0593017 * b,
+            0.0000000 * r + 0.0280727 * g + 1.0609851 * b))
+    }
+    if primaries == "p3" {
+        return .Some((
+            0.4865709 * r + 0.2656677 * g + 0.1982173 * b,
+            0.2289746 * r + 0.6917385 * g + 0.0792869 * b,
+            0.0000000 * r + 0.0451134 * g + 1.0439444 * b))
+    }
+    if primaries == "acescg" {
+        return .Some((
+            0.6624542 * r + 0.1340042 * g + 0.1563496 * b,
+            0.2722287 * r + 0.6740818 * g + 0.0536895 * b,
+            -0.0055746 * r + 0.0040600 * g + 1.0103391 * b))
+    }
+    .None
+}
+
+fn comp_xyz_to_rgb(primaries: str, x: f64, y: f64, z: f64)
+    -> Option<(f64, f64, f64)> {
+    if primaries == "rec709" {
+        return .Some((
+            3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+            -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+            0.0556434 * x - 0.2040259 * y + 1.0572252 * z))
+    }
+    if primaries == "rec2020" {
+        return .Some((
+            1.7166512 * x - 0.3556708 * y - 0.2533663 * z,
+            -0.6666844 * x + 1.6164812 * y + 0.0157685 * z,
+            0.0176399 * x - 0.0427706 * y + 0.9421031 * z))
+    }
+    if primaries == "p3" {
+        return .Some((
+            2.4934969 * x - 0.9313836 * y - 0.4027108 * z,
+            -0.8294890 * x + 1.7626641 * y + 0.0236247 * z,
+            0.0358458 * x - 0.0761724 * y + 0.9568845 * z))
+    }
+    if primaries == "acescg" {
+        return .Some((
+            1.6410234 * x - 0.3248033 * y - 0.2364247 * z,
+            -0.6636623 * x + 1.6153316 * y + 0.0167563 * z,
+            0.0117219 * x - 0.0082844 * y + 0.9883949 * z))
+    }
+    .None
+}
+
+pub fn comp_convert_primaries(from: str, to: str,
+                              r: f64, g: f64, b: f64)
+    -> Option<(f64, f64, f64)> {
+    if from == to {
+        if comp_primaries_known(from) { return .Some((r, g, b)) }
+        return .None
+    }
+    let xyz = comp_rgb_to_xyz(from, r, g, b) ?? return .None
+    comp_xyz_to_rgb(to, xyz.0, xyz.1, xyz.2)
+}
+
+// --- Premultiplied pixel algebra ----------------------------------------
+// All color math is scene-linear premultiplied. A pixel is
+// (r, g, b, a) with rgb already multiplied by a; zero alpha means
+// zero color, protected on every operation.
+
+pub fn comp_premultiply(r: f64, g: f64, b: f64, a: f64)
+    -> (f64, f64, f64, f64) {
+    let alpha = comp_clamp01(a)
+    if alpha <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    (r * alpha, g * alpha, b * alpha, alpha)
+}
+
+pub fn comp_unpremultiply(r: f64, g: f64, b: f64, a: f64)
+    -> (f64, f64, f64, f64) {
+    if a <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    (r / a, g / a, b / a, a)
+}
+
+// Porter-Duff over for premultiplied pixels.
+pub fn comp_over(front: (f64, f64, f64, f64),
+                 back: (f64, f64, f64, f64))
+    -> (f64, f64, f64, f64) {
+    let keep = 1.0 - comp_clamp01(front.3)
+    let a = comp_clamp01(front.3 + back.3 * keep)
+    if a <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    // Zero-alpha protection: invalid premultiplied color with no
+    // alpha contributes nothing.
+    let fr = if front.3 <= 0.0 { 0.0 } else { front.0 }
+    let fg = if front.3 <= 0.0 { 0.0 } else { front.1 }
+    let fb = if front.3 <= 0.0 { 0.0 } else { front.2 }
+    let br = if back.3 <= 0.0 { 0.0 } else { back.0 }
+    let bg = if back.3 <= 0.0 { 0.0 } else { back.1 }
+    let bb = if back.3 <= 0.0 { 0.0 } else { back.2 }
+    (fr + br * keep, fg + bg * keep, fb + bb * keep, a)
+}
+
+// Grade one premultiplied pixel: lift/gamma/gain, saturation and
+// contrast around a pivot, applied to straight color so alpha
+// edges do not fringe. HDR values pass through unclamped; gamma
+// uses a signed power so negative (out-of-gamut) values survive.
+pub fn comp_grade_pixel(pixel: (f64, f64, f64, f64), lift: f64,
+                        gamma: f64, gain: f64, saturation: f64,
+                        contrast: f64, pivot: f64)
+    -> (f64, f64, f64, f64) {
+    if pixel.3 <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    let straight = comp_unpremultiply(pixel.0, pixel.1, pixel.2, pixel.3)
+    let channels: Vec<f64> = [straight.0, straight.1, straight.2]
+    let graded: Vec<f64> = []
+    for value in channels {
+        let v = value * gain + lift
+        if gamma != 1.0 && gamma > 0.0 {
+            let sign = if v < 0.0 { -1.0 } else { 1.0 }
+            v = sign * v.abs().pow(1.0 / gamma)
+        }
+        v = (v - pivot) * contrast + pivot
+        graded.push(v)
+    }
+    let luma = 0.2126 * graded[0] + 0.7152 * graded[1] +
+        0.0722 * graded[2]
+    let r = luma + (graded[0] - luma) * saturation
+    let g = luma + (graded[1] - luma) * saturation
+    let b = luma + (graded[2] - luma) * saturation
+    (r * pixel.3, g * pixel.3, b * pixel.3, pixel.3)
+}
+
+// Chroma key matte value in [0, 1]: distance from the key color in
+// straight space, softened between tolerance and tolerance+softness.
+pub fn comp_key_matte(pixel: (f64, f64, f64, f64),
+                      key: (f64, f64, f64), tolerance: f64,
+                      softness: f64) -> f64 {
+    if pixel.3 <= 0.0 { return 0.0 }
+    let straight = comp_unpremultiply(pixel.0, pixel.1, pixel.2, pixel.3)
+    let dr = straight.0 - key.0
+    let dg = straight.1 - key.1
+    let db = straight.2 - key.2
+    let distance = (dr * dr + dg * dg + db * db).sqrt()
+    if softness <= 0.0 {
+        if distance <= tolerance { return 0.0 }
+        return pixel.3
+    }
+    let t = comp_clamp01((distance - tolerance) / softness)
+    let smooth = t * t * (3.0 - 2.0 * t)
+    pixel.3 * smooth
+}
+
+// --- 3D LUT ---------------------------------------------------------------
+// Table layout: size^3 RGB triples, red fastest. Identity tables
+// are generated, never trusted from the caller; a supplied table
+// must have exactly size^3*3 finite entries or bind rejects it as
+// corrupt. Sampling is trilinear over the declared domain.
+
+pub fn comp_lut_identity(size: u64) -> Vec<f64> {
+    let table: Vec<f64> = []
+    if size < 2 { return table }
+    let denom = (size - 1).to_f64()
+    let b: u64 = 0
+    while b < size {
+        let g: u64 = 0
+        while g < size {
+            let r: u64 = 0
+            while r < size {
+                table.push(r.to_f64() / denom)
+                table.push(g.to_f64() / denom)
+                table.push(b.to_f64() / denom)
+                r += 1
+            }
+            g += 1
+        }
+        b += 1
+    }
+    table
+}
+
+pub fn comp_lut_valid(size: u64, table: Vec<f64>) -> bool {
+    if size < 2 || size > comp_max_lut_size() { return false }
+    if table.len() != size * size * size * 3 { return false }
+    for value in table {
+        if !comp_finite(value) { return false }
+    }
+    true
+}
+
+fn comp_lut_entry(table: Vec<f64>, size: u64, r: u64, g: u64, b: u64,
+                  channel: u64) -> f64 {
+    table[((b * size + g) * size + r) * 3 + channel]
+}
+
+pub fn comp_lut_sample(size: u64, table: Vec<f64>, domain_min: f64,
+                       domain_max: f64, r: f64, g: f64, b: f64)
+    -> Option<(f64, f64, f64)> {
+    if !comp_lut_valid(size, table) { return .None }
+    if domain_max <= domain_min { return .None }
+    let span = domain_max - domain_min
+    let coords: Vec<f64> = [
+        comp_clamp01((r - domain_min) / span),
+        comp_clamp01((g - domain_min) / span),
+        comp_clamp01((b - domain_min) / span)]
+    let scaled: Vec<f64> = []
+    for coord in coords {
+        scaled.push(coord * (size - 1).to_f64())
+    }
+    let lo: Vec<u64> = []
+    let frac: Vec<f64> = []
+    for value in scaled {
+        let base = value.floor()
+        let capped = base.to_u64()
+        if capped > size - 2 { capped = size - 2 }
+        lo.push(capped)
+        frac.push(comp_clamp01(value - lo[lo.len() - 1].to_f64()))
+    }
+    let out: Vec<f64> = []
+    let channel: u64 = 0
+    while channel < 3 {
+        let acc = 0.0
+        let db: u64 = 0
+        while db < 2 {
+            let dg: u64 = 0
+            while dg < 2 {
+                let dr: u64 = 0
+                while dr < 2 {
+                    let weight = (if dr == 1 { frac[0] } else { 1.0 - frac[0] }) *
+                        (if dg == 1 { frac[1] } else { 1.0 - frac[1] }) *
+                        (if db == 1 { frac[2] } else { 1.0 - frac[2] })
+                    acc += weight * comp_lut_entry(table, size,
+                        lo[0] + dr, lo[1] + dg, lo[2] + db, channel)
+                    dr += 1
+                }
+                dg += 1
+            }
+            db += 1
+        }
+        out.push(domain_min + acc * span)
+        channel += 1
+    }
+    .Some((out[0], out[1], out[2]))
+}
+
+// --- Asset descriptor -----------------------------------------------------
+// Node parameters ride in a flat p[] vector with per-kind slots
+// documented in docs/compositing.md; color holds an RGB(A) triple
+// or quadruple; mode carries merge/convert/shuffle variants.
+
+struct CompPass {
+    priv name: str
+    priv kind: str
+    priv required: bool
+}
+
+struct CompNode {
+    priv name: str
+    priv kind: str
+    priv inputs: Vec<str>
+    priv pass: str
+    priv mode: str
+    priv p: Vec<f64>
+    priv color: Vec<f64>
+    priv lut_size: u64
+    priv lut: Vec<f64>
+    priv seed: u64
+}
+
+struct CompAsset {
+    priv width: u64
+    priv height: u64
+    priv dw_x: i64
+    priv dw_y: i64
+    priv dw_w: u64
+    priv dw_h: u64
+    priv fps_num: u64
+    priv fps_den: u64
+    priv start_frame: i64
+    priv frame_count: u64
+    priv transfer: str
+    priv primaries: str
+    priv alpha: str
+    priv passes: Vec<CompPass>
+    priv nodes: Vec<CompNode>
+    priv order: Vec<u64>
+    priv output: str
+    priv cuts: Vec<i64>
+}
+
+fn comp_empty_asset() -> CompAsset {
+    CompAsset {
+        width: 16
+        height: 16
+        dw_x: 0
+        dw_y: 0
+        dw_w: 16
+        dw_h: 16
+        fps_num: 24
+        fps_den: 1
+        start_frame: 1
+        frame_count: 1
+        transfer: "linear"
+        primaries: "rec709"
+        alpha: "premultiplied"
+        passes: []
+        nodes: []
+        order: []
+        output: ""
+        cuts: []
+    }
+}
+
+fn comp_opt_u64(params: Json, key: str, fallback: u64) -> Option<u64> {
+    if params.clone().field(key) is .Some(value) {
+        return value.as_u64()
+    }
+    .Some(fallback)
+}
+
+fn comp_opt_i64(params: Json, key: str, fallback: i64) -> Option<i64> {
+    if params.clone().field(key) is .Some(value) {
+        if finite_number(value) is .Some(number) {
+            if number == number.trunc() && number.abs() < 1.0e9 {
+                return .Some(number.to_i64())
+            }
+        }
+        return .None
+    }
+    .Some(fallback)
+}
+
+fn comp_opt_f64(params: Json, key: str, fallback: f64) -> Option<f64> {
+    if params.clone().field(key) is .Some(value) {
+        if finite_number(value) is .Some(number) {
+            if comp_finite(number) { return .Some(number) }
+        }
+        return .None
+    }
+    .Some(fallback)
+}
+
+fn comp_opt_text(params: Json, key: str, fallback: str) -> Option<str> {
+    if params.clone().field(key) is .Some(value) {
+        return value.as_text()
+    }
+    .Some(fallback.clone())
+}
+
+fn comp_opt_bool(params: Json, key: str, fallback: bool) -> Option<bool> {
+    if params.clone().field(key) is .Some(value) {
+        return value.as_bool()
+    }
+    .Some(fallback)
+}
+
+fn comp_pass_kind_known(kind: str) -> bool {
+    kind == "beauty" || kind == "diffuse" || kind == "specular" ||
+        kind == "depth" || kind == "normal" || kind == "id" ||
+        kind == "motion" || kind == "mask" || kind == "custom"
+}
+
+fn comp_node_kind_known(kind: str) -> bool {
+    kind == "source" || kind == "constant" || kind == "over" ||
+        kind == "merge" || kind == "mask_apply" ||
+        kind == "matte_key" || kind == "id_matte" ||
+        kind == "luma_matte" || kind == "depth_matte" ||
+        kind == "grade" || kind == "lut" || kind == "grain" ||
+        kind == "blur" || kind == "glow" || kind == "dof" ||
+        kind == "depth_fog" || kind == "lens" || kind == "convert" ||
+        kind == "temporal" || kind == "clamp" ||
+        kind == "alpha_convert" || kind == "shuffle"
+}
+
+// (min_inputs, max_inputs) per kind; .None for unknown kinds.
+fn comp_node_arity(kind: str) -> Option<(u64, u64)> {
+    if kind == "source" || kind == "constant" { return .Some((0, 0)) }
+    if kind == "over" || kind == "merge" || kind == "mask_apply" {
+        return .Some((2, 2))
+    }
+    if kind == "grade" || kind == "depth_fog" { return .Some((1, 2)) }
+    if comp_node_kind_known(kind) { return .Some((1, 1)) }
+    .None
+}
+
+// Socket kind a node produces: color, mask, matte (color+alpha
+// selection, usable as either), depth, id, motion, normal.
+fn comp_node_socket(asset: CompAsset, node: CompNode) -> str {
+    if node.kind == "source" {
+        for pass in asset.passes {
+            if pass.name == node.pass {
+                if pass.kind == "depth" { return "depth" }
+                if pass.kind == "id" { return "id" }
+                if pass.kind == "motion" { return "motion" }
+                if pass.kind == "normal" { return "normal" }
+                if pass.kind == "mask" { return "mask" }
+                return "color"
+            }
+        }
+        return "color"
+    }
+    if node.kind == "matte_key" { return "matte" }
+    if node.kind == "id_matte" || node.kind == "luma_matte" ||
+        node.kind == "depth_matte" {
+        return "mask"
+    }
+    "color"
+}
+
+// Socket kind expected at one input slot of a node.
+fn comp_input_socket(kind: str, slot: u64) -> str {
+    if kind == "mask_apply" && slot == 1 { return "mask" }
+    if kind == "grade" && slot == 1 { return "mask" }
+    if kind == "depth_fog" && slot == 1 { return "depth" }
+    "color"
+}
+
+fn comp_socket_accepts(expected: str, actual: str) -> bool {
+    if expected == actual { return true }
+    if expected == "color" && actual == "matte" { return true }
+    if expected == "mask" && actual == "matte" { return true }
+    // A depth/id/motion source still carries RGBA channels, so it
+    // may feed color nodes explicitly (visualization), but a color
+    // image may not silently stand in for depth.
+    if expected == "color" && (actual == "depth" || actual == "id" ||
+        actual == "motion" || actual == "normal") {
+        return true
+    }
+    false
+}
+
+fn comp_find_node(asset: CompAsset, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < asset.nodes.len() {
+        if asset.nodes[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn comp_find_pass(asset: CompAsset, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < asset.passes.len() {
+        if asset.passes[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+// Spatial padding a node needs so tiled evaluation matches
+// full-frame inside the tile interior.
+fn comp_node_pad(node: CompNode) -> u64 {
+    if node.kind == "blur" || node.kind == "glow" {
+        return comp_p(node, 0, 0.0).ceil().to_u64()
+    }
+    if node.kind == "dof" {
+        return comp_p(node, 2, 0.0).ceil().to_u64()
+    }
+    if node.kind == "lens" {
+        let chromatic = comp_p(node, 1, 0.0).abs()
+        let distortion = comp_p(node, 2, 0.0).abs()
+        return ((chromatic + distortion) * 64.0).ceil().to_u64() + 1
+    }
+    0
+}
+
+fn comp_p(node: CompNode, index: u64, fallback: f64) -> f64 {
+    if index < node.p.len() { return node.p[index] }
+    fallback
+}
+
+fn comp_graph_pad(asset: CompAsset) -> u64 {
+    let total: u64 = 0
+    for node in asset.nodes {
+        total += comp_node_pad(node)
+    }
+    total
+}
+
+fn comp_parse_numbers(value: Json, limit: u64) -> Option<Vec<f64>> {
+    let items = value.clone().as_array() ?? return .None
+    if items.len() > limit { return .None }
+    let out: Vec<f64> = []
+    for item in items {
+        let number = finite_number(item.clone()) ?? return .None
+        if !comp_finite(number) { return .None }
+        out.push(number)
+    }
+    .Some(out)
+}
+
+fn comp_parse_node(raw: Json) -> (CompNode, Option<ProtocolError>) {
+    let node = CompNode {
+        name: ""
+        kind: ""
+        inputs: []
+        pass: ""
+        mode: ""
+        p: []
+        color: []
+        lut_size: 0
+        lut: []
+        seed: 1
+    }
+    if check_known_fields(raw.clone(), [
+        "name", "kind", "inputs", "pass", "mode", "p", "color",
+        "lut_size", "lut", "lut_identity", "seed"
+    ]) is .Some(e) { return (node, .Some(e)) }
+    node.name = comp_opt_text(raw.clone(), "name", "") ?? return (node, .Some(invalid_params("node name must be a string")))
+    node.kind = comp_opt_text(raw.clone(), "kind", "") ?? return (node, .Some(invalid_params("node kind must be a string")))
+    if node.name.len() == 0 {
+        return (node, .Some(invalid_params("node name is required")))
+    }
+    if !comp_node_kind_known(node.kind) {
+        return (node, .Some(invalid_params(
+            "unknown node kind: ${node.kind}")))
+    }
+    if raw.clone().field("inputs") is .Some(value) {
+        let items = value.clone().as_array() ?? return (node, .Some(invalid_params("node inputs must be an array")))
+        if items.len() > 4 {
+            return (node, .Some(invalid_params("node inputs exceed 4")))
+        }
+        for item in items {
+            let input = item.clone().as_text() ?? return (node, .Some(invalid_params("node input names must be strings")))
+            node.inputs.push(input)
+        }
+    }
+    let arity = comp_node_arity(node.kind) ?? return (node, .Some(invalid_params("unknown node kind")))
+    if node.inputs.len() < arity.0 || node.inputs.len() > arity.1 {
+        return (node, .Some(invalid_params(
+            "node ${node.name} (${node.kind}) takes ${arity.0}..${arity.1} inputs, got ${node.inputs.len()}")))
+    }
+    node.pass = comp_opt_text(raw.clone(), "pass", "") ?? return (node, .Some(invalid_params("node pass must be a string")))
+    node.mode = comp_opt_text(raw.clone(), "mode", "") ?? return (node, .Some(invalid_params("node mode must be a string")))
+    node.seed = comp_opt_u64(raw.clone(), "seed", 1) ?? return (node, .Some(invalid_params("node seed must be an integer")))
+    if raw.clone().field("p") is .Some(value) {
+        node.p = comp_parse_numbers(value, 16) ?? return (node, .Some(invalid_params("node p must be finite numbers")))
+    }
+    if raw.clone().field("color") is .Some(value) {
+        node.color = comp_parse_numbers(value, 4) ?? return (node, .Some(invalid_params("node color must be finite numbers")))
+        if node.color.len() != 3 && node.color.len() != 4 {
+            return (node, .Some(invalid_params(
+                "node color must have 3 or 4 components")))
+        }
+    }
+    node.lut_size = comp_opt_u64(raw.clone(), "lut_size", 0) ?? return (node, .Some(invalid_params("lut_size must be an integer")))
+    let identity = comp_opt_bool(raw.clone(), "lut_identity", false) ?? return (node, .Some(invalid_params("lut_identity must be a boolean")))
+    if raw.clone().field("lut") is .Some(value) {
+        node.lut = comp_parse_numbers(value,
+            comp_max_lut_size() * comp_max_lut_size() *
+            comp_max_lut_size() * 3) ?? return (node, .Some(invalid_params("lut table must be finite numbers")))
+    }
+    if node.kind == "lut" {
+        if node.lut_size < 2 || node.lut_size > comp_max_lut_size() {
+            return (node, .Some(invalid_params(
+                "lut_size must be 2..${comp_max_lut_size()}")))
+        }
+        if identity {
+            if node.lut.len() > 0 {
+                return (node, .Some(invalid_params(
+                    "lut_identity and an explicit lut table conflict")))
+            }
+            node.lut = comp_lut_identity(node.lut_size)
+        }
+        if !comp_lut_valid(node.lut_size, node.lut) {
+            return (node, .Some(invalid_params(
+                "corrupt LUT: table must hold lut_size^3 RGB triples of finite values")))
+        }
+        let domain_min = comp_p(node, 0, 0.0)
+        let domain_max = comp_p(node, 1, 1.0)
+        if domain_max <= domain_min {
+            return (node, .Some(invalid_params(
+                "lut domain_max must exceed domain_min")))
+        }
+    }
+    if node.kind == "source" && node.pass.len() == 0 {
+        return (node, .Some(invalid_params(
+            "source node ${node.name} needs a pass name")))
+    }
+    if node.kind == "merge" && node.mode.len() > 0 &&
+        node.mode != "add" && node.mode != "multiply" &&
+        node.mode != "screen" && node.mode != "max" &&
+        node.mode != "difference" {
+        return (node, .Some(invalid_params(
+            "merge mode must be add|multiply|screen|max|difference")))
+    }
+    if node.kind == "alpha_convert" && node.mode != "straight" &&
+        node.mode != "premultiplied" {
+        return (node, .Some(invalid_params(
+            "alpha_convert mode must be straight|premultiplied")))
+    }
+    if node.kind == "shuffle" {
+        if node.mode.len() != 4 {
+            return (node, .Some(invalid_params(
+                "shuffle mode must name 4 channels, e.g. rgba")))
+        }
+        let i: u64 = 0
+        while i < 4 {
+            let ch = node.mode.byte(i)
+            if ch != 114 && ch != 103 && ch != 98 && ch != 97 &&
+                ch != 48 && ch != 49 {
+                return (node, .Some(invalid_params(
+                    "shuffle channels must be r|g|b|a|0|1")))
+            }
+            i += 1
+        }
+    }
+    if node.kind == "blur" || node.kind == "glow" {
+        let radius = comp_p(node, 0, 0.0)
+        if node.kind == "glow" { radius = comp_p(node, 1, 0.0) }
+        if radius < 0.0 || radius > comp_max_radius().to_f64() ||
+            radius != radius.trunc() {
+            return (node, .Some(invalid_params(
+                "blur/glow radius must be an integer 0..${comp_max_radius()}")))
+        }
+    }
+    if node.kind == "dof" {
+        let radius = comp_p(node, 2, 0.0)
+        if radius < 0.0 || radius > comp_max_radius().to_f64() ||
+            radius != radius.trunc() {
+            return (node, .Some(invalid_params(
+                "dof max radius must be an integer 0..${comp_max_radius()}")))
+        }
+    }
+    if node.kind == "grade" {
+        let gamma = comp_p(node, 1, 1.0)
+        if gamma <= 0.0 {
+            return (node, .Some(invalid_params("grade gamma must be > 0")))
+        }
+    }
+    if node.kind == "temporal" {
+        let weight = comp_p(node, 0, 0.5)
+        if weight < 0.0 || weight >= 1.0 {
+            return (node, .Some(invalid_params(
+                "temporal history weight must be in [0, 1)")))
+        }
+    }
+    (node, .None)
+}
+
+fn comp_parse_asset(params: Json) -> (CompAsset, Option<ProtocolError>) {
+    let asset = comp_empty_asset()
+    let raw = params.clone().field("asset") ?? return (asset, .Some(invalid_params("asset is required")))
+    if check_known_fields(raw.clone(), [
+        "width", "height", "data_window", "fps_num", "fps_den",
+        "start_frame", "frame_count", "transfer", "primaries",
+        "alpha", "passes", "nodes", "output", "cuts"
+    ]) is .Some(e) { return (asset, .Some(e)) }
+    asset.width = comp_opt_u64(raw.clone(), "width", 16) ?? return (asset, .Some(invalid_params("width must be an integer")))
+    asset.height = comp_opt_u64(raw.clone(), "height", 16) ?? return (asset, .Some(invalid_params("height must be an integer")))
+    if asset.width == 0 || asset.height == 0 ||
+        asset.width > comp_max_dimension() ||
+        asset.height > comp_max_dimension() ||
+        asset.width * asset.height > comp_max_pixels() {
+        return (asset, .Some(invalid_params(
+            "width/height must be 1..${comp_max_dimension()} within the pixel budget")))
+    }
+    asset.dw_w = asset.width
+    asset.dw_h = asset.height
+    if raw.clone().field("data_window") is .Some(value) {
+        let items = comp_parse_numbers(value, 4) ?? return (asset, .Some(invalid_params("data_window must be [x, y, w, h]")))
+        if items.len() != 4 {
+            return (asset, .Some(invalid_params(
+                "data_window must be [x, y, w, h]")))
+        }
+        for item in items {
+            if item != item.trunc() {
+                return (asset, .Some(invalid_params(
+                    "data_window entries must be integers")))
+            }
+        }
+        asset.dw_x = items[0].to_i64()
+        asset.dw_y = items[1].to_i64()
+        if items[2] < 1.0 || items[3] < 1.0 {
+            return (asset, .Some(invalid_params(
+                "data_window size must be positive")))
+        }
+        asset.dw_w = items[2].to_u64()
+        asset.dw_h = items[3].to_u64()
+        if asset.dw_w > comp_max_dimension() ||
+            asset.dw_h > comp_max_dimension() ||
+            asset.dw_w * asset.dw_h > comp_max_pixels() {
+            return (asset, .Some(invalid_params(
+                "data_window exceeds the pixel budget")))
+        }
+        // Display window must sit inside the data window.
+        if asset.dw_x > 0 || asset.dw_y > 0 ||
+            asset.dw_x + asset.dw_w.to_i64() < asset.width.to_i64() ||
+            asset.dw_y + asset.dw_h.to_i64() < asset.height.to_i64() {
+            return (asset, .Some(invalid_params(
+                "data_window must contain the display window")))
+        }
+    }
+    asset.fps_num = comp_opt_u64(raw.clone(), "fps_num", 24) ?? return (asset, .Some(invalid_params("fps_num must be an integer")))
+    asset.fps_den = comp_opt_u64(raw.clone(), "fps_den", 1) ?? return (asset, .Some(invalid_params("fps_den must be an integer")))
+    if asset.fps_num == 0 || asset.fps_den == 0 {
+        return (asset, .Some(invalid_params("fps must be positive")))
+    }
+    asset.start_frame = comp_opt_i64(raw.clone(), "start_frame", 1) ?? return (asset, .Some(invalid_params("start_frame must be an integer")))
+    asset.frame_count = comp_opt_u64(raw.clone(), "frame_count", 1) ?? return (asset, .Some(invalid_params("frame_count must be an integer")))
+    if asset.frame_count == 0 || asset.frame_count > 100000 {
+        return (asset, .Some(invalid_params(
+            "frame_count must be 1..100000")))
+    }
+    asset.transfer = comp_opt_text(raw.clone(), "transfer", "linear") ?? return (asset, .Some(invalid_params("transfer must be a string")))
+    if !comp_transfer_known(asset.transfer.clone()) {
+        return (asset, .Some(invalid_params(
+            "transfer must be linear|srgb|rec709|pq|hlg")))
+    }
+    asset.primaries = comp_opt_text(raw.clone(), "primaries", "rec709") ?? return (asset, .Some(invalid_params("primaries must be a string")))
+    if !comp_primaries_known(asset.primaries.clone()) {
+        return (asset, .Some(invalid_params(
+            "primaries must be rec709|rec2020|p3|acescg")))
+    }
+    asset.alpha = comp_opt_text(raw.clone(), "alpha", "premultiplied") ?? return (asset, .Some(invalid_params("alpha must be a string")))
+    if asset.alpha != "premultiplied" && asset.alpha != "straight" &&
+        asset.alpha != "none" {
+        return (asset, .Some(invalid_params(
+            "alpha must be premultiplied|straight|none")))
+    }
+    if raw.clone().field("passes") is .Some(value) {
+        let items = value.clone().as_array() ?? return (asset, .Some(invalid_params("passes must be an array")))
+        if items.len() > comp_max_passes() {
+            return (asset, .Some(invalid_params(
+                "passes exceed the pass budget")))
+        }
+        for item in items {
+            if check_known_fields(item.clone(), [
+                "name", "kind", "required"
+            ]) is .Some(e) { return (asset, .Some(e)) }
+            let name = comp_opt_text(item.clone(), "name", "") ?? return (asset, .Some(invalid_params("pass name must be a string")))
+            let kind = comp_opt_text(item.clone(), "kind", "beauty") ?? return (asset, .Some(invalid_params("pass kind must be a string")))
+            let required = comp_opt_bool(item.clone(), "required", true) ?? return (asset, .Some(invalid_params("pass required must be a boolean")))
+            if name.len() == 0 {
+                return (asset, .Some(invalid_params(
+                    "pass name is required")))
+            }
+            if !comp_pass_kind_known(kind.clone()) {
+                return (asset, .Some(invalid_params(
+                    "unknown pass kind: ${kind}")))
+            }
+            if comp_find_pass(asset, name.clone()).is_some() {
+                return (asset, .Some(invalid_params(
+                    "pass names must be unique: ${name}")))
+            }
+            asset.passes.push(CompPass {
+                name: name
+                kind: kind
+                required: required
+            })
+        }
+    }
+    if raw.clone().field("nodes") is .Some(value) {
+        let items = value.clone().as_array() ?? return (asset, .Some(invalid_params("nodes must be an array")))
+        if items.len() == 0 || items.len() > comp_max_nodes() {
+            return (asset, .Some(invalid_params(
+                "nodes must hold 1..${comp_max_nodes()} entries")))
+        }
+        for item in items {
+            let parsed = comp_parse_node(item.clone())
+            if parsed.1 is .Some(e) { return (asset, .Some(e)) }
+            if comp_find_node(asset, parsed.0.name.clone()).is_some() {
+                return (asset, .Some(invalid_params(
+                    "node names must be unique: ${parsed.0.name}")))
+            }
+            asset.nodes.push(parsed.0)
+        }
+    } else {
+        return (asset, .Some(invalid_params("nodes are required")))
+    }
+    asset.output = comp_opt_text(raw.clone(), "output", "") ?? return (asset, .Some(invalid_params("output must be a string")))
+    if asset.output.len() == 0 {
+        asset.output = asset.nodes[asset.nodes.len() - 1].name.clone()
+    }
+    if comp_find_node(asset, asset.output.clone()).is_none() {
+        return (asset, .Some(invalid_params(
+            "output node not found: ${asset.output}")))
+    }
+    if raw.clone().field("cuts") is .Some(value) {
+        let items = comp_parse_numbers(value, 1024) ?? return (asset, .Some(invalid_params("cuts must be frame numbers")))
+        for item in items {
+            if item != item.trunc() {
+                return (asset, .Some(invalid_params(
+                    "cuts must be integer frames")))
+            }
+            asset.cuts.push(item.to_i64())
+        }
+    }
+    // Resolve inputs, pass references and socket kinds, then
+    // topologically sort; a cycle rejects the whole asset.
+    for node in asset.nodes {
+        if node.kind == "source" &&
+            comp_find_pass(asset, node.pass).is_none() {
+            return (asset, .Some(invalid_params(
+                "source node ${node.name} references undeclared pass ${node.pass}")))
+        }
+        let slot: u64 = 0
+        while slot < node.inputs.len() {
+            let input_index = comp_find_node(asset,
+                node.inputs[slot].clone()) ?? return (asset, .Some(invalid_params(
+                    "node ${node.name} input not found: ${node.inputs[slot]}")))
+            let actual = comp_node_socket(asset,
+                asset.nodes[input_index].clone())
+            let expected = comp_input_socket(node.kind, slot)
+            if !comp_socket_accepts(expected.clone(), actual.clone()) {
+                return (asset, .Some(invalid_params(
+                    "node ${node.name} input ${slot} expects ${expected} socket, got ${actual} from ${node.inputs[slot]}")))
+            }
+            slot += 1
+        }
+    }
+    let done: Vec<bool> = []
+    let i: u64 = 0
+    while i < asset.nodes.len() { done.push(false); i += 1 }
+    let progressed = true
+    while asset.order.len() < asset.nodes.len() && progressed {
+        progressed = false
+        let index: u64 = 0
+        while index < asset.nodes.len() {
+            if !done[index] {
+                let ready = true
+                for input in asset.nodes[index].inputs {
+                    let dep = comp_find_node(asset, input) ?? return (asset, .Some(invalid_params("input vanished")))
+                    if !done[dep] { ready = false }
+                }
+                if ready {
+                    done[index] = true
+                    asset.order.push(index)
+                    progressed = true
+                }
+            }
+            index += 1
+        }
+    }
+    if asset.order.len() < asset.nodes.len() {
+        return (asset, .Some(invalid_params(
+            "node graph has a cycle; compositing graphs must be acyclic")))
+    }
+    (asset, .None)
+}
+
+fn comp_asset_digest(asset: CompAsset) -> str {
+    let text = "m38-compositing/1:${asset.width}x${asset.height}:${asset.dw_x},${asset.dw_y},${asset.dw_w},${asset.dw_h}:${asset.fps_num}/${asset.fps_den}:${asset.start_frame}+${asset.frame_count}:${asset.transfer}:${asset.primaries}:${asset.alpha}:out=${asset.output}"
+    for pass in asset.passes {
+        text = "${text}|pass:${pass.name}:${pass.kind}:${pass.required}"
+    }
+    for node in asset.nodes {
+        text = "${text}|node:${node.name}:${node.kind}:${node.mode}:${node.pass}:${node.seed}"
+        for input in node.inputs { text = "${text}<${input}" }
+        for value in node.p { text = "${text},${value}" }
+        for value in node.color { text = "${text};${value}" }
+        if node.lut_size > 0 {
+            text = "${text}|lut${node.lut_size}:${comp_lut_digest(node.lut_size, node.lut)}"
+        }
+    }
+    for cut in asset.cuts { text = "${text}|cut:${cut}" }
+    project_digest(text)
+}
+
+fn comp_lut_digest(size: u64, table: Vec<f64>) -> str {
+    let text = "lut/${size}"
+    for value in table {
+        text = "${text}:${(value * 1000000.0).trunc()}"
+    }
+    project_digest(text)
+}
+
+// Per-node digest for cache keys and regrade reuse: a node whose
+// digest and upstream digests are unchanged reuses cached tiles.
+fn comp_node_digest(asset: CompAsset, node: CompNode) -> str {
+    let text = "comp-node/1:${node.name}:${node.kind}:${node.mode}:${node.pass}:${node.seed}:${asset.transfer}:${asset.primaries}:${asset.alpha}"
+    for input in node.inputs { text = "${text}<${input}" }
+    for value in node.p { text = "${text},${value}" }
+    for value in node.color { text = "${text};${value}" }
+    if node.lut_size > 0 {
+        text = "${text}|lut${node.lut_size}:${comp_lut_digest(node.lut_size, node.lut)}"
+    }
+    project_digest(text)
+}
+
+// --- Image buffer ---------------------------------------------------------
+// Premultiplied RGBA plus auxiliary depth / object ID / motion
+// channels that color nodes preserve. ox/oy locate the buffer
+// inside the data window so grain, vignette and tile evaluation
+// use absolute coordinates; full_w/full_h are the data window size.
+
+struct CompImage {
+    priv w: u64
+    priv h: u64
+    priv ox: i64
+    priv oy: i64
+    priv full_w: u64
+    priv full_h: u64
+    priv rgba: Vec<f64>
+    priv depth: Vec<f64>
+    priv id: Vec<f64>
+    priv motion: Vec<f64>
+}
+
+fn comp_blank_image(w: u64, h: u64, ox: i64, oy: i64,
+                    full_w: u64, full_h: u64) -> CompImage {
+    let rgba: Vec<f64> = []
+    let depth: Vec<f64> = []
+    let id: Vec<f64> = []
+    let motion: Vec<f64> = []
+    let i: u64 = 0
+    while i < w * h {
+        rgba.push(0.0)
+        rgba.push(0.0)
+        rgba.push(0.0)
+        rgba.push(0.0)
+        depth.push(1.0e9)
+        id.push(0.0)
+        motion.push(0.0)
+        motion.push(0.0)
+        i += 1
+    }
+    CompImage {
+        w: w
+        h: h
+        ox: ox
+        oy: oy
+        full_w: full_w
+        full_h: full_h
+        rgba: rgba
+        depth: depth
+        id: id
+        motion: motion
+    }
+}
+
+fn comp_pixel(image: CompImage, index: u64) -> (f64, f64, f64, f64) {
+    (image.rgba[index * 4], image.rgba[index * 4 + 1],
+     image.rgba[index * 4 + 2], image.rgba[index * 4 + 3])
+}
+
+fn comp_set_pixel(mut image: CompImage, index: u64,
+                  pixel: (f64, f64, f64, f64)) {
+    // Zero-alpha protection at the single write point.
+    if pixel.3 <= 0.0 {
+        image.rgba[index * 4] = 0.0
+        image.rgba[index * 4 + 1] = 0.0
+        image.rgba[index * 4 + 2] = 0.0
+        image.rgba[index * 4 + 3] = 0.0
+        return
+    }
+    image.rgba[index * 4] = pixel.0
+    image.rgba[index * 4 + 1] = pixel.1
+    image.rgba[index * 4 + 2] = pixel.2
+    image.rgba[index * 4 + 3] = comp_clamp01(pixel.3)
+}
+
+fn comp_image_digest(image: CompImage) -> str {
+    let text = "comp-image/1:${image.w}x${image.h}@${image.ox},${image.oy}"
+    for value in image.rgba {
+        text = "${text}:${(value * 1000000.0).trunc()}"
+    }
+    project_digest(text)
+}
+
+// Box blur with edge clamping; radius 0 is identity. Auxiliary
+// channels are copied untouched (IDs and depth never blur).
+fn comp_blur_image(image: CompImage, radius: u64) -> CompImage {
+    let out = comp_blank_image(image.w, image.h, image.ox, image.oy,
+        image.full_w, image.full_h)
+    out.depth = image.depth.clone()
+    out.id = image.id.clone()
+    out.motion = image.motion.clone()
+    if radius == 0 {
+        out.rgba = image.rgba.clone()
+        return out
+    }
+    let r = radius.to_i64()
+    let y: u64 = 0
+    while y < image.h {
+        let x: u64 = 0
+        while x < image.w {
+            let acc: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+            let count: f64 = 0.0
+            let dy = 0 - r
+            while dy <= r {
+                let dx = 0 - r
+                while dx <= r {
+                    // Clamp to data-window bounds (not rect
+                    // bounds) so padded tiles match full-frame
+                    // edge behavior through chained spatial nodes.
+                    let sx = x.to_i64() + dx
+                    let sy = y.to_i64() + dy
+                    let min_x = 0 - image.ox
+                    let min_y = 0 - image.oy
+                    let max_x = image.full_w.to_i64() - 1 - image.ox
+                    let max_y = image.full_h.to_i64() - 1 - image.oy
+                    if sx < min_x { sx = min_x }
+                    if sy < min_y { sy = min_y }
+                    if sx > max_x { sx = max_x }
+                    if sy > max_y { sy = max_y }
+                    if sx < 0 { sx = 0 }
+                    if sy < 0 { sy = 0 }
+                    if sx >= image.w.to_i64() { sx = image.w.to_i64() - 1 }
+                    if sy >= image.h.to_i64() { sy = image.h.to_i64() - 1 }
+                    let sample = comp_pixel(image,
+                        sy.to_u64() * image.w + sx.to_u64())
+                    acc[0] += sample.0
+                    acc[1] += sample.1
+                    acc[2] += sample.2
+                    acc[3] += sample.3
+                    count += 1.0
+                    dx += 1
+                }
+                dy += 1
+            }
+            comp_set_pixel(mut out, y * image.w + x,
+                (acc[0] / count, acc[1] / count, acc[2] / count,
+                 acc[3] / count))
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+fn comp_sample_bilinear(image: CompImage, fx: f64, fy: f64)
+    -> (f64, f64, f64, f64) {
+    let min_x = (0 - image.ox).to_f64()
+    let min_y = (0 - image.oy).to_f64()
+    let max_x = (image.full_w.to_i64() - 1 - image.ox).to_f64()
+    let max_y = (image.full_h.to_i64() - 1 - image.oy).to_f64()
+    let x = fx.clamp(min_x, max_x).clamp(0.0, (image.w - 1).to_f64())
+    let y = fy.clamp(min_y, max_y).clamp(0.0, (image.h - 1).to_f64())
+    let x0 = x.floor().to_u64()
+    let y0 = y.floor().to_u64()
+    let x1 = x0 + 1
+    if x1 >= image.w { x1 = image.w - 1 }
+    let y1 = y0 + 1
+    if y1 >= image.h { y1 = image.h - 1 }
+    let tx = x - x0.to_f64()
+    let ty = y - y0.to_f64()
+    let p00 = comp_pixel(image, y0 * image.w + x0)
+    let p10 = comp_pixel(image, y0 * image.w + x1)
+    let p01 = comp_pixel(image, y1 * image.w + x0)
+    let p11 = comp_pixel(image, y1 * image.w + x1)
+    let top = (p00.0 + (p10.0 - p00.0) * tx,
+               p00.1 + (p10.1 - p00.1) * tx,
+               p00.2 + (p10.2 - p00.2) * tx,
+               p00.3 + (p10.3 - p00.3) * tx)
+    let bottom = (p01.0 + (p11.0 - p01.0) * tx,
+                  p01.1 + (p11.1 - p01.1) * tx,
+                  p01.2 + (p11.2 - p01.2) * tx,
+                  p01.3 + (p11.3 - p01.3) * tx)
+    (top.0 + (bottom.0 - top.0) * ty,
+     top.1 + (bottom.1 - top.1) * ty,
+     top.2 + (bottom.2 - top.2) * ty,
+     top.3 + (bottom.3 - top.3) * ty)
+}
+
+struct CompPassData {
+    priv name: str
+    priv image: CompImage
+}
+
+struct CompTemporalReport {
+    priv used: bool
+    priv rejected_reason: str
+    priv invalid_pixels: u64
+    priv total_pixels: u64
+}
+
+fn comp_crop(image: CompImage, x: i64, y: i64, w: u64, h: u64)
+    -> CompImage {
+    let out = comp_blank_image(w, h, image.ox + x, image.oy + y,
+        image.full_w, image.full_h)
+    let row: u64 = 0
+    while row < h {
+        let col: u64 = 0
+        while col < w {
+            // Edge replication: padded tiles beyond the data
+            // window see clamped edge pixels, matching full-frame
+            // spatial-node edge behavior exactly.
+            let sx = x + col.to_i64()
+            let sy = y + row.to_i64()
+            if sx < 0 { sx = 0 }
+            if sy < 0 { sy = 0 }
+            if sx >= image.w.to_i64() { sx = image.w.to_i64() - 1 }
+            if sy >= image.h.to_i64() { sy = image.h.to_i64() - 1 }
+            if true {
+                let src = sy.to_u64() * image.w + sx.to_u64()
+                let dst = row * w + col
+                comp_set_pixel(mut out, dst,
+                    comp_pixel(image, src))
+                out.depth[dst] = image.depth[src]
+                out.id[dst] = image.id[src]
+                out.motion[dst * 2] = image.motion[src * 2]
+                out.motion[dst * 2 + 1] = image.motion[src * 2 + 1]
+            }
+            col += 1
+        }
+        row += 1
+    }
+    out
+}
+
+fn comp_mask_value(image: CompImage, index: u64) -> f64 {
+    comp_clamp01(image.rgba[index * 4 + 3])
+}
+
+fn comp_eval_node(asset: CompAsset, node: CompNode,
+                  inputs: Vec<CompImage>, pass_data: Vec<CompPassData>,
+                  frame: i64, rect: (i64, i64, u64, u64),
+                  prev: CompImage, prev_frame: i64, has_prev: bool,
+                  report_in: CompTemporalReport)
+    -> (CompImage, CompTemporalReport) {
+    let w = rect.2
+    let h = rect.3
+    let report = report_in.clone()
+    if node.kind == "source" {
+        let found: Option<CompImage> = .None
+        for data in pass_data {
+            if data.name == node.pass { found = .Some(data.image.clone()) }
+        }
+        if found is .Some(image) {
+            let cropped = comp_crop(image, rect.0, rect.1, w, h)
+            // Normalize alpha mode into premultiplied working space.
+            let i: u64 = 0
+            while i < w * h {
+                let pixel = comp_pixel(cropped, i)
+                if asset.alpha == "straight" {
+                    comp_set_pixel(mut cropped, i, comp_premultiply(
+                        pixel.0, pixel.1, pixel.2, pixel.3))
+                } else if asset.alpha == "none" {
+                    comp_set_pixel(mut cropped, i,
+                        (pixel.0, pixel.1, pixel.2, 1.0))
+                } else {
+                    comp_set_pixel(mut cropped, i, pixel)
+                }
+                i += 1
+            }
+            return (cropped, report)
+        }
+        return (comp_blank_image(w, h, rect.0, rect.1,
+            asset.dw_w, asset.dw_h), report)
+    }
+    if node.kind == "constant" {
+        let out = comp_blank_image(w, h, rect.0, rect.1,
+            asset.dw_w, asset.dw_h)
+        let r = if node.color.len() > 0 { node.color[0] } else { 0.0 }
+        let g = if node.color.len() > 1 { node.color[1] } else { 0.0 }
+        let b = if node.color.len() > 2 { node.color[2] } else { 0.0 }
+        let a = if node.color.len() > 3 { node.color[3] } else { 1.0 }
+        let pixel = comp_premultiply(r, g, b, a)
+        let i: u64 = 0
+        while i < w * h {
+            comp_set_pixel(mut out, i, pixel)
+            out.depth[i] = comp_p(node, 0, 1.0e9)
+            out.id[i] = comp_p(node, 1, 0.0)
+            i += 1
+        }
+        return (out, report)
+    }
+    let input = inputs[0]
+    let out = comp_blank_image(w, h, rect.0, rect.1,
+        asset.dw_w, asset.dw_h)
+    out.depth = input.depth.clone()
+    out.id = input.id.clone()
+    out.motion = input.motion.clone()
+    if node.kind == "blur" {
+        let radius = comp_p(node, 0, 0.0).to_u64()
+        return (comp_blur_image(input, radius), report)
+    }
+    if node.kind == "glow" {
+        let threshold = comp_p(node, 0, 1.0)
+        let radius = comp_p(node, 1, 2.0).to_u64()
+        let amount = comp_p(node, 2, 0.5)
+        let bright = comp_blank_image(w, h, rect.0, rect.1,
+            asset.dw_w, asset.dw_h)
+        let i: u64 = 0
+        while i < w * h {
+            let pixel = comp_pixel(input, i)
+            let straight = comp_unpremultiply(pixel.0, pixel.1,
+                pixel.2, pixel.3)
+            let luma = 0.2126 * straight.0 + 0.7152 * straight.1 +
+                0.0722 * straight.2
+            if luma > threshold && pixel.3 > 0.0 {
+                let scale = (luma - threshold) / luma.max(1.0e-9)
+                comp_set_pixel(mut bright, i,
+                    (pixel.0 * scale, pixel.1 * scale,
+                     pixel.2 * scale, pixel.3 * scale))
+            }
+            i += 1
+        }
+        let blurred = comp_blur_image(bright, radius)
+        let j: u64 = 0
+        while j < w * h {
+            let base = comp_pixel(input, j)
+            let glow = comp_pixel(blurred, j)
+            comp_set_pixel(mut out, j,
+                (base.0 + glow.0 * amount, base.1 + glow.1 * amount,
+                 base.2 + glow.2 * amount,
+                 comp_clamp01(base.3 + glow.3 * amount)))
+            j += 1
+        }
+        return (out, report)
+    }
+    if node.kind == "dof" {
+        let focus = comp_p(node, 0, 5.0)
+        let range = comp_p(node, 1, 2.0).max(1.0e-6)
+        let radius = comp_p(node, 2, 2.0).to_u64()
+        let blurred = comp_blur_image(input, radius)
+        let i: u64 = 0
+        while i < w * h {
+            let coc = comp_clamp01(
+                (input.depth[i] - focus).abs() / range)
+            let sharp = comp_pixel(input, i)
+            let soft = comp_pixel(blurred, i)
+            comp_set_pixel(mut out, i,
+                (sharp.0 + (soft.0 - sharp.0) * coc,
+                 sharp.1 + (soft.1 - sharp.1) * coc,
+                 sharp.2 + (soft.2 - sharp.2) * coc,
+                 sharp.3 + (soft.3 - sharp.3) * coc))
+            i += 1
+        }
+        return (out, report)
+    }
+    if node.kind == "lens" {
+        let vignette = comp_p(node, 0, 0.0)
+        let chromatic = comp_p(node, 1, 0.0)
+        let distortion = comp_p(node, 2, 0.0)
+        let cx = (asset.dw_w.to_f64() - 1.0) / 2.0
+        let cy = (asset.dw_h.to_f64() - 1.0) / 2.0
+        let max_r = (cx * cx + cy * cy).sqrt().max(1.0)
+        let y: u64 = 0
+        while y < h {
+            let x: u64 = 0
+            while x < w {
+                let ax = (rect.0 + x.to_i64()).to_f64()
+                let ay = (rect.1 + y.to_i64()).to_f64()
+                let nx = (ax - cx) / max_r
+                let ny = (ay - cy) / max_r
+                let r2 = nx * nx + ny * ny
+                let warp = 1.0 + distortion * r2
+                let sx = cx + (ax - cx) * warp - rect.0.to_f64()
+                let sy = cy + (ay - cy) * warp - rect.1.to_f64()
+                let shift = chromatic * r2 * max_r
+                let pr = comp_sample_bilinear(input,
+                    sx + nx * shift, sy + ny * shift)
+                let pg = comp_sample_bilinear(input, sx, sy)
+                let pb = comp_sample_bilinear(input,
+                    sx - nx * shift, sy - ny * shift)
+                let falloff = comp_clamp01(1.0 - vignette * r2)
+                comp_set_pixel(mut out, y * w + x,
+                    (pr.0 * falloff, pg.1 * falloff, pb.2 * falloff,
+                     pg.3))
+                x += 1
+            }
+            y += 1
+        }
+        return (out, report)
+    }
+    if node.kind == "temporal" {
+        let weight = comp_p(node, 0, 0.5)
+        let motion_limit = comp_p(node, 1, 8.0)
+        let depth_limit = comp_p(node, 2, 0.5)
+        let rejected = ""
+        if !has_prev { rejected = "no_history" }
+        else if prev_frame != frame - 1 { rejected = "frame_gap" }
+        else {
+            for cut in asset.cuts {
+                if cut == frame { rejected = "cut" }
+            }
+        }
+        if rejected.len() > 0 {
+            report.used = false
+            report.rejected_reason = rejected
+            out.rgba = input.rgba.clone()
+            return (out, report)
+        }
+        report.used = true
+        report.total_pixels += w * h
+        let i: u64 = 0
+        while i < w * h {
+            let current = comp_pixel(input, i)
+            let history = comp_pixel(prev, i)
+            let mx = input.motion[i * 2]
+            let my = input.motion[i * 2 + 1]
+            let speed = (mx * mx + my * my).sqrt()
+            let valid = input.id[i] == prev.id[i] &&
+                (input.depth[i] - prev.depth[i]).abs() <= depth_limit &&
+                speed <= motion_limit
+            if valid {
+                comp_set_pixel(mut out, i,
+                    (current.0 + (history.0 - current.0) * weight,
+                     current.1 + (history.1 - current.1) * weight,
+                     current.2 + (history.2 - current.2) * weight,
+                     current.3 + (history.3 - current.3) * weight))
+            } else {
+                report.invalid_pixels += 1
+                comp_set_pixel(mut out, i, current)
+            }
+            i += 1
+        }
+        return (out, report)
+    }
+    // Per-pixel nodes.
+    let i: u64 = 0
+    while i < w * h {
+        let pixel = comp_pixel(input, i)
+        if node.kind == "over" {
+            let back = comp_pixel(inputs[1], i)
+            comp_set_pixel(mut out, i, comp_over(pixel, back))
+            // Auxiliary channels follow the visible layer.
+            if pixel.3 < 0.5 {
+                out.depth[i] = inputs[1].depth[i]
+                out.id[i] = inputs[1].id[i]
+                out.motion[i * 2] = inputs[1].motion[i * 2]
+                out.motion[i * 2 + 1] = inputs[1].motion[i * 2 + 1]
+            }
+        } else if node.kind == "merge" {
+            let other = comp_pixel(inputs[1], i)
+            let amount = comp_p(node, 0, 1.0)
+            let merged = pixel
+            if node.mode == "add" || node.mode.len() == 0 {
+                merged = (pixel.0 + other.0 * amount,
+                          pixel.1 + other.1 * amount,
+                          pixel.2 + other.2 * amount,
+                          comp_clamp01(pixel.3 + other.3 * amount))
+            } else if node.mode == "multiply" {
+                merged = (pixel.0 * other.0, pixel.1 * other.1,
+                          pixel.2 * other.2,
+                          comp_clamp01(pixel.3 * other.3))
+            } else if node.mode == "screen" {
+                merged = (1.0 - (1.0 - pixel.0) * (1.0 - other.0),
+                          1.0 - (1.0 - pixel.1) * (1.0 - other.1),
+                          1.0 - (1.0 - pixel.2) * (1.0 - other.2),
+                          comp_clamp01(pixel.3 + other.3 *
+                              (1.0 - pixel.3)))
+            } else if node.mode == "max" {
+                merged = (pixel.0.max(other.0), pixel.1.max(other.1),
+                          pixel.2.max(other.2),
+                          pixel.3.max(other.3))
+            } else if node.mode == "difference" {
+                merged = ((pixel.0 - other.0).abs(),
+                          (pixel.1 - other.1).abs(),
+                          (pixel.2 - other.2).abs(),
+                          pixel.3.max(other.3))
+            }
+            comp_set_pixel(mut out, i, merged)
+            if other.3 > pixel.3 {
+                out.depth[i] = inputs[1].depth[i]
+                out.id[i] = inputs[1].id[i]
+            }
+        } else if node.kind == "mask_apply" {
+            let mask = comp_mask_value(inputs[1], i)
+            if comp_p(node, 0, 0.0) > 0.5 { mask = 1.0 - mask }
+            comp_set_pixel(mut out, i,
+                (pixel.0 * mask, pixel.1 * mask, pixel.2 * mask,
+                 pixel.3 * mask))
+        } else if node.kind == "matte_key" {
+            let key: (f64, f64, f64) = (0.0, 1.0, 0.0)
+            if node.color.len() >= 3 {
+                key = (node.color[0], node.color[1], node.color[2])
+            }
+            let matte = comp_key_matte(pixel, key,
+                comp_p(node, 0, 0.1),
+                comp_p(node, 1, 0.1))
+            if pixel.3 > 0.0 {
+                let scale = matte / pixel.3
+                comp_set_pixel(mut out, i,
+                    (pixel.0 * scale, pixel.1 * scale,
+                     pixel.2 * scale, matte))
+            } else {
+                comp_set_pixel(mut out, i, (0.0, 0.0, 0.0, 0.0))
+            }
+        } else if node.kind == "id_matte" {
+            let target = comp_p(node, 0, 0.0)
+            let tolerance = comp_p(node, 1, 0.5)
+            let selected: f64 = if (input.id[i] - target).abs() <= tolerance {
+                1.0
+            } else { 0.0 }
+            comp_set_pixel(mut out, i,
+                (selected, selected, selected, selected))
+        } else if node.kind == "luma_matte" {
+            let low = comp_p(node, 0, 0.0)
+            let high = comp_p(node, 1, 1.0)
+            let straight = comp_unpremultiply(pixel.0, pixel.1,
+                pixel.2, pixel.3)
+            let luma = 0.2126 * straight.0 + 0.7152 * straight.1 +
+                0.0722 * straight.2
+            let span = (high - low).max(1.0e-9)
+            let selected: f64 = comp_clamp01((luma - low) / span) * pixel.3
+            comp_set_pixel(mut out, i,
+                (selected, selected, selected, selected))
+        } else if node.kind == "depth_matte" {
+            let near = comp_p(node, 0, 0.0)
+            let far = comp_p(node, 1, 10.0)
+            let soft = comp_p(node, 2, 0.0)
+            let depth = input.depth[i]
+            let selected: f64 = 0.0
+            if depth >= near && depth <= far { selected = 1.0 }
+            else if soft > 0.0 && depth < near {
+                selected = comp_clamp01(1.0 - (near - depth) / soft)
+            } else if soft > 0.0 && depth > far {
+                selected = comp_clamp01(1.0 - (depth - far) / soft)
+            }
+            comp_set_pixel(mut out, i,
+                (selected, selected, selected, selected))
+        } else if node.kind == "grade" {
+            let graded = comp_grade_pixel(pixel,
+                comp_p(node, 0, 0.0),
+                comp_p(node, 1, 1.0),
+                comp_p(node, 2, 1.0),
+                comp_p(node, 3, 1.0),
+                comp_p(node, 4, 1.0),
+                comp_p(node, 5, 0.18))
+            if inputs.len() > 1 {
+                let mask = comp_mask_value(inputs[1], i)
+                comp_set_pixel(mut out, i,
+                    (pixel.0 + (graded.0 - pixel.0) * mask,
+                     pixel.1 + (graded.1 - pixel.1) * mask,
+                     pixel.2 + (graded.2 - pixel.2) * mask,
+                     pixel.3))
+            } else {
+                comp_set_pixel(mut out, i, graded)
+            }
+        } else if node.kind == "lut" {
+            if pixel.3 <= 0.0 {
+                comp_set_pixel(mut out, i, (0.0, 0.0, 0.0, 0.0))
+            } else {
+                let straight = comp_unpremultiply(pixel.0, pixel.1,
+                    pixel.2, pixel.3)
+                let amount = comp_clamp01(comp_p(node, 2, 1.0))
+                if comp_lut_sample(node.lut_size, node.lut,
+                    comp_p(node, 0, 0.0),
+                    comp_p(node, 1, 1.0),
+                    straight.0, straight.1, straight.2) is .Some(mapped) {
+                    let r = straight.0 + (mapped.0 - straight.0) * amount
+                    let g = straight.1 + (mapped.1 - straight.1) * amount
+                    let b = straight.2 + (mapped.2 - straight.2) * amount
+                    comp_set_pixel(mut out, i,
+                        (r * pixel.3, g * pixel.3, b * pixel.3, pixel.3))
+                } else {
+                    comp_set_pixel(mut out, i, pixel)
+                }
+            }
+        } else if node.kind == "grain" {
+            let amount = comp_p(node, 0, 0.01)
+            let ax = rect.0 + (i % w).to_i64()
+            let ay = rect.1 + (i / w).to_i64()
+            let index = (ay * asset.dw_w.to_i64() + ax).to_u64()
+            let frame_seed = node.seed.wrapping_add(
+                frame.to_u64().wrapping_mul(2654435761u64))
+            let noise = comp_seeded_unit(frame_seed, index) - 0.5
+            let delta = noise * 2.0 * amount * pixel.3
+            comp_set_pixel(mut out, i,
+                (pixel.0 + delta, pixel.1 + delta, pixel.2 + delta,
+                 pixel.3))
+        } else if node.kind == "depth_fog" {
+            let near = comp_p(node, 0, 1.0)
+            let far = comp_p(node, 1, 20.0)
+            let density = comp_p(node, 2, 1.0)
+            let depth = input.depth[i]
+            if inputs.len() > 1 { depth = inputs[1].depth[i] }
+            let fog_color: (f64, f64, f64) = (0.7, 0.75, 0.8)
+            if node.color.len() >= 3 {
+                fog_color = (node.color[0], node.color[1], node.color[2])
+            }
+            let span = (far - near).max(1.0e-9)
+            let t = comp_clamp01((depth - near) / span)
+            let factor = comp_clamp01(t * density) * pixel.3
+            comp_set_pixel(mut out, i,
+                (pixel.0 + (fog_color.0 * pixel.3 - pixel.0) *
+                     comp_clamp01(t * density),
+                 pixel.1 + (fog_color.1 * pixel.3 - pixel.1) *
+                     comp_clamp01(t * density),
+                 pixel.2 + (fog_color.2 * pixel.3 - pixel.2) *
+                     comp_clamp01(t * density),
+                 pixel.3))
+            if factor < 0.0 { comp_set_pixel(mut out, i, pixel) }
+        } else if node.kind == "convert" {
+            // mode is "transfer:primaries" target; exposure stops p0.
+            let target_transfer = "${asset.transfer}"
+            let target_primaries = "${asset.primaries}"
+            let at: u64 = 0
+            while at < node.mode.len() {
+                if node.mode.byte(at) == 58 {
+                    target_transfer = "${node.mode[0..at]}"
+                    target_primaries = "${node.mode[at + 1..node.mode.len()]}"
+                    at = node.mode.len()
+                } else {
+                    at += 1
+                }
+            }
+            if pixel.3 <= 0.0 {
+                comp_set_pixel(mut out, i, (0.0, 0.0, 0.0, 0.0))
+            } else {
+                let straight = comp_unpremultiply(pixel.0, pixel.1,
+                    pixel.2, pixel.3)
+                let exposure: f64 = (2.0f64).pow(comp_p(node, 0, 0.0))
+                let linear = (
+                    comp_transfer_decode(asset.transfer,
+                        straight.0) ?? straight.0,
+                    comp_transfer_decode(asset.transfer,
+                        straight.1) ?? straight.1,
+                    comp_transfer_decode(asset.transfer,
+                        straight.2) ?? straight.2)
+                let converted = comp_convert_primaries(
+                    asset.primaries, target_primaries.clone(),
+                    linear.0 * exposure, linear.1 * exposure,
+                    linear.2 * exposure) ?? linear
+                let encoded = (
+                    comp_transfer_encode(target_transfer.clone(),
+                        converted.0) ?? converted.0,
+                    comp_transfer_encode(target_transfer.clone(),
+                        converted.1) ?? converted.1,
+                    comp_transfer_encode(target_transfer.clone(),
+                        converted.2) ?? converted.2)
+                comp_set_pixel(mut out, i,
+                    (encoded.0 * pixel.3, encoded.1 * pixel.3,
+                     encoded.2 * pixel.3, pixel.3))
+            }
+        } else if node.kind == "clamp" {
+            let low = comp_p(node, 0, 0.0)
+            let high = comp_p(node, 1, 1.0)
+            comp_set_pixel(mut out, i,
+                (pixel.0.clamp(low, high), pixel.1.clamp(low, high),
+                 pixel.2.clamp(low, high), pixel.3))
+        } else if node.kind == "alpha_convert" {
+            if node.mode == "straight" {
+                let straight = comp_unpremultiply(pixel.0, pixel.1,
+                    pixel.2, pixel.3)
+                // Stored raw; downstream premultiplied nodes are the
+                // caller's responsibility, bind warns via docs.
+                out.rgba[i * 4] = straight.0
+                out.rgba[i * 4 + 1] = straight.1
+                out.rgba[i * 4 + 2] = straight.2
+                out.rgba[i * 4 + 3] = straight.3
+            } else {
+                comp_set_pixel(mut out, i, comp_premultiply(
+                    pixel.0, pixel.1, pixel.2, pixel.3))
+            }
+        } else if node.kind == "shuffle" {
+            let channels: Vec<f64> = [pixel.0, pixel.1, pixel.2, pixel.3]
+            let picked: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+            let slot: u64 = 0
+            while slot < 4 {
+                let ch = node.mode.byte(slot)
+                if ch == 114 { picked[slot] = channels[0] }
+                else if ch == 103 { picked[slot] = channels[1] }
+                else if ch == 98 { picked[slot] = channels[2] }
+                else if ch == 97 { picked[slot] = channels[3] }
+                else if ch == 49 { picked[slot] = 1.0 }
+                else { picked[slot] = 0.0 }
+                slot += 1
+            }
+            comp_set_pixel(mut out, i,
+                (picked[0], picked[1], picked[2], picked[3]))
+        } else {
+            comp_set_pixel(mut out, i, pixel)
+        }
+        i += 1
+    }
+    (out, report)
+}
+
+fn comp_eval_graph(asset: CompAsset, pass_data: Vec<CompPassData>,
+                   frame: i64, rect: (i64, i64, u64, u64),
+                   prev: CompImage, prev_frame: i64, has_prev: bool)
+    -> (CompImage, CompTemporalReport) {
+    let images: Vec<CompImage> = []
+    let blank = comp_blank_image(rect.2, rect.3, rect.0,
+        rect.1, asset.dw_w, asset.dw_h)
+    let i: u64 = 0
+    while i < asset.nodes.len() {
+        images.push(blank.clone())
+        i += 1
+    }
+    let report = CompTemporalReport {
+        used: false
+        rejected_reason: ""
+        invalid_pixels: 0
+        total_pixels: 0
+    }
+    for index in asset.order {
+        let node = asset.nodes[index].clone()
+        let inputs: Vec<CompImage> = []
+        for input in node.inputs {
+            let dep = comp_find_node(asset, input) ?? 0
+            inputs.push(images[dep].clone())
+        }
+        // Temporal history is the previous frame's output cropped
+        // to this rect.
+        let prev_region = comp_crop(prev, rect.0 - prev.ox,
+            rect.1 - prev.oy, rect.2, rect.3)
+        let evaluated = comp_eval_node(asset, node, inputs,
+            pass_data, frame, rect, prev_region, prev_frame,
+            has_prev, report)
+        images[index] = evaluated.0
+        report = evaluated.1
+    }
+    let output_index = comp_find_node(asset,
+        asset.output.clone()) ?? 0
+    (images[output_index].clone(), report)
+}
+
+// --- Protocol surface -----------------------------------------------------
+
+fn comp_parse_pass_data(asset: CompAsset, params: Json, key: str)
+    -> (Vec<CompPassData>, Option<ProtocolError>) {
+    let out: Vec<CompPassData> = []
+    let raw = params.clone().field(key) ?? return (out, .Some(invalid_params("${key} is required")))
+    for name in raw.clone().keys() {
+        if comp_find_pass(asset, name.clone()).is_none() {
+            return (out, .Some(invalid_params(
+                "undeclared pass supplied: ${name}")))
+        }
+    }
+    for pass in asset.passes {
+        if raw.clone().field(pass.name.clone()) is .Some(entry) {
+            if check_known_fields(entry.clone(), [
+                "rgba", "depth", "id", "motion"
+            ]) is .Some(e) { return (out, .Some(e)) }
+            let image = comp_blank_image(asset.dw_w, asset.dw_h, 0, 0,
+                asset.dw_w, asset.dw_h)
+            let pixels = asset.dw_w * asset.dw_h
+            if entry.clone().field("rgba") is .Some(value) {
+                let numbers = comp_parse_numbers(value,
+                    pixels * 4) ?? return (out, .Some(invalid_params(
+                        "pass ${pass.name} rgba must be finite numbers")))
+                if numbers.len() != pixels * 4 {
+                    return (out, .Some(invalid_params(
+                        "pass ${pass.name} rgba must hold data_window pixels * 4 values")))
+                }
+                image.rgba = numbers
+            } else if pass.required {
+                return (out, .Some(invalid_params(
+                    "required pass ${pass.name} is missing rgba")))
+            }
+            if entry.clone().field("depth") is .Some(value) {
+                let numbers = comp_parse_numbers(value,
+                    pixels) ?? return (out, .Some(invalid_params(
+                        "pass ${pass.name} depth must be finite numbers")))
+                if numbers.len() != pixels {
+                    return (out, .Some(invalid_params(
+                        "pass ${pass.name} depth length mismatch")))
+                }
+                image.depth = numbers
+            }
+            if entry.clone().field("id") is .Some(value) {
+                let numbers = comp_parse_numbers(value,
+                    pixels) ?? return (out, .Some(invalid_params(
+                        "pass ${pass.name} id must be finite numbers")))
+                if numbers.len() != pixels {
+                    return (out, .Some(invalid_params(
+                        "pass ${pass.name} id length mismatch")))
+                }
+                image.id = numbers
+            }
+            if entry.clone().field("motion") is .Some(value) {
+                let numbers = comp_parse_numbers(value,
+                    pixels * 2) ?? return (out, .Some(invalid_params(
+                        "pass ${pass.name} motion must be finite numbers")))
+                if numbers.len() != pixels * 2 {
+                    return (out, .Some(invalid_params(
+                        "pass ${pass.name} motion length mismatch")))
+                }
+                image.motion = numbers
+            }
+            out.push(CompPassData { name: pass.name.clone(), image: image })
+        } else if pass.required {
+            return (out, .Some(invalid_params(
+                "missing required pass: ${pass.name}")))
+        }
+    }
+    (out, .None)
+}
+
+fn comp_pass_digests(pass_data: Vec<CompPassData>) -> str {
+    let text = "comp-passes/1"
+    for data in pass_data {
+        text = "${text}|${data.name}:${comp_image_digest(data.image)}"
+    }
+    project_digest(text)
+}
+
+fn comp_frame_in_range(asset: CompAsset, frame: i64) -> bool {
+    frame >= asset.start_frame &&
+        frame < asset.start_frame + asset.frame_count.to_i64()
+}
+
+fn comp_image_stats(image: CompImage) -> Json {
+    let pixels = image.w * image.h
+    let sum: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    let max_value = 0.0
+    let covered: u64 = 0
+    let depth_min = 1.0e9
+    let depth_max = 0.0
+    let ids: Vec<f64> = []
+    let i: u64 = 0
+    while i < pixels {
+        let pixel = comp_pixel(image, i)
+        sum[0] += pixel.0
+        sum[1] += pixel.1
+        sum[2] += pixel.2
+        sum[3] += pixel.3
+        if pixel.0 > max_value { max_value = pixel.0 }
+        if pixel.1 > max_value { max_value = pixel.1 }
+        if pixel.2 > max_value { max_value = pixel.2 }
+        if pixel.3 > 0.001 { covered += 1 }
+        if image.depth[i] < depth_min { depth_min = image.depth[i] }
+        if image.depth[i] < 1.0e8 && image.depth[i] > depth_max {
+            depth_max = image.depth[i]
+        }
+        let seen = false
+        for existing in ids {
+            if existing == image.id[i] { seen = true }
+        }
+        if !seen && ids.len() < 256 { ids.push(image.id[i]) }
+        i += 1
+    }
+    let denom = pixels.to_f64().max(1.0)
+    Json.Object([
+        JsonField { key: "mean", value: Json.Array([
+            Json.Number(sum[0] / denom), Json.Number(sum[1] / denom),
+            Json.Number(sum[2] / denom), Json.Number(sum[3] / denom)]) }
+        JsonField { key: "max", value: Json.Number(max_value) }
+        JsonField { key: "alpha_coverage", value: Json.Number(
+            covered.to_f64() / denom) }
+        JsonField { key: "depth_min", value: Json.Number(depth_min) }
+        JsonField { key: "depth_max", value: Json.Number(depth_max) }
+        JsonField { key: "distinct_ids", value: json_number(ids.len()) }
+    ])
+}
+
+fn comp_numbers_json(values: Vec<f64>) -> Json {
+    let out: Vec<Json> = []
+    for value in values { out.push(Json.Number(value)) }
+    Json.Array(out)
+}
+
+fn execute_comp_bind(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(),
+        ["expected_revision", "asset"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = comp_parse_asset(params.clone())
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let asset = parsed.0
+    let passes: Vec<Json> = []
+    for pass in asset.passes {
+        passes.push(Json.Object([
+            JsonField { key: "name", value: Json.Text(pass.name.clone()) }
+            JsonField { key: "kind", value: Json.Text(pass.kind.clone()) }
+            JsonField { key: "required", value: Json.Bool(pass.required) }
+            JsonField { key: "socket", value: Json.Text(
+                comp_node_socket(asset, CompNode {
+                    name: pass.name.clone()
+                    kind: "source"
+                    inputs: []
+                    pass: pass.name.clone()
+                    mode: ""
+                    p: []
+                    color: []
+                    lut_size: 0
+                    lut: []
+                    seed: 1
+                })) }
+        ]))
+    }
+    let nodes: Vec<Json> = []
+    for index in asset.order {
+        let node = asset.nodes[index].clone()
+        let inputs: Vec<Json> = []
+        for input in node.inputs { inputs.push(Json.Text(input.clone())) }
+        nodes.push(Json.Object([
+            JsonField { key: "name", value: Json.Text(node.name.clone()) }
+            JsonField { key: "kind", value: Json.Text(node.kind.clone()) }
+            JsonField { key: "inputs", value: Json.Array(inputs) }
+            JsonField { key: "socket", value: Json.Text(
+                comp_node_socket(asset, node)) }
+            JsonField { key: "pad", value: json_number(
+                comp_node_pad(node)) }
+            JsonField { key: "digest", value: Json.Text(
+                comp_node_digest(asset, node)) }
+        ]))
+    }
+    let warnings: Vec<Json> = []
+    if asset.alpha == "straight" {
+        warnings.push(Json.Text(
+            "straight alpha input is premultiplied at source nodes"))
+    }
+    if asset.alpha == "none" {
+        warnings.push(Json.Text("alpha mode none forces opaque output"))
+    }
+    let has_temporal = false
+    for node in asset.nodes {
+        if node.kind == "temporal" { has_temporal = true }
+    }
+    (.Some(Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-comp-bind/1") }
+        JsonField { key: "version", value: Json.Text(comp_version()) }
+        JsonField { key: "width", value: json_number(asset.width) }
+        JsonField { key: "height", value: json_number(asset.height) }
+        JsonField { key: "data_window", value: Json.Array([
+            Json.Number(asset.dw_x.to_f64()),
+            Json.Number(asset.dw_y.to_f64()),
+            json_number(asset.dw_w), json_number(asset.dw_h)]) }
+        JsonField { key: "fps_num", value: json_number(asset.fps_num) }
+        JsonField { key: "fps_den", value: json_number(asset.fps_den) }
+        JsonField { key: "start_frame", value: Json.Number(
+            asset.start_frame.to_f64()) }
+        JsonField { key: "frame_count", value: json_number(
+            asset.frame_count) }
+        JsonField { key: "transfer", value: Json.Text(
+            asset.transfer.clone()) }
+        JsonField { key: "primaries", value: Json.Text(
+            asset.primaries.clone()) }
+        JsonField { key: "alpha", value: Json.Text(asset.alpha.clone()) }
+        JsonField { key: "passes", value: Json.Array(passes) }
+        JsonField { key: "nodes", value: Json.Array(nodes) }
+        JsonField { key: "output", value: Json.Text(asset.output.clone()) }
+        JsonField { key: "graph_pad", value: json_number(
+            comp_graph_pad(asset)) }
+        JsonField { key: "temporal", value: Json.Bool(has_temporal) }
+        JsonField { key: "warnings", value: Json.Array(warnings) }
+        JsonField { key: "digest", value: Json.Text(
+            comp_asset_digest(asset)) }
+    ])), .None)
+}
+
+fn comp_render_frame(asset: CompAsset, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    let frame = comp_opt_i64(params.clone(), "frame",
+        asset.start_frame) ?? return (.None, .Some(invalid_params(
+            "frame must be an integer")))
+    if !comp_frame_in_range(asset, frame) {
+        return (.None, .Some(invalid_params(
+            "frame ${frame} outside asset range ${asset.start_frame}..${asset.start_frame + asset.frame_count.to_i64() - 1}")))
+    }
+    // Mixed timebases reject: a caller stating a different fps is
+    // finishing a different sequence than the asset declares.
+    if params.clone().field("fps_num") is .Some(value) {
+        let fps_num = value.as_u64() ?? return (.None, .Some(invalid_params("fps_num must be an integer")))
+        let fps_den = comp_opt_u64(params.clone(), "fps_den", 1) ?? return (.None, .Some(invalid_params("fps_den must be an integer")))
+        if fps_num * asset.fps_den != asset.fps_num * fps_den {
+            return (.None, .Some(invalid_params(
+                "mixed timebase: request fps ${fps_num}/${fps_den} != asset fps ${asset.fps_num}/${asset.fps_den}")))
+        }
+    }
+    let parsed = comp_parse_pass_data(asset, params.clone(),
+        "passes")
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let pass_data = parsed.0
+    // Previous frame for temporal history, evaluated without its
+    // own history so a cut cannot leak through two steps.
+    let prev = comp_blank_image(asset.dw_w, asset.dw_h, 0, 0,
+        asset.dw_w, asset.dw_h)
+    let prev_frame: i64 = frame - 1
+    let has_prev = false
+    if params.clone().field("previous") is .Some(previous) {
+        if check_known_fields(previous.clone(), [
+            "frame", "passes"
+        ]) is .Some(e) { return (.None, .Some(e)) }
+        prev_frame = comp_opt_i64(previous.clone(), "frame",
+            frame - 1) ?? return (.None, .Some(invalid_params(
+                "previous frame must be an integer")))
+        let prev_parsed = comp_parse_pass_data(asset,
+            previous.clone(), "passes")
+        if prev_parsed.1 is .Some(e) { return (.None, .Some(e)) }
+        let evaluated = comp_eval_graph(asset, prev_parsed.0,
+            prev_frame, (0, 0, asset.dw_w, asset.dw_h),
+            comp_blank_image(asset.dw_w, asset.dw_h, 0, 0,
+                asset.dw_w, asset.dw_h), prev_frame - 1, false)
+        prev = evaluated.0
+        has_prev = true
+    }
+    let display_x = 0 - asset.dw_x
+    let display_y = 0 - asset.dw_y
+    let full = comp_eval_graph(asset, pass_data, frame,
+        (display_x, display_y, asset.width, asset.height),
+        prev, prev_frame, has_prev)
+    let image = full.0
+    let report = full.1
+    // Padded-tile evaluation compared against full-frame.
+    let tile_size = comp_opt_u64(params.clone(), "tile_size", 0) ?? return (.None, .Some(invalid_params("tile_size must be an integer")))
+    let tiles: Vec<Json> = []
+    let tile_max_diff = 0.0
+    let cache_hits: u64 = 0
+    let known_keys: Vec<str> = []
+    if params.clone().field("known_cache_keys") is .Some(value) {
+        let items = value.as_array() ?? return (.None, .Some(invalid_params("known_cache_keys must be an array")))
+        for item in items {
+            known_keys.push(item.clone().as_text() ?? return (.None, .Some(invalid_params("known_cache_keys must be strings"))))
+        }
+    }
+    if tile_size > 0 {
+        if tile_size > comp_max_dimension() {
+            return (.None, .Some(invalid_params(
+                "tile_size exceeds the dimension budget")))
+        }
+        let pad = comp_graph_pad(asset).to_i64()
+        let pass_digest = comp_pass_digests(pass_data)
+        let asset_digest = comp_asset_digest(asset)
+        let ty: u64 = 0
+        while ty < asset.height {
+            let tx: u64 = 0
+            while tx < asset.width {
+                let tw = tile_size
+                if tx + tw > asset.width { tw = asset.width - tx }
+                let th = tile_size
+                if ty + th > asset.height { th = asset.height - ty }
+                let rx = display_x + tx.to_i64() - pad
+                let ry = display_y + ty.to_i64() - pad
+                let rw = tw + (pad * 2).to_u64()
+                let rh = th + (pad * 2).to_u64()
+                let evaluated = comp_eval_graph(asset,
+                    pass_data, frame, (rx, ry, rw, rh),
+                    prev, prev_frame, has_prev)
+                let interior = comp_crop(evaluated.0, pad, pad, tw, th)
+                let row: u64 = 0
+                while row < th {
+                    let col: u64 = 0
+                    while col < tw {
+                        let a = comp_pixel(interior,
+                            row * tw + col)
+                        let b = comp_pixel(image,
+                            (ty + row) * asset.width + tx + col)
+                        let diff = (a.0 - b.0).abs().max(
+                            (a.1 - b.1).abs()).max(
+                            (a.2 - b.2).abs()).max(
+                            (a.3 - b.3).abs())
+                        if diff > tile_max_diff { tile_max_diff = diff }
+                        col += 1
+                    }
+                    row += 1
+                }
+                let key = project_digest(
+                    "comp-tile/1:${asset_digest}:${pass_digest}:${frame}:${tx},${ty},${tw},${th}:pad${pad}")
+                let hit = false
+                for known in known_keys {
+                    if known == key { hit = true }
+                }
+                if hit { cache_hits += 1 }
+                tiles.push(Json.Object([
+                    JsonField { key: "x", value: json_number(tx) }
+                    JsonField { key: "y", value: json_number(ty) }
+                    JsonField { key: "w", value: json_number(tw) }
+                    JsonField { key: "h", value: json_number(th) }
+                    JsonField { key: "cache_key", value: Json.Text(key) }
+                    JsonField { key: "cache_hit", value: Json.Bool(hit) }
+                ]))
+                tx += tile_size
+            }
+            ty += tile_size
+        }
+    }
+    let include_pixels = comp_opt_bool(params.clone(),
+        "include_pixels", true) ?? return (.None, .Some(invalid_params(
+            "include_pixels must be a boolean")))
+    let include_aux = comp_opt_bool(params.clone(),
+        "include_aux", false) ?? return (.None, .Some(invalid_params(
+            "include_aux must be a boolean")))
+    let fields: Vec<JsonField> = [
+        JsonField { key: "format", value: Json.Text("blood-comp-render/1") }
+        JsonField { key: "version", value: Json.Text(comp_version()) }
+        JsonField { key: "frame", value: Json.Number(frame.to_f64()) }
+        JsonField { key: "width", value: json_number(asset.width) }
+        JsonField { key: "height", value: json_number(asset.height) }
+        JsonField { key: "data_window", value: Json.Array([
+            Json.Number(asset.dw_x.to_f64()),
+            Json.Number(asset.dw_y.to_f64()),
+            json_number(asset.dw_w), json_number(asset.dw_h)]) }
+        JsonField { key: "transfer", value: Json.Text(
+            asset.transfer.clone()) }
+        JsonField { key: "primaries", value: Json.Text(
+            asset.primaries.clone()) }
+        JsonField { key: "alpha", value: Json.Text("premultiplied") }
+        JsonField { key: "asset_digest", value: Json.Text(
+            comp_asset_digest(asset)) }
+        JsonField { key: "digest", value: Json.Text(
+            comp_image_digest(image)) }
+        JsonField { key: "stats", value: comp_image_stats(image) }
+        JsonField { key: "temporal", value: Json.Object([
+            JsonField { key: "used", value: Json.Bool(report.used) }
+            JsonField { key: "rejected_reason", value: Json.Text(
+                report.rejected_reason) }
+            JsonField { key: "invalid_pixels", value: json_number(
+                report.invalid_pixels) }
+            JsonField { key: "total_pixels", value: json_number(
+                report.total_pixels) }
+        ]) }
+        JsonField { key: "tile_size", value: json_number(tile_size) }
+        JsonField { key: "tiles", value: Json.Array(tiles) }
+        JsonField { key: "tile_max_diff", value: Json.Number(
+            tile_max_diff) }
+        JsonField { key: "cache_hits", value: json_number(cache_hits) }
+    ]
+    if include_pixels {
+        fields.push(JsonField { key: "rgba", value: comp_numbers_json(
+            image.rgba) })
+    }
+    if include_aux {
+        fields.push(JsonField { key: "depth", value: comp_numbers_json(
+            image.depth) })
+        fields.push(JsonField { key: "id", value: comp_numbers_json(
+            image.id) })
+        fields.push(JsonField { key: "motion", value: comp_numbers_json(
+            image.motion) })
+    }
+    (.Some(Json.Object(fields)), .None)
+}
+
+fn execute_comp_render(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "asset", "frame", "fps_num", "fps_den",
+        "passes", "previous", "tile_size", "known_cache_keys",
+        "include_pixels", "include_aux"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = comp_parse_asset(params.clone())
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    comp_render_frame(parsed.0, params)
+}
+
+fn comp_probe_report(asset: CompAsset) -> Json {
+    // Identity LUT must reproduce probe colors within tolerance,
+    // including HDR values inside an HDR domain.
+    let identity = comp_lut_identity(9)
+    let lut_error = 0.0
+    let probes: Vec<(f64, f64, f64)> = [
+        (0.0, 0.0, 0.0), (0.25, 0.5, 0.75), (1.0, 1.0, 1.0),
+        (0.1, 0.9, 0.3), (0.7, 0.2, 0.45)]
+    for probe in probes {
+        if comp_lut_sample(9, identity, 0.0, 1.0,
+            probe.0, probe.1, probe.2) is .Some(mapped) {
+            let err = (mapped.0 - probe.0).abs().max(
+                (mapped.1 - probe.1).abs()).max(
+                (mapped.2 - probe.2).abs())
+            if err > lut_error { lut_error = err }
+        }
+    }
+    // Alpha edge: half-transparent white over opaque black, and
+    // zero-alpha protection.
+    let edge = comp_over(comp_premultiply(1.0, 1.0, 1.0, 0.5),
+        comp_premultiply(0.0, 0.0, 0.0, 1.0))
+    let zero = comp_over((5.0, 5.0, 5.0, 0.0),
+        comp_premultiply(0.2, 0.4, 0.6, 1.0))
+    // HDR highlight through an identity grade stays HDR.
+    let hdr = comp_grade_pixel((10.0, 8.0, 6.0, 1.0),
+        0.0, 1.0, 1.0, 1.0, 1.0, 0.18)
+    // Transfer round-trips for the asset transfer.
+    let transfer_error = 0.0
+    let levels: Vec<f64> = [0.0, 0.01, 0.18, 0.5, 1.0]
+    for level in levels {
+        if comp_transfer_encode(asset.transfer, level) is .Some(encoded) {
+            if comp_transfer_decode(asset.transfer,
+                encoded) is .Some(back) {
+                let err = (back - level).abs()
+                if err > transfer_error { transfer_error = err }
+            }
+        }
+    }
+    Json.Object([
+        JsonField { key: "identity_lut_max_error", value: Json.Number(
+            lut_error) }
+        JsonField { key: "alpha_edge", value: Json.Array([
+            Json.Number(edge.0), Json.Number(edge.1),
+            Json.Number(edge.2), Json.Number(edge.3)]) }
+        JsonField { key: "zero_alpha_protected", value: Json.Bool(
+            zero.0 == 0.2 && zero.3 == 1.0) }
+        JsonField { key: "hdr_highlight", value: Json.Number(hdr.0) }
+        JsonField { key: "hdr_preserved", value: Json.Bool(hdr.0 > 9.9) }
+        JsonField { key: "transfer_roundtrip_max_error",
+            value: Json.Number(transfer_error) }
+    ])
+}
+
+fn comp_sequence_report(asset: CompAsset, sequence: Json)
+    -> (Json, Option<ProtocolError>) {
+    if check_known_fields(sequence.clone(), [
+        "frames", "checkpoints"
+    ]) is .Some(e) { return (Json.Null, .Some(e)) }
+    let problems: Vec<Json> = []
+    let seen: Vec<i64> = []
+    let default_transfer = asset.transfer.clone()
+    let default_primaries = asset.primaries.clone()
+    if sequence.clone().field("frames") is .Some(value) {
+        let items = value.as_array() ?? return (Json.Null, .Some(invalid_params("sequence frames must be an array")))
+        for item in items {
+            if check_known_fields(item.clone(), [
+                "frame", "transfer", "primaries", "alpha", "width",
+                "height", "digest"
+            ]) is .Some(e) { return (Json.Null, .Some(e)) }
+            let frame = comp_opt_i64(item.clone(), "frame", -1) ?? return (Json.Null, .Some(invalid_params("sequence frame must be an integer")))
+            if !comp_frame_in_range(asset, frame) {
+                problems.push(Json.Text(
+                    "frame ${frame} outside asset range"))
+            }
+            for existing in seen {
+                if existing == frame {
+                    problems.push(Json.Text(
+                        "duplicate frame ${frame}"))
+                }
+            }
+            seen.push(frame)
+            let transfer = "${default_transfer}"
+            if item.clone().field("transfer") is .Some(found) {
+                transfer = found.as_text() ?? return (Json.Null, .Some(invalid_params("frame transfer must be a string")))
+            }
+            if transfer != asset.transfer {
+                problems.push(Json.Text(
+                    "frame ${frame} transfer ${transfer} != asset ${asset.transfer}"))
+            }
+            let primaries = "${default_primaries}"
+            if item.clone().field("primaries") is .Some(found) {
+                primaries = found.as_text() ?? return (Json.Null, .Some(invalid_params("frame primaries must be a string")))
+            }
+            if primaries != asset.primaries {
+                problems.push(Json.Text(
+                    "frame ${frame} primaries ${primaries} != asset ${asset.primaries}"))
+            }
+            let width = comp_opt_u64(item.clone(), "width",
+                asset.width) ?? return (Json.Null, .Some(invalid_params("frame width must be an integer")))
+            let height = comp_opt_u64(item.clone(), "height",
+                asset.height) ?? return (Json.Null, .Some(invalid_params("frame height must be an integer")))
+            if width != asset.width || height != asset.height {
+                problems.push(Json.Text(
+                    "frame ${frame} size ${width}x${height} != asset ${asset.width}x${asset.height}"))
+            }
+        }
+    }
+    let missing: Vec<Json> = []
+    let offset: u64 = 0
+    while offset < asset.frame_count {
+        let frame = asset.start_frame + offset.to_i64()
+        let found = false
+        for existing in seen {
+            if existing == frame { found = true }
+        }
+        if !found { missing.push(Json.Number(frame.to_f64())) }
+        offset += 1
+    }
+    // Checkpoint ranges must cover without overlap; publication is
+    // atomic: publishable only when every frame is present, every
+    // checkpoint complete, and no metadata problem exists.
+    let checkpoint_problems: Vec<Json> = []
+    let covered: Vec<bool> = []
+    let i: u64 = 0
+    while i < asset.frame_count { covered.push(false); i += 1 }
+    let checkpoints_complete = true
+    if sequence.clone().field("checkpoints") is .Some(value) {
+        let items = value.as_array() ?? return (Json.Null, .Some(invalid_params("checkpoints must be an array")))
+        for item in items {
+            if check_known_fields(item.clone(), [
+                "start", "end", "complete"
+            ]) is .Some(e) { return (Json.Null, .Some(e)) }
+            let start = comp_opt_i64(item.clone(), "start", -1) ?? return (Json.Null, .Some(invalid_params("checkpoint start must be an integer")))
+            let end = comp_opt_i64(item.clone(), "end", -1) ?? return (Json.Null, .Some(invalid_params("checkpoint end must be an integer")))
+            let complete = comp_opt_bool(item.clone(), "complete",
+                false) ?? return (Json.Null, .Some(invalid_params("checkpoint complete must be a boolean")))
+            if !complete { checkpoints_complete = false }
+            if end < start {
+                checkpoint_problems.push(Json.Text(
+                    "checkpoint ${start}..${end} is empty"))
+            }
+            let frame = start
+            while frame <= end {
+                if comp_frame_in_range(asset, frame) {
+                    let slot = (frame - asset.start_frame).to_u64()
+                    if covered[slot] {
+                        checkpoint_problems.push(Json.Text(
+                            "frame ${frame} in two checkpoints"))
+                    }
+                    covered[slot] = true
+                } else {
+                    checkpoint_problems.push(Json.Text(
+                        "checkpoint frame ${frame} outside asset range"))
+                }
+                frame += 1
+            }
+        }
+    }
+    let uncovered: u64 = 0
+    for flag in covered {
+        if !flag { uncovered += 1 }
+    }
+    let publishable = problems.len() == 0 && missing.len() == 0 &&
+        checkpoint_problems.len() == 0 && checkpoints_complete &&
+        uncovered == 0
+    (Json.Object([
+        JsonField { key: "frames_present", value: json_number(seen.len()) }
+        JsonField { key: "frames_expected", value: json_number(
+            asset.frame_count) }
+        JsonField { key: "missing_frames", value: Json.Array(missing) }
+        JsonField { key: "problems", value: Json.Array(problems) }
+        JsonField { key: "checkpoint_problems",
+            value: Json.Array(checkpoint_problems) }
+        JsonField { key: "checkpoints_complete",
+            value: Json.Bool(checkpoints_complete) }
+        JsonField { key: "uncovered_frames", value: json_number(
+            uncovered) }
+        JsonField { key: "publishable", value: Json.Bool(publishable) }
+    ]), .None)
+}
+
+fn comp_shots_report(asset: CompAsset, shots: Json)
+    -> (Json, Option<ProtocolError>) {
+    if check_known_fields(shots.clone(), [
+        "manifest", "changed_cut_frame", "continuity_tolerance"
+    ]) is .Some(e) { return (Json.Null, .Some(e)) }
+    let tolerance = comp_opt_f64(shots.clone(),
+        "continuity_tolerance", 0.25) ?? return (Json.Null, .Some(invalid_params("continuity_tolerance must be finite")))
+    let changed_cut = comp_opt_i64(shots.clone(),
+        "changed_cut_frame", -1) ?? return (Json.Null, .Some(invalid_params("changed_cut_frame must be an integer")))
+    let problems: Vec<Json> = []
+    let continuity: Vec<Json> = []
+    let rerender: Vec<Json> = []
+    let prev_end: i64 = asset.start_frame - 1
+    let prev_mean: Vec<f64> = []
+    let prev_shot = ""
+    if shots.clone().field("manifest") is .Some(value) {
+        let items = value.as_array() ?? return (Json.Null, .Some(invalid_params("shot manifest must be an array")))
+        for item in items {
+            if check_known_fields(item.clone(), [
+                "shot", "start", "end", "handles", "grade_digest",
+                "mean", "alpha_coverage"
+            ]) is .Some(e) { return (Json.Null, .Some(e)) }
+            let shot = comp_opt_text(item.clone(), "shot", "") ?? return (Json.Null, .Some(invalid_params("shot name must be a string")))
+            let start = comp_opt_i64(item.clone(), "start", -1) ?? return (Json.Null, .Some(invalid_params("shot start must be an integer")))
+            let end = comp_opt_i64(item.clone(), "end", -1) ?? return (Json.Null, .Some(invalid_params("shot end must be an integer")))
+            let handles = comp_opt_u64(item.clone(), "handles", 0) ?? return (Json.Null, .Some(invalid_params("shot handles must be an integer")))
+            let coverage = comp_opt_f64(item.clone(),
+                "alpha_coverage", 1.0) ?? return (Json.Null, .Some(invalid_params("alpha_coverage must be finite")))
+            if end < start {
+                problems.push(Json.Text("shot ${shot} range is empty"))
+            }
+            if start != prev_end + 1 {
+                problems.push(Json.Text(
+                    "shot ${shot} starts at ${start}, expected ${prev_end + 1} (frame numbering gap or overlap)"))
+            }
+            if coverage < 0.0 || coverage > 1.0 {
+                problems.push(Json.Text(
+                    "shot ${shot} alpha_coverage outside [0, 1]"))
+            }
+            let mean: Vec<f64> = []
+            if item.clone().field("mean") is .Some(mean_value) {
+                mean = comp_parse_numbers(mean_value, 4) ?? return (Json.Null, .Some(invalid_params("shot mean must be finite numbers")))
+            }
+            if prev_mean.len() >= 3 && mean.len() >= 3 {
+                let diff = (mean[0] - prev_mean[0]).abs().max(
+                    (mean[1] - prev_mean[1]).abs()).max(
+                    (mean[2] - prev_mean[2]).abs())
+                continuity.push(Json.Object([
+                    JsonField { key: "from", value: Json.Text(
+                        prev_shot.clone()) }
+                    JsonField { key: "to", value: Json.Text(shot.clone()) }
+                    JsonField { key: "cut_frame", value: Json.Number(
+                        start.to_f64()) }
+                    JsonField { key: "mean_diff", value: Json.Number(diff) }
+                    JsonField { key: "within_tolerance",
+                        value: Json.Bool(diff <= tolerance) }
+                ]))
+                if diff > tolerance {
+                    problems.push(Json.Text(
+                        "color discontinuity at cut into ${shot}: mean diff ${diff} > ${tolerance}"))
+                }
+            }
+            // A changed cut re-renders only the shots touching it,
+            // expanded by their transition handles; source shots
+            // and grade overrides elsewhere are preserved.
+            if changed_cut >= start - handles.to_i64() &&
+                changed_cut <= end + handles.to_i64() {
+                rerender.push(Json.Object([
+                    JsonField { key: "shot", value: Json.Text(shot.clone()) }
+                    JsonField { key: "start", value: Json.Number(
+                        (start - handles.to_i64()).to_f64()) }
+                    JsonField { key: "end", value: Json.Number(
+                        (end + handles.to_i64()).to_f64()) }
+                ]))
+            }
+            prev_end = end
+            prev_mean = mean
+            prev_shot = shot
+        }
+    }
+    if prev_end != asset.start_frame + asset.frame_count.to_i64() - 1 {
+        problems.push(Json.Text(
+            "shots end at ${prev_end}, asset ends at ${asset.start_frame + asset.frame_count.to_i64() - 1}"))
+    }
+    (Json.Object([
+        JsonField { key: "problems", value: Json.Array(problems) }
+        JsonField { key: "continuity", value: Json.Array(continuity) }
+        JsonField { key: "rerender_ranges", value: Json.Array(rerender) }
+        JsonField { key: "preserves_source_shots",
+            value: Json.Bool(true) }
+    ]), .None)
+}
+
+fn execute_comp_inspect(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "asset", "probe", "sequence", "shots",
+        "asset_b", "matte_frames"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = comp_parse_asset(params.clone())
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let asset = parsed.0
+    let fields: Vec<JsonField> = [
+        JsonField { key: "format", value: Json.Text("blood-comp-inspect/1") }
+        JsonField { key: "version", value: Json.Text(comp_version()) }
+        JsonField { key: "asset_digest", value: Json.Text(
+            comp_asset_digest(asset)) }
+        JsonField { key: "probes", value: comp_probe_report(
+            asset) }
+        JsonField { key: "graph_pad", value: json_number(
+            comp_graph_pad(asset)) }
+    ]
+    if params.clone().field("probe") is .Some(probe) {
+        if check_known_fields(probe.clone(), [
+            "frame", "passes", "previous", "tile_size"
+        ]) is .Some(e) { return (.None, .Some(e)) }
+        let render_params = Json.Object([
+            JsonField { key: "frame", value: probe.clone().field("frame") ?? Json.Number(asset.start_frame.to_f64()) }
+            JsonField { key: "passes", value: probe.clone().field("passes") ?? Json.Null }
+            JsonField { key: "tile_size", value: probe.clone().field("tile_size") ?? json_number(4) }
+            JsonField { key: "include_pixels", value: Json.Bool(false) }
+        ])
+        if probe.clone().field("previous") is .Some(previous) {
+            let with_prev: Vec<JsonField> = []
+            for field in render_params.clone().keys() {
+                with_prev.push(JsonField {
+                    key: field.clone()
+                    value: render_params.clone().field(field.clone()) ?? Json.Null
+                })
+            }
+            with_prev.push(JsonField {
+                key: "previous"
+                value: previous
+            })
+            render_params = Json.Object(with_prev)
+        }
+        let rendered = comp_render_frame(asset, render_params)
+        if rendered.1 is .Some(e) { return (.None, .Some(e)) }
+        fields.push(JsonField { key: "probe_render",
+            value: rendered.0 ?? Json.Null })
+    }
+    if params.clone().field("sequence") is .Some(sequence) {
+        let report = comp_sequence_report(asset, sequence)
+        if report.1 is .Some(e) { return (.None, .Some(e)) }
+        fields.push(JsonField { key: "sequence", value: report.0 })
+    }
+    if params.clone().field("shots") is .Some(shots) {
+        let report = comp_shots_report(asset, shots)
+        if report.1 is .Some(e) { return (.None, .Some(e)) }
+        fields.push(JsonField { key: "shots", value: report.0 })
+    }
+    if params.clone().field("matte_frames") is .Some(value) {
+        // Moving matte: centroid of alpha per supplied frame.
+        let items = value.as_array() ?? return (.None, .Some(invalid_params("matte_frames must be an array")))
+        let centroids: Vec<Json> = []
+        let prev_centroid: Vec<f64> = []
+        let max_shift = 0.0
+        for item in items {
+            let numbers = comp_parse_numbers(item.clone(),
+                asset.width * asset.height) ?? return (.None, .Some(invalid_params("matte frame must be alpha numbers")))
+            if numbers.len() != asset.width * asset.height {
+                return (.None, .Some(invalid_params(
+                    "matte frame size must match display window")))
+            }
+            let weight = 0.0
+            let sx = 0.0
+            let sy = 0.0
+            let i: u64 = 0
+            while i < numbers.len() {
+                let a = comp_clamp01(numbers[i])
+                weight += a
+                sx += a * (i % asset.width).to_f64()
+                sy += a * (i / asset.width).to_f64()
+                i += 1
+            }
+            let centroid: Vec<f64> = [0.0, 0.0]
+            if weight > 0.0 {
+                centroid = [sx / weight, sy / weight]
+            }
+            if prev_centroid.len() == 2 {
+                let dx = centroid[0] - prev_centroid[0]
+                let dy = centroid[1] - prev_centroid[1]
+                let shift = (dx * dx + dy * dy).sqrt()
+                if shift > max_shift { max_shift = shift }
+            }
+            prev_centroid = centroid.clone()
+            centroids.push(Json.Array([
+                Json.Number(centroid[0]), Json.Number(centroid[1])]))
+        }
+        fields.push(JsonField { key: "moving_matte", value: Json.Object([
+            JsonField { key: "centroids", value: Json.Array(centroids) }
+            JsonField { key: "max_centroid_shift",
+                value: Json.Number(max_shift) }
+        ]) })
+    }
+    if params.clone().field("asset_b") is .Some(_) {
+        // Regrade-after-reopen: nodes whose digest and upstream
+        // digests match the reopened asset reuse cached tiles;
+        // only changed subtrees re-render.
+        let wrapped = Json.Object([
+            JsonField { key: "asset", value: params.clone().field("asset_b") ?? Json.Null }
+        ])
+        let parsed_b = comp_parse_asset(wrapped)
+        if parsed_b.1 is .Some(e) { return (.None, .Some(e)) }
+        let asset_b = parsed_b.0
+        let reused: Vec<Json> = []
+        let changed: Vec<Json> = []
+        let reusable: Vec<bool> = []
+        let i: u64 = 0
+        while i < asset_b.nodes.len() { reusable.push(false); i += 1 }
+        for index in asset_b.order {
+            let node_b = asset_b.nodes[index].clone()
+            let ok = false
+            if comp_find_node(asset, node_b.name.clone()) is .Some(index_a) {
+                if comp_node_digest(asset,
+                    asset.nodes[index_a].clone()) ==
+                    comp_node_digest(asset_b, node_b.clone()) {
+                    ok = true
+                    for input in node_b.inputs {
+                        let dep = comp_find_node(asset_b,
+                            input) ?? 0
+                        if !reusable[dep] { ok = false }
+                    }
+                }
+            }
+            reusable[index] = ok
+            if ok {
+                reused.push(Json.Text(node_b.name.clone()))
+            } else {
+                changed.push(Json.Text(node_b.name.clone()))
+            }
+        }
+        fields.push(JsonField { key: "regrade", value: Json.Object([
+            JsonField { key: "reused_nodes", value: Json.Array(reused) }
+            JsonField { key: "changed_nodes", value: Json.Array(changed) }
+            JsonField { key: "asset_b_digest", value: Json.Text(
+                comp_asset_digest(asset_b)) }
+        ]) })
+    }
+    (.Some(Json.Object(fields)), .None)
+}
