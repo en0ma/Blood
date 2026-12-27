@@ -375,6 +375,31 @@ protocol version 0.2:
   Independent visual review and the 120-frame defect-injection
   acceptance remain open for #196.
 
+### M35 loopable environments (loopable.blood, #202)
+
+- **Bind/preview/inspect**: `loop.bind` validates a loop asset
+  (rational duration/frame rate giving an exact frame count, seeded
+  channels with value/velocity/triangle continuity, integer-cycle
+  closure and period compatibility reported by name, pinned digest).
+  `loop.preview` evaluates absolute ticks — phase is tick modulo
+  period, so seeking is deterministic in any order — with effects
+  independently selectable: stylized water (integer-cycle wave
+  components, analytic normals, depth tint, shoreline foam,
+  adjustable reflection), coherent wind and wrapped drift, wrapped
+  particles with stable spawn IDs and pre-roll, and fog/shafts/
+  embers/glow atmosphere layers. `loop.inspect` measures the seam:
+  virtual frame N vs frame 0 and the N-1 to 0 transition against
+  adjacent transitions per channel and per effect, three
+  consecutive loop digests, shutter phases across the wrap (frame 0),
+  optional cached overlap blending for nonperiodic channels with
+  jump diagnostics and stale-digest rejection, single-channel
+  retime with unaffected stability digests, and injected-seam
+  fault detection. See docs/loopable.md.
+- Limits: analytic effects only (no live fluid coupling), water is
+  a heightfield with mask-based foam/tint, the asset is a pinned
+  descriptor rather than a persisted authored asset, and playback
+  review plus dedicated-hardware timing remain open for #202.
+
 ### M28 limitations
 
 - Journal restore replays render/sequence checkpoints by recomputing
