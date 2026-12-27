@@ -8,7 +8,7 @@ the engine owns exact editorial arithmetic and reporting, never
 taste. Implementation: `direction.blood` (`m42-direction/1`),
 tests in `direction_tests.blood`, protocol ops
 `sequence.edit`, `sequence.preview`, `sequence.inspect`
-(read-only descriptor ops, registry 234 → 237).
+(read-only descriptor ops, registry 239 → 242).
 
 ## The shot-list descriptor
 
@@ -151,7 +151,7 @@ invalidation, injected eyeline/prop/motion/scale/lighting
 faults, stage comparison and evidence gate, rational-fps
 (30000/1001) mapping, determinism, and the rejection matrix.
 Alpha: `DirectionM42` in `tools/test_agent_alpha.py`. Smoke
-exit 206 in `main.blood`.
+exit 207 in `main.blood`.
 
 ## Limitations
 
