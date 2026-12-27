@@ -196,3 +196,4 @@ punctuation, space). Missing glyphs reject.
   self-intersect, which is not detected.
 - Arc-length tables are sampled approximations; accuracy follows the
   segment count.
+
