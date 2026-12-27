@@ -14,13 +14,17 @@ namespace spatial
 //   order over declared channel dependencies) -> constraints
 //   (dependency order, kind priority parent<point<orient<aim<spring)
 //
-// Pure parts (bindings, drivers, parent/point/orient/aim) are exact
-// functions of evaluation time: sequential playback and random-access
-// scrubbing agree bit-for-bit. The spring constraint is the one
-// stateful piece: it integrates at fixed 1/240 substeps from a
-// checkpoint stored on the asset; evaluating backwards, or jumping
-// more than two seconds, restarts the checkpoint at the object's
-// current world origin with zero velocity (documented restart rule).
+// Everything is an exact function of evaluation time: sequential
+// playback and random-access scrubbing agree bit-for-bit. The
+// spring constraint (M06 acceptance depth, #109) re-simulates from
+// its authored anchor (position captured at add time, zero
+// velocity, anchor time = asset time at add) at fixed substeps,
+// sampling the goal trajectory by re-evaluating bindings, drivers
+// and non-spring constraints on the pre-evaluation scene at each
+// substep midpoint. Seeking backwards or jumping therefore lands
+// exactly where sequential playback would; the stored spring
+// checkpoint is inspection state only, never an input. The
+// re-simulation window is bounded (see anim2_spring_state).
 
 pub fn animation_max_drivers() -> u64 { 1024 }
 pub fn animation_max_constraints() -> u64 { 1024 }
@@ -268,7 +272,8 @@ pub struct AnimDriver {
 // rotated to point at the target origin, up hint breaks the roll;
 // own origin and column lengths kept), 4 spring (world origin is
 // pulled toward the point-constraint goal by a damped spring
-// integrated at fixed 1/240 substeps from the stored checkpoint).
+// re-simulated deterministically from its authored anchor, so
+// random-access playback matches sequential playback exactly).
 // Weight blends the constrained pose with the pre-constraint pose
 // (origin lerp, basis column lerp re-orthonormalised at the original
 // column lengths). Residual is measured after application and stored
@@ -290,6 +295,8 @@ pub struct AnimConstraint {
     pub spring_vel: Vec3
     pub spring_time: f64
     pub spring_live: bool
+    pub spring_anchor_pos: Vec3
+    pub spring_anchor_time: f64
     pub residual: f64
     pub lengths: Vec3
 }
@@ -523,11 +530,130 @@ fn anim2_set_world(mut s: Scene, object: u64, world: Transform) -> bool {
     true
 }
 
-fn anim2_apply_constraint(mut s: Scene, id: u64, index: u64, time: f64) -> bool {
+
+// --- Spring random-access playback (M06 #109) ---------------------------
+//
+// A spring's state at time t is a pure function of its authored
+// anchor and the goal trajectory: re-simulate semi-implicit Euler
+// substeps from the anchor (zero velocity) to t, sampling the goal
+// at each substep midpoint by re-evaluating scalar/quaternion
+// bindings, drivers and non-spring constraints on the
+// pre-evaluation scene. Sequential playback evaluates the same
+// pure function at each frame, so scrubbing, seeking backwards and
+// jumping land bit-for-bit where sequential playback would; the
+// stored checkpoint is inspection state, never an input.
+//
+// Bounds: substep rate is max(240 Hz, 4*sqrt(stiffness)) capped at
+// 7680 Hz, and at most 9600 substeps are re-simulated. When the
+// anchor is older than that window (20 s at 240 Hz), simulation
+// starts at the window edge from the goal there with zero
+// velocity; the transient error decays with the spring's own
+// damping and is documented in docs/animation.md. Before the
+// anchor time the object holds the anchor position. A spring whose
+// target is itself spring-driven samples the target's pre-spring
+// pose for its trajectory (springs are skipped in goal sampling to
+// keep it acyclic); the residual still measures against the live
+// staged goal.
+
+fn anim2_spring_goal(base: Scene, id: u64, constraint: AnimConstraint, time: f64) -> Option<Vec3> {
+    let staged = base.clone()
+    if !anim_apply_bindings(mut staged, id, time) { return .None }
+    if !anim2_apply_drivers(mut staged, id, time) { return .None }
+    if !anim2_apply_constraints(mut staged, id, time, .None, true) { return .None }
+    if staged.world(constraint.target) is .Some(world) {
+        let goal = world.point(constraint.offset)
+        if anim2_vec_finite(goal) { return .Some(goal) }
+    }
+    .None
+}
+
+/// True when some binding/driver/quaternion binding/non-spring
+/// constraint can move the spring target or one of its ancestors,
+/// so the goal trajectory must be sampled per substep. Otherwise
+/// the goal is constant and one sample suffices.
+fn anim2_spring_goal_animated(base: Scene, id: u64, constraint: AnimConstraint) -> bool {
+    let asset = base.animations[id].clone()
+    for i in 0..asset.bindings.len() {
+        let binding = asset.bindings[i].clone()
+        if binding.channel <= 17
+            && (binding.target == constraint.target
+                || anim2_is_ancestor(base, binding.target, constraint.target)) {
+            return true
+        }
+    }
+    for i in 0..asset.drivers.len() {
+        let driver = asset.drivers[i].clone()
+        if driver.channel <= 17
+            && (driver.target == constraint.target
+                || anim2_is_ancestor(base, driver.target, constraint.target)) {
+            return true
+        }
+    }
+    for i in 0..asset.quat_bindings.len() {
+        let binding = asset.quat_bindings[i].clone()
+        if binding.target == constraint.target
+            || anim2_is_ancestor(base, binding.target, constraint.target) {
+            return true
+        }
+    }
+    for i in 0..asset.constraints.len() {
+        let other = asset.constraints[i].clone()
+        if other.kind != 4
+            && (other.object == constraint.target
+                || anim2_is_ancestor(base, other.object, constraint.target)) {
+            return true
+        }
+    }
+    false
+}
+
+fn anim2_spring_state(base: Option<Scene>, id: u64, constraint: AnimConstraint, time: f64) -> Option<(Vec3, Vec3)> {
+    let scene = base ?? return .None
+    if !constraint.stiffness.is_finite() || constraint.stiffness <= 0.0 { return .None }
+    if !constraint.damping.is_finite() || constraint.damping < 0.0 { return .None }
+    if !anim2_vec_finite(constraint.spring_anchor_pos)
+        || !constraint.spring_anchor_time.is_finite() { return .None }
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if time <= constraint.spring_anchor_time {
+        return .Some((constraint.spring_anchor_pos, zero))
+    }
+    let rate = (constraint.stiffness.sqrt() * 4.0).ceil().max(240.0).min(7680.0)
+    let window = 9600.0 / rate
+    let start = constraint.spring_anchor_time.max(time - window)
+    let pos = constraint.spring_anchor_pos
+    let vel = zero
+    if start > constraint.spring_anchor_time {
+        pos = anim2_spring_goal(scene, id, constraint.clone(), start) ?? return .None
+    }
+    let animated = anim2_spring_goal_animated(scene, id, constraint.clone())
+    let constant_goal = zero
+    if !animated {
+        constant_goal = anim2_spring_goal(scene, id, constraint.clone(), time) ?? return .None
+    }
+    let steps = ((time - start) * rate).ceil().to_u64()
+    if steps == 0 { return .Some((pos, vel)) }
+    let dt = (time - start) / steps.to_f64()
+    for step in 0..steps {
+        let goal = constant_goal
+        if animated {
+            let mid = start + (step.to_f64() + 0.5) * dt
+            goal = anim2_spring_goal(scene, id, constraint.clone(), mid) ?? return .None
+        }
+        let accel = goal.sub(pos).scale(constraint.stiffness)
+            .sub(vel.scale(constraint.damping))
+        vel = vel.add(accel.scale(dt))
+        pos = pos.add(vel.scale(dt))
+        if !anim2_vec_finite(pos) || !anim2_vec_finite(vel) { return .None }
+    }
+    .Some((pos, vel))
+}
+
+fn anim2_apply_constraint(mut s: Scene, id: u64, index: u64, time: f64, base: Option<Scene>) -> bool {
     let constraint = s.animations[id].constraints[index].clone()
     let current = s.world(constraint.object) ?? return false
     let target_world = s.world(constraint.target) ?? return false
     let desired = current
+    let spring_goal = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     if constraint.kind == 0 {
         desired = target_world.compose(constraint.relative)
     } else if constraint.kind == 1 {
@@ -545,32 +671,14 @@ fn anim2_apply_constraint(mut s: Scene, id: u64, index: u64, time: f64) -> bool 
             desired = aimed
         } else { return false }
     } else if constraint.kind == 4 {
-        let goal = target_world.point(constraint.offset)
-        let state = constraint
-        if !state.spring_live || time < state.spring_time || time - state.spring_time > 2.0 {
-            state.spring_pos = current.origin
-            state.spring_vel = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
-            state.spring_time = time
-            state.spring_live = true
-        }
-        let remaining = time - state.spring_time
-        let steps = (remaining * 240.0).ceil().to_u64()
-        if steps > 0 {
-            let dt = remaining / steps.to_f64()
-            for step in 0..steps {
-                let accel = goal.sub(state.spring_pos).scale(constraint.stiffness)
-                    .sub(state.spring_vel.scale(constraint.damping))
-                state.spring_vel = state.spring_vel.add(accel.scale(dt))
-                state.spring_pos = state.spring_pos.add(state.spring_vel.scale(dt))
-                if !anim2_vec_finite(state.spring_pos) || !anim2_vec_finite(state.spring_vel) { return false }
-            }
-            state.spring_time = time
-        }
-        s.animations[id].constraints[index].spring_pos = state.spring_pos
-        s.animations[id].constraints[index].spring_vel = state.spring_vel
-        s.animations[id].constraints[index].spring_time = state.spring_time
-        s.animations[id].constraints[index].spring_live = true
-        desired.origin = state.spring_pos
+        spring_goal = target_world.point(constraint.offset)
+        if anim2_spring_state(base, id, constraint.clone(), time) is .Some(state) {
+            s.animations[id].constraints[index].spring_pos = state.0
+            s.animations[id].constraints[index].spring_vel = state.1
+            s.animations[id].constraints[index].spring_time = time
+            s.animations[id].constraints[index].spring_live = true
+            desired.origin = state.0
+        } else { return false }
     } else { return false }
     if anim2_blend_pose(current, desired, constraint.weight, constraint.lengths) is .Some(blended) {
         if !anim2_set_world(mut s, constraint.object, blended) { return false }
@@ -587,6 +695,8 @@ fn anim2_apply_constraint(mut s: Scene, id: u64, index: u64, time: f64) -> bool 
                     residual = 1.0 - dir.dot(goal_dir)
                 }
             }
+        } else if constraint.kind == 4 {
+            residual = anim2_len(after.origin.sub(spring_goal))
         } else {
             residual = anim2_len(after.origin.sub(desired.origin))
         }
@@ -595,12 +705,13 @@ fn anim2_apply_constraint(mut s: Scene, id: u64, index: u64, time: f64) -> bool 
     true
 }
 
-fn anim2_apply_constraints(mut s: Scene, id: u64, time: f64) -> bool {
+fn anim2_apply_constraints(mut s: Scene, id: u64, time: f64, base: Option<Scene>, skip_springs: bool) -> bool {
     let constraints = s.animations[id].constraints.clone()
     if constraints.len() == 0 { return true }
     if anim2_constraint_order(constraints) is .Some(order) {
         for step in 0..order.len() {
-            if !anim2_apply_constraint(mut s, id, order[step], time) { return false }
+            if skip_springs && constraints[order[step]].kind == 4 { continue }
+            if !anim2_apply_constraint(mut s, id, order[step], time, base) { return false }
         }
         return true
     }
@@ -638,6 +749,8 @@ pub fn Scene.add_animation_driver(mut s: Scene, expected: u64, id: u64, channel:
         let driver = s.animations[id].drivers[i].clone()
         if driver.channel == channel && driver.target == target { return .None }
     }
+    if anim3_channel_conflicts(channel)
+        && anim3_quat_conflict(s.animations[id].clone(), target) { return .None }
     for dep in expr.clone().dependencies() {
         if dep.0 == channel && dep.1 == target { return .None }
         if anim_read_slot(s, dep.0, dep.1).is_none() { return .None }
@@ -721,7 +834,9 @@ pub fn Scene.add_animation_constraint(mut s: Scene, expected: u64, id: u64, kind
         relative: target_inv.compose(object_world)
         spring_pos: object_world.origin
         spring_vel: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
-        spring_time: 0.0, spring_live: false, residual: 0.0
+        spring_time: s.animations[id].time, spring_live: false, residual: 0.0
+        spring_anchor_pos: object_world.origin
+        spring_anchor_time: s.animations[id].time
         lengths: Vec3 { x: anim2_len(object_world.x), y: anim2_len(object_world.y), z: anim2_len(object_world.z) }
     }
     let candidate = s.animations[id].constraints.clone()
@@ -893,7 +1008,7 @@ pub fn Scene.retarget_animation(mut s: Scene, expected: u64, source: u64, pairs:
     if pairs.len() > animation_max_bindings() { return .None }
     let staged = s.clone()
     let asset = AnimationAsset {
-        bindings: [], time: 0.0, evaluations: 0
+        bindings: [], quat_bindings: [], time: 0.0, evaluations: 0
         drivers: [], constraints: [], markers: staged.animations[source].markers.clone()
         takes: [], active_take: .None
     }

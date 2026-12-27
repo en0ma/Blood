@@ -1,0 +1,571 @@
+namespace spatial
+
+// M06 animation acceptance depth (issue #109): quaternion rotation
+// tracks in bindings, the gap docs/animation.md named ("no
+// quaternion tracks in bindings; quaternion-track blending with
+// hemisphere correction" was still open) and the issue's named next
+// step alongside random-access spring playback (animation_depth2).
+//
+// A QuatCurve is authored rotation keyframes: sorted keys, slerp or
+// step interpolation per segment, clamp/loop/pingpong extrapolation
+// per side. Keys are normalised on insert and hemisphere-corrected:
+// q and -q are the same rotation, so each key's sign is flipped to
+// agree with its predecessor (walking forward after an insert or
+// replace), which keeps every slerp segment on the short arc and
+// makes a 350-degree authored swing interpolate through 10 degrees,
+// never the long way around. Sampling is a pure function of time:
+// random-access scrubbing and sequential playback agree exactly.
+//
+// A QuatLayerStack blends weighted layers over a base rotation in
+// order: override slerps toward the layer sample by weight;
+// additive treats the layer sample as a delta rotation, scales it
+// toward identity by weight, and premultiplies it (world-space
+// delta). A scene quaternion binding captures the object's local
+// basis rotation as its base at bind time (column lengths/scale are
+// preserved on write, shear is dropped, matching rotation channels).
+// Binding mode override replaces the base with the stack sample;
+// additive composes the stack's delta (sampled from identity) onto
+// the captured base. Clip maps/masks apply exactly as scalar
+// bindings: the mask slerps the result back toward the base.
+//
+// One quaternion binding per object per animation, and an object
+// with a quaternion binding rejects scalar rotation.x/y/z bindings
+// and drivers (and vice versa), so a rotation slot has exactly one
+// writer. Evaluation order inside Scene.evaluate_animation: scalar
+// bindings, quaternion bindings, drivers, constraints.
+
+pub fn animation3_slice() -> u64 { 3 }
+
+fn anim3_identity() -> Quaternion { Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+fn anim3_quat_finite(q: Quaternion) -> bool {
+    q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && q.w.is_finite()
+}
+
+fn anim3_quat_dot(a: Quaternion, b: Quaternion) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+fn anim3_quat_neg(q: Quaternion) -> Quaternion {
+    Quaternion { x: -q.x, y: -q.y, z: -q.z, w: -q.w }
+}
+
+fn anim3_quat_unit(q: Quaternion) -> Option<Quaternion> {
+    if !anim3_quat_finite(q) { return .None }
+    let length = anim3_quat_dot(q, q).sqrt()
+    if !(length > 0.0) || !length.is_finite() { return .None }
+    .Some(Quaternion {
+        x: q.x / length, y: q.y / length, z: q.z / length, w: q.w / length
+    })
+}
+
+/// Shortest-arc slerp with hemisphere correction and exact
+/// endpoints. Near-parallel inputs fall back to normalised lerp,
+/// which is indistinguishable at that separation and stays stable.
+pub fn quaternion_slerp(a: Quaternion, b: Quaternion, t: f64) -> Option<Quaternion> {
+    if !t.is_finite() || t < 0.0 || t > 1.0 { return .None }
+    let from = anim3_quat_unit(a) ?? return .None
+    let to = anim3_quat_unit(b) ?? return .None
+    if t == 0.0 { return .Some(from) }
+    let dot = anim3_quat_dot(from, to)
+    if dot < 0.0 {
+        to = anim3_quat_neg(to)
+        dot = -dot
+    }
+    if t == 1.0 { return .Some(to) }
+    if dot > 0.9995 {
+        return anim3_quat_unit(Quaternion {
+            x: from.x + (to.x - from.x) * t
+            y: from.y + (to.y - from.y) * t
+            z: from.z + (to.z - from.z) * t
+            w: from.w + (to.w - from.w) * t
+        })
+    }
+    let theta = (1.0 - dot * dot).max(0.0).sqrt().atan2(dot)
+    let sin_theta = theta.sin()
+    if !(sin_theta > 0.0) { return .None }
+    let wa = ((1.0 - t) * theta).sin() / sin_theta
+    let wb = (t * theta).sin() / sin_theta
+    anim3_quat_unit(Quaternion {
+        x: from.x * wa + to.x * wb
+        y: from.y * wa + to.y * wb
+        z: from.z * wa + to.z * wb
+        w: from.w * wa + to.w * wb
+    })
+}
+
+/// Smallest rotation angle between two orientations, in radians
+/// [0, pi]. Hemisphere-invariant: q and -q measure zero apart.
+pub fn quaternion_angular_distance(a: Quaternion, b: Quaternion) -> Option<f64> {
+    let from = anim3_quat_unit(a) ?? return .None
+    let to = anim3_quat_unit(b) ?? return .None
+    let dot = anim3_quat_dot(from, to).abs().max(0.0).min(1.0)
+    .Some(2.0 * (1.0 - dot * dot).max(0.0).sqrt().atan2(dot))
+}
+
+@derive(Copy)
+pub struct QuatKey {
+    pub time: f64
+    pub rotation: Quaternion
+    pub interp: u64
+}
+
+pub fn QuatKey.slerp(time: f64, rotation: Quaternion) -> QuatKey {
+    QuatKey { time: time, rotation: rotation, interp: 0 }
+}
+
+pub fn QuatKey.step(time: f64, rotation: Quaternion) -> QuatKey {
+    QuatKey { time: time, rotation: rotation, interp: 1 }
+}
+
+fn anim3_key_valid(key: QuatKey) -> bool {
+    key.time.is_finite() && key.interp <= 1 && anim3_quat_unit(key.rotation).is_some()
+}
+
+/// Authored rotation curve. Extrapolation per side: 0 clamp,
+/// 1 loop, 2 pingpong. Keys are stored normalised and
+/// hemisphere-corrected (see header).
+pub struct QuatCurve {
+    priv keys: Vec<QuatKey>
+    priv pre: u64
+    priv post: u64
+}
+
+pub fn QuatCurve.new() -> QuatCurve {
+    QuatCurve { keys: [], pre: 0, post: 0 }
+}
+
+pub fn QuatCurve.with_extrapolation(pre: u64, post: u64) -> Option<QuatCurve> {
+    if pre > 2 || post > 2 { return .None }
+    .Some(QuatCurve { keys: [], pre: pre, post: post })
+}
+
+pub fn QuatCurve.set_extrapolation(mut c: QuatCurve, pre: u64, post: u64) -> bool {
+    if pre > 2 || post > 2 { return false }
+    c.pre = pre
+    c.post = post
+    true
+}
+
+pub fn QuatCurve.extrapolation(c: QuatCurve) -> (u64, u64) { (c.pre, c.post) }
+
+/// Insert a key at any time (kept sorted); an existing time is
+/// replaced. The rotation is normalised and sign-flipped into the
+/// hemisphere of its predecessor (or successor at the head), then
+/// successors are re-flipped as needed so the whole chain stays
+/// short-arc continuous. Zero/non-finite rotations reject.
+pub fn QuatCurve.set_key(mut c: QuatCurve, key: QuatKey) -> bool {
+    if !anim3_key_valid(key) { return false }
+    let stored = key
+    if anim3_quat_unit(key.rotation) is .Some(unit) {
+        stored.rotation = unit
+    } else { return false }
+    let index: u64 = 0
+    let replaced = false
+    for i in 0..c.keys.len() {
+        if c.keys[i].time == key.time {
+            index = i
+            replaced = true
+            break
+        }
+        if c.keys[i].time > key.time {
+            index = i
+            break
+        }
+        index = i + 1
+    }
+    if !replaced {
+        if c.keys.len() >= animation_max_keys() { return false }
+        c.keys.push(stored)
+        let j = c.keys.len() - 1
+        for k in 0..c.keys.len() {
+            let at = j - k
+            if at == index { break }
+            c.keys[at] = c.keys[at - 1]
+        }
+    }
+    // Hemisphere chain: agree with the predecessor when there is
+    // one, otherwise with the successor; then walk forward.
+    if index > 0 {
+        if anim3_quat_dot(c.keys[index - 1].rotation, stored.rotation) < 0.0 {
+            stored.rotation = anim3_quat_neg(stored.rotation)
+        }
+    } else if c.keys.len() > 1 {
+        let next = if replaced { 1 } else { 1 }
+        if anim3_quat_dot(c.keys[next].rotation, stored.rotation) < 0.0 {
+            stored.rotation = anim3_quat_neg(stored.rotation)
+        }
+    }
+    c.keys[index] = stored
+    for i in (index + 1)..c.keys.len() {
+        if anim3_quat_dot(c.keys[i - 1].rotation, c.keys[i].rotation) < 0.0 {
+            let flipped = c.keys[i]
+            flipped.rotation = anim3_quat_neg(flipped.rotation)
+            c.keys[i] = flipped
+        }
+    }
+    true
+}
+
+pub fn QuatCurve.remove_key(mut c: QuatCurve, time: f64) -> bool {
+    if !time.is_finite() { return false }
+    for i in 0..c.keys.len() {
+        if c.keys[i].time == time {
+            let kept: Vec<QuatKey> = []
+            for j in 0..c.keys.len() {
+                if j != i { kept.push(c.keys[j]) }
+            }
+            c.keys = move kept
+            return true
+        }
+    }
+    false
+}
+
+pub fn QuatCurve.key_count(c: QuatCurve) -> u64 { c.keys.len() }
+
+pub fn QuatCurve.key(c: QuatCurve, index: u64) -> Option<QuatKey> {
+    if index >= c.keys.len() { return .None }
+    .Some(c.keys[index])
+}
+
+pub fn QuatCurve.range(c: QuatCurve) -> Option<(f64, f64)> {
+    if c.keys.len() == 0 { return .None }
+    .Some((c.keys[0].time, c.keys[c.keys.len() - 1].time))
+}
+
+pub fn QuatCurve.valid(c: QuatCurve) -> bool {
+    if c.pre > 2 || c.post > 2 || c.keys.len() > animation_max_keys() { return false }
+    for i in 0..c.keys.len() {
+        if !anim3_key_valid(c.keys[i]) { return false }
+        if i > 0 && c.keys[i].time <= c.keys[i - 1].time { return false }
+    }
+    true
+}
+
+fn anim3_sample_inside(c: QuatCurve, time: f64) -> Option<Quaternion> {
+    let first = c.keys[0]
+    let last = c.keys[c.keys.len() - 1]
+    if time <= first.time { return .Some(first.rotation) }
+    if time >= last.time { return .Some(last.rotation) }
+    let lo: u64 = 0
+    let hi = c.keys.len() - 1
+    for step in 0..64 {
+        if hi - lo <= 1 { break }
+        let mid = (lo + hi) / 2
+        if c.keys[mid].time <= time { lo = mid } else { hi = mid }
+    }
+    let a = c.keys[lo]
+    let b = c.keys[hi]
+    if a.interp == 1 { return .Some(a.rotation) }
+    let span = b.time - a.time
+    if !(span > 0.0) { return .None }
+    quaternion_slerp(a.rotation, b.rotation, (time - a.time) / span)
+}
+
+fn anim3_map_extrapolated(c: QuatCurve, time: f64, mode: u64) -> Option<f64> {
+    let first = c.keys[0]
+    let last = c.keys[c.keys.len() - 1]
+    let span = last.time - first.time
+    if !(span > 0.0) { return .None }
+    let cycles = ((time - first.time) / span).floor()
+    let phase = (time - first.time) - cycles * span
+    if mode == 1 { return .Some(first.time + phase) }
+    let parity = (cycles / 2.0).floor()
+    if cycles - parity * 2.0 == 0.0 { return .Some(first.time + phase) }
+    .Some(last.time - phase)
+}
+
+/// Pure sampled rotation at `time`; .None for an empty curve or a
+/// non-finite time. Loop wraps an exact period boundary to phase 0
+/// (matching clip maps); pingpong mirrors.
+pub fn QuatCurve.sample(c: QuatCurve, time: f64) -> Option<Quaternion> {
+    if !time.is_finite() || c.keys.len() == 0 || c.pre > 2 || c.post > 2 { return .None }
+    if c.keys.len() == 1 { return .Some(c.keys[0].rotation) }
+    let first = c.keys[0]
+    let last = c.keys[c.keys.len() - 1]
+    if time < first.time {
+        if c.pre == 0 { return .Some(first.rotation) }
+        let mapped = anim3_map_extrapolated(c, time, c.pre) ?? return .None
+        return anim3_sample_inside(c, mapped)
+    }
+    if time >= last.time {
+        if c.post == 0 { return .Some(last.rotation) }
+        let mapped = anim3_map_extrapolated(c, time, c.post) ?? return .None
+        return anim3_sample_inside(c, mapped)
+    }
+    anim3_sample_inside(c, time)
+}
+
+// --- Layers --------------------------------------------------------------
+
+pub struct QuatLayer {
+    pub curve: QuatCurve
+    pub weight: f64
+    pub mode: u64
+}
+
+/// Layer mode: 0 override (slerp toward the sample by weight),
+/// 1 additive (sample is a delta, scaled toward identity by
+/// weight and premultiplied).
+pub fn QuatLayer.new(curve: QuatCurve, weight: f64, mode: u64) -> Option<QuatLayer> {
+    if !weight.is_finite() || weight < 0.0 || weight > 1.0 || mode > 1 || !curve.valid() {
+        return .None
+    }
+    .Some(QuatLayer { curve: curve.clone(), weight: weight, mode: mode })
+}
+
+pub struct QuatLayerStack {
+    priv base: Quaternion
+    priv layers: Vec<QuatLayer>
+}
+
+pub fn QuatLayerStack.new(base: Quaternion) -> QuatLayerStack {
+    QuatLayerStack { base: base, layers: [] }
+}
+
+pub fn QuatLayerStack.add_layer(mut s: QuatLayerStack, layer: QuatLayer) -> bool {
+    if s.layers.len() >= animation_max_layers() { return false }
+    if !layer.weight.is_finite() || layer.weight < 0.0 || layer.weight > 1.0
+        || layer.mode > 1 || !layer.curve.valid() { return false }
+    s.layers.push(layer.clone())
+    true
+}
+
+pub fn QuatLayerStack.layer_count(s: QuatLayerStack) -> u64 { s.layers.len() }
+
+pub fn QuatLayerStack.layer(s: QuatLayerStack, index: u64) -> Option<QuatLayer> {
+    if index >= s.layers.len() { return .None }
+    .Some(s.layers[index].clone())
+}
+
+pub fn QuatLayerStack.base_value(s: QuatLayerStack) -> Quaternion { s.base }
+
+pub fn QuatLayerStack.set_base(mut s: QuatLayerStack, base: Quaternion) -> bool {
+    if anim3_quat_unit(base) is .Some(unit) {
+        s.base = unit
+        return true
+    }
+    false
+}
+
+pub fn QuatLayerStack.valid(s: QuatLayerStack) -> bool {
+    if anim3_quat_unit(s.base).is_none() || s.layers.len() > animation_max_layers() {
+        return false
+    }
+    for i in 0..s.layers.len() {
+        let layer = s.layers[i].clone()
+        if !layer.weight.is_finite() || layer.weight < 0.0 || layer.weight > 1.0
+            || layer.mode > 1 || !layer.curve.valid() { return false }
+    }
+    true
+}
+
+/// Blend layers in order starting from `start`. An empty layer
+/// curve contributes nothing.
+pub fn QuatLayerStack.sample_from(s: QuatLayerStack, start: Quaternion, time: f64) -> Option<Quaternion> {
+    if !time.is_finite() { return .None }
+    let current = anim3_quat_unit(start) ?? return .None
+    for i in 0..s.layers.len() {
+        let layer = s.layers[i].clone()
+        if layer.curve.sample(time) is .Some(sampled) {
+            if layer.mode == 0 {
+                current = quaternion_slerp(current, sampled, layer.weight) ?? return .None
+            } else {
+                let delta = quaternion_slerp(anim3_identity(), sampled, layer.weight) ?? return .None
+                current = anim3_quat_unit(delta.compose(current)) ?? return .None
+            }
+        }
+    }
+    .Some(current)
+}
+
+pub fn QuatLayerStack.sample(s: QuatLayerStack, time: f64) -> Option<Quaternion> {
+    s.sample_from(s.base, time)
+}
+
+// --- Scene bindings --------------------------------------------------------
+
+pub struct AnimQuatBinding {
+    pub target: u64
+    pub mode: u64
+    priv base: Quaternion
+    /// Basis column lengths captured at bind time; evaluation
+    /// writes exactly these so repeated evaluation cannot drift
+    /// scale through floating-point re-derivation.
+    pub lengths: Vec3
+    pub stack: QuatLayerStack
+    pub clip: Option<ClipMap>
+}
+
+pub fn AnimQuatBinding.base_value(binding: AnimQuatBinding) -> Quaternion { binding.base }
+
+/// True when a quaternion binding already writes this object's
+/// rotation, so scalar rotation bindings/drivers must reject.
+/// Scalar channels a quaternion binding conflicts with: scale
+/// (3..5, lengths are captured at bind) and Euler rotation
+/// (15..17). Position and material/light/camera channels compose.
+fn anim3_channel_conflicts(channel: u64) -> bool {
+    (channel >= 3 && channel <= 5) || (channel >= 15 && channel <= 17)
+}
+
+fn anim3_quat_conflict(asset: AnimationAsset, target: u64) -> bool {
+    for i in 0..asset.quat_bindings.len() {
+        if asset.quat_bindings[i].target == target { return true }
+    }
+    false
+}
+
+fn anim3_quat_from_basis(local: Transform) -> Option<Quaternion> {
+    let sx = local.x.dot(local.x).sqrt()
+    let sy = local.y.dot(local.y).sqrt()
+    let sz = local.z.dot(local.z).sqrt()
+    if !(sx > 0.0 && sy > 0.0 && sz > 0.0) { return .None }
+    let x = local.x.scale(1.0 / sx)
+    let y = local.y.scale(1.0 / sy)
+    let z = local.z.scale(1.0 / sz)
+    let trace = x.x + y.y + z.z
+    let q = anim3_identity()
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0
+        q = Quaternion { x: (y.z - z.y) / s, y: (z.x - x.z) / s, z: (x.y - y.x) / s, w: 0.25 * s }
+    } else if x.x > y.y && x.x > z.z {
+        let s = (1.0 + x.x - y.y - z.z).sqrt() * 2.0
+        q = Quaternion { x: 0.25 * s, y: (x.y + y.x) / s, z: (x.z + z.x) / s, w: (y.z - z.y) / s }
+    } else if y.y > z.z {
+        let s = (1.0 + y.y - x.x - z.z).sqrt() * 2.0
+        q = Quaternion { x: (x.y + y.x) / s, y: 0.25 * s, z: (y.z + z.y) / s, w: (z.x - x.z) / s }
+    } else {
+        let s = (1.0 + z.z - x.x - y.y).sqrt() * 2.0
+        q = Quaternion { x: (x.z + z.x) / s, y: (y.z + z.y) / s, z: 0.25 * s, w: (x.y - y.x) / s }
+    }
+    anim3_quat_unit(q)
+}
+
+fn anim3_write_rotation(mut s: Scene, target: u64, rotation: Quaternion, lengths: Vec3) -> bool {
+    if target >= s.objects.len() { return false }
+    let local = s.objects[target].local
+    if !(lengths.x > 0.0 && lengths.y > 0.0 && lengths.z > 0.0) { return false }
+    if Transform.trs(local.origin, rotation, lengths) is .Some(rebuilt) {
+        if rebuilt.inverse().is_none() { return false }
+        s.objects[target].local = rebuilt
+        s.mark_dirty(target)
+        return true
+    }
+    false
+}
+
+/// Binding rotation at timeline time (take mapping applied by the
+/// caller; clip map/mask shaped here, mask slerps toward base).
+fn anim3_binding_value(binding: AnimQuatBinding, time: f64) -> Option<Quaternion> {
+    let local = time
+    let mask = 1.0
+    if binding.clip is .Some(clip) {
+        if clip.map_time(time) is .Some(mapped) {
+            local = mapped.0
+            mask = mapped.1
+        } else { return .None }
+    }
+    if binding.mode == 1 {
+        let delta = binding.stack.sample_from(anim3_identity(), local) ?? return .None
+        let masked = quaternion_slerp(anim3_identity(), delta, mask) ?? return .None
+        return anim3_quat_unit(masked.compose(binding.base))
+    }
+    let sampled = binding.stack.sample(local) ?? return .None
+    quaternion_slerp(binding.base, sampled, mask)
+}
+
+/// Bind a quaternion layer stack to an object's local rotation.
+/// The object's current basis rotation is captured as the base and
+/// written into the stack base. Mode 0 override, 1 additive delta
+/// onto the captured base. Rejects a duplicate target and any
+/// existing scalar rotation binding/driver on the object.
+pub fn Scene.bind_animation_quaternion(mut s: Scene, expected: u64, id: u64, target: u64, mode: u64, stack: QuatLayerStack) -> bool {
+    if expected != s.revision || id >= s.animations.len() || mode > 1 { return false }
+    if target >= s.objects.len() || !stack.valid() { return false }
+    if s.animations[id].quat_bindings.len() >= animation_max_bindings() { return false }
+    if anim3_quat_conflict(s.animations[id].clone(), target) { return false }
+    for i in 0..s.animations[id].bindings.len() {
+        let binding = s.animations[id].bindings[i].clone()
+        if binding.target == target && anim3_channel_conflicts(binding.channel) {
+            return false
+        }
+    }
+    for i in 0..s.animations[id].drivers.len() {
+        let driver = s.animations[id].drivers[i].clone()
+        if driver.target == target && anim3_channel_conflicts(driver.channel) {
+            return false
+        }
+    }
+    let local = s.objects[target].local
+    let base = anim3_quat_from_basis(local) ?? return false
+    let lengths = Vec3 {
+        x: local.x.dot(local.x).sqrt()
+        y: local.y.dot(local.y).sqrt()
+        z: local.z.dot(local.z).sqrt()
+    }
+    let ready = stack.clone()
+    ready.base = base
+    s.animations[id].quat_bindings.push(AnimQuatBinding {
+        target: target, mode: mode, base: base, lengths: lengths,
+        stack: ready, clip: .None
+    })
+    s.revision += 1
+    true
+}
+
+pub fn Scene.animation_quaternion_count(s: Scene, id: u64) -> Option<u64> {
+    if id >= s.animations.len() { return .None }
+    .Some(s.animations[id].quat_bindings.len())
+}
+
+pub fn Scene.animation_quaternion_binding(s: Scene, id: u64, index: u64) -> Option<AnimQuatBinding> {
+    if id >= s.animations.len() || index >= s.animations[id].quat_bindings.len() {
+        return .None
+    }
+    .Some(s.animations[id].quat_bindings[index].clone())
+}
+
+/// Pure sampled rotation of one quaternion binding at `time`
+/// (take and clip mapping applied), without mutating the scene.
+pub fn Scene.animation_quaternion_value(s: Scene, id: u64, index: u64, time: f64) -> Option<Quaternion> {
+    if !time.is_finite() { return .None }
+    if s.animation_quaternion_binding(id, index) is .Some(binding) {
+        let effective = anim2_take_time(s.animations[id].clone(), time)
+        return anim3_binding_value(binding, effective)
+    }
+    .None
+}
+
+pub fn Scene.remove_animation_quaternion(mut s: Scene, expected: u64, id: u64, index: u64) -> bool {
+    if expected != s.revision || id >= s.animations.len() { return false }
+    if index >= s.animations[id].quat_bindings.len() { return false }
+    let kept: Vec<AnimQuatBinding> = []
+    for i in 0..s.animations[id].quat_bindings.len() {
+        if i != index { kept.push(s.animations[id].quat_bindings[i].clone()) }
+    }
+    s.animations[id].quat_bindings = kept
+    s.revision += 1
+    true
+}
+
+pub fn Scene.set_animation_quaternion_clip(mut s: Scene, expected: u64, id: u64, index: u64, clip: Option<ClipMap>) -> bool {
+    if expected != s.revision || id >= s.animations.len() { return false }
+    if index >= s.animations[id].quat_bindings.len() { return false }
+    if clip is .Some(found) { if !found.valid() { return false } }
+    s.animations[id].quat_bindings[index].clip = clip.clone()
+    s.revision += 1
+    true
+}
+
+/// Apply every quaternion binding at effective time on the staged
+/// scene (called by Scene.evaluate_animation after scalar
+/// bindings, before drivers and constraints).
+fn anim3_apply_quaternion_bindings(mut s: Scene, id: u64, time: f64) -> bool {
+    for i in 0..s.animations[id].quat_bindings.len() {
+        let binding = s.animations[id].quat_bindings[i].clone()
+        let rotation = anim3_binding_value(binding.clone(), time) ?? return false
+        if !anim3_write_rotation(mut s, binding.target, rotation, binding.lengths) { return false }
+    }
+    true
+}
