@@ -68,10 +68,18 @@ commercial's priorities from the project alone.
 
 ## scene.query
 
-Semantic index query: entities by role(s) (`match: all|any`),
-scope, typed relationship (`kind`/`from`/`to` — `supports`,
-`belongs_to`, `frames`, `lights`, …) or stable ID, each returned
-with its roles and relationships, plus index counts.
+Semantic index query: entities by role(s) (`match: all|any`, at
+most 64 roles), scope, typed relationship (`kind`/`from`/`to` —
+`supports`, `belongs_to`, `frames`, `lights`, …) or stable ID, each
+returned with its roles and relationships, plus index counts.
+Results are bounded and paginated (#115/#278): `limit` 1..512
+(default 128) and `offset` page through the canonical normalized
+order; `matched_count` is the total, `returned_count` the page,
+`truncated`/`next_offset` continue the walk, and pages tile the
+match set exactly. Out-of-range bounds reject rather than clamp.
+Index name lists cap at 256 entries (`index_list_cap`) and
+unresolved references page at the same limit, with exact
+`unresolved_count`/`unresolved_truncated` alongside.
 
 ## intent.edit
 
