@@ -1295,7 +1295,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 200)
+        self.assertEqual(data["evidence"]["operation_count"], 203)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1736,6 +1736,73 @@ class ClothHairSlice3(unittest.TestCase):
         hair = out[7]["result"]
         self.assertTrue(hair["shade_authored"])
         self.assertAlmostEqual(hair["shade_roughness"], 0.35, places=9)
+
+
+class PerspectiveM30(unittest.TestCase):
+    """M30 (#195): vanishing points, horizon, classification,
+    measurement and unprojection over the protocol."""
+
+    def test_perspective_ops(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        camera = {"eye": [0, 1.6, 10], "target": [0, 1.6, 0]}
+        lines = [
+            call(1, "perspective.inspect",
+                 {"camera": camera, "width": 1920, "height": 1080,
+                  "directions": [
+                      {"label": "depth", "direction": [0, 0, -1]},
+                      {"label": "side", "direction": [1, 0, 0]}],
+                  "triad": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                  "ground_normal": [0, 1, 0],
+                  "anchor": [0, 0, 0]}),
+            call(2, "perspective.project",
+                 {"camera": camera, "width": 1920, "height": 1080,
+                  "points": [[0, 1.6, 0], [0, 1.6, 20]],
+                  "segments": [[[-1, 1.6, 0], [1, 1.6, 0]]]}),
+            call(3, "perspective.unproject",
+                 {"camera": camera, "width": 1920, "height": 1080,
+                  "pixels": [
+                      {"u": 960, "v": 800, "plane_point": [0, 0, 0],
+                       "plane_normal": [0, 1, 0]},
+                      {"u": 960, "v": 540}]}),
+            call(4, "perspective.inspect",
+                 {"camera": camera, "projection": "orthographic",
+                  "directions": [{"label": "depth",
+                                  "direction": [0, 0, -1]}]}),
+            call(5, "server.shutdown"),
+        ]
+        proc = run_engine(
+            ["serve"],
+            "\n".join(json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        inspect = out[0]["result"]
+        depth_vp, side_vp = inspect["vanishing_points"]
+        self.assertTrue(depth_vp["finite"])
+        self.assertAlmostEqual(depth_vp["u"], 960.0, places=6)
+        self.assertAlmostEqual(depth_vp["v"], 540.0, places=6)
+        self.assertFalse(side_vp["finite"])
+        self.assertIsNone(side_vp["u"])
+        self.assertEqual(inspect["classification"]["points"], 1)
+        self.assertAlmostEqual(inspect["horizon"]["center_v"], 540.0,
+                               places=6)
+        self.assertTrue(inspect["overlay"])
+        project = out[1]["result"]
+        self.assertEqual(project["points"][0]["status"], "visible")
+        self.assertEqual(project["points"][1]["status"], "behind")
+        self.assertAlmostEqual(project["segments"][0]["world_length"],
+                               2.0, places=9)
+        self.assertAlmostEqual(project["segments"][0]["foreshortening"],
+                               1.0, places=6)
+        pixels = out[2]["result"]["pixels"]
+        self.assertTrue(pixels[0]["known"])
+        self.assertAlmostEqual(pixels[0]["point"][1], 0.0, places=9)
+        self.assertFalse(pixels[1]["known"])
+        self.assertEqual(pixels[1]["status"], "missing_depth")
+        ortho = out[3]["result"]
+        self.assertEqual(ortho["projection"], "orthographic")
+        self.assertFalse(ortho["vanishing_points"][0]["finite"])
 
 
 class McpAdapter(unittest.TestCase):
