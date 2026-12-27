@@ -180,10 +180,51 @@ skin mode), `rig.pose`, `rig.ik` (reports `error` and `reached`),
   Singular or reflection bases fall back to diagonal basis-length
   scale.
 
+## Rigging acceptance depth (M07, #110)
+
+- **Continuous-skin validation** (`rig_skin_continuity`,
+  `Scene.rig_validate`, protocol `rig.validate`, read-only):
+  sweeps one joint from its current pose through a bounded
+  rotation in equal steps, re-skinning with the full corrective
+  stack (blend shapes, muscles, pose volumes) at every sample,
+  and reports measured continuity instead of asserting it:
+  largest per-step vertex movement and per-radian rate, edge
+  stretch/compression ratios against bind, worst face-normal
+  deviation against bind and locally flipped-face count
+  (normal reversing between consecutive samples), signed-volume ratio range,
+  the corrective stack's own displacement and its per-step
+  change (a corrective that snaps on reads as a step that does
+  not shrink with sampling), the static weight gradient across
+  mesh edges (a hard weight boundary reads L1 = 2), weight-sum
+  error and rest-pose identity error. Deterministic and
+  read-only: authored pose, revision and output are untouched.
+- **Weight propagation through modelling edits**:
+  `skin_weights_remap` carries weights through a `MeshRemap`
+  (compact/delete/weld): welded targets average their sources,
+  deleted sources drop, and new vertices with no source are
+  returned by ID in `unresolved` with a placeholder influence —
+  named, never silently invented. `blend_shape_remap` does the
+  same for corrective deltas. `skin_weights_edge_insert` /
+  `blend_shape_edge_insert` grow weights and deltas for a vertex
+  inserted on an edge (`Mesh.split_edge`) by endpoint
+  interpolation, so a topology edit mid-rig keeps the skin
+  continuous without a full rebind.
+- **Reload evidence**: the humanoid template rig animated
+  through rig channels saves/reopens at sampled frames with
+  joint IDs/worlds, weights, bind vertices, skin vertices and
+  vertex normals identical, and one control change leaves
+  unaffected branches untouched (`rigging2_tests.blood`).
+
 ## Limitations
 
 - Bind vertices are captured at `add_rig`; topology edits need an
   explicit `rig.rebind` (blend shapes are never silently resized).
+  Weight/delta propagation helpers (`skin_weights_remap`,
+  edge-insert interpolation) prepare the replacement weights for
+  that rebind; unresolved vertices from a remap must be painted
+  or auto-weighted by the caller. Continuity validation sweeps
+  one joint at a time — multi-joint pose-space coverage and
+  independent visual review remain open.
 - The output object does not follow source transform changes until
   `evaluate_rig` refreshes it.
 - Muscle bulge/slide and pose volumes are kinematic bind-space
