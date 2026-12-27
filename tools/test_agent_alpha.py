@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 213)
+        self.assertEqual(data["evidence"]["operation_count"], 217)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 213)
+        self.assertEqual(out[3]["result"]["operation_count"], 217)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2042,6 +2042,68 @@ class ReferenceMatchM32(unittest.TestCase):
         self.assertTrue(reframe["locked_geometry_preserved"])
         self.assertLess(reframe["max_anchor_residual"], 0.01)
         self.assertIn("error", out[2])
+
+
+class SketchGuides(unittest.TestCase):
+    """M33 sketch guides (#200): import/trace/project/compare."""
+
+    def test_guide_ops(self):
+        camera = {"eye": [0, 1.5, 8], "target": [0, 1.5, 0],
+                  "focal_mm": 35, "aperture_fstop": 8,
+                  "focus_distance_m": 8}
+        layers = [
+            {"name": "background", "order": 0, "strokes": [
+                {"name": "hill", "closed": True,
+                 "points": [[40, 300], [200, 180], [360, 300],
+                            [360, 440], [40, 440]]}],
+             "anchors": [{"name": "peak", "point": [200, 180]}]},
+            {"name": "foreground", "order": 1, "strokes": [
+                {"name": "house", "closed": True,
+                 "points": [[240, 240], [320, 240], [320, 360],
+                            [240, 360]]},
+                {"name": "ink", "locked": True,
+                 "points": [[60, 80], [140, 60], [220, 85]]}]},
+        ]
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params}
+        lines = [
+            call(1, "guide.import",
+                 {"camera": camera, "width": 400, "height": 480,
+                  "layers": layers}),
+            call(2, "guide.trace",
+                 {"width": 400, "height": 480, "tolerance_px": 2,
+                  "layers": layers}),
+            call(3, "guide.project",
+                 {"camera": camera, "expected_revision": 0,
+                  "width": 400, "height": 480, "layers": layers}),
+            call(4, "guide.project",
+                 {"camera": camera, "expected_revision": 0,
+                  "width": 400, "height": 480, "generate": "extrude",
+                  "hypothesis": {"kind": "depth", "depth": 8},
+                  "layers": layers}),
+            call(5, "protocol.conformance", {}),
+        ]
+        proc = run_engine(["serve"], "\n".join(
+            json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        for item in out:
+            self.assertIn("result", item, item)
+        self.assertEqual(out[0]["result"]["layer_order"],
+                         ["background", "foreground"])
+        traced = out[1]["result"]["strokes"]
+        self.assertEqual(len(traced), 3)
+        self.assertLessEqual(traced[0]["max_error_px"], 2.0)
+        self.assertEqual(out[2]["result"]["status"], "unknown")
+        self.assertEqual(len(out[2]["result"]["alternatives"]), 3)
+        created = out[3]["result"]["created"]
+        statuses = [entry["status"] for entry in created]
+        self.assertIn("locked_2d", statuses)
+        self.assertIn("projected", statuses)
+        house = [e for e in created if e["name"] == "house"][0]
+        self.assertIsNotNone(house["object"])
+        self.assertEqual(out[4]["result"]["operation_count"], 217)
 
 
 class McpAdapter(unittest.TestCase):
