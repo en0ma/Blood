@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 234)
+        self.assertEqual(data["evidence"]["operation_count"], 239)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 234)
+        self.assertEqual(out[3]["result"]["operation_count"], 239)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2034,7 +2034,7 @@ class LightingDesign(unittest.TestCase):
         compare = out[2]["result"]
         self.assertTrue(compare["geometry_unchanged"])
         self.assertLess(compare["drift"][0]["drift_stops"], 0)
-        self.assertEqual(out[3]["result"]["operation_count"], 234)
+        self.assertEqual(out[3]["result"]["operation_count"], 239)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2159,7 +2159,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 234)
+        self.assertEqual(out[4]["result"]["operation_count"], 239)
 
 
 class ProductivityM39(unittest.TestCase):
@@ -2246,7 +2246,77 @@ class ProductivityM39(unittest.TestCase):
             merged["merged"]["lighting"]["intensity"], 1.2)
         self.assertEqual(
             merged["merged"]["framing"]["height"], 0.4)
-        self.assertEqual(out[6]["result"]["operation_count"], 234)
+        self.assertEqual(out[6]["result"]["operation_count"], 239)
+
+
+class IntentM41(unittest.TestCase):
+    """M41 creative intent (#281): bind/inspect/query/edit/diff."""
+
+    def test_intent_ops(self):
+        asset = {
+            "name": "commercial", "revision": 3,
+            "brief": {"goal": "label readable",
+                      "palette": [{"name": "red", "value": "#c00"}],
+                      "references": [{"id": "board",
+                                      "digest": "sha256:board",
+                                      "required": True}]},
+            "scopes": [{"id": "film", "kind": "project"},
+                       {"id": "shot1", "kind": "shot",
+                        "parent": "film"}],
+            "entities": [{"id": "can", "name": "Can",
+                          "scope": "shot1", "scene_id": 0},
+                         {"id": "window", "name": "Window",
+                          "scope": "shot1", "scene_id": 1}],
+            "decisions": [
+                {"id": "d-label", "scope": "film", "topic": "label",
+                 "value": "front", "author": "director",
+                 "rationale": "brand", "priority": 95,
+                 "locked": True},
+                {"id": "d-label-shot", "scope": "shot1",
+                 "topic": "label", "value": "angled",
+                 "author": "intern", "rationale": "try",
+                 "priority": 99}],
+            "roles": [{"entity": "can", "role": "hero"},
+                      {"entity": "window", "role": "background"}],
+            "relationships": [{"from": "window", "to": "can",
+                               "kind": "frames"}],
+        }
+
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params}
+        lines = [
+            call(1, "intent.bind", {"asset": asset}),
+            call(2, "intent.inspect",
+                 {"asset": asset, "scope": "shot1"}),
+            call(3, "scene.query",
+                 {"asset": asset, "role": "hero"}),
+            call(4, "intent.edit",
+                 {"asset": asset, "asset_revision": 3,
+                  "edits": [{"op": "rename_entity", "entity": "can",
+                             "name": "Hero Can"}]}),
+            call(5, "intent.diff",
+                 {"base": asset, "current": asset}),
+            call(6, "protocol.conformance", {}),
+        ]
+        proc = run_engine(["serve"], "\n".join(
+            json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        for item in out:
+            self.assertIn("result", item, item)
+        self.assertTrue(out[0]["result"]["digest"].startswith(
+            "fnv1a64:"))
+        effective = out[1]["result"]["effective_decisions"]
+        self.assertEqual(effective[0]["id"], "d-label")
+        self.assertTrue(effective[0]["protected_held"])
+        self.assertEqual(len(out[1]["result"]["conflicts"]), 1)
+        self.assertEqual(out[2]["result"]["matched_count"], 1)
+        self.assertEqual(out[3]["result"]["status"], "ready")
+        self.assertEqual(out[3]["result"]["revision"], 4)
+        self.assertEqual(
+            out[4]["result"]["protected_changed"], [])
+        self.assertEqual(out[5]["result"]["operation_count"], 239)
 
 
 class McpAdapter(unittest.TestCase):
