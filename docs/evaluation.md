@@ -128,3 +128,4 @@ records the rebuilds.
 - A published frame is a deep authored-state copy: memory cost is one
   scene snapshot per retained frame. Cache bytes are an estimate, and
   the agreement check is bounded to 128x128 diagnostic pixels.
+
