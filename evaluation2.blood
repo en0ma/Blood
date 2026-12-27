@@ -1,0 +1,608 @@
+namespace spatial
+
+// M05 evaluation acceptance depth (#108): one immutable evaluated
+// frame shared by renderer and spatial queries.
+//
+// evaluate_scene already recomputes only dirty nodes transactionally.
+// What was missing for the Gate A next step is a published frame an
+// agent can hold while the live scene keeps changing: identity
+// (project generation, revision, geometry/placement revisions, time,
+// seed, asset digest), per-node dirty records with reasons and both
+// edge directions, measured derived-cache rebuild/refit deltas, and
+// render/query methods that read the frame's own snapshot, never the
+// live scene. agreement() compares every rendered pixel against the
+// nearest spatial-query hit along the same camera ray on that frame,
+// so "renderer and query agree" is a checked fact, not an assumption.
+//
+// Dirty reasons: 0 clean, 1 initial (no stamp from a prior committed
+// evaluation), 2 authored (own stamp changed), 3 dependency (a
+// producer it reads recomputed), 4 time (binding/cloner time moved),
+// 5 forced (full evaluation of an otherwise clean node).
+//
+// Cache accounting is measured, not declared: publish prepares the
+// geometry BVH, the object hierarchy (TLAS/BLAS) and the query index
+// and reports the counter deltas. A material-only edit therefore
+// shows zero rebuilds and zero refits, a placement edit refits, and
+// a source-geometry edit rebuilds the affected acceleration. After a
+// project open the derived caches are cold, so the first publish
+// records the rebuild that Gate A requires.
+
+pub fn evaluation2_version() -> str { "m05-evaluation/2" }
+
+@derive(Copy)
+pub struct EvalFrameEntry {
+    pub object: u64
+    pub vertices: u64
+    pub faces: u64
+    pub material: Option<u64>
+    pub visible: bool
+    pub origin: Vec3
+    pub bounds_min: Vec3
+    pub bounds_max: Vec3
+    pub has_bounds: bool
+    pub checksum: u64
+    pub evaluations: u64
+}
+
+pub struct EvalNodeRecord {
+    pub node: u64
+    pub kind: u64
+    pub id: u64
+    pub dirty: bool
+    pub reason: u64
+    pub evaluations: u64
+    pub dependencies: Vec<u64>
+    pub dependents: Vec<u64>
+}
+
+pub struct EvalFrame {
+    priv scene: Scene
+    pub version: str
+    pub generation: u64
+    pub revision: u64
+    pub geometry_revision: u64
+    pub placement_revision: u64
+    pub time: f64
+    pub seed: u64
+    pub digest: u64
+    pub asset_digest: u64
+    pub nodes: u64
+    pub evaluated: u64
+    pub skipped: u64
+    pub objects_evaluated: u64
+    pub generators_evaluated: u64
+    pub compositions_evaluated: u64
+    pub cloners_evaluated: u64
+    pub dirty_nodes: Vec<u64>
+    pub records: Vec<EvalNodeRecord>
+    pub entries: Vec<EvalFrameEntry>
+    pub rebuilds: u64
+    pub refits: u64
+    pub geometry_builds: u64
+    pub geometry_refits: u64
+    pub hierarchy_builds: u64
+    pub hierarchy_refits: u64
+    pub blas_builds: u64
+    pub query_builds: u64
+    pub query_hits: u64
+    pub cache_bytes: u64
+    pub full: bool
+}
+
+@derive(Copy)
+pub struct EvalAgreement {
+    pub compared: u64
+    pub valid_pixels: u64
+    pub mismatches: u64
+    pub first_mismatch: Option<u64>
+    pub digest: u64
+}
+
+pub struct EvalFrameDiff {
+    pub changed_objects: Vec<u64>
+    pub geometry_changed: u64
+    pub placement_changed: u64
+    pub material_changed: u64
+    pub visibility_changed: u64
+    pub added: u64
+    pub removed: u64
+    pub same_digest: bool
+}
+
+fn ev2_mix(acc: u64, value: u64) -> u64 {
+    let x = acc.wrapping_add(value.wrapping_add(2654435769u64))
+    x.wrapping_mul(1099511628211u64)
+}
+
+fn ev2_quantize(v: f64) -> u64 {
+    if !v.is_finite() { return 18446744073709551615u64 }
+    let scaled = (v + 1000000.0) * 1000000.0
+    if scaled <= 0.0 { return 0 }
+    if scaled >= 18000000000000000000.0 { return 18000000000000000000u64 }
+    scaled.to_u64()
+}
+
+fn ev2_vec(acc: u64, v: Vec3) -> u64 {
+    ev2_mix(ev2_mix(ev2_mix(acc, ev2_quantize(v.x)), ev2_quantize(v.y)), ev2_quantize(v.z))
+}
+
+fn ev2_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+/// Count authored references to producers that do not exist:
+/// object parent/source/material/face-material, generator spline
+/// sources and material source, procedural link endpoints,
+/// composition sources, cloner source/distribution/effector
+/// material. The graph builder silently drops such edges, so frame
+/// publication checks first and rejects instead of evaluating a
+/// scene with a missing producer.
+pub fn Scene.evaluation_missing_producers(s: Scene) -> u64 {
+    let missing: u64 = 0
+    for i in 0..s.objects.len() {
+        if s.objects[i].deleted { continue }
+        if s.objects[i].parent is .Some(p) {
+            if p >= s.objects.len() { missing += 1 }
+        }
+        if s.objects[i].source is .Some(src) {
+            if src >= s.objects.len() { missing += 1 }
+        }
+        if s.objects[i].material is .Some(m) {
+            if m >= s.materials.len() { missing += 1 }
+        }
+        for f in 0..s.objects[i].face_materials.len() {
+            if s.objects[i].face_materials[f] is .Some(m) {
+                if m >= s.materials.len() { missing += 1 }
+            }
+        }
+    }
+    for i in 0..s.generators.len() {
+        for j in 0..s.generators[i].spec.sources.len() {
+            if s.generators[i].spec.sources[j] >= s.splines.len() { missing += 1 }
+        }
+        if s.generators[i].spec.material_source is .Some(o) {
+            if o >= s.objects.len() { missing += 1 }
+        }
+        if s.generators[i].object >= s.objects.len() { missing += 1 }
+    }
+    for i in 0..s.procedural_links.len() {
+        if s.procedural_links[i].source >= s.generators.len() { missing += 1 }
+        if s.procedural_links[i].target >= s.generators.len() { missing += 1 }
+    }
+    for i in 0..s.compositions.len() {
+        for j in 0..s.compositions[i].spec.sources.len() {
+            if s.compositions[i].spec.sources[j] >= s.objects.len() { missing += 1 }
+        }
+        if s.compositions[i].object >= s.objects.len() { missing += 1 }
+    }
+    for i in 0..s.cloners.len() {
+        if s.cloner_spec(i) is .Some(spec) {
+            if spec.source >= s.objects.len() { missing += 1 }
+            if (spec.distribution.kind == 3 || spec.distribution.kind == 4)
+                && spec.distribution.object >= s.objects.len() { missing += 1 }
+            for e in 0..spec.effectors.len() {
+                if spec.effectors[e].material is .Some(m) {
+                    if m >= s.materials.len() { missing += 1 }
+                }
+            }
+        } else { missing += 1 }
+    }
+    missing
+}
+
+fn ev2_asset_digest(s: Scene, graph: EvalGraph) -> u64 {
+    let acc = ev2_mix(1469598103934665603u64, s.splines.len())
+    acc = ev2_mix(acc, s.generators.len())
+    acc = ev2_mix(acc, s.compositions.len())
+    acc = ev2_mix(acc, s.objects.len())
+    acc = ev2_mix(acc, s.materials.len())
+    acc = ev2_mix(acc, s.cloners.len())
+    for i in 0..graph.nodes.len() {
+        acc = ev2_mix(acc, graph.nodes[i].kind)
+        acc = ev2_mix(acc, graph.nodes[i].id)
+        for j in 0..graph.nodes[i].dependencies.len() {
+            acc = ev2_mix(acc, graph.nodes[i].dependencies[j] + 1)
+        }
+    }
+    for i in 0..s.objects.len() {
+        acc = ev2_mix(acc, s.eval_object_stamp(i))
+    }
+    for i in 0..s.materials.len() {
+        acc = ev2_mix(acc, s.eval_material_stamp(i))
+    }
+    acc
+}
+
+/// Publish one immutable evaluated frame. Transactional like
+/// evaluate_scene: a stale revision, non-finite time, dependency
+/// cycle, missing producer, failed rebuild or invalid evaluated
+/// object returns .None with the scene unchanged (derived-cache
+/// preparation only runs after a successful evaluation, and cache
+/// counters are the only state it advances). The frame holds its
+/// own snapshot; later live edits never change what it renders or
+/// answers, and `current` reports when it no longer matches live.
+pub fn Scene.evaluate_frame(
+    mut s: Scene, expected: u64, time: f64, seed: u64, full: bool
+) -> Option<EvalFrame> {
+    if expected != s.revision || !time.is_finite() { return .None }
+    if s.evaluation_missing_producers() > 0 { return .None }
+    let graph = s.evaluation_graph()
+    if graph.cycle.len() > 0 { return .None }
+    let time_changed = !s.eval_has_time || s.eval_time != time
+    // Own-dirty and initial flags per node, before propagation, so
+    // reasons can separate authored edits from dependency dirtiness.
+    let own: Vec<bool> = []
+    let initial: Vec<bool> = []
+    let time_driven: Vec<bool> = []
+    for i in 0..graph.nodes.len() {
+        own.push(false)
+        initial.push(false)
+        time_driven.push(false)
+    }
+    let generator_base: u64 = s.splines.len()
+    let composition_base: u64 = generator_base + s.generators.len()
+    let object_base: u64 = composition_base + s.compositions.len()
+    let material_base: u64 = object_base + s.objects.len()
+    let cloner_base: u64 = material_base + s.materials.len()
+    for i in 0..s.generators.len() {
+        own[generator_base + i] = s.generator_dirty(i)
+        initial[generator_base + i] = s.eval_runs == 0
+    }
+    for i in 0..s.compositions.len() {
+        own[composition_base + i] = s.composition_dirty(i)
+        initial[composition_base + i] = s.eval_runs == 0
+    }
+    for i in 0..s.objects.len() {
+        let stamp_missing = i >= s.eval_object_stamps.len()
+        own[object_base + i] = stamp_missing
+            || s.eval_object_stamps[i] != s.eval_object_stamp(i)
+        initial[object_base + i] = stamp_missing
+    }
+    for i in 0..s.materials.len() {
+        let stamp_missing = i >= s.eval_material_stamps.len()
+        own[material_base + i] = stamp_missing
+            || s.eval_material_stamps[i] != s.eval_material_stamp(i)
+        initial[material_base + i] = stamp_missing
+    }
+    for i in 0..s.cloners.len() {
+        initial[cloner_base + i] = s.eval_runs == 0
+        if time_changed { time_driven[cloner_base + i] = true }
+    }
+    if time_changed {
+        for i in 0..s.bindings.len() {
+            let o = s.bindings[i].object
+            if o < s.objects.len() { time_driven[object_base + o] = true }
+        }
+    }
+    let geometry_builds_before = s.geometry_cache_builds()
+    let geometry_refits_before = s.geometry_cache_refits()
+    let hierarchy_builds_before = s.object_hierarchy_builds()
+    let hierarchy_refits_before = s.object_hierarchy_refits()
+    let blas_before = s.object_cache_builds()
+    let query_builds_before = s.query_cache_builds()
+    let query_hits_before = s.query_cache_hits()
+    let outcome = s.evaluate_scene(expected, time, full) ?? return .None
+    // Prepare the derived caches the frame's renderer/query share,
+    // measuring rebuild vs refit. Material-only edits leave the
+    // geometry revision untouched, so all three prepares are no-ops.
+    if !s.prepare_geometry() { return .None }
+    if !s.prepare_object_hierarchy() { return .None }
+    let query_faces: u64 = 0
+    let query_nodes: u64 = 0
+    if s.query_index_cached() is .Some(index) {
+        query_faces = index.face_count()
+        query_nodes = index.node_count()
+    } else { return .None }
+    let hierarchy_nodes: u64 = 0
+    let hierarchy_accelerations: u64 = 0
+    if s.cached_hierarchy() is .Some(tree) {
+        hierarchy_nodes = tree.node_count()
+        hierarchy_accelerations = tree.acceleration_count()
+    }
+    let geometry_builds = s.geometry_cache_builds() - geometry_builds_before
+    let geometry_refits = s.geometry_cache_refits() - geometry_refits_before
+    let hierarchy_builds = s.object_hierarchy_builds() - hierarchy_builds_before
+    let hierarchy_refits = s.object_hierarchy_refits() - hierarchy_refits_before
+    let blas_builds = s.object_cache_builds() - blas_before
+    let query_builds = s.query_cache_builds() - query_builds_before
+    let query_hits = s.query_cache_hits() - query_hits_before
+    // Records with both edge directions and dirty reasons. The
+    // graph is rebuilt after evaluation for final counters; dirty
+    // state is the pre-evaluation propagation plus time/full.
+    let dependents: Vec<Vec<u64>> = []
+    for i in 0..graph.nodes.len() { dependents.push([]) }
+    for i in 0..graph.nodes.len() {
+        for j in 0..graph.nodes[i].dependencies.len() {
+            dependents[graph.nodes[i].dependencies[j]].push(i)
+        }
+    }
+    let records: Vec<EvalNodeRecord> = []
+    let dirty_nodes: Vec<u64> = []
+    for i in 0..graph.nodes.len() {
+        let dirty = full || graph.nodes[i].dirty || time_driven[i]
+        let reason: u64 = 0
+        if dirty {
+            if initial[i] && (own[i] || graph.nodes[i].dirty) { reason = 1 }
+            else if own[i] { reason = 2 }
+            else if time_driven[i] && !graph.nodes[i].dirty { reason = 4 }
+            else if graph.nodes[i].dirty { reason = 3 }
+            else if time_driven[i] { reason = 4 }
+            else { reason = 5 }
+            dirty_nodes.push(i)
+        }
+        records.push(EvalNodeRecord {
+            node: i
+            kind: graph.nodes[i].kind
+            id: graph.nodes[i].id
+            dirty: dirty
+            reason: reason
+            evaluations: graph.nodes[i].evaluations
+            dependencies: graph.nodes[i].dependencies.clone()
+            dependents: dependents[i].clone()
+        })
+    }
+    let snapshot = s.evaluated_snapshot()
+    let entries: Vec<EvalFrameEntry> = []
+    let total_vertices: u64 = 0
+    let total_faces: u64 = 0
+    for i in 0..snapshot.entries.len() {
+        let e = snapshot.entries[i]
+        total_vertices += e.vertices
+        total_faces += e.faces
+        let bounds_min = ev2_zero()
+        let bounds_max = ev2_zero()
+        let has_bounds = false
+        if s.bounds(e.object) is .Some(b) {
+            bounds_min = b.min
+            bounds_max = b.max
+            has_bounds = true
+        }
+        entries.push(EvalFrameEntry {
+            object: e.object
+            vertices: e.vertices
+            faces: e.faces
+            material: e.material
+            visible: e.visible
+            origin: e.origin
+            bounds_min: bounds_min
+            bounds_max: bounds_max
+            has_bounds: has_bounds
+            checksum: e.checksum
+            evaluations: s.object_evaluations(e.object)
+        })
+    }
+    let asset_digest = ev2_asset_digest(s, graph)
+    let digest = ev2_mix(1469598103934665603u64, s.checkpoint_generation)
+    digest = ev2_mix(digest, s.revision)
+    digest = ev2_mix(digest, s.geometry_revision)
+    digest = ev2_mix(digest, s.placement_revision)
+    digest = ev2_mix(digest, ev2_quantize(time))
+    digest = ev2_mix(digest, seed)
+    digest = ev2_mix(digest, asset_digest)
+    for i in 0..entries.len() {
+        digest = ev2_mix(digest, entries[i].object)
+        digest = ev2_mix(digest, entries[i].checksum)
+        digest = ev2_vec(digest, entries[i].origin)
+        digest = ev2_vec(digest, entries[i].bounds_min)
+        digest = ev2_vec(digest, entries[i].bounds_max)
+        if entries[i].material is .Some(m) {
+            digest = ev2_mix(digest, m + 1)
+        } else { digest = ev2_mix(digest, 0) }
+        digest = ev2_mix(digest, if entries[i].visible { 1 } else { 0 })
+    }
+    // Estimated derived-cache payload: evaluated vertices/faces,
+    // query faces/nodes and hierarchy nodes/accelerations at fixed
+    // per-record sizes. An estimate for budgeting, not allocator
+    // accounting; the rebuild/refit counters are exact.
+    let cache_bytes = total_vertices * 24 + total_faces * 64
+        + query_faces * 96 + query_nodes * 64
+        + hierarchy_nodes * 64 + hierarchy_accelerations * 128
+    .Some(EvalFrame {
+        scene: s.checkpoint_snapshot()
+        version: evaluation2_version()
+        generation: s.checkpoint_generation
+        revision: s.revision
+        geometry_revision: s.geometry_revision
+        placement_revision: s.placement_revision
+        time: time
+        seed: seed
+        digest: digest
+        asset_digest: asset_digest
+        nodes: outcome.nodes
+        evaluated: outcome.evaluated
+        skipped: outcome.skipped
+        objects_evaluated: outcome.objects_evaluated
+        generators_evaluated: outcome.generators_evaluated
+        compositions_evaluated: outcome.compositions_evaluated
+        cloners_evaluated: outcome.cloners_evaluated
+        dirty_nodes: move dirty_nodes
+        records: move records
+        entries: move entries
+        // Geometry acceleration rebuilds only; the query index
+        // is keyed by scene revision and refreshes material IDs
+        // on material-only edits, reported as query_builds.
+        rebuilds: geometry_builds + hierarchy_builds + blas_builds
+        refits: geometry_refits + hierarchy_refits
+        geometry_builds: geometry_builds
+        geometry_refits: geometry_refits
+        hierarchy_builds: hierarchy_builds
+        hierarchy_refits: hierarchy_refits
+        blas_builds: blas_builds
+        query_builds: query_builds
+        query_hits: query_hits
+        cache_bytes: cache_bytes
+        full: full
+    })
+}
+
+/// True while the live scene is still the state this frame was
+/// published from (same generation and revision). Any authored
+/// edit, rollback or project open makes the frame historical; it
+/// keeps rendering and answering for its own snapshot regardless.
+pub fn EvalFrame.current(f: EvalFrame, s: Scene) -> bool {
+    f.generation == s.checkpoint_generation && f.revision == s.revision()
+}
+
+/// Render the frame's snapshot, not the live scene.
+pub fn EvalFrame.render(
+    f: EvalFrame, c: Camera, pose: Transform, width: u64, height: u64
+) -> Option<Frame> {
+    let rendered = f.scene.render(c, pose, width, height) ?? return .None
+    rendered.revision = f.revision
+    .Some(move rendered)
+}
+
+/// Every surface along the ray on the frame's snapshot, nearest
+/// first, with stable object/face/material IDs.
+pub fn EvalFrame.query_ray(
+    f: EvalFrame, ray: Ray, near: f64, far: f64
+) -> Option<RaycastAllReport> {
+    let index = f.scene.query_index() ?? return .None
+    index.raycast_all(ray, near, far)
+}
+
+/// Closest surface point on the frame's snapshot.
+pub fn EvalFrame.closest(
+    f: EvalFrame, probe: Vec3, max_distance: f64
+) -> Option<ClosestReport> {
+    let index = f.scene.query_index() ?? return .None
+    index.closest_point(probe, max_distance)
+}
+
+/// Published bounds for one object on this frame.
+pub fn EvalFrame.bounds(f: EvalFrame, object: u64) -> Option<Bounds> {
+    if object < f.entries.len() && f.entries[object].has_bounds {
+        return .Some(Bounds {
+            min: f.entries[object].bounds_min
+            max: f.entries[object].bounds_max
+        })
+    }
+    .None
+}
+
+/// Published per-object entry for this frame.
+pub fn EvalFrame.entry(f: EvalFrame, object: u64) -> Option<EvalFrameEntry> {
+    if object < f.entries.len() { return .Some(f.entries[object]) }
+    .None
+}
+
+/// Renderer/query agreement on this one frame: render diagnostic
+/// pixels, then cast the same camera ray through the spatial query
+/// index and require the nearest hit to name the same object, face
+/// and material as the pixel (and no hit where the pixel is empty).
+/// Bounded to 128x128 so the check stays a proof, not a render.
+pub fn EvalFrame.agreement(
+    f: EvalFrame, c: Camera, pose: Transform, width: u64, height: u64
+) -> Option<EvalAgreement> {
+    if width == 0 || height == 0 || width > 128 || height > 128 { return .None }
+    let rendered = f.render(c, pose, width, height) ?? return .None
+    let index = f.scene.query_index() ?? return .None
+    let compared: u64 = 0
+    let valid_pixels: u64 = 0
+    let mismatches: u64 = 0
+    let first_mismatch: Option<u64> = .None
+    let digest = ev2_mix(1469598103934665603u64, f.digest)
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = rendered.pixels[y * width + x]
+            let local = c.ray(x.to_f64() + 0.5, y.to_f64() + 0.5) ?? return .None
+            let ray = Ray {
+                origin: pose.origin
+                direction: pose.vector(local.direction)
+            }
+            let report = index.raycast_all(ray, c.near, c.far) ?? return .None
+            compared += 1
+            let agree = false
+            if pixel.valid {
+                valid_pixels += 1
+                if report.hits.len() > 0 {
+                    let hit = report.hits[0]
+                    agree = hit.object == pixel.object && hit.face == pixel.face
+                    if agree {
+                        if hit.material is .Some(m) {
+                            if pixel.material is .Some(n) {
+                                agree = m == n
+                            } else { agree = false }
+                        } else if pixel.material.is_some() { agree = false }
+                    }
+                    digest = ev2_mix(digest, hit.object + 1)
+                    digest = ev2_mix(digest, hit.face + 1)
+                }
+            } else {
+                agree = report.hits.len() == 0
+                digest = ev2_mix(digest, 0)
+            }
+            if !agree {
+                mismatches += 1
+                if first_mismatch.is_none() {
+                    first_mismatch = .Some(y * width + x)
+                }
+            }
+        }
+    }
+    .Some(EvalAgreement {
+        compared: compared
+        valid_pixels: valid_pixels
+        mismatches: mismatches
+        first_mismatch: first_mismatch
+        digest: digest
+    })
+}
+
+/// Classify what changed between two published frames, per object:
+/// geometry (vertex/face counts or evaluated checksum), placement
+/// (origin/bounds with identical geometry), material binding and
+/// visibility. This is the separation Gate A asks for: a
+/// material-only edit shows material_changed with zero geometry or
+/// placement changes, a transform edit shows placement only.
+pub fn EvalFrame.diff(a: EvalFrame, b: EvalFrame) -> EvalFrameDiff {
+    let changed: Vec<u64> = []
+    let geometry_changed: u64 = 0
+    let placement_changed: u64 = 0
+    let material_changed: u64 = 0
+    let visibility_changed: u64 = 0
+    let shared = if a.entries.len() < b.entries.len() {
+        a.entries.len()
+    } else { b.entries.len() }
+    for i in 0..shared {
+        let x = a.entries[i]
+        let y = b.entries[i]
+        let geometry = x.vertices != y.vertices || x.faces != y.faces
+            || x.checksum != y.checksum
+        let placement = x.origin.x != y.origin.x
+            || x.origin.y != y.origin.y || x.origin.z != y.origin.z
+            || x.bounds_min.x != y.bounds_min.x
+            || x.bounds_min.y != y.bounds_min.y
+            || x.bounds_min.z != y.bounds_min.z
+            || x.bounds_max.x != y.bounds_max.x
+            || x.bounds_max.y != y.bounds_max.y
+            || x.bounds_max.z != y.bounds_max.z
+        let material = false
+        if x.material is .Some(m) {
+            if y.material is .Some(n) {
+                if m != n { material = true }
+            } else { material = true }
+        } else if y.material.is_some() { material = true }
+        let visibility = x.visible != y.visible
+        if geometry { geometry_changed += 1 }
+        if placement && !geometry { placement_changed += 1 }
+        if material { material_changed += 1 }
+        if visibility { visibility_changed += 1 }
+        if geometry || placement || material || visibility {
+            changed.push(y.object)
+        }
+    }
+    let added: u64 = 0
+    let removed: u64 = 0
+    if b.entries.len() > shared { added = b.entries.len() - shared }
+    if a.entries.len() > shared { removed = a.entries.len() - shared }
+    for i in shared..b.entries.len() { changed.push(b.entries[i].object) }
+    EvalFrameDiff {
+        changed_objects: move changed
+        geometry_changed: geometry_changed
+        placement_changed: placement_changed
+        material_changed: material_changed
+        visibility_changed: visibility_changed
+        added: added
+        removed: removed
+        same_digest: a.digest == b.digest
+    }
+}
