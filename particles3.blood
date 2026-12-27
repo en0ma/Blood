@@ -1,0 +1,217 @@
+namespace spatial
+
+// M21 particles slice 3 (issue #164): textured sprites and
+// per-particle AOV identity. Neighbor interactions beyond
+// repulsion live in particles.blood (pt_neighbor_accels);
+// temporal GI + particles lives in render_depth3.blood /
+// render_depth4.blood.
+//
+// - Textured sprites: an RGBA texel grid (linear RGB, alpha
+//   0..1) sampled bilinearly in sprite-local UV, rotated by the
+//   particle rotation, tinted by the particle color. An atlas
+//   grid (cols x rows flipbook cells) selects the frame by age
+//   fraction (mode 0) or particle ID (mode 1). Texture alpha
+//   defines the sprite shape (quad, not the soft disc).
+// - Per-particle AOV identity: compositing records the dominant
+//   particle per pixel (system ID + birth-ordinal particle ID),
+//   accumulated alpha coverage, and the dominant contribution
+//   strength on RenderImage. Instance-mode systems record from
+//   the center-ray object ID via the pool slot mapping.
+
+pub fn particle_max_sprite_texture() -> u64 { 1024 }
+pub fn particle_sprite_atlas_age() -> u64 { 0 }
+pub fn particle_sprite_atlas_id() -> u64 { 1 }
+
+pub fn ParticleSystem.sprite_texture_width(s: ParticleSystem) -> u64 { s.sprite_texture_width }
+pub fn ParticleSystem.sprite_texture_height(s: ParticleSystem) -> u64 { s.sprite_texture_height }
+pub fn ParticleSystem.sprite_atlas_cols(s: ParticleSystem) -> u64 { s.sprite_atlas_cols }
+pub fn ParticleSystem.sprite_atlas_rows(s: ParticleSystem) -> u64 { s.sprite_atlas_rows }
+pub fn ParticleSystem.sprite_atlas_mode(s: ParticleSystem) -> u64 { s.sprite_atlas_mode }
+pub fn ParticleSystem.sprite_texture_rgba(s: ParticleSystem) -> Vec<f64> { s.sprite_texture_rgba.clone() }
+pub fn ParticleSystem.has_sprite_texture(s: ParticleSystem) -> bool {
+    s.sprite_texture_width > 0 && s.sprite_texture_height > 0
+        && s.sprite_texture_rgba.len() == s.sprite_texture_width * s.sprite_texture_height * 4
+}
+
+/// Set (or clear, width=height=0 with empty rgba) the sprite
+/// texture. rgba is row-major RGBA quads, top row first; RGB is
+/// linear and may exceed 1 (HDR sprites), alpha must be 0..1.
+/// Invalid input rejects without mutation. Texture changes are
+/// shading only: simulation state and cache are untouched.
+pub fn ParticleSystem.set_sprite_texture(mut s: ParticleSystem, width: u64, height: u64, rgba: Vec<f64>) -> bool {
+    if width == 0 && height == 0 && rgba.len() == 0 {
+        s.sprite_texture_width = 0
+        s.sprite_texture_height = 0
+        s.sprite_texture_rgba = []
+        return true
+    }
+    if width == 0 || height == 0 { return false }
+    if width > particle_max_sprite_texture() || height > particle_max_sprite_texture() { return false }
+    if rgba.len() != width * height * 4 { return false }
+    for i in 0..width * height {
+        let r = rgba[i * 4]
+        let g = rgba[i * 4 + 1]
+        let b = rgba[i * 4 + 2]
+        let a = rgba[i * 4 + 3]
+        if !(r >= 0.0 && r.is_finite()) { return false }
+        if !(g >= 0.0 && g.is_finite()) { return false }
+        if !(b >= 0.0 && b.is_finite()) { return false }
+        if !(a >= 0.0 && a <= 1.0) { return false }
+    }
+    s.sprite_texture_width = width
+    s.sprite_texture_height = height
+    s.sprite_texture_rgba = rgba.clone()
+    true
+}
+
+/// Flipbook atlas grid over the sprite texture. Mode 0 selects
+/// the frame by age fraction, mode 1 by particle ID modulo the
+/// frame count. 1x1 (default) is a plain texture.
+pub fn ParticleSystem.set_sprite_atlas(mut s: ParticleSystem, cols: u64, rows: u64, mode: u64) -> bool {
+    if cols == 0 || cols > 64 || rows == 0 || rows > 64 || mode > 1 { return false }
+    s.sprite_atlas_cols = cols
+    s.sprite_atlas_rows = rows
+    s.sprite_atlas_mode = mode
+    true
+}
+
+/// Atlas frame index for a particle under the current config.
+pub fn ParticleSystem.sprite_frame(s: ParticleSystem, p: EmittedParticle) -> u64 {
+    let frames = s.sprite_atlas_cols * s.sprite_atlas_rows
+    if frames <= 1 { return 0 }
+    if s.sprite_atlas_mode == 1 {
+        return p.id % frames
+    }
+    let fraction = if p.lifetime > 0.0 {
+        ss_clamp(p.age / p.lifetime, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let frame = (fraction * frames.to_f64()).floor().to_u64()
+    if frame >= frames { frames - 1 } else { frame }
+}
+
+fn pt3_texel(s: ParticleSystem, x: u64, y: u64) -> (Vec3, f64) {
+    let at = (y * s.sprite_texture_width + x) * 4
+    (
+        Vec3 { x: s.sprite_texture_rgba[at], y: s.sprite_texture_rgba[at + 1], z: s.sprite_texture_rgba[at + 2] },
+        s.sprite_texture_rgba[at + 3]
+    )
+}
+
+/// Bilinear sprite-texture sample at sprite-local UV (0..1,
+/// clamped), atlas cell applied. .None without a texture or on
+/// non-finite UV.
+pub fn ParticleSystem.sample_sprite_texture(s: ParticleSystem, p: EmittedParticle, u: f64, v: f64) -> Option<(Vec3, f64)> {
+    if !s.has_sprite_texture() { return .None }
+    if !u.is_finite() || !v.is_finite() { return .None }
+    let frame = s.sprite_frame(p)
+    let col = frame % s.sprite_atlas_cols
+    let row = frame / s.sprite_atlas_cols
+    let cell_u = (col.to_f64() + ss_clamp(u, 0.0, 1.0)) / s.sprite_atlas_cols.to_f64()
+    let cell_v = (row.to_f64() + ss_clamp(v, 0.0, 1.0)) / s.sprite_atlas_rows.to_f64()
+    let x = cell_u * s.sprite_texture_width.to_f64() - 0.5
+    let y = cell_v * s.sprite_texture_height.to_f64() - 0.5
+    let x0 = x.floor()
+    let y0 = y.floor()
+    let fx = x - x0
+    let fy = y - y0
+    let ix0 = if x0 < 0.0 { 0 } else if x0 >= s.sprite_texture_width.to_f64() { s.sprite_texture_width - 1 } else { x0.to_u64() }
+    let iy0 = if y0 < 0.0 { 0 } else if y0 >= s.sprite_texture_height.to_f64() { s.sprite_texture_height - 1 } else { y0.to_u64() }
+    let ix1 = if ix0 + 1 < s.sprite_texture_width { ix0 + 1 } else { ix0 }
+    let iy1 = if iy0 + 1 < s.sprite_texture_height { iy0 + 1 } else { iy0 }
+    let a = pt3_texel(s, ix0, iy0)
+    let b = pt3_texel(s, ix1, iy0)
+    let c = pt3_texel(s, ix0, iy1)
+    let d = pt3_texel(s, ix1, iy1)
+    let top = a.0.scale(1.0 - fx).add(b.0.scale(fx))
+    let bottom = c.0.scale(1.0 - fx).add(d.0.scale(fx))
+    let rgb = top.scale(1.0 - fy).add(bottom.scale(fy))
+    let alpha = (a.1 * (1.0 - fx) + b.1 * fx) * (1.0 - fy)
+        + (c.1 * (1.0 - fx) + d.1 * fx) * fy
+    .Some((rgb, alpha))
+}
+
+// -------------------------------------------------- per-particle AOV
+
+/// Ensure the particle AOV arrays cover every pixel (called by
+/// the composite pass before recording identity).
+fn pt3_ensure_particle_aov(mut image: RenderImage) {
+    let count = image.pixels.len()
+    if image.particle_ids.len() == count
+        && image.particle_system_ids.len() == count
+        && image.particle_coverage.len() == count
+        && image.particle_identity_alpha.len() == count {
+        return
+    }
+    image.particle_system_ids = []
+    image.particle_ids = []
+    image.particle_coverage = []
+    image.particle_identity_alpha = []
+    for _ in 0..count {
+        image.particle_system_ids.push(-1)
+        image.particle_ids.push(-1)
+        image.particle_coverage.push(0.0)
+        image.particle_identity_alpha.push(0.0)
+    }
+}
+
+/// Record one particle contribution at a pixel: coverage
+/// accumulates (capped 1); identity follows the largest single
+/// contribution, ties keep the earlier (farther, drawn first)
+/// particle so temporal subframe order cannot flip identity on
+/// equal alpha.
+fn pt3_record_particle_aov(mut image: RenderImage, index: u64, system: u64, particle: u64, alpha: f64) {
+    if alpha <= 0.0 || index >= image.pixels.len() { return }
+    pt3_ensure_particle_aov(mut image)
+    let a = ss_clamp(alpha, 0.0, 1.0)
+    image.particle_coverage[index] = (image.particle_coverage[index] + a).min(1.0)
+    if a > image.particle_identity_alpha[index] {
+        image.particle_identity_alpha[index] = a
+        image.particle_system_ids[index] = system.to_i64()
+        image.particle_ids[index] = particle.to_i64()
+    }
+}
+
+/// Count pixels whose dominant particle is (system, particle);
+/// particle = .None counts any particle of the system.
+pub fn RenderImage.particle_pixel_count(image: RenderImage, system: u64, particle: Option<u64>) -> u64 {
+    let count: u64 = 0
+    for i in 0..image.particle_ids.len() {
+        if image.particle_system_ids[i] == system.to_i64() {
+            if particle is .Some(want) {
+                if image.particle_ids[i] == want.to_i64() { count += 1 }
+            } else if image.particle_ids[i] >= 0 {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+// ------------------------------------------------------- scene helpers
+
+/// Set slice-3 neighbor interactions on a scene system
+/// (revision-guarded, atomic; cache invalidated by the setter).
+pub fn Scene.particle_set_neighbor_interactions(mut s: Scene, expected: u64, id: u64, cohesion: f64, alignment: f64, viscosity: f64, collision: f64, restitution: f64) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    let staged = s.clone()
+    if !staged.particle_systems[id].system.set_neighbor_interactions(cohesion, alignment, viscosity, collision, restitution) {
+        return false
+    }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+/// Set/clear the sprite texture + atlas on a scene system
+/// (revision-guarded, atomic; shading only).
+pub fn Scene.particle_set_sprite_texture(mut s: Scene, expected: u64, id: u64, width: u64, height: u64, rgba: Vec<f64>, cols: u64, rows: u64, mode: u64) -> bool {
+    if expected != s.revision || id >= s.particle_systems.len() { return false }
+    let staged = s.clone()
+    if !staged.particle_systems[id].system.set_sprite_texture(width, height, rgba) { return false }
+    if !staged.particle_systems[id].system.set_sprite_atlas(cols, rows, mode) { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}

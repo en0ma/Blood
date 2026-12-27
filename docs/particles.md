@@ -3,9 +3,12 @@
 Deterministic particle systems extending the M09 emitter
 (`docs/simulation.md`). Implementation: `particles.blood` + `particles2.blood` (slice 2:
 live sources, sprites/ribbons, rotational colliders, compressed
-cache, temporal particles) over the `ParticleSystem` asset in
-`softsim.blood`; protocol surface in `protocol.blood`; coverage
-in `particle_depth_tests.blood` + `particle2_tests.blood`.
+cache, temporal particles) + `particles3.blood` (slice 3:
+neighbor interactions, textured sprites, per-particle AOV
+identity, temporal GI + particles) over the `ParticleSystem`
+asset in `softsim.blood`; protocol surface in `protocol.blood`;
+coverage in `particle_depth_tests.blood` + `particle2_tests.blood`
++ `particle3_tests.blood`.
 
 ## Identity and determinism
 
@@ -27,7 +30,8 @@ in `particle_depth_tests.blood` + `particle2_tests.blood`.
    Requested / admitted / dropped are counted; cap overflow is
    reported, never silently dropped.
 2. **Substeps** (`substeps` 1..64) integrate gravity, wind/drag,
-   forces and neighbor repulsion, then collide.
+   forces and neighbor interactions, apply pair-collision
+   corrections/impulses, then collide.
 3. **Age** advances by `dt`; rotation integrates angular velocity;
    radius/color follow the age fraction; `age >= lifetime` dies
    and is counted.
@@ -57,6 +61,21 @@ Conservation per tick: `alive' = alive + births - deaths` and
 - Neighbor repulsion over a uniform spatial hash with stable
   (i, j) pair ordering and a per-particle pair budget
   (`neighbor_max`); applied pairs are counted.
+- Slice-3 neighbor interactions (`set_neighbor_interactions`,
+  protocol `neighbor_cohesion/alignment/viscosity/collision/
+  restitution` on create/materialize, inspect reports config +
+  `neighbor_collisions`): cohesion attraction
+  `cohesion * (d/radius)` (zero at contact, so separation can
+  win), flocking alignment and viscosity as relative-velocity
+  exchange `(alignment+viscosity) * (1-d/radius) * (vj-vi)`, and
+  particle-particle collision when `d < ri+rj` (positional
+  de-overlap, each side `collision/2` of the overlap, plus a
+  normal restitution impulse when approaching; equal masses).
+  All pair terms are antisymmetric, so total momentum is
+  conserved exactly; pairs beyond `neighbor_radius` are not
+  considered even if radii overlap. All zero (default)
+  reproduces slice-1/2 repulsion exactly. Authored `slice3`
+  record, omitted at defaults.
 
 ## Collision
 
@@ -188,12 +207,51 @@ shutter on frame 0 renderable and scrub-exact. Sequential,
 chunked and scrubbed temporal frames agree digest-for-digest.
 Motion-vector tracked points come from instance-pool objects;
 pool slots may represent different particles at shutter open vs
-close. Temporal GI with particles rejects explicitly, as do
-row-chunked render jobs and observation streams naming particles
-(no silent omission); temporal sequence jobs chunk by frames
-with particles. Still/GI/physical/volume `render.image` and
+close. Observation streams naming particles reject explicitly
+(no silent omission); temporal GI, GI sequences and row-chunked
+render jobs accept particles (slice 3, below). Still/GI/physical/volume `render.image` and
 `observe.buffers` accept `particles` + `time`, evaluating on a
 staged clone so the live scene is untouched.
+
+## Textured sprites and per-particle AOV identity (slice 3)
+
+- `set_sprite_texture(width, height, rgba)` (≤1024×1024, linear
+  RGB may exceed 1, alpha 0..1; protocol `sprite_texture
+  {width,height,rgba}` on create/materialize, width=height=0
+  clears) makes sprites textured quads: texture alpha defines
+  the shape, sampled bilinearly in sprite-local UV rotated by
+  the particle rotation and tinted by particle color. A
+  flipbook atlas (`set_sprite_atlas(cols, rows, mode)`, 1..64
+  per axis) selects the frame by age fraction (`age`, default)
+  or particle ID (`id`). Untextured systems keep soft discs.
+- Compositing records per-particle AOV identity on
+  `RenderImage`: dominant `particle_system_ids`/`particle_ids`
+  per pixel (-1 = none; identity = largest single alpha
+  contribution, ties keep the earlier/farther particle),
+  accumulated `particle_coverage` (capped 1) and the dominant
+  contribution strength. Sprites, ribbons (trail ID) and
+  instance-mode systems (center-ray object via pool slot
+  mapping) all record. `observe.buffers` exposes
+  `particle_ids|particle_system_ids|particle_coverage`;
+  sequence frame digests mix particle identity only when a
+  composite ran, so particle-free digests are unchanged.
+
+## Temporal GI + particles (slice 3)
+
+`render_temporal_gi_frame_particles` / `..._rows_particles`
+evaluate particle systems absolutely per subframe (seek/replay,
+negative shutter times clamp to t=0): instance-mode particles
+enter the path tracer as geometry; sprite/ribbon systems
+composite per subframe with the beauty delta folded into the
+diffuse component, so `diffuse+specular+emission+volume = rgb`
+stays exact and per-particle AOV coverage averages across
+subframes. GI sequences (`render_sequence_gi_particles`)
+composite still frames at frame time and temporal frames per
+subframe; chunked/scrubbed/sequential manifests agree.
+Protocol temporal GI and GI sequences accept `particles`;
+row-chunked render jobs composite particle row bands (still,
+still GI and temporal GI) identical to one-shot. Observation
+streams naming particles still reject explicitly.
 
 ## Bounds
 
@@ -206,14 +264,14 @@ without mutation.
 
 ## Limitations
 
-- Neighbor interaction is repulsion only (no cohesion/flocking
-  alignment, no particle-particle collision response).
-- Sprites are untextured soft discs in the built-in renderer
-  (textured quads are agent-side via `sprites()`); no
-  per-particle AOV identity — object/material/face buffers stay
-  geometry center-ray identity.
-- Temporal GI with particles, and particles in row-chunked
-  render jobs / observation streams, reject explicitly.
+- Neighbor collision is equal-mass positional/impulse response
+  over the neighbor radius (no mass ratios, friction, or
+  continuous pair CCD); alignment/viscosity share one exchange
+  form. Sprite textures are a single RGBA grid (no mip chain,
+  no per-particle texture choice beyond atlas frame).
+- Per-particle AOV identity is dominant-particle only (no ranked
+  coverage like cryptomatte); instance identity is center-ray.
+- Particles in observation streams reject explicitly.
 - Sprite/ribbon compositing ignores lens distortion and tests
   depth at pixel centers, so grazing-angle bleed/occlusion is
   possible; temporal sprite alpha is a per-subframe approximation
@@ -223,3 +281,4 @@ without mutation.
 - Compressed cache is lossless but bounded by f64 mantissa
   entropy: smooth state compresses below raw, random state stays
   near raw. The 64 MiB project bound applies.
+

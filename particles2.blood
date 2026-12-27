@@ -338,12 +338,24 @@ fn pt2_bounds(center: f64, radius: f64, limit: u64) -> (u64, u64) {
 }
 
 /// Composite sprite/ribbon-mode particle systems over a rendered
-/// image: depth-tested soft discs and ribbon strips, far-to-near,
-/// alpha-blended into rgb/direct/coverage. Instance-mode systems
-/// are ignored (they already rendered as geometry). alpha_scale
-/// weights the whole pass (temporal subframe averaging). Rejects
-/// unknown/duplicate IDs and splat work over budget.
+/// image: depth-tested soft discs (or textured quads, slice 3)
+/// and ribbon strips, far-to-near, alpha-blended into
+/// rgb/direct/coverage, recording per-particle AOV identity
+/// (dominant system/particle + coverage) for every mode:
+/// instance-mode systems record from the center-ray object ID
+/// via the pool slot mapping. alpha_scale weights the whole
+/// pass (temporal subframe averaging). Rejects unknown/duplicate
+/// IDs and splat work over budget.
 pub fn Scene.composite_particles(s: Scene, move image: RenderImage, camera: RenderCamera, ids: Vec<u64>, alpha_scale: f64) -> Option<RenderImage> {
+    let full_height = image.height
+    s.composite_particles_rows(move image, camera, ids, alpha_scale, 0, full_height, true)
+}
+
+/// Row-band variant: `image` holds rows y0..y0+height of the
+/// full frame (row-chunked jobs); projection uses the full
+/// height. blend_rgb=false records AOV identity only (temporal
+/// GI, where beauty arrives via the path-traced delta).
+pub fn Scene.composite_particles_rows(s: Scene, move image: RenderImage, camera: RenderCamera, ids: Vec<u64>, alpha_scale: f64, y0: u64, full_height: u64, blend_rgb: bool) -> Option<RenderImage> {
     if !camera.valid() || !(alpha_scale >= 0.0 && alpha_scale <= 1.0) { return .None }
     if image.width == 0 || image.height == 0 { return .None }
     if image.pixels.len() != image.width * image.height { return .None }
@@ -355,6 +367,7 @@ pub fn Scene.composite_particles(s: Scene, move image: RenderImage, camera: Rend
     }
     let out = move image
     if alpha_scale == 0.0 { return .Some(out) }
+    if full_height < y0 + out.height { return .None }
     // Work estimate first: reject before drawing anything.
     let work: u64 = 0
     let total_particles: u64 = 0
@@ -366,9 +379,9 @@ pub fn Scene.composite_particles(s: Scene, move image: RenderImage, camera: Rend
         if system.render_mode == 1 || system.render_mode == 3 {
             for i in 0..system.particles.len() {
                 let p = system.particles[i]
-                if camera.project_point(out.width, out.height, p.position) is .Some(projected) {
+                if camera.project_point(out.width, full_height, p.position) is .Some(projected) {
                     let radius = pt2_pixel_radius(camera, out.width, p.radius * system.sprite_scale, projected.axial_depth)
-                    let limit = if out.width > out.height { out.width } else { out.height }
+                    let limit = if out.width > full_height { out.width } else { full_height }
                     let radius = radius.max(0.75).min(limit.to_f64())
                     work += (2.0 * radius + 1.0).ceil().to_u64() * (2.0 * radius + 1.0).ceil().to_u64()
                     if work > particle_max_splat_pixels() { return .None }
@@ -379,8 +392,34 @@ pub fn Scene.composite_particles(s: Scene, move image: RenderImage, camera: Rend
             for t in 0..system.trails.len() {
                 let points = system.trails[t].points.len()
                 if points >= 2 {
-                    work += (points - 1) * (if out.width > out.height { out.width } else { out.height }) * 4
+                    work += (points - 1) * (if out.width > full_height { out.width } else { full_height }) * 4
                     if work > particle_max_splat_pixels() { return .None }
+                }
+            }
+        }
+    }
+    // Instance-mode AOV identity from center-ray object IDs.
+    for n in 0..ids.len() {
+        let asset = s.particle_systems[ids[n]].clone()
+        if asset.system.render_mode != 0 { continue }
+        let slots = if asset.active_instances < asset.slot_particles.len() {
+            asset.active_instances
+        } else {
+            asset.slot_particles.len()
+        }
+        if slots == 0 || asset.instances.len() == 0 { continue }
+        for index in 0..out.pixels.len() {
+            if out.pixels[index].valid {
+                let object = out.pixels[index].object
+                for slot in 0..slots {
+                    if slot < asset.instances.len() && asset.instances[slot] == object {
+                        let alpha = if index < out.coverage.len() {
+                            out.coverage[index].max(0.000001)
+                        } else {
+                            1.0
+                        }
+                        pt3_record_particle_aov(mut out, index, ids[n], asset.slot_particles[slot], alpha * alpha_scale)
+                    }
                 }
             }
         }
@@ -394,8 +433,8 @@ pub fn Scene.composite_particles(s: Scene, move image: RenderImage, camera: Rend
             if trail.points.len() < 2 { continue }
             let color = if system.particle_by_id(trail.id) is .Some(p) { p.color } else { system.color_end }
             for seg in 0..trail.points.len() - 1 {
-                let a = camera.project_point(out.width, out.height, trail.points[seg])
-                let b = camera.project_point(out.width, out.height, trail.points[seg + 1])
+                let a = camera.project_point(out.width, full_height, trail.points[seg])
+                let b = camera.project_point(out.width, full_height, trail.points[seg + 1])
                 if a is .Some(pa) {
                     if b is .Some(pb) {
                         let f = seg.to_f64() / (trail.points.len() - 1).to_f64()
@@ -405,11 +444,13 @@ pub fn Scene.composite_particles(s: Scene, move image: RenderImage, camera: Rend
                         let half_px = pt2_pixel_radius(camera, out.width, half_world, (pa.axial_depth + pb.axial_depth) * 0.5)
                         let half_px = half_px.max(0.5)
                         let x_bounds = pt2_bounds((pa.u + pb.u) * 0.5, (pa.u - pb.u).abs() * 0.5 + half_px, out.width)
-                        let y_bounds = pt2_bounds((pa.v + pb.v) * 0.5, (pa.v - pb.v).abs() * 0.5 + half_px, out.height)
+                        let y_bounds = pt2_bounds((pa.v + pb.v) * 0.5, (pa.v - pb.v).abs() * 0.5 + half_px, full_height)
+                        let y_start = if y_bounds.0 < y0 { y0 } else { y_bounds.0 }
+                        let y_end = if y_bounds.1 > y0 + out.height { y0 + out.height } else { y_bounds.1 }
                         let dx = pb.u - pa.u
                         let dy = pb.v - pa.v
                         let len_sq = dx * dx + dy * dy
-                        for y in y_bounds.0..y_bounds.1 {
+                        for y in y_start..y_end {
                             for x in x_bounds.0..x_bounds.1 {
                                 let px = x.to_f64() + 0.5
                                 let py = y.to_f64() + 0.5
@@ -423,13 +464,16 @@ pub fn Scene.composite_particles(s: Scene, move image: RenderImage, camera: Rend
                                 let dist = ((px - closest_x) * (px - closest_x)
                                     + (py - closest_y) * (py - closest_y)).sqrt()
                                 if dist >= half_px { continue }
-                                let index = y * out.width + x
+                                let index = (y - y0) * out.width + x
                                 let depth = pa.ray_distance + (pb.ray_distance - pa.ray_distance) * along
                                 if out.pixels[index].valid && depth > out.pixels[index].depth + 0.001 {
                                     continue
                                 }
                                 let edge = pt2_soft_alpha(dist / half_px, 0.5)
-                                pt2_blend(mut out, index, color, alpha * edge)
+                                if blend_rgb {
+                                    pt2_blend(mut out, index, color, alpha * edge)
+                                }
+                                pt3_record_particle_aov(mut out, index, ids[n], trail.id, alpha * edge)
                             }
                         }
                     }
@@ -444,7 +488,7 @@ pub fn Scene.composite_particles(s: Scene, move image: RenderImage, camera: Rend
         if system.render_mode != 1 && system.render_mode != 3 { continue }
         for i in 0..system.particles.len() {
             let p = system.particles[i]
-            if camera.project_point(out.width, out.height, p.position) is .Some(projected) {
+            if camera.project_point(out.width, full_height, p.position) is .Some(projected) {
                 if pt2_f64_bits(projected.ray_distance) is .Some(bits) {
                     order.push((bits, n, i))
                 }
@@ -458,24 +502,54 @@ pub fn Scene.composite_particles(s: Scene, move image: RenderImage, camera: Rend
         let entry = order[at]
         let system = s.particle_systems[ids[entry.1]].system.clone()
         let p = system.particles[entry.2]
-        if camera.project_point(out.width, out.height, p.position) is .Some(projected) {
+        if camera.project_point(out.width, full_height, p.position) is .Some(projected) {
             let radius = pt2_pixel_radius(camera, out.width, p.radius * system.sprite_scale, projected.axial_depth)
             let radius = radius.max(0.75)
             let x_bounds = pt2_bounds(projected.u, radius, out.width)
-            let y_bounds = pt2_bounds(projected.v, radius, out.height)
-            for y in y_bounds.0..y_bounds.1 {
+            let y_bounds = pt2_bounds(projected.v, radius, full_height)
+            let y_start = if y_bounds.0 < y0 { y0 } else { y_bounds.0 }
+            let y_end = if y_bounds.1 > y0 + out.height { y0 + out.height } else { y_bounds.1 }
+            let textured = system.has_sprite_texture()
+            let cos_r = p.rotation.cos()
+            let sin_r = p.rotation.sin()
+            for y in y_start..y_end {
                 for x in x_bounds.0..x_bounds.1 {
                     let dx = x.to_f64() + 0.5 - projected.u
                     let dy = y.to_f64() + 0.5 - projected.v
-                    let dist = (dx * dx + dy * dy).sqrt()
-                    if dist >= radius { continue }
-                    let index = y * out.width + x
+                    let index = (y - y0) * out.width + x
                     if out.pixels[index].valid && projected.ray_distance > out.pixels[index].depth + 0.001 {
                         continue
                     }
-                    let alpha = alpha_scale * system.sprite_opacity
-                        * pt2_soft_alpha(dist / radius, system.sprite_softness)
-                    pt2_blend(mut out, index, p.color, alpha)
+                    if textured {
+                        // Quad: texture alpha defines the shape.
+                        if dx.abs() >= radius || dy.abs() >= radius { continue }
+                        let nx = dx / radius
+                        let ny = dy / radius
+                        let lx = cos_r * nx + sin_r * ny
+                        let ly = -sin_r * nx + cos_r * ny
+                        if system.sample_sprite_texture(p, (lx + 1.0) * 0.5, (ly + 1.0) * 0.5) is .Some(texel) {
+                            let alpha = alpha_scale * system.sprite_opacity * texel.1
+                            if alpha <= 0.0 { continue }
+                            let color = Vec3 {
+                                x: p.color.x * texel.0.x
+                                y: p.color.y * texel.0.y
+                                z: p.color.z * texel.0.z
+                            }
+                            if blend_rgb {
+                                pt2_blend(mut out, index, color, alpha)
+                            }
+                            pt3_record_particle_aov(mut out, index, ids[entry.1], p.id, alpha)
+                        }
+                    } else {
+                        let dist = (dx * dx + dy * dy).sqrt()
+                        if dist >= radius { continue }
+                        let alpha = alpha_scale * system.sprite_opacity
+                            * pt2_soft_alpha(dist / radius, system.sprite_softness)
+                        if blend_rgb {
+                            pt2_blend(mut out, index, p.color, alpha)
+                        }
+                        pt3_record_particle_aov(mut out, index, ids[entry.1], p.id, alpha)
+                    }
                 }
             }
         }
@@ -504,6 +578,16 @@ pub struct ParticleRenderInfo {
     pub cache_frames: u64
     pub cache_compressed_bytes: u64
     pub cache_raw_bytes: u64
+    pub neighbor_cohesion: f64
+    pub neighbor_alignment: f64
+    pub neighbor_viscosity: f64
+    pub neighbor_collision: f64
+    pub neighbor_restitution: f64
+    pub sprite_texture_width: u64
+    pub sprite_texture_height: u64
+    pub sprite_atlas_cols: u64
+    pub sprite_atlas_rows: u64
+    pub sprite_atlas_mode: u64
 }
 
 pub fn Scene.particle_render_info(s: Scene, id: u64) -> Option<ParticleRenderInfo> {
@@ -528,6 +612,16 @@ pub fn Scene.particle_render_info(s: Scene, id: u64) -> Option<ParticleRenderInf
         cache_frames: system.cache.len()
         cache_compressed_bytes: system.cache_compressed_bytes()
         cache_raw_bytes: system.cache_raw_bytes()
+        neighbor_cohesion: system.neighbor_cohesion()
+        neighbor_alignment: system.neighbor_alignment()
+        neighbor_viscosity: system.neighbor_viscosity()
+        neighbor_collision: system.neighbor_collision()
+        neighbor_restitution: system.neighbor_restitution()
+        sprite_texture_width: system.sprite_texture_width()
+        sprite_texture_height: system.sprite_texture_height()
+        sprite_atlas_cols: system.sprite_atlas_cols()
+        sprite_atlas_rows: system.sprite_atlas_rows()
+        sprite_atlas_mode: system.sprite_atlas_mode()
     })
 }
 

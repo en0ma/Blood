@@ -249,6 +249,73 @@ class CliModes(unittest.TestCase):
                          "sprites_ribbons")
         self.assertEqual(len(out[7]["result"]["frames"]), 4)
 
+    def test_particle_slice3_ops(self):
+        # M21 slice 3 (#164): neighbor interactions, textured
+        # sprites, per-particle AOV buffers, temporal GI +
+        # particles and GI sequence with particles.
+        def call(i, method, params=None):
+            return json.dumps({"jsonrpc": "2.0", "id": i,
+                               "method": method, "params": params or {}})
+        lines = [
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [8, 0.2, 8],
+                  "origin": [0, -0.1, 0]}),
+            call(2, "sim.create_particles",
+                 {"expected_revision": 1, "origin": [0, 1, 0],
+                  "rate": 300, "render_mode": "sprites",
+                  "neighbor_radius": 0.4, "neighbor_cohesion": 3,
+                  "neighbor_alignment": 2, "neighbor_viscosity": 1,
+                  "neighbor_collision": 0.8,
+                  "neighbor_restitution": 0.4,
+                  "sprite_texture": {"width": 2, "height": 1,
+                                     "rgba": [1, 0, 0, 1,
+                                              0, 1, 0, 0.5]},
+                  "sprite_atlas_cols": 2, "sprite_atlas_mode": "id"}),
+            call(3, "sim.step",
+                 {"expected_revision": 2, "kind": "particles",
+                  "id": 0, "steps": 30}),
+            call(4, "sim.inspect", {"kind": "particles", "id": 0}),
+            call(5, "observe.buffers",
+                 {"width": 32, "height": 24, "samples": 1,
+                  "buffers": ["particle_ids", "particle_system_ids",
+                              "particle_coverage"],
+                  "particles": [0], "time": 0.5,
+                  "camera": {"eye": [0, 1.2, 7],
+                             "target": [0, 0.8, 0]}}),
+            call(6, "observe.buffers",
+                 {"width": 32, "height": 24, "samples": 1,
+                  "buffers": ["particle_ids", "diffuse"],
+                  "particles": [0], "time": 0.5,
+                  "gi_bounces": 2, "gi_samples": 8,
+                  "shutter_seconds": 0.0208333,
+                  "temporal_samples": 2,
+                  "physical_camera": {"eye": [0, 1.2, 7],
+                                      "target": [0, 0.8, 0],
+                                      "up": [0, 1, 0]}}),
+            call(7, "render.sequence",
+                 {"frame_count": 2, "width": 32, "height": 24,
+                  "samples": 1, "particles": [0],
+                  "gi_bounces": 2, "gi_samples": 8,
+                  "camera": {"eye": [0, 1.2, 7],
+                             "target": [0, 0.8, 0]}}),
+        ]
+        proc = run_engine(["serve"], "\n".join(lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertIn("result", entry, entry)
+        self.assertEqual(out[3]["result"]["neighbor_cohesion"], 3)
+        self.assertEqual(out[3]["result"]["sprite_texture_width"], 2)
+        self.assertEqual(out[3]["result"]["sprite_atlas_mode"], "id")
+        ids = out[4]["result"]["particle_ids"]
+        self.assertEqual(len(ids), 32 * 24)
+        self.assertTrue(any(i >= 0 for i in ids))
+        coverage = out[4]["result"]["particle_coverage"]
+        self.assertTrue(all(0 <= c <= 1 for c in coverage))
+        self.assertTrue(any(i >= 0 for i in
+                            out[5]["result"]["particle_ids"]))
+        self.assertEqual(len(out[6]["result"]["frames"]), 2)
+
     def test_materials_slice2_ops(self):
         # M15 slice 2 (#158): mip lod/trilinear material.evaluate,
         # tessellated material.displace, KHR layered glTF round trip

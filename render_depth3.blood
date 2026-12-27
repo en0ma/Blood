@@ -253,6 +253,15 @@ fn rd3_evaluate(mut s: Scene, time: f64, animation: Option<u64>, cloners: Vec<u6
     true
 }
 
+fn rd3_evaluate_particles(mut s: Scene, time: f64, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>) -> bool {
+    if !rd3_evaluate(mut s, time, animation, cloners) { return false }
+    let particle_time = if time > 0.0 { time } else { 0.0 }
+    for i in 0..particles.len() {
+        if !s.particle_evaluate_to(s.revision(), particles[i], particle_time) { return false }
+    }
+    true
+}
+
 fn rd3_camera_at(camera: PhysicalCamera, rig: Option<CameraRig>, time: f64) -> Option<PhysicalCamera> {
     if rig is .Some(found) {
         return found.evaluate(time)
@@ -311,6 +320,22 @@ pub fn Scene.render_temporal_gi_rows(mut s: Scene, center_time: f64, camera: Phy
 }
 
 pub fn Scene.render_temporal_gi_rows_systems(mut s: Scene, center_time: f64, camera: PhysicalCamera, rig: Option<CameraRig>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>, y0: u64, y1: u64, camera_id: Option<u64>) -> Option<TemporalGiImage> {
+    s.render_temporal_gi_rows_particles(center_time, camera, rig, lights, settings, temporal, gi, portals, animation, cloners, y0, y1, camera_id, [])
+}
+
+/// Temporal GI + particles (M21 slice 3, #164): particle
+/// systems evaluate absolutely per subframe (seek/replay,
+/// negative shutter times clamp to t=0); instance-mode
+/// particles enter the path tracer as geometry, sprite/ribbon
+/// systems composite per subframe with the beauty delta folded
+/// into the diffuse component so the partition stays exact.
+/// Per-particle AOV identity accumulates across subframes
+/// (coverage averaged, identity = largest single contribution).
+pub fn Scene.render_temporal_gi_frame_particles(mut s: Scene, center_time: f64, camera: PhysicalCamera, rig: Option<CameraRig>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>, camera_id: Option<u64>, particles: Vec<u64>) -> Option<TemporalGiImage> {
+    s.render_temporal_gi_rows_particles(center_time, camera, rig, lights, settings, temporal, gi, portals, animation, cloners, 0, settings.height, camera_id, particles)
+}
+
+pub fn Scene.render_temporal_gi_rows_particles(mut s: Scene, center_time: f64, camera: PhysicalCamera, rig: Option<CameraRig>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>, y0: u64, y1: u64, camera_id: Option<u64>, particles: Vec<u64>) -> Option<TemporalGiImage> {
     if y0 >= y1 || y1 > settings.height { return .None }
     if !temporal.valid() || !camera.valid() || !settings.valid() || !center_time.is_finite() || !gi.valid() || !gi.enabled {
         return .None
@@ -338,7 +363,13 @@ pub fn Scene.render_temporal_gi_rows_systems(mut s: Scene, center_time: f64, cam
     for i in 0..portals.len() {
         if !portals[i].valid() { return .None }
     }
-    let time_varying = animation.is_some() || cloners.len() > 0 || rig.is_some() || camera_id.is_some()
+    for i in 0..particles.len() {
+        if particles[i] >= s.particle_systems.len() { return .None }
+        for j in 0..i {
+            if particles[j] == particles[i] { return .None }
+        }
+    }
+    let time_varying = animation.is_some() || cloners.len() > 0 || rig.is_some() || camera_id.is_some() || particles.len() > 0
     let effective_temporal: u64 = if temporal.shutter_seconds == 0.0 || temporal.temporal_samples == 1 || !time_varying {
         1
     } else {
@@ -356,7 +387,7 @@ pub fn Scene.render_temporal_gi_rows_systems(mut s: Scene, center_time: f64, cam
         for i in 0..all.len() { subframe_times.push(all[i]) }
     }
     // Center evaluation for AOVs and tracked surface points.
-    if !rd3_evaluate(mut s, center_time, animation, cloners) { return .None }
+    if !rd3_evaluate_particles(mut s, center_time, animation, cloners, particles) { return .None }
     let center_camera = rd3_camera_at_scene(s, camera, rig, camera_id, center_time) ?? return .None
     if !s.visible_evaluation_valid() { return .None }
     let center_hits: Vec<Rd3CenterHit> = []
@@ -420,6 +451,16 @@ pub fn Scene.render_temporal_gi_rows_systems(mut s: Scene, center_time: f64, cam
         secondary_materials.push([])
         secondary_material_sums.push([])
     }
+    let particle_system_acc: Vec<i64> = []
+    let particle_id_acc: Vec<i64> = []
+    let particle_coverage_acc: Vec<f64> = []
+    let particle_identity_acc: Vec<f64> = []
+    for i in 0..count {
+        particle_system_acc.push(-1)
+        particle_id_acc.push(-1)
+        particle_coverage_acc.push(0.0)
+        particle_identity_acc.push(0.0)
+    }
     let center_gi: Option<GiImage> = .None
     let rays_total: u64 = 0
     let volume_steps_total: u64 = 0
@@ -428,7 +469,7 @@ pub fn Scene.render_temporal_gi_rows_systems(mut s: Scene, center_time: f64, cam
     let quantized_time = (center_time * 1000000.0).floor().to_i64()
     for sub in 0..effective_temporal {
         let time = subframe_times[sub]
-        if !rd3_evaluate(mut s, time, animation, cloners) { return .None }
+        if !rd3_evaluate_particles(mut s, time, animation, cloners, particles) { return .None }
         let sub_camera = rd3_camera_at_scene(s, camera, rig, camera_id, time) ?? return .None
         let sub_settings = settings
         // Deterministic per-subframe decorrelation: same center
@@ -445,16 +486,39 @@ pub fn Scene.render_temporal_gi_rows_systems(mut s: Scene, center_time: f64, cam
         if sub == effective_temporal / 2 {
             center_gi = .Some(frame.clone())
         }
+        // Sprite/ribbon composite delta + particle AOV (slice 3).
+        let particle_delta: Vec<Vec3> = []
+        let particle_coverage_frame: Vec<f64> = []
         for i in 0..count {
-            diffuse_sum[i] = diffuse_sum[i].add(frame.diffuse[i])
+            particle_delta.push(zero)
+            particle_coverage_frame.push(frame.image.coverage[i])
+        }
+        if particles.len() > 0 {
+            let render_camera = sub_camera.to_render_camera() ?? return .None
+            let comp = s.composite_particles_rows(move frame.image.clone(), render_camera, particles, 1.0, y0, settings.height, true) ?? return .None
+            for i in 0..count {
+                particle_delta[i] = comp.pixels[i].rgb.sub(frame.image.pixels[i].rgb)
+                particle_coverage_frame[i] = comp.coverage[i]
+                if comp.particle_ids.len() == count && comp.particle_ids[i] >= 0 {
+                    particle_coverage_acc[i] += comp.particle_coverage[i]
+                    if comp.particle_identity_alpha[i] > particle_identity_acc[i] {
+                        particle_identity_acc[i] = comp.particle_identity_alpha[i]
+                        particle_system_acc[i] = comp.particle_system_ids[i]
+                        particle_id_acc[i] = comp.particle_ids[i]
+                    }
+                }
+            }
+        }
+        for i in 0..count {
+            diffuse_sum[i] = diffuse_sum[i].add(frame.diffuse[i]).add(particle_delta[i])
             specular_sum[i] = specular_sum[i].add(frame.specular[i])
             emission_sum[i] = emission_sum[i].add(frame.emission[i])
             indirect_sum[i] = indirect_sum[i].add(frame.indirect[i])
             volume_sum[i] = volume_sum[i].add(frame.volume[i])
             variance_sum[i] += frame.variance[i]
-            luminance_means[i].push(rd3_luminance(frame.diffuse[i].add(frame.specular[i]).add(frame.emission[i]).add(frame.volume[i])))
+            luminance_means[i].push(rd3_luminance(frame.diffuse[i].add(frame.specular[i]).add(frame.emission[i]).add(frame.volume[i]).add(particle_delta[i])))
             sample_sum[i] += frame.sample_counts[i]
-            coverage_sum[i] += frame.image.coverage[i]
+            coverage_sum[i] += particle_coverage_frame[i]
             lit_sum[i] += frame.image.pixels[i].lit
             shadowed_sum[i] += frame.image.pixels[i].shadowed
             for rank in 0..frame.crypto_rank {
@@ -579,7 +643,7 @@ pub fn Scene.render_temporal_gi_rows_systems(mut s: Scene, center_time: f64, cam
             motion.push(MotionVector { dx: 0.0, dy: 0.0, valid: center_hits[i].valid })
         }
     } else {
-        if !rd3_evaluate(mut s, open_time, animation, cloners) { return .None }
+        if !rd3_evaluate_particles(mut s, open_time, animation, cloners, particles) { return .None }
         let open_camera = rd3_camera_at_scene(s, camera, rig, camera_id, open_time) ?? return .None
         let open_points: Vec<Option<Vec3>> = []
         for i in 0..count {
@@ -589,7 +653,7 @@ pub fn Scene.render_temporal_gi_rows_systems(mut s: Scene, center_time: f64, cam
                 open_points.push(.None)
             }
         }
-        if !rd3_evaluate(mut s, close_time, animation, cloners) { return .None }
+        if !rd3_evaluate_particles(mut s, close_time, animation, cloners, particles) { return .None }
         let close_camera = rd3_camera_at_scene(s, camera, rig, camera_id, close_time) ?? return .None
         for i in 0..count {
             let vector = MotionVector { dx: 0.0, dy: 0.0, valid: false }
@@ -612,6 +676,16 @@ pub fn Scene.render_temporal_gi_rows_systems(mut s: Scene, center_time: f64, cam
     let image = base.image.clone()
     image.pixels = pixels
     image.coverage = coverage
+    if particles.len() > 0 {
+        image.particle_system_ids = particle_system_acc
+        image.particle_ids = particle_id_acc
+        let averaged_coverage: Vec<f64> = []
+        for i in 0..count {
+            averaged_coverage.push((particle_coverage_acc[i] / n).min(1.0))
+        }
+        image.particle_coverage = averaged_coverage
+        image.particle_identity_alpha = particle_identity_acc
+    }
     .Some(TemporalGiImage {
         gi: GiImage {
             image: image
