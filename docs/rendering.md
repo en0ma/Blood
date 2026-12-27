@@ -194,6 +194,53 @@ these slices alone.
   its spatial samples over the aperture disk, so the degenerate
   delegate inherits that sample semantics exactly.
 
+## Sampled vs accelerated comparison (M10 acceptance depth, #113)
+
+`render.compare` (native `Scene.render_compare`, report format
+`m10-render-compare/1`) renders the same evaluated frame, camera,
+lights and seed through the accelerated TLAS/BLAS path and the
+brute-force `render_image_reference` oracle and publishes the
+difference instead of asserting equivalence in prose:
+
+- Identity evidence is exact: valid/object/material/face and
+  lit/shadowed mismatch counts, coverage mismatches, and the first
+  mismatch pixel index/coords. Identity mismatches never pass,
+  regardless of the over-tolerance allowance.
+- Error extrema: max depth error (absolute and relative), minimum
+  shading/geometric normal dot, max/mean/RMSE linear-RGB error.
+- Invalid radiance (non-finite or negative channels) is counted
+  per path with the first offending pixel index, per the spec's
+  diagnose-don't-hide failure handling.
+- Published delivery tolerances (`RenderCompareTolerances.delivery`):
+  per-channel RGB 0.05 (one environment-quadrature step, the known
+  grazing divergence), mean RGB 0.001, depth 1e-9 absolute + 1e-9
+  relative, normal dot at least 1-1e-9, coverage exact, zero pixels
+  over tolerance. Direct-light comparisons use the exact gate
+  (all zeros, dot 1) and are bit-identical, digests included.
+- Deterministic work/memory accounting: primary and center rays,
+  shadow-ray bound, evaluated faces, brute-force face-test bound,
+  hierarchy nodes/accelerations, and image/hierarchy byte
+  estimates. The engine has no wall clock, so elapsed-time and
+  peak-memory evidence still belongs to external benchmarks
+  (#159/#169); these counters are reproducible substitutes, not
+  measurements.
+- Optional convergence: strictly increasing sample counts (1..16,
+  at most 8) measured against a fixed reference count, reporting
+  max/mean/RMSE RGB error, valid pixels, mean radiance and primary
+  rays per point. Error falls toward the reference and is exactly
+  zero at the reference count.
+
+Protocol bounds: width/height 1..512, samples 1..16,
+width*height*samples <= 262144, convergence work
+width*height*(reference + sum(counts)) <= 1048576. The operation is
+read-only (reader role) and revision-guarded. Native tests cover
+delivery-aspect environment/reflection comparison, bit-exact direct
+light, near/far clipping, a moved instance with a transmissive
+material (still path opaque; transmission transport remains the GI
+path), per-channel fault injection, invalid-radiance diagnosis and
+convergence monotonicity. Independent visual review and
+dedicated-hardware p95 / error-vs-elapsed benchmarks remain open.
+
 ## Conventions
 
 - Right-handed, Y up, meters. Camera looks down its local −Z.
