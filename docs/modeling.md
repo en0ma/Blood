@@ -66,15 +66,41 @@ revisions once, and propagate state through the remap:
   Removal can open holes; pair with `fill_all_holes` for a closed
   result.
 
+- `Mesh.bevel_manifold_edge(a, b, fraction)` — general bevel of a
+  manifold edge in an open or closed mesh (the older
+  `Mesh.bevel_edge` remains the isolated two-triangle patch chamfer).
+  The four outer edges are split at `fraction` toward the opposite
+  vertices, neighbouring faces subdivide along the splits (no
+  T-junctions), and the edge faces are replaced by endpoint corner
+  caps plus a triangulated chamfer quad. A closed manifold stays
+  closed; the two edge faces remap to their surviving corner faces
+  so selections/materials survive. When an opposite face exists at
+  an endpoint (tetrahedron), that endpoint truncates and may become
+  isolated. `fraction` measures along outer edges, not perpendicular
+  width, and the chamfer quad may be non-planar.
+- `Mesh.bridge_edges_result(a, b, c, d)` — bridge two oriented
+  boundary edges, returning the identity-remap result.
+- `Mesh.bridge_loops(ring_a, ring_b)` — bridge two equal-length
+  boundary loops with a quad strip; correspondence is the
+  minimum-total-squared-distance rotation of the reversed second
+  loop, deterministic on ties. Unequal loops reject.
+
 Scene wrappers: `Scene.fill_holes`, `Scene.collapse_edge`,
-`Scene.simplify_mesh`, `Scene.repair_mesh` (all
-`expected_revision`-guarded; `repair_mesh` returns false with no state
-change on an already-clean mesh).
+`Scene.simplify_mesh`, `Scene.repair_mesh`, `Scene.bevel_edge`
+(general manifold bevel), `Scene.bridge_edges` and
+`Scene.bridge_loops` (all `expected_revision`-guarded and
+selection/material/attribute propagating; `repair_mesh` returns
+false with no state change on an already-clean mesh). Validated on
+a reopened housing in `modeling2_tests.blood`: bevel and bridge
+after `blood-project/1` save/open preserve face/vertex/edge
+selections (the beveled edge itself drops out), face materials and
+unrelated object ids.
 
 Protocol operations: `modeling.fill_holes`, `modeling.collapse_edge`,
-`modeling.simplify`, `modeling.repair`, returning object id, face and
-vertex counts, and the new scene revision. They compose with
-`transaction.batch` atomicity.
+`modeling.simplify`, `modeling.repair`, `modeling.bevel`,
+`modeling.bridge`, `modeling.bridge_loops`, returning object id,
+face and vertex counts, and the new scene revision. They compose
+with `transaction.batch` atomicity.
 
 ## Limitations / remaining M02 gaps
 
@@ -83,8 +109,11 @@ vertex counts, and the new scene revision. They compose with
 - Hole fill has no Steiner points or fairing; strongly non-planar or
   self-overlapping projections reject instead of approximating.
 - No remeshing (isotropic/adaptive), loop cut, knife, or multi-edge
-  bevel; region extrude/inset exist as `region_offset` without remap
-  results or selection propagation.
+  bevel (single manifold edge only, fraction along outer edges
+  rather than perpendicular width, no bevel profile segments);
+  region extrude/inset exist as `region_offset` without remap
+  results or selection propagation. Loop bridging requires
+  equal-length loops.
 - Modeling operations do not yet return created-element selections to
   protocol callers; remaps are available at the mesh API level only.
 - Performance evidence is functional only; no large-mesh modeling
