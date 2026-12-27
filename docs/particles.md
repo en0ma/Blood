@@ -281,3 +281,4 @@ without mutation.
 - Compressed cache is lossless but bounded by f64 mantissa
   entropy: smooth state compresses below raw, random state stays
   near raw. The 64 MiB project bound applies.
+
