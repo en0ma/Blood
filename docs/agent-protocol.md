@@ -447,6 +447,31 @@ protocol version 0.2:
   does not execute, placement solving is descriptor-space, previews
   are specifications; unseen-brief comparison and blind review
   remain open for #278.
+### M38 compositing and finishing (compositing.blood, #277)
+
+- **Bind/render/inspect**: `comp.bind` compiles a comp asset —
+  versioned image sockets (data window containing the display
+  window, frame identity range at rational fps, transfer
+  linear|srgb|rec709|pq|hlg, primaries
+  rec709|rec2020|p3|acescg, alpha premultiplied|straight|none,
+  pass channel semantics), acyclic graph with socket-kind
+  checking, corrupt-LUT rejection, per-node digests and spatial
+  pad, pinned asset digest. `comp.render` finishes one frame in
+  scene-linear premultiplied color (masks/mattes, depth fog and
+  DOF, lens, glow, grade, 3D LUT, grain, multi-pass merges):
+  zero alpha protected, numeric IDs/depth/motion preserved
+  through color nodes, HDR unclamped, temporal history rejected
+  across cuts/frame gaps/disocclusion, padded-tile evaluation
+  compared to full-frame with tile cache keys; mixed timebases
+  and missing required passes reject atomically. `comp.inspect`
+  verifies identity-LUT/alpha-edge/HDR/transfer probes, sequence
+  checkpoint publication, shot-manifest continuity and selective
+  re-render ranges (#282), moving mattes, and regrade node
+  reuse. See docs/compositing.md.
+- Limits: descriptor not yet a persisted authored asset, box
+  filters for blur/glow/DOF, radial lens warp, HLG OETF
+  approximation, no motion-vector history warp; independent
+  package review and dedicated-hardware timing remain open.
 
 ### M40 visual quality and benchmarking (quality.blood, #279)
 

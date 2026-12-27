@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 231)
+        self.assertEqual(data["evidence"]["operation_count"], 234)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 231)
+        self.assertEqual(out[3]["result"]["operation_count"], 234)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2034,7 +2034,7 @@ class LightingDesign(unittest.TestCase):
         compare = out[2]["result"]
         self.assertTrue(compare["geometry_unchanged"])
         self.assertLess(compare["drift"][0]["drift_stops"], 0)
-        self.assertEqual(out[3]["result"]["operation_count"], 231)
+        self.assertEqual(out[3]["result"]["operation_count"], 234)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2159,7 +2159,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 231)
+        self.assertEqual(out[4]["result"]["operation_count"], 234)
 
 
 class ProductivityM39(unittest.TestCase):
@@ -2246,7 +2246,7 @@ class ProductivityM39(unittest.TestCase):
             merged["merged"]["lighting"]["intensity"], 1.2)
         self.assertEqual(
             merged["merged"]["framing"]["height"], 0.4)
-        self.assertEqual(out[6]["result"]["operation_count"], 231)
+        self.assertEqual(out[6]["result"]["operation_count"], 234)
 
 
 class McpAdapter(unittest.TestCase):
@@ -2583,6 +2583,83 @@ class QualityM40(unittest.TestCase):
                          "delivery_colour"} <= failed)
         self.assertFalse(out[3]["result"]["passing"])
         self.assertIn("commit", out[3]["result"]["missing_evidence"])
+
+
+class CompositingM38(unittest.TestCase):
+    """M38 compositing (#277): bind/render/inspect."""
+
+    def test_comp_ops(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        asset = {
+            "width": 4, "height": 2, "start_frame": 1,
+            "frame_count": 10, "cuts": [5],
+            "passes": [{"name": "beauty", "kind": "beauty"}],
+            "nodes": [
+                {"name": "src", "kind": "source", "pass": "beauty"},
+                {"name": "bg", "kind": "constant",
+                 "color": [0, 0, 1, 1]},
+                {"name": "comp", "kind": "over",
+                 "inputs": ["src", "bg"]},
+                {"name": "soft", "kind": "blur",
+                 "inputs": ["comp"], "p": [1]},
+                {"name": "temp", "kind": "temporal",
+                 "inputs": ["soft"], "p": [0.5, 8, 0.5]},
+            ],
+        }
+        passes = {"beauty": {
+            "rgba": [1, 0, 0, 1, 1, 0, 0, 1,
+                     0, 1, 0, 0.5, 0, 1, 0, 0.5,
+                     1, 0, 0, 1, 1, 0, 0, 1,
+                     0, 1, 0, 0.5, 0, 1, 0, 0.5],
+            "depth": [2, 2, 6, 6, 2, 2, 6, 6],
+            "id": [7, 7, 9, 9, 7, 7, 9, 9]}}
+        frames = [{"frame": f, "transfer": "linear",
+                   "primaries": "rec709", "width": 4, "height": 2}
+                  for f in range(1, 11)]
+        lines = [
+            call(1, "comp.bind", {"asset": asset}),
+            call(2, "comp.render", {"asset": asset, "frame": 2,
+                                    "passes": passes,
+                                    "previous": {"frame": 1,
+                                                 "passes": passes},
+                                    "tile_size": 2}),
+            call(3, "comp.inspect", {
+                "asset": asset,
+                "sequence": {"frames": frames, "checkpoints": [
+                    {"start": 1, "end": 5, "complete": True},
+                    {"start": 6, "end": 10, "complete": True}]},
+                "shots": {"manifest": [
+                    {"shot": "a", "start": 1, "end": 5,
+                     "handles": 2, "mean": [0.5, 0.4, 0.3],
+                     "alpha_coverage": 1},
+                    {"shot": "b", "start": 6, "end": 10,
+                     "handles": 2, "mean": [0.55, 0.42, 0.31],
+                     "alpha_coverage": 0.9}],
+                    "changed_cut_frame": 6}}),
+            call(4, "server.shutdown"),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertNotIn("error", entry, entry)
+        bound = out[0]["result"]
+        self.assertEqual(bound["format"], "blood-comp-bind/1")
+        self.assertEqual(len(bound["nodes"]), 5)
+        rendered = out[1]["result"]
+        self.assertEqual(rendered["format"], "blood-comp-render/1")
+        self.assertLess(rendered["tile_max_diff"], 1e-6)
+        self.assertTrue(rendered["temporal"]["used"])
+        self.assertEqual(len(rendered["rgba"]), 32)
+        report = out[2]["result"]
+        self.assertTrue(report["probes"]["hdr_preserved"])
+        self.assertTrue(report["probes"]["zero_alpha_protected"])
+        self.assertTrue(report["sequence"]["publishable"])
+        self.assertEqual(report["shots"]["problems"], [])
+        self.assertEqual(len(report["shots"]["rerender_ranges"]), 2)
 
 
 if __name__ == "__main__":
