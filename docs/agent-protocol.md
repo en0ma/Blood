@@ -448,6 +448,29 @@ protocol version 0.2:
   are specifications; unseen-brief comparison and blind review
   remain open for #278.
 
+### M40 visual quality and benchmarking (quality.blood, #279)
+
+- **Bind/compare/inspect**: `quality.bind` versions a fixture
+  manifest (brief version, asset permissions, seed, engine build,
+  renderer, camera, resolution, linear plus preview passes,
+  tolerances, expected digest), separating deterministic
+  invariants from perceptual thresholds and independent review,
+  with a pinned digest. `quality.compare` compares baseline and
+  candidate frame artifacts (ID masks, luminance/numeric passes,
+  normals, UV stretch, delivery colour, assets, stale frames,
+  temporal residuals, flicker) with per-check verdicts, failing
+  frames, a bounded diff and a reproduction command; injected
+  faults prove each named check fails, and a reviewed deliberate
+  style change never auto-baselines. `quality.inspect` reports
+  evidence completeness (missing evidence cannot pass),
+  baseline-change review, blinded playback scores with
+  disagreement separate from defects, warm/cold distributions
+  and matched-benchmark speed-claim gating. See docs/quality.md.
+- Limits: bounded numeric passes rather than decoded image
+  files, descriptor rather than persisted asset; published
+  replay/CI/artifacts, blinded professional review and
+  dedicated-hardware results remain open for #279.
+
 ### M28 limitations
 
 - Journal restore replays render/sequence checkpoints by recomputing
