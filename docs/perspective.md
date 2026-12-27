@@ -136,3 +136,4 @@ and protocol surfaces.
   least squares, not a robust (RANSAC) estimator.
 - No rendered-fixture visual review or dedicated-hardware timing
   yet (#169/#172 evidence remains open).
+
