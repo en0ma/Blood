@@ -226,3 +226,4 @@ every other registry operation.
   remain #169.
 - Effector offsets compose in clone-local space, not world space.
 
+

@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 251)
+        self.assertEqual(data["evidence"]["operation_count"], 252)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 251)
+        self.assertEqual(out[3]["result"]["operation_count"], 252)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2034,7 +2034,7 @@ class LightingDesign(unittest.TestCase):
         compare = out[2]["result"]
         self.assertTrue(compare["geometry_unchanged"])
         self.assertLess(compare["drift"][0]["drift_stops"], 0)
-        self.assertEqual(out[3]["result"]["operation_count"], 251)
+        self.assertEqual(out[3]["result"]["operation_count"], 252)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2149,7 +2149,7 @@ class Painterly(unittest.TestCase):
         self.assertEqual(len(report["histogram"]), 16)
         self.assertEqual(len(report["depth_layers"]), 4)
         self.assertEqual(len(report["palette_coverage"]), 1)
-        self.assertEqual(out[4]["result"]["operation_count"], 251)
+        self.assertEqual(out[4]["result"]["operation_count"], 252)
         self.assertTrue(out[4]["result"]["conforming"])
 
 
@@ -2212,7 +2212,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 251)
+        self.assertEqual(out[4]["result"]["operation_count"], 252)
 
 
 class ProductivityM39(unittest.TestCase):
@@ -2299,7 +2299,7 @@ class ProductivityM39(unittest.TestCase):
             merged["merged"]["lighting"]["intensity"], 1.2)
         self.assertEqual(
             merged["merged"]["framing"]["height"], 0.4)
-        self.assertEqual(out[6]["result"]["operation_count"], 251)
+        self.assertEqual(out[6]["result"]["operation_count"], 252)
 
 
 class IntentM41(unittest.TestCase):
@@ -2369,7 +2369,44 @@ class IntentM41(unittest.TestCase):
         self.assertEqual(out[3]["result"]["revision"], 4)
         self.assertEqual(
             out[4]["result"]["protected_changed"], [])
-        self.assertEqual(out[5]["result"]["operation_count"], 251)
+        self.assertEqual(out[5]["result"]["operation_count"], 252)
+
+
+class AttributesM03(unittest.TestCase):
+    """M03 UV/attributes (#106): evaluated channels + interchange."""
+
+    def test_evaluated_attribute_ops(self):
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params}
+        lines = [
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [2, 2, 2]}),
+            call(2, "attribute.set_scalar",
+                 {"expected_revision": 1, "object": 0, "name": "wear",
+                  "domain": 2,
+                  "values": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, None]}),
+            call(3, "attribute.evaluated", {"object": 0}),
+            call(4, "io.export", {"format": "gltf"}),
+            call(5, "protocol.conformance", {}),
+        ]
+        proc = run_engine(["serve"], "\n".join(
+            json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        for item in out:
+            self.assertIn("result", item, item)
+        evaluated = out[2]["result"]
+        self.assertEqual(evaluated["subdivision"], 0)
+        self.assertEqual(evaluated["evaluated_faces"], 12)
+        self.assertTrue(evaluated["digest"].startswith("attr-"))
+        wear = [a for a in evaluated["attributes"]
+                if a["name"] == "wear"][0]
+        self.assertEqual((wear["authored"], wear["total"]), (11, 12))
+        exported = json.dumps(out[3]["result"])
+        self.assertIn("_WEAR", exported)
+        self.assertIn("blood_attributes", exported)
+        self.assertEqual(out[4]["result"]["operation_count"], 252)
 
 
 class McpAdapter(unittest.TestCase):
@@ -2810,7 +2847,7 @@ class CompositingM38(unittest.TestCase):
         self.assertEqual(out[1]["result"]["vertices"], 12)
         # Closed housing has no boundary loops to bridge.
         self.assertIn("error", out[2], out[2])
-        self.assertEqual(out[3]["result"]["total"], 251)
+        self.assertEqual(out[3]["result"]["total"], 252)
         names = [op["name"] for op in out[3]["result"]["operations"]]
         for name in ("modeling.bevel", "modeling.bridge",
                      "modeling.bridge_loops"):
@@ -2860,7 +2897,7 @@ class Foundation3(unittest.TestCase):
         self.assertEqual(len(out[4]["result"]["shells"]), 2)
         # Edge-pinch union rejects; registry at 239 ops.
         self.assertIn("error", out[6], out[6])
-        self.assertEqual(out[7]["result"]["operation_count"], 251)
+        self.assertEqual(out[7]["result"]["operation_count"], 252)
         self.assertTrue(out[7]["result"]["conforming"])
 
 
@@ -2952,7 +2989,7 @@ class Animation3M06(unittest.TestCase):
         self.assertEqual(sequential["spring_pos"],
                          seeked["spring_pos"])
         self.assertEqual(sequential["residual"], seeked["residual"])
-        self.assertEqual(out[-1]["result"]["operation_count"], 251)
+        self.assertEqual(out[-1]["result"]["operation_count"], 252)
         self.assertTrue(out[-1]["result"]["conforming"])
 
 
@@ -3016,7 +3053,7 @@ class EvaluationM05(unittest.TestCase):
         self.assertGreater(agreement["valid_pixels"], 0)
         self.assertEqual(agreement["mismatches"], 0)
         self.assertEqual(out[8]["result"]["missing_producers"], 0)
-        self.assertEqual(out[9]["result"]["operation_count"], 251)
+        self.assertEqual(out[9]["result"]["operation_count"], 252)
         self.assertTrue(out[9]["result"]["conforming"])
 
 
