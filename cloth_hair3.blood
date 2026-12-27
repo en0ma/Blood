@@ -1,0 +1,987 @@
+namespace spatial
+
+// M22 cloth / hair slice 3 (issue #165): the four gaps slice 2
+// documented in docs/cloth-hair.md.
+//
+// - RigidConvex: an arbitrary closed convex polyhedron (validated:
+//   outward winding, every edge shared by exactly two faces, every
+//   vertex behind every face plane) coupled two-way with cloth --
+//   positional correction split by mass, normal impulse with angular
+//   response from the exact tetra-decomposition inertia diagonal,
+//   friction toward the body surface velocity, swept vertex-face CCD
+//   against the moving hull faces.
+// - Tear retriangulation: a torn edge's faces are split by a new
+//   midpoint particle per side (endpoints duplicated for the second
+//   side, as in slice-2 remesh), so the crack boundary is refined
+//   into half-edges with structural constraints instead of leaving
+//   the original long edge as a sliver boundary. Sub-triangle areas
+//   partition the original face exactly; corner UVs interpolate.
+// - Attachment substeps: garment steps subdivide so evaluated
+//   rig/object attachment anchors are re-sampled (and, with
+//   Scene.garment_step_animated, the animation re-evaluated) at
+//   every substep instead of once per step, and the cloth integrates
+//   the anchor motion gradually within the step.
+// - Strand shading: Kajiya-Kay anisotropic strand shading with a
+//   shifted tangent specular lobe, backlit transmission, root-to-tip
+//   colour gradient and deterministic per-strand variation, exposed
+//   per segment and written back as a vertex colour attribute on
+//   the bound render mesh (tubes and ribbons).
+//
+// Slice-3 authored state persists in additive `slice3` records,
+// emitted only when non-default, so earlier documents stay
+// byte-identical. See docs/cloth-hair.md.
+
+fn ch3_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn ch3_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn ch3_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn ch3_unit(v: Vec3) -> Vec3 {
+    let l = ch3_len(v)
+    if l < 0.000000000001 { return ch3_zero() }
+    v.scale(1.0 / l)
+}
+fn ch3_clamp(x: f64, lo: f64, hi: f64) -> f64 { x.max(lo).min(hi) }
+fn ch3_lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 { a.add(b.sub(a).scale(t)) }
+
+// ------------------------------------------------------- rigid convex
+//
+// Local vertices are stored relative to the exact volume centroid;
+// `center` is that centroid in world space and `rotation` an Euler
+// XYZ pose, matching RigidBox. Inertia is the diagonal of the exact
+// solid inertia tensor (tetrahedral decomposition from the centroid)
+// in the local frame; off-diagonal products are dropped, which is
+// exact for hulls symmetric about the local axes.
+
+pub struct RigidConvex {
+    priv vertices: Vec<Vec3>
+    priv faces: Vec<Face>
+    priv volume: f64
+    priv inertia: Vec3
+    pub center: Vec3
+    pub rotation: Vec3
+    pub velocity: Vec3
+    pub angular_velocity: Vec3
+    pub mass: f64
+    pub friction: f64
+}
+
+pub fn RigidConvex.from_mesh(mesh: Mesh, velocity: Vec3, angular_velocity: Vec3, mass: f64, friction: f64) -> Option<RigidConvex> {
+    if !ch3_finite(velocity) || !ch3_finite(angular_velocity) { return .None }
+    if !(mass > 0.0 && mass.is_finite()) { return .None }
+    if !(friction >= 0.0 && friction.is_finite()) { return .None }
+    let nv = mesh.vertex_count()
+    let nf = mesh.face_count()
+    if nv < 4 || nv > 4096 || nf < 4 || nf > 2048 { return .None }
+    let points: Vec<Vec3> = []
+    for i in 0..nv {
+        if mesh.vertex(i) is .Some(p) {
+            if !ch3_finite(p) { return .None }
+            points.push(p)
+        } else { return .None }
+    }
+    let faces: Vec<Face> = []
+    for i in 0..nf {
+        if mesh.face(i) is .Some(f) {
+            if f.a >= nv || f.b >= nv || f.c >= nv { return .None }
+            if f.a == f.b || f.b == f.c || f.a == f.c { return .None }
+            faces.push(f)
+        } else { return .None }
+    }
+    // Closedness: every undirected edge in exactly two faces.
+    let edges: Vec<(u64, u64)> = []
+    for i in 0..nf {
+        let f = faces[i]
+        let corners = [(f.a, f.b), (f.b, f.c), (f.c, f.a)]
+        for k in 0..3 {
+            let a = corners[k].0
+            let b = corners[k].1
+            if a < b { edges.push((a, b)) } else { edges.push((b, a)) }
+        }
+    }
+    edges.sort()
+    let run_start: u64 = 0
+    for i in 1..(edges.len() + 1) {
+        if i == edges.len() || edges[i] != edges[run_start] {
+            if i - run_start != 2 { return .None }
+            run_start = i
+        }
+    }
+    // Signed volume and exact centroid (tetrahedra from the origin).
+    let volume = 0.0
+    let centroid = ch3_zero()
+    for i in 0..nf {
+        let f = faces[i]
+        let a = points[f.a]
+        let b = points[f.b]
+        let c = points[f.c]
+        let tet = a.dot(b.cross(c)) / 6.0
+        volume += tet
+        centroid = centroid.add(a.add(b).add(c).scale(tet))
+    }
+    if !(volume > 0.000000000001) { return .None }
+    centroid = centroid.scale(1.0 / (4.0 * volume))
+    let local: Vec<Vec3> = []
+    let extent: f64 = 0.0
+    for i in 0..nv {
+        let p = points[i].sub(centroid)
+        extent = extent.max(ch3_len(p))
+        local.push(p)
+    }
+    if !(extent > 0.0) { return .None }
+    // Convexity: centroid strictly inside every face plane and every
+    // vertex behind every face plane (outward winding).
+    let tol = 0.0000001 * extent
+    for i in 0..nf {
+        let f = faces[i]
+        let a = local[f.a]
+        let normal = ch3_unit(local[f.b].sub(a).cross(local[f.c].sub(a)))
+        if ch3_len(normal) == 0.0 { return .None }
+        let offset = normal.dot(a)
+        if offset <= tol { return .None }
+        for v in 0..nv {
+            if normal.dot(local[v]) > offset + tol { return .None }
+        }
+    }
+    // Exact second moments by tetrahedral decomposition from the
+    // centroid: for a tetrahedron (0, a, b, c) of volume Vt,
+    // integral of x x^T = Vt/20 * (S S^T + sum v v^T), S = a+b+c.
+    let mxx = 0.0
+    let myy = 0.0
+    let mzz = 0.0
+    for i in 0..nf {
+        let f = faces[i]
+        let a = local[f.a]
+        let b = local[f.b]
+        let c = local[f.c]
+        let tet = a.dot(b.cross(c)) / 6.0
+        if tet < 0.0 { return .None }
+        let s = a.add(b).add(c)
+        let w = tet / 20.0
+        mxx += w * (s.x * s.x + a.x * a.x + b.x * b.x + c.x * c.x)
+        myy += w * (s.y * s.y + a.y * a.y + b.y * b.y + c.y * c.y)
+        mzz += w * (s.z * s.z + a.z * a.z + b.z * b.z + c.z * c.z)
+    }
+    let density = mass / volume
+    let inertia = Vec3 {
+        x: density * (myy + mzz)
+        y: density * (mxx + mzz)
+        z: density * (mxx + myy)
+    }
+    if !(inertia.x > 0.0 && inertia.y > 0.0 && inertia.z > 0.0) { return .None }
+    .Some(RigidConvex {
+        vertices: local
+        faces: faces
+        volume: volume
+        inertia: inertia
+        center: centroid
+        rotation: ch3_zero()
+        velocity: velocity
+        angular_velocity: angular_velocity
+        mass: mass
+        friction: friction
+    })
+}
+
+pub fn RigidConvex.vertex_count(b: RigidConvex) -> u64 { b.vertices.len() }
+pub fn RigidConvex.face_count(b: RigidConvex) -> u64 { b.faces.len() }
+pub fn RigidConvex.volume(b: RigidConvex) -> f64 { b.volume }
+pub fn RigidConvex.inertia(b: RigidConvex) -> Vec3 { b.inertia }
+
+pub fn RigidConvex.world_vertex(b: RigidConvex, id: u64) -> Option<Vec3> {
+    if b.vertices.get_cloned(id) is .Some(p) {
+        return .Some(b.center.add(ch_rotate(p, b.rotation)))
+    }
+    .None
+}
+
+pub fn RigidConvex.world_triangle(b: RigidConvex, id: u64) -> Option<Triangle> {
+    if b.faces.get_cloned(id) is .Some(f) {
+        if b.world_vertex(f.a) is .Some(a) {
+            if b.world_vertex(f.b) is .Some(bb) {
+                if b.world_vertex(f.c) is .Some(c) {
+                    return .Some(Triangle { a: a, b: bb, c: c })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Farthest hull point along a world direction (support mapping).
+pub fn RigidConvex.support(b: RigidConvex, direction: Vec3) -> Option<Vec3> {
+    if !ch3_finite(direction) || ch3_len(direction) < 0.000000001 { return .None }
+    let best: Option<Vec3> = .None
+    let best_dot = -1000000000.0
+    for i in 0..b.vertices.len() {
+        if b.world_vertex(i) is .Some(p) {
+            let d = p.dot(direction)
+            if d > best_dot {
+                best_dot = d
+                best = .Some(p)
+            }
+        }
+    }
+    best
+}
+
+/// Signed distance query: (closest surface point, outward normal,
+/// signed distance; negative inside, magnitude = exit distance).
+pub fn RigidConvex.query(b: RigidConvex, point: Vec3) -> Option<(Vec3, Vec3, f64)> {
+    if !ch3_finite(point) { return .None }
+    let local_point = ch2_rotate_inv(point.sub(b.center), b.rotation)
+    let max_rel = -1000000000.0
+    let max_normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    for i in 0..b.faces.len() {
+        let f = b.faces[i]
+        let a = b.vertices[f.a]
+        let normal = ch3_unit(b.vertices[f.b].sub(a).cross(b.vertices[f.c].sub(a)))
+        if ch3_len(normal) == 0.0 { continue }
+        let rel = normal.dot(local_point.sub(a))
+        if rel > max_rel {
+            max_rel = rel
+            max_normal = normal
+        }
+    }
+    if max_rel <= 0.0 {
+        let normal = ch3_unit(ch_rotate(max_normal, b.rotation))
+        let closest = point.sub(normal.scale(max_rel))
+        return .Some((closest, normal, max_rel))
+    }
+    let best_point = ch3_zero()
+    let best_dist = 1000000000.0
+    for i in 0..b.faces.len() {
+        if b.world_triangle(i) is .Some(t) {
+            let closest = ch_closest_triangle(point, t)
+            let dist = ch3_len(point.sub(closest.0))
+            if dist < best_dist {
+                best_dist = dist
+                best_point = closest.0
+            }
+        }
+    }
+    if best_dist >= 1000000000.0 { return .None }
+    let normal = if best_dist > 0.000000001 {
+        point.sub(best_point).scale(1.0 / best_dist)
+    } else {
+        ch3_unit(ch_rotate(max_normal, b.rotation))
+    }
+    .Some((best_point, normal, best_dist))
+}
+
+pub fn RigidConvex.contains(b: RigidConvex, point: Vec3, margin: f64) -> bool {
+    if !(margin >= 0.0 && margin.is_finite()) { return false }
+    if b.query(point) is .Some(found) {
+        return found.2 <= margin
+    }
+    false
+}
+
+pub fn GarmentCloth.add_rigid_convex(mut g: GarmentCloth, move body: RigidConvex) -> Option<u64> {
+    if g.rigid_convex.len() >= 64 { return .None }
+    let id = g.rigid_convex.len()
+    g.rigid_convex.push(move body)
+    .Some(id)
+}
+
+pub fn GarmentCloth.rigid_convex(g: GarmentCloth, id: u64) -> Option<RigidConvex> {
+    g.rigid_convex.get_cloned(id)
+}
+
+pub fn GarmentCloth.rigid_convex_count(g: GarmentCloth) -> u64 { g.rigid_convex.len() }
+
+fn ch3_rigid_convex_integrate(mut g: GarmentCloth) {
+    for bi in 0..g.rigid_convex.len() {
+        let body = g.rigid_convex[bi].clone()
+        body.velocity = body.velocity.add(g.gravity.scale(g.dt))
+        body.center = body.center.add(body.velocity.scale(g.dt))
+        body.rotation = body.rotation.add(body.angular_velocity.scale(g.dt))
+        g.rigid_convex[bi] = body
+    }
+}
+
+fn ch3_rigid_convex_step(mut g: GarmentCloth) -> (u64, f64) {
+    let contacts: u64 = 0
+    let penetration: f64 = 0.0
+    let thickness = 0.002
+    for bi in 0..g.rigid_convex.len() {
+        let body = g.rigid_convex[bi].clone()
+        for iteration in 0..4 {
+            for i in 0..g.net.particles.len() {
+                if g.net.pins[i].is_some() { continue }
+                let p = g.net.particles[i].position
+                if body.query(p) is .Some(found) {
+                    if found.2 >= thickness { continue }
+                    let depth = thickness - found.2
+                    penetration = penetration.max(depth)
+                    contacts += 1
+                    let result = ch2_body_contact(
+                        mut g, [i], [1.0], found.0, found.1, depth
+                        body.center, body.velocity, body.angular_velocity
+                        body.mass, body.friction, body.inertia, body.rotation
+                    )
+                    body.center = body.center.add(result.0)
+                    body.velocity = body.velocity.add(result.1)
+                    body.angular_velocity = body.angular_velocity.add(result.2)
+                }
+            }
+            // Face-centroid contact so the hull cannot slip between
+            // particles.
+            for fi in 0..g.faces.len() {
+                let f = g.faces[fi]
+                let centroid = g.net.particles[f.a].position
+                    .add(g.net.particles[f.b].position)
+                    .add(g.net.particles[f.c].position).scale(1.0 / 3.0)
+                if body.query(centroid) is .Some(found) {
+                    if found.2 >= thickness { continue }
+                    let depth = thickness - found.2
+                    penetration = penetration.max(depth)
+                    contacts += 1
+                    let result = ch2_body_contact(
+                        mut g, [f.a, f.b, f.c], [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+                        found.0, found.1, depth
+                        body.center, body.velocity, body.angular_velocity
+                        body.mass, body.friction, body.inertia, body.rotation
+                    )
+                    body.center = body.center.add(result.0)
+                    body.velocity = body.velocity.add(result.1)
+                    body.angular_velocity = body.angular_velocity.add(result.2)
+                }
+            }
+            ch2_project_constraints(mut g, 2)
+        }
+        g.rigid_convex[bi] = move body
+    }
+    (contacts, penetration)
+}
+
+/// Swept vertex-face CCD against the moving hull faces, mirroring
+/// the rigid-box pass: roll the particle back to its earliest hull
+/// impact so fast cloth cannot tunnel through a thin convex body.
+fn ch3_ccd_convex_pass(mut g: GarmentCloth, before: Vec<Vec3>) -> (u64, f64) {
+    let contacts: u64 = 0
+    let prevented: f64 = 0.0
+    let predicted = g.net.positions()
+    let vertex_toi: Vec<f64> = []
+    for i in 0..g.net.particles.len() { vertex_toi.push(1.0) }
+    for bi in 0..g.rigid_convex.len() {
+        let body = g.rigid_convex[bi].clone()
+        let prev = if bi < g.prev_rigid_convex.len() { g.prev_rigid_convex[bi].clone() } else { body.clone() }
+        for i in 0..g.net.particles.len() {
+            if g.net.pins[i].is_some() || i >= before.len() { continue }
+            for ti in 0..body.faces.len() {
+                if body.world_triangle(ti) is .Some(ct) {
+                    if prev.world_triangle(ti) is .Some(ct0) {
+                        if ccd_vertex_face(before[i], predicted[i], ct0, ct) is .Some(hit) {
+                            if hit.time >= 0.999999 || hit.time >= vertex_toi[i] { continue }
+                            let tri_at = Triangle {
+                                a: ch3_lerp(ct0.a, ct.a, hit.time)
+                                b: ch3_lerp(ct0.b, ct.b, hit.time)
+                                c: ch3_lerp(ct0.c, ct.c, hit.time)
+                            }
+                            let normal = ch3_unit(tri_at.b.sub(tri_at.a).cross(tri_at.c.sub(tri_at.a)))
+                            if ch3_len(normal) == 0.0 { continue }
+                            let side = if before[i].sub(ct0.a).dot(normal) >= 0.0 { 1.0 } else { -1.0 }
+                            vertex_toi[i] = hit.time
+                            let at_hit = ch3_lerp(before[i], predicted[i], hit.time)
+                            prevented = prevented.max(ch3_len(predicted[i].sub(at_hit)))
+                            g.net.particles[i].position = at_hit.add(normal.scale(side * g.ccd_thickness))
+                            let vn = g.net.particles[i].velocity.dot(normal.scale(side))
+                            if vn < 0.0 {
+                                g.net.particles[i].velocity = g.net.particles[i].velocity.sub(normal.scale(side * vn))
+                            }
+                            contacts += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (contacts, prevented)
+}
+
+pub fn Scene.garment_add_rigid_convex(mut s: Scene, expected: u64, id: u64, move body: RigidConvex) -> Option<u64> {
+    if expected != s.revision || id >= s.garments.len() { return .None }
+    let staged = s.clone()
+    if staged.garments[id].garment.add_rigid_convex(move body) is .Some(rid) {
+        staged.revision += 1
+        s = move staged
+        return .Some(rid)
+    }
+    .None
+}
+
+// ------------------------------------------------- tear retriangulation
+//
+// With tear_retriangulate on, tearing refines the crack boundary:
+// every face sharing the torn edge is split into two triangles by a
+// new midpoint particle (one per side; the second side also gets
+// duplicated endpoints, as in slice-2 remesh, so the sides fully
+// separate). Half-edge and midpoint-to-third structural constraints
+// keep the refined boundary simulated; sub-triangle areas partition
+// the original face exactly and corner UVs interpolate linearly.
+
+pub fn GarmentCloth.set_tear_retriangulate(mut g: GarmentCloth, enabled: bool) -> bool {
+    g.tear_retriangulate = enabled
+    true
+}
+
+pub fn GarmentCloth.tear_retriangulate(g: GarmentCloth) -> bool { g.tear_retriangulate }
+pub fn GarmentCloth.retriangulations(g: GarmentCloth) -> u64 { g.retriangulations }
+
+fn ch3_midpoint_particle(mut g: GarmentCloth, a: u64, b: u64) -> Option<u64> {
+    if g.net.particles.len() >= 65536 { return .None }
+    let pa = g.net.particles[a]
+    let pb = g.net.particles[b]
+    let id = g.net.particles.len()
+    let position = pa.position.add(pb.position).scale(0.5)
+    g.net.particles.push(SimParticle {
+        position: position
+        velocity: pa.velocity.add(pb.velocity).scale(0.5)
+        inv_mass: (pa.inv_mass + pb.inv_mass) * 0.5
+    })
+    g.net.prev.push(g.net.prev[a].add(g.net.prev[b]).scale(0.5))
+    if g.net.pins[a] is .Some(pin_a) {
+        if g.net.pins[b] is .Some(pin_b) {
+            g.net.pins.push(.Some(pin_a.add(pin_b).scale(0.5)))
+        } else {
+            g.net.pins.push(.None)
+        }
+    } else {
+        g.net.pins.push(.None)
+    }
+    let origin = if a < g.vertex_source.len() { g.vertex_source[a] } else { a }
+    while g.vertex_source.len() < id { g.vertex_source.push(g.vertex_source.len()) }
+    g.vertex_source.push(origin)
+    .Some(id)
+}
+
+fn ch3_tear_retriangulate_pass(mut g: GarmentCloth, predicted: bool) {
+    // Torn edges carry their rest length and compliance so the
+    // refined half-edges inherit them exactly.
+    let torn: Vec<(u64, u64, f64, f64)> = []
+    let kept: Vec<SimConstraint> = []
+    for i in 0..g.net.constraints.len() {
+        let c = g.net.constraints[i]
+        let tear = false
+        if c.kind == 0 {
+            if predicted {
+                if g.net.pins[c.a].is_none() && g.net.pins[c.b].is_none() {
+                    let pa = g.net.particles[c.a].position.add(g.net.particles[c.a].velocity.scale(g.dt))
+                    let pb = g.net.particles[c.b].position.add(g.net.particles[c.b].velocity.scale(g.dt))
+                    if ch3_len(pa.sub(pb)) / c.rest > g.tear_threshold { tear = true }
+                }
+            } else {
+                let stretch = ch3_len(g.net.particles[c.a].position.sub(g.net.particles[c.b].position)) / c.rest
+                if stretch > g.tear_threshold { tear = true }
+            }
+        }
+        if tear {
+            let stretch = ch3_len(g.net.particles[c.a].position.sub(g.net.particles[c.b].position)) / c.rest
+            torn.push((c.a, c.b, c.rest, c.compliance))
+            g.tears.push(TearEvent { tick: g.net.ticks(), a: c.a, b: c.b, stretch: stretch })
+            continue
+        }
+        kept.push(c)
+    }
+    if torn.len() == 0 { return }
+    g.net.constraints = kept
+    // Corner attributes must stay parallel to faces; pad defaults if
+    // a legacy garment somehow lacks them.
+    while g.corner_uv.len() < g.faces.len() {
+        g.corner_uv.push(FaceUv {
+            a: Uv { u: 0.0, v: 0.0 }, b: Uv { u: 1.0, v: 0.0 }
+            c: Uv { u: 0.0, v: 1.0 }, assigned: false
+        })
+    }
+    while g.face_materials.len() < g.faces.len() { g.face_materials.push(.None) }
+    for k in 0..torn.len() {
+        let a = torn[k].0
+        let b = torn[k].1
+        let rest = torn[k].2
+        let compliance = torn[k].3
+        let sharing: Vec<u64> = []
+        for fi in 0..g.faces.len() {
+            let f = g.faces[fi]
+            let has_a = f.a == a || f.b == a || f.c == a
+            let has_b = f.a == b || f.b == b || f.c == b
+            if has_a && has_b { sharing.push(fi) }
+        }
+        for si in 0..sharing.len() {
+            let fi = sharing[si]
+            if fi >= g.faces.len() { continue }
+            let f = g.faces[fi]
+            let ids = [f.a, f.b, f.c]
+            let has_a = f.a == a || f.b == a || f.c == a
+            let has_b = f.a == b || f.b == b || f.c == b
+            if !has_a || !has_b { continue }
+            // Torn endpoints in face cyclic order x -> y, third z.
+            let ix: u64 = 0
+            let iy: u64 = 0
+            let third = ids[0]
+            for v in 0..3 {
+                if ids[v] == a { ix = v }
+                if ids[v] == b { iy = v }
+                if ids[v] != a && ids[v] != b { third = ids[v] }
+            }
+            let x = a
+            let y = b
+            if ix == (iy + 1) % 3 {
+                x = b
+                y = a
+            }
+            let ex = x
+            let ey = y
+            if si > 0 {
+                // Second side separates: duplicate its endpoints and
+                // rewire structural constraints to the third vertex.
+                if ch2_duplicate_particle(mut g, x) is .Some(dx) {
+                    ex = dx
+                } else { continue }
+                if ch2_duplicate_particle(mut g, y) is .Some(dy) {
+                    ey = dy
+                } else { continue }
+                let pairs = [(ex, x), (ey, y)]
+                for pair in 0..2 {
+                    let dup = pairs[pair].0
+                    let orig = pairs[pair].1
+                    for ci in 0..g.net.constraints.len() {
+                        let c = g.net.constraints[ci]
+                        if c.kind == 0 && ((c.a == orig && c.b == third) || (c.a == third && c.b == orig)) {
+                            g.net.constraints.push(SimConstraint {
+                                a: dup, b: third, rest: c.rest
+                                compliance: c.compliance, kind: 0
+                            })
+                            break
+                        }
+                    }
+                }
+            }
+            if ch3_midpoint_particle(mut g, ex, ey) is .Some(mid) {
+                let face_uv = g.corner_uv[fi]
+                let corner_uvs = [face_uv.a, face_uv.b, face_uv.c]
+                let uv_x = corner_uvs[0]
+                let uv_y = corner_uvs[0]
+                let uv_z = corner_uvs[0]
+                for v in 0..3 {
+                    if ids[v] == x { uv_x = corner_uvs[v] }
+                    if ids[v] == y { uv_y = corner_uvs[v] }
+                    if ids[v] == third { uv_z = corner_uvs[v] }
+                }
+                let uv_mid = Uv { u: (uv_x.u + uv_y.u) * 0.5, v: (uv_x.v + uv_y.v) * 0.5 }
+                g.faces[fi] = Face { a: ex, b: mid, c: third }
+                g.corner_uv[fi] = FaceUv { a: uv_x, b: uv_mid, c: uv_z, assigned: face_uv.assigned }
+                g.faces.push(Face { a: mid, b: ey, c: third })
+                g.corner_uv.push(FaceUv { a: uv_mid, b: uv_y, c: uv_z, assigned: face_uv.assigned })
+                g.face_materials.push(g.face_materials[fi])
+                g.net.constraints.push(SimConstraint {
+                    a: ex, b: mid, rest: rest * 0.5, compliance: compliance, kind: 0
+                })
+                g.net.constraints.push(SimConstraint {
+                    a: mid, b: ey, rest: rest * 0.5, compliance: compliance, kind: 0
+                })
+                // Midpoint-to-third rest from rest geometry.
+                let source_x = if x < g.vertex_source.len() { g.vertex_source[x] } else { x }
+                let source_y = if y < g.vertex_source.len() { g.vertex_source[y] } else { y }
+                let source_z = if third < g.vertex_source.len() { g.vertex_source[third] } else { third }
+                let mid_rest = ch3_len(g.net.particles[mid].position.sub(g.net.particles[third].position))
+                if source_x < g.rest_positions.len() && source_y < g.rest_positions.len()
+                    && source_z < g.rest_positions.len() {
+                    let rest_mid = g.rest_positions[source_x].add(g.rest_positions[source_y]).scale(0.5)
+                    mid_rest = ch3_len(rest_mid.sub(g.rest_positions[source_z]))
+                }
+                if mid_rest > 0.000000001 {
+                    g.net.constraints.push(SimConstraint {
+                        a: mid, b: third, rest: mid_rest, compliance: compliance, kind: 0
+                    })
+                }
+                g.retriangulations += 1
+            }
+        }
+    }
+    g.topology_version += 1
+}
+
+// ------------------------------------------------ attachment substeps
+//
+// A garment step subdivides into `attachment_substeps` fractional
+// steps (dt scaled, tick accounting preserved: one tick per full
+// step). Evaluated attachment anchors then move gradually within
+// the step instead of jumping to the end pose before integration,
+// and Scene.garment_step_animated re-evaluates the animation and
+// re-samples every attachment target at each substep boundary.
+
+pub fn GarmentCloth.set_attachment_substeps(mut g: GarmentCloth, substeps: u64) -> bool {
+    if substeps == 0 || substeps > 64 { return false }
+    g.attachment_substeps = substeps
+    true
+}
+
+pub fn GarmentCloth.attachment_substeps(g: GarmentCloth) -> u64 { g.attachment_substeps }
+
+fn ch3_step_fraction(mut g: GarmentCloth, fraction: f64) -> bool {
+    let base = g.dt
+    g.dt = base * fraction
+    g.net.dt = g.dt
+    let ok = g.step()
+    g.dt = base
+    g.net.dt = base
+    if g.net.ticks > 0 { g.net.ticks -= 1 }
+    ok
+}
+
+fn ch3_step_garment(mut s: Scene, id: u64, steps: u64, bake: bool) -> bool {
+    let garment = s.garments[id].garment.clone()
+    let substeps = garment.attachment_substeps
+    if substeps <= 1 {
+        let ok = if bake { garment.bake(steps) } else { garment.step_n(steps) }
+        if ok { s.garments[id].garment = move garment }
+        return ok
+    }
+    if steps == 0 || steps > 100000 { return false }
+    if bake { garment.cache = [] }
+    garment.recording = false
+    for step in 0..steps {
+        for sub in 0..substeps {
+            if !ch3_step_fraction(mut garment, 1.0 / substeps.to_f64()) { return false }
+        }
+        garment.net.ticks += 1
+        if bake {
+            garment.cache.push(GarmentFrame {
+                tick: garment.net.ticks()
+                positions: garment.net.positions()
+                topology_version: garment.topology_version
+                torn_edges: garment.tears.len()
+            })
+        }
+    }
+    s.garments[id].garment = move garment
+    true
+}
+
+fn ch3_resolve_attachments_duration(mut s: Scene, id: u64, duration: f64) -> bool {
+    if !(duration > 0.0 && duration.is_finite()) { return false }
+    let garment = s.garments[id].garment.clone()
+    for i in 0..garment.attachments.len() {
+        let attachment = garment.attachments[i]
+        if attachment.kind == 0 { continue }
+        if ch2_attachment_target(s, attachment) is .Some(target) {
+            garment.attachments[i].velocity = target.sub(attachment.anchor).scale(1.0 / duration)
+        } else { return false }
+    }
+    s.garments[id].garment = garment
+    true
+}
+
+/// Advance a garment while an animation drives its evaluated
+/// attachments: at every substep the animation is evaluated at the
+/// substep end time and attachment targets are re-sampled, so a
+/// cape pinned to a swinging joint follows the swing path within
+/// the step instead of the chord between step endpoints. One
+/// revision bump for the whole call; the scene is unchanged on
+/// rejection.
+pub fn Scene.garment_step_animated(mut s: Scene, expected: u64, id: u64, steps: u64, animation: u64, start_time: f64) -> bool {
+    if expected != s.revision || id >= s.garments.len() { return false }
+    if steps == 0 || steps > 100000 || !start_time.is_finite() { return false }
+    if animation >= s.animation_count() { return false }
+    let staged = s.clone()
+    let base_revision = s.revision
+    let dt = staged.garments[id].garment.dt()
+    let substeps = staged.garments[id].garment.attachment_substeps()
+    let garment = staged.garments[id].garment.clone()
+    garment.recording = false
+    for step in 0..steps {
+        for sub in 0..substeps {
+            let t = start_time + (step.to_f64() + (sub + 1).to_f64() / substeps.to_f64()) * dt
+            staged.garments[id].garment = garment.clone()
+            if !staged.evaluate_animation(staged.revision(), animation, t) { return false }
+            if !ch3_resolve_attachments_duration(mut staged, id, dt / substeps.to_f64()) { return false }
+            garment = staged.garments[id].garment.clone()
+            garment.recording = false
+            if !ch3_step_fraction(mut garment, 1.0 / substeps.to_f64()) { return false }
+        }
+        garment.net.ticks += 1
+    }
+    staged.garments[id].garment = garment
+    let object = staged.garments[id].object
+    if !ch_replace_mesh(mut staged, object, staged.garments[id].garment.mesh()) { return false }
+    ch2_write_corner_attrs(mut staged, object, id)
+    staged.revision = base_revision + 1
+    staged.geometry_revision += 1
+    s = move staged
+    true
+}
+
+/// (rigid_convex, retriangulations, attachment_substeps)
+pub fn Scene.garment_diagnostics3(s: Scene, id: u64) -> Option<(u64, u64, u64)> {
+    if id >= s.garments.len() { return .None }
+    let g = s.garments[id].garment
+    .Some((g.rigid_convex_count(), g.retriangulations(), g.attachment_substeps()))
+}
+
+// ------------------------------------------------------ strand shading
+//
+// Kajiya-Kay anisotropic hair shading: diffuse from the sine of
+// the tangent/light angle, a shifted-tangent specular lobe whose
+// exponent follows roughness, and a backlit transmission term.
+// Colour grades root to tip with deterministic per-strand variation
+// from the strand seed. Samples are per curve segment; the bound
+// render mesh receives them as a `hair_shade` vertex colour
+// attribute (tube and ribbon modes) under the stored light/view.
+
+pub struct HairShadeSample {
+    pub strand: u64
+    pub segment: u64
+    pub color: Vec3
+    pub diffuse: f64
+    pub specular: f64
+    pub transmission: f64
+}
+
+pub fn HairGroom.set_shade(
+    mut g: HairGroom, root_color: Vec3, tip_color: Vec3
+    roughness: f64, specular: f64, transmission: f64, shift: f64
+    light_direction: Vec3
+) -> bool {
+    if !ch3_finite(root_color) || !ch3_finite(tip_color) || !ch3_finite(light_direction) { return false }
+    if ch3_len(light_direction) < 0.000000001 { return false }
+    let colors = [root_color, tip_color]
+    for i in 0..2 {
+        let c = colors[i]
+        if c.x < 0.0 || c.y < 0.0 || c.z < 0.0 { return false }
+        if c.x > 16.0 || c.y > 16.0 || c.z > 16.0 { return false }
+    }
+    if !(roughness >= 0.0 && roughness <= 1.0) { return false }
+    if !(specular >= 0.0 && specular <= 4.0 && specular.is_finite()) { return false }
+    if !(transmission >= 0.0 && transmission <= 4.0 && transmission.is_finite()) { return false }
+    if !(shift >= -1.0 && shift <= 1.0) { return false }
+    g.shade_root = root_color
+    g.shade_tip = tip_color
+    g.shade_roughness = roughness
+    g.shade_specular = specular
+    g.shade_transmission = transmission
+    g.shade_shift = shift
+    g.shade_light = ch3_unit(light_direction)
+    g.shade_authored = true
+    true
+}
+
+pub fn HairGroom.shade_authored(g: HairGroom) -> bool { g.shade_authored }
+pub fn HairGroom.shade_root(g: HairGroom) -> Vec3 { g.shade_root }
+pub fn HairGroom.shade_tip(g: HairGroom) -> Vec3 { g.shade_tip }
+pub fn HairGroom.shade_roughness(g: HairGroom) -> f64 { g.shade_roughness }
+pub fn HairGroom.shade_specular(g: HairGroom) -> f64 { g.shade_specular }
+pub fn HairGroom.shade_transmission(g: HairGroom) -> f64 { g.shade_transmission }
+pub fn HairGroom.shade_shift(g: HairGroom) -> f64 { g.shade_shift }
+pub fn HairGroom.shade_light(g: HairGroom) -> Vec3 { g.shade_light }
+
+fn ch3_shade_segment(
+    g: HairGroom, tangent: Vec3, normal: Vec3, t: f64, seed: u64
+    light: Vec3, view: Vec3
+) -> (Vec3, f64, f64, f64) {
+    let shifted = ch3_unit(tangent.add(normal.scale(g.shade_shift)))
+    let tl = ch3_clamp(shifted.dot(light), -1.0, 1.0)
+    let diffuse = (1.0 - tl * tl).max(0.0).sqrt()
+    let half = ch3_unit(light.add(view))
+    let th = ch3_clamp(shifted.dot(half), -1.0, 1.0)
+    let sine = (1.0 - th * th).max(0.0).sqrt()
+    let exponent = 200.0 * (1.0 - g.shade_roughness) + 10.0 * g.shade_roughness
+    let specular = g.shade_specular * sine.pow(exponent)
+    let backlit = ch3_clamp(-light.dot(view), 0.0, 1.0)
+    let transmission = g.shade_transmission * backlit.pow(4.0) * diffuse * (0.25 + 0.75 * t)
+    let rng_state = seed ^ 11400714819323198485u64
+    let draw = ch_rng(mut rng_state)
+    let variation = 0.85 + 0.3 * draw.1
+    let albedo = ch3_lerp(g.shade_root, g.shade_tip, t).scale(variation)
+    let color = albedo.scale(diffuse + transmission)
+        .add(Vec3 { x: specular, y: specular, z: specular })
+    (color, diffuse, specular, transmission)
+}
+
+/// Per-segment strand shading for a light/view pair (directions
+/// toward the light and toward the viewer).
+pub fn HairGroom.strand_shade(g: HairGroom, light_direction: Vec3, view_direction: Vec3) -> Option<Vec<HairShadeSample>> {
+    if !ch3_finite(light_direction) || !ch3_finite(view_direction) { return .None }
+    if ch3_len(light_direction) < 0.000000001 || ch3_len(view_direction) < 0.000000001 { return .None }
+    let light = ch3_unit(light_direction)
+    let view = ch3_unit(view_direction)
+    let samples: Vec<HairShadeSample> = []
+    let segments = g.curve_segments()
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        let t = if g.segments > 0 {
+            (seg.segment.to_f64() + 0.5) / g.segments.to_f64()
+        } else { 0.0 }
+        let seed = if seg.strand < g.strands.len() { g.strands[seg.strand].root.seed } else { 0 }
+        let shaded = ch3_shade_segment(g, seg.tangent, seg.normal, t, seed, light, view)
+        samples.push(HairShadeSample {
+            strand: seg.strand
+            segment: seg.segment
+            color: shaded.0
+            diffuse: shaded.1
+            specular: shaded.2
+            transmission: shaded.3
+        })
+    }
+    .Some(samples)
+}
+
+/// Vertex colours aligned with `render_mesh()` vertices under the
+/// stored shade light and view direction: four per ribbon segment,
+/// radial ring per tube point.
+pub fn HairGroom.vertex_shade_colors(g: HairGroom) -> Vec<Vec3> {
+    let colors: Vec<Vec3> = []
+    let light = g.shade_light
+    let view = g.view_direction
+    if g.render_mode == 1 {
+        if g.strand_shade(light, view) is .Some(samples) {
+            let segments = g.curve_segments()
+            for i in 0..segments.len() {
+                let side = ch3_unit(segments[i].tangent.cross(ch3_unit(view)))
+                if ch3_len(side) == 0.0 { continue }
+                for k in 0..4 {
+                    colors.push(samples[i].color)
+                }
+            }
+        }
+        return colors
+    }
+    let radial: u64 = 5
+    for si in 0..g.strands.len() {
+        let strand = g.strands[si].clone()
+        let frame_u = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        for i in 0..strand.points.len() {
+            let tangent = if i + 1 < strand.points.len() {
+                ch3_unit(strand.points[i + 1].sub(strand.points[i]))
+            } else {
+                ch3_unit(strand.points[i].sub(strand.points[i - 1]))
+            }
+            if ch3_len(tangent) == 0.0 { continue }
+            if frame_u.sub(tangent.scale(frame_u.dot(tangent))).dot(frame_u) < 0.01 {
+                frame_u = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+            }
+            frame_u = ch3_unit(frame_u.sub(tangent.scale(frame_u.dot(tangent))))
+            let t = if g.segments > 0 { i.to_f64() / g.segments.to_f64() } else { 0.0 }
+            let shaded = ch3_shade_segment(g, tangent, frame_u, t, strand.root.seed, light, view)
+            for k in 0..radial {
+                colors.push(shaded.0)
+            }
+        }
+    }
+    colors
+}
+
+fn ch3_write_hair_shade(mut s: Scene, object: u64, hair: u64) {
+    if object >= s.objects.len() || hair >= s.hair_grooms.len() { return }
+    let groom = s.hair_grooms[hair].groom
+    if !groom.shade_authored { return }
+    let colors = groom.vertex_shade_colors()
+    if colors.len() != s.objects[object].mesh.vertex_count() { return }
+    let values: Vec<Option<Vec3>> = []
+    for i in 0..colors.len() { values.push(.Some(colors[i])) }
+    let written = s.objects[object].attributes.set_color("hair_shade", 0, values)
+    if !written { return }
+}
+
+/// (shade_authored, roughness, specular, transmission)
+pub fn Scene.hair_shade_diagnostics(s: Scene, id: u64) -> Option<(bool, f64, f64, f64)> {
+    if id >= s.hair_grooms.len() { return .None }
+    let g = s.hair_grooms[id].groom
+    .Some((g.shade_authored(), g.shade_roughness(), g.shade_specular(), g.shade_transmission()))
+}
+
+// ------------------------------------------------ authored slice-3 state
+
+fn ch3_encode_garment3(mut fields: Vec<JsonField>, asset: GarmentAsset) {
+    let g = asset.garment
+    let slice3 = g.rigid_convex.len() > 0 || g.tear_retriangulate
+        || g.retriangulations > 0 || g.attachment_substeps != 1
+    if !slice3 { return }
+    let bodies: Vec<Json> = []
+    for i in 0..g.rigid_convex.len() {
+        let b = g.rigid_convex[i].clone()
+        bodies.push(Json.Object([
+            jf("vertices", jflat_vec3(b.vertices.clone()))
+            jf("faces", ch_jfaces(b.faces.clone()))
+            jf("center", jv3(b.center)), jf("rotation", jv3(b.rotation))
+            jf("velocity", jv3(b.velocity))
+            jf("angular_velocity", jv3(b.angular_velocity))
+            jf("mass", jn(b.mass)), jf("friction", jn(b.friction))
+        ]))
+    }
+    fields.push(jf("slice3", Json.Object([
+        jf("rigid_convex", Json.Array(bodies))
+        jf("tear_retriangulate", jb(g.tear_retriangulate))
+        jf("retriangulations", ju(g.retriangulations))
+        jf("attachment_substeps", ju(g.attachment_substeps))
+    ])))
+}
+
+fn ch3_decode_garment3(mut g: GarmentCloth, value: Json) -> bool {
+    if value.clone().field("slice3") is .Some(raw) {
+        if raw.clone().is_null() { return false }
+        let raw_bodies = parr(raw.clone(), "rigid_convex") ?? return false
+        if raw_bodies.len() > 64 { return false }
+        for i in 0..raw_bodies.len() {
+            let item = raw_bodies[i].clone()
+            let vertices = dflat_vec3(parr(item.clone(), "vertices") ?? return false)
+            if vertices is .Some(points) {
+                if points.len() < 4 || points.len() > 4096 { return false }
+                let mesh = Mesh.new()
+                for v in 0..points.len() { mesh.add_vertex(points[v]) }
+                let faces = ch_dfaces(item.clone(), "faces", points.len()) ?? return false
+                for fi in 0..faces.len() {
+                    if mesh.add_face(faces[fi]).is_none() { return false }
+                }
+                // Stored vertices are centroid-relative; rebuild the
+                // hull at the origin, then restore the pose. Volume,
+                // centroid and inertia re-derive identically.
+                if RigidConvex.from_mesh(
+                    mesh
+                    pvec3(item.clone(), "velocity") ?? return false
+                    pvec3(item.clone(), "angular_velocity") ?? return false
+                    pf64(item.clone(), "mass") ?? return false
+                    pf64(item.clone(), "friction") ?? return false
+                ) is .Some(body) {
+                    if ch3_len(body.center) > 0.000001 { return false }
+                    body.center = pvec3(item.clone(), "center") ?? return false
+                    body.rotation = pvec3(item, "rotation") ?? return false
+                    if !ch3_finite(body.center) || !ch3_finite(body.rotation) { return false }
+                    g.rigid_convex.push(move body)
+                } else { return false }
+            } else { return false }
+        }
+        g.tear_retriangulate = pbool(raw.clone(), "tear_retriangulate") ?? return false
+        g.retriangulations = pu64(raw.clone(), "retriangulations") ?? return false
+        let substeps = pu64(raw, "attachment_substeps") ?? return false
+        if substeps == 0 || substeps > 64 { return false }
+        g.attachment_substeps = substeps
+    }
+    true
+}
+
+fn ch3_encode_hair3(mut fields: Vec<JsonField>, asset: HairAsset) {
+    let g = asset.groom
+    if !g.shade_authored { return }
+    fields.push(jf("slice3", Json.Object([
+        jf("shade_root", jv3(g.shade_root)), jf("shade_tip", jv3(g.shade_tip))
+        jf("shade_roughness", jn(g.shade_roughness))
+        jf("shade_specular", jn(g.shade_specular))
+        jf("shade_transmission", jn(g.shade_transmission))
+        jf("shade_shift", jn(g.shade_shift))
+        jf("shade_light", jv3(g.shade_light))
+    ])))
+}
+
+fn ch3_decode_hair3(mut g: HairGroom, value: Json) -> bool {
+    if value.clone().field("slice3") is .Some(raw) {
+        if raw.clone().is_null() { return false }
+        let root = pvec3(raw.clone(), "shade_root") ?? return false
+        let tip = pvec3(raw.clone(), "shade_tip") ?? return false
+        let roughness = pf64(raw.clone(), "shade_roughness") ?? return false
+        let specular = pf64(raw.clone(), "shade_specular") ?? return false
+        let transmission = pf64(raw.clone(), "shade_transmission") ?? return false
+        let shift = pf64(raw.clone(), "shade_shift") ?? return false
+        let light = pvec3(raw, "shade_light") ?? return false
+        if !g.set_shade(root, tip, roughness, specular, transmission, shift, light) { return false }
+    }
+    true
+}

@@ -111,18 +111,59 @@ object), `hair_step`, `hair_inspect`.
   `apply_density_texture(width, height, values)` drive per-face
   density from a texture sampled at face UV centroids.
 
+## Slice 3 depth (`cloth_hair3.blood`)
+
+- **Rigid convex coupling**: `RigidConvex.from_mesh` accepts any
+  closed convex polyhedron (validated: closed edge manifold, outward
+  winding, centroid inside every face plane, every vertex behind
+  every face plane) with exact volume, volume centroid and solid
+  inertia (diagonal of the exact inertia tensor; off-diagonal
+  products are dropped, exact for axis-symmetric hulls).
+  `add_rigid_convex` / `Scene.garment_add_rigid_convex` couple it
+  two-way with cloth particles and face centroids (positional
+  correction, angular impulse, friction, constraint re-projection),
+  and swept vertex-face CCD against the hull stops tunneling in both
+  directions. `support`, `query` (signed distance) and `contains`
+  expose hull geometry.
+- **Tear retriangulation**: `set_tear_retriangulate(true)` refines
+  the crack boundary instead of only duplicating along it: each face
+  sharing a torn edge is split at a new midpoint particle (averaged
+  position/velocity, interpolated corner UVs, copied face material,
+  structural constraints at half rest length), the far side separates
+  onto duplicated endpoints, and `retriangulations()` counts split
+  faces. Sub-triangle areas partition the original face.
+- **Attachment substeps**: `set_attachment_substeps(1..64)` subdivides
+  each garment step so evaluated anchors are re-sampled inside the
+  step; `Scene.garment_step_animated` evaluates an animation at every
+  substep end, so attachments follow the animated pose path (a swing
+  out and back inside one step drags the cloth along it) instead of
+  yanking to the end pose. Tick/time accounting stays one tick per
+  whole step and bake still records one frame per step.
+- **Strand shading**: `HairGroom.set_shade(root, tip, roughness,
+  specular, transmission, shift, light)` authors Kajiya-Kay strand
+  shading (shifted-tangent diffuse, specular lobe, backlit
+  transmission, root-to-tip albedo gradient, deterministic per-strand
+  variation). `strand_shade(light, view)` returns per-segment
+  samples; `vertex_shade_colors()` aligns colours with the tube or
+  ribbon render mesh, and the bound scene object carries them as a
+  vertex-domain `hair_shade` colour attribute, refreshed on step.
+
 ## Protocol
 
 `garment.create` (grid garment, pin edge, tear threshold, damping,
-slice-2 CCD/anisotropy/tear-remesh options),
+slice-2 CCD/anisotropy/tear-remesh options, slice-3
+tear-retriangulation and attachment substeps),
 `garment.add_mesh_collider` (box collider with velocity/angular
-velocity), `garment.add_rigid` (two-way box/capsule body),
-`garment.attach` (evaluated rig-joint or object-vertex anchor),
-`garment.step` (optional bake), `garment.inspect` (incl. CCD, strain
-and rigid-body diagnostics), `hair.create` (box scalp, guides,
-children, grooming, radius, material, scalp velocity, collision,
-render mode, density texture), `hair.step`, `hair.inspect`. All
-mutations are revision-guarded.
+velocity), `garment.add_rigid` (two-way box/capsule/convex body;
+convex takes `vertices`/`faces`), `garment.attach` (evaluated
+rig-joint or object-vertex anchor), `garment.step` (optional bake,
+or `animation` + `start_time` for substep-sampled animated
+attachments), `garment.inspect` (incl. CCD, strain, rigid-body,
+retriangulation and substep diagnostics), `hair.create` (box scalp,
+guides, children, grooming, radius, material, scalp velocity,
+collision, render mode, density texture, strand-shade parameters),
+`hair.step`, `hair.inspect` (incl. shade diagnostics). All mutations
+are revision-guarded.
 
 ## Authored project
 
@@ -137,7 +178,10 @@ masked to the exact JSON integer range. Slice-2 state (CCD/anisotropy
 settings, rigid boxes/capsules, evaluated attachments, corner
 attributes, hair collision/render mode/density texture) persists in
 additive `slice2` records; garments/grooms not using slice-2 features
-serialize byte-identically to slice 1.
+serialize byte-identically to slice 1. Slice-3 state (rigid convex
+hulls, tear-retriangulation flag/count, attachment substeps, strand
+shade parameters) persists in additive `slice3` records on the same
+terms.
 
 ## Limitations
 
@@ -146,15 +190,17 @@ serialize byte-identically to slice 1.
   self-contact can still leave residual interpenetration for the
   proximity projection to resolve.
 - Anisotropy is a warp/weft/shear projection model, not a full
-  continuum tensor with measured fabric parameters. Tear remeshing
-  duplicates along torn edges; it does not retriangulate or heal.
-- Rigid coupling covers spheres, boxes and capsules; arbitrary
-  convex/mesh rigid bodies and two-way coupling with the M08
-  PhysicsWorld remain open. Evaluated attachments sample the pose at
-  step start (no sub-step pose interpolation).
+  continuum tensor with measured fabric parameters. Tear
+  retriangulation refines the crack boundary with midpoint splits;
+  it does not heal tears or adaptively refine away from the crack.
+- Rigid coupling covers spheres, boxes, capsules and convex hulls;
+  non-convex mesh rigid bodies and two-way coupling with the M08
+  PhysicsWorld remain open. Convex inertia drops off-diagonal
+  products of inertia.
 - Hair guide weights are implicit (nearest guide for clumping).
-  Ribbons are camera-facing quads rebuilt per render mode, not a
-  strand curve renderer with per-strand shading.
+  Strand shading is Kajiya-Kay evaluated per segment/vertex, not a
+  full curve renderer with multiple scattering or shadowed
+  self-occlusion.
 - Cache frames are in-memory; authored projects persist solver state,
   not cache frames. Legacy cloth/soft-body/particle assets still fail
   project save explicitly.
