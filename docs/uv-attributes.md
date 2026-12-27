@@ -192,3 +192,4 @@ Remaining gaps: OBJ/PLY/STL still drop named channels (declared in
 `io.losses`); modifier/cloner-generated topology beyond
 subdivision does not yet derive channels; independent visual
 review and dedicated-hardware timing remain open.
+
