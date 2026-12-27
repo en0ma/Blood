@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 242)
+        self.assertEqual(data["evidence"]["operation_count"], 245)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 242)
+        self.assertEqual(out[3]["result"]["operation_count"], 245)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2034,7 +2034,7 @@ class LightingDesign(unittest.TestCase):
         compare = out[2]["result"]
         self.assertTrue(compare["geometry_unchanged"])
         self.assertLess(compare["drift"][0]["drift_stops"], 0)
-        self.assertEqual(out[3]["result"]["operation_count"], 242)
+        self.assertEqual(out[3]["result"]["operation_count"], 245)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2149,7 +2149,7 @@ class Painterly(unittest.TestCase):
         self.assertEqual(len(report["histogram"]), 16)
         self.assertEqual(len(report["depth_layers"]), 4)
         self.assertEqual(len(report["palette_coverage"]), 1)
-        self.assertEqual(out[4]["result"]["operation_count"], 242)
+        self.assertEqual(out[4]["result"]["operation_count"], 245)
         self.assertTrue(out[4]["result"]["conforming"])
 
 
@@ -2212,7 +2212,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 242)
+        self.assertEqual(out[4]["result"]["operation_count"], 245)
 
 
 class ProductivityM39(unittest.TestCase):
@@ -2299,7 +2299,7 @@ class ProductivityM39(unittest.TestCase):
             merged["merged"]["lighting"]["intensity"], 1.2)
         self.assertEqual(
             merged["merged"]["framing"]["height"], 0.4)
-        self.assertEqual(out[6]["result"]["operation_count"], 242)
+        self.assertEqual(out[6]["result"]["operation_count"], 245)
 
 
 class IntentM41(unittest.TestCase):
@@ -2369,7 +2369,7 @@ class IntentM41(unittest.TestCase):
         self.assertEqual(out[3]["result"]["revision"], 4)
         self.assertEqual(
             out[4]["result"]["protected_changed"], [])
-        self.assertEqual(out[5]["result"]["operation_count"], 242)
+        self.assertEqual(out[5]["result"]["operation_count"], 245)
 
 
 class McpAdapter(unittest.TestCase):
@@ -2826,10 +2826,86 @@ class Foundation3(unittest.TestCase):
         self.assertEqual(out[3]["result"]["object"], 2)
         self.assertTrue(out[4]["result"]["multi_shell_valid"])
         self.assertEqual(len(out[4]["result"]["shells"]), 2)
-        # Edge-pinch union rejects; registry at 239 ops.
         self.assertIn("error", out[6], out[6])
-        self.assertEqual(out[7]["result"]["operation_count"], 242)
+        self.assertEqual(out[7]["result"]["operation_count"], 245)
         self.assertTrue(out[7]["result"]["conforming"])
+
+
+class DirectionM42(unittest.TestCase):
+    """M42 multi-shot direction (#282): edit/preview/inspect."""
+
+    def test_sequence_ops(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        def shot(sid, start, camera, transition=None, axis=1,
+                 exceptions=None):
+            return {
+                "id": sid,
+                "storyboard": {"panel": f"p-{sid}",
+                               "digest": f"b-{sid}"},
+                "subjects": [{"role": "hero", "asset": "product"}],
+                "camera_take": {"camera": camera, "take": 1},
+                "source": {"start": start, "end": start + 48,
+                           "available_start": 0,
+                           "available_end": start + 96},
+                "handles": {"in": 12, "out": 12},
+                "transition_in": transition or
+                    {"kind": "cut", "ticks": 0, "curve": "linear"},
+                "continuity": {
+                    "eyeline_deg": 10, "axis_side": axis,
+                    "motion": [1, 0], "pose": "reveal",
+                    "props": [{"name": "lid", "state": "closed"}],
+                    "scale": 1.0,
+                    "lighting": {"intensity": 1.0,
+                                 "color_temp_k": 5600,
+                                 "key_deg": 30},
+                    "uncertainty": 0.05},
+                "exceptions": exceptions or [],
+            }
+        asset = {
+            "sequence_id": "product-reveal",
+            "objective_ref": "intent/reveal-1",
+            "fps_num": 24, "fps_den": 1,
+            "shared_assets": ["product"],
+            "cameras": ["cam-wide", "cam-close", "cam-top"],
+            "shots": [
+                shot("wide", 24, "cam-wide"),
+                shot("close", 72, "cam-close"),
+                shot("top", 120, "cam-top",
+                     {"kind": "dissolve", "ticks": 6,
+                      "curve": "smooth"}, axis=-1,
+                     exceptions=[{
+                         "kind": "axis_crossing",
+                         "rationale": "deliberate cross on reveal"}]),
+            ],
+        }
+        lines = [
+            call(1, "sequence.preview", {"asset": asset}),
+            call(2, "sequence.edit",
+                 {"asset": asset,
+                  "operations": [{"op": "ripple_trim",
+                                  "shot": "wide",
+                                  "source_end": 60}]}),
+            call(3, "sequence.inspect",
+                 {"asset": asset,
+                  "inject": [{"shot": "top", "kind": "eyeline"},
+                             {"shot": "top", "kind": "prop"}]}),
+            call(4, "server.shutdown"),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertNotIn("error", entry, entry)
+        self.assertEqual(out[0]["result"]["total_ticks"], 138)
+        self.assertEqual(out[1]["result"]["total_ticks"], 126)
+        self.assertIn("undo", out[1]["result"])
+        inspected = out[2]["result"]
+        self.assertEqual(inspected["violation_count"], 2)
+        self.assertEqual(
+            inspected["intentional_exception_count"], 1)
 
 
 if __name__ == "__main__":
