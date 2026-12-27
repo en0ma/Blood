@@ -1,0 +1,459 @@
+namespace spatial
+
+// M07 rigging acceptance depth (issue #110): the named next step is
+// validating continuous weighted skin under corrective deformation,
+// plus the specification items that had no code yet — propagating
+// skin weights (and corrective deltas) through mesh vertex remaps
+// from modelling edits (#105), recording unresolved vertices, and
+// interpolating weights for vertices inserted on an edge.
+//
+// Continuity is measured, not asserted: `rig_skin_continuity` sweeps
+// one joint from its current pose through a bounded rotation in
+// equal steps, re-skinning with the full corrective stack (blend
+// shapes, muscles, pose volumes) at every sample, and reports the
+// largest per-step vertex movement, edge stretch/compression,
+// face-normal deviation and flips, signed-volume ratio range, the
+// corrective stack's own displacement and its per-step change, the
+// static weight gradient across mesh edges, weight-sum error and
+// rest-pose identity error. A pop, a collapsing cross-section or a
+// corrective that snaps on shows up as a number an agent can gate
+// on. The sweep is read-only: it works on a cloned skeleton and
+// never touches the authored pose.
+
+pub fn rigging2_slice() -> u64 { 2 }
+
+fn r2_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn r2_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn r2_length(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+/// Result of propagating skin weights through a vertex remap.
+/// Vertices of the new mesh with no source vertex are listed in
+/// `unresolved` and carry a placeholder single influence on joint 0
+/// so the weights stay valid; the caller must paint or auto-weight
+/// them before the rig is production-ready. Nothing is silently
+/// invented: unresolved vertices are always named.
+pub struct RigWeightRemap {
+    pub weights: SkinWeights
+    pub unresolved: Vec<u64>
+}
+
+/// Propagate weights through a `MeshRemap` (compact/delete/weld
+/// style edits). When several source vertices land on one target
+/// (a weld), their influences are averaged and renormalized, pruned
+/// deterministically to `max_influences`. Deleted sources
+/// (`.None` targets) drop their weights. `.None` on any invalid
+/// input: weight/joint mismatch, remap length mismatch, target out
+/// of range, or a new vertex count outside 1..=65536.
+pub fn skin_weights_remap(weights: SkinWeights, remap: MeshRemap,
+                          new_vertex_count: u64, joint_count: u64,
+                          max_influences: u64) -> Option<RigWeightRemap> {
+    if new_vertex_count == 0 || new_vertex_count > 65536 { return .None }
+    if remap.vertices.len() != weights.vertex_count() { return .None }
+    if !weights.valid(joint_count, rig_max_influences()) { return .None }
+    if max_influences == 0 || max_influences > rig_max_influences() { return .None }
+    // Dense accumulation per target vertex, averaged over sources.
+    let dense: Vec<Vec<f64>> = []
+    let sources: Vec<u64> = []
+    for v in 0..new_vertex_count {
+        let row: Vec<f64> = []
+        for j in 0..joint_count { row.push(0.0) }
+        dense.push(move row)
+        sources.push(0)
+    }
+    for old in 0..remap.vertices.len() {
+        if remap.vertices[old] is .Some(target) {
+            if target >= new_vertex_count { return .None }
+            let list = weights.influences(old)
+            for i in 0..list.len() {
+                dense[target][list[i].joint] += list[i].weight
+            }
+            sources[target] += 1
+        }
+    }
+    let per_vertex: Vec<Vec<SkinInfluence>> = []
+    let unresolved: Vec<u64> = []
+    for v in 0..new_vertex_count {
+        if sources[v] == 0 {
+            unresolved.push(v)
+            per_vertex.push([SkinInfluence { joint: 0, weight: 1.0 }])
+        } else {
+            let raw: Vec<SkinInfluence> = []
+            for j in 0..joint_count {
+                if dense[v][j] > 0.0 {
+                    raw.push(SkinInfluence {
+                        joint: j
+                        weight: dense[v][j] / sources[v].to_f64()
+                    })
+                }
+            }
+            if skin_normalize_influences(raw, joint_count, max_influences) is .Some(list) {
+                per_vertex.push(move list)
+            } else { return .None }
+        }
+    }
+    .Some(RigWeightRemap {
+        weights: SkinWeights.new(move per_vertex)
+        unresolved: move unresolved
+    })
+}
+
+/// Propagate a corrective/facial blend shape through a vertex
+/// remap: welded targets average their source deltas, unresolved
+/// targets get a zero delta (named by `skin_weights_remap` when
+/// both run on the same edit), driver settings carry over.
+pub fn blend_shape_remap(shape: BlendShape, remap: MeshRemap,
+                         new_vertex_count: u64) -> Option<BlendShape> {
+    if new_vertex_count == 0 || new_vertex_count > 65536 { return .None }
+    if remap.vertices.len() != shape.deltas.len() { return .None }
+    let sums: Vec<Vec3> = []
+    let sources: Vec<u64> = []
+    for v in 0..new_vertex_count {
+        sums.push(r2_zero())
+        sources.push(0)
+    }
+    for old in 0..remap.vertices.len() {
+        if !r2_finite(shape.deltas[old]) { return .None }
+        if remap.vertices[old] is .Some(target) {
+            if target >= new_vertex_count { return .None }
+            sums[target] = sums[target].add(shape.deltas[old])
+            sources[target] += 1
+        }
+    }
+    let deltas: Vec<Vec3> = []
+    for v in 0..new_vertex_count {
+        if sources[v] == 0 {
+            deltas.push(r2_zero())
+        } else {
+            deltas.push(sums[v].scale(1.0 / sources[v].to_f64()))
+        }
+    }
+    .Some(BlendShape {
+        deltas: move deltas
+        driver_joint: shape.driver_joint
+        driver_angle: shape.driver_angle
+    })
+}
+
+/// Weights for a vertex inserted on edge a->b at `fraction`
+/// (the `Mesh.split_edge` companion): the new vertex is appended
+/// with influences interpolated between the endpoints and
+/// renormalized, so a modelling edit mid-rig keeps the skin
+/// continuous instead of forcing a full rebind.
+pub fn skin_weights_edge_insert(weights: SkinWeights, a: u64, b: u64,
+                                fraction: f64, joint_count: u64,
+                                max_influences: u64) -> Option<SkinWeights> {
+    if a >= weights.vertex_count() || b >= weights.vertex_count() || a == b {
+        return .None
+    }
+    if !(fraction > 0.0 && fraction < 1.0) { return .None }
+    if !weights.valid(joint_count, rig_max_influences()) { return .None }
+    if max_influences == 0 || max_influences > rig_max_influences() { return .None }
+    let raw: Vec<SkinInfluence> = []
+    let list_a = weights.influences(a)
+    for i in 0..list_a.len() {
+        raw.push(SkinInfluence {
+            joint: list_a[i].joint
+            weight: list_a[i].weight * (1.0 - fraction)
+        })
+    }
+    let list_b = weights.influences(b)
+    for i in 0..list_b.len() {
+        raw.push(SkinInfluence {
+            joint: list_b[i].joint
+            weight: list_b[i].weight * fraction
+        })
+    }
+    if skin_normalize_influences(raw, joint_count, max_influences) is .Some(inserted) {
+        let per_vertex: Vec<Vec<SkinInfluence>> = []
+        for v in 0..weights.vertex_count() {
+            per_vertex.push(weights.influences(v))
+        }
+        per_vertex.push(move inserted)
+        return .Some(SkinWeights.new(move per_vertex))
+    }
+    .None
+}
+
+/// Blend-shape companion to `skin_weights_edge_insert`: appends the
+/// interpolated corrective delta for the inserted vertex.
+pub fn blend_shape_edge_insert(shape: BlendShape, a: u64, b: u64,
+                               fraction: f64) -> Option<BlendShape> {
+    if a >= shape.deltas.len() || b >= shape.deltas.len() || a == b {
+        return .None
+    }
+    if !(fraction > 0.0 && fraction < 1.0) { return .None }
+    if !r2_finite(shape.deltas[a]) || !r2_finite(shape.deltas[b]) { return .None }
+    let deltas: Vec<Vec3> = []
+    for v in 0..shape.deltas.len() {
+        if !r2_finite(shape.deltas[v]) { return .None }
+        deltas.push(shape.deltas[v])
+    }
+    deltas.push(shape.deltas[a].scale(1.0 - fraction)
+        .add(shape.deltas[b].scale(fraction)))
+    .Some(BlendShape {
+        deltas: move deltas
+        driver_joint: shape.driver_joint
+        driver_angle: shape.driver_angle
+    })
+}
+
+/// Measured continuity of a weighted, correctively-deformed skin
+/// over a joint sweep. All ratios are deformed/bind; a healthy
+/// skin keeps `max_vertex_step` small and smooth in `samples`,
+/// `min_normal_dot` positive (no flipped faces), volume ratios
+/// near 1 and `max_corrective_step` comparable to the skin step
+/// (the corrective fades in, it does not snap).
+pub struct RigContinuityReport {
+    pub samples: u64
+    pub vertex_count: u64
+    pub joint_count: u64
+    pub max_vertex_step: f64
+    pub max_step_per_radian: f64
+    pub max_edge_stretch: f64
+    pub min_edge_ratio: f64
+    pub min_normal_dot: f64
+    pub flipped_faces: u64
+    pub min_volume_ratio: f64
+    pub max_volume_ratio: f64
+    pub max_corrective_displacement: f64
+    pub max_corrective_step: f64
+    pub max_weight_gradient: f64
+    pub weight_sum_max_error: f64
+    pub rest_max_error: f64
+}
+
+fn r2_mesh_with_vertices(mesh: Mesh, points: Vec<Vec3>) -> Option<Mesh> {
+    if points.len() != mesh.vertex_count() { return .None }
+    let out = mesh.clone()
+    for v in 0..points.len() {
+        if !out.set_vertex(v, points[v]) { return .None }
+    }
+    .Some(move out)
+}
+
+/// Sweep `joint` from its current pose rotation toward
+/// `axis`/`angle` composed on top of it, in `samples` equal steps
+/// (1..=256), skinning bind vertices from `mesh` with the full
+/// corrective stack at each step. Read-only and deterministic:
+/// the same inputs always produce the same report, and the
+/// authored skeleton is never modified. `.None` on invalid input
+/// (bad joint/axis/angle/mode, weight or shape mismatch, empty or
+/// oversized mesh).
+pub fn rig_skin_continuity(mesh: Mesh, skeleton: Skeleton,
+                           weights: SkinWeights, mode: u64,
+                           shapes: Vec<BlendShape>, shape_weights: Vec<f64>,
+                           muscles: Vec<Muscle>, volumes: Vec<PoseVolume>,
+                           joint: u64, axis: Vec3, angle: f64,
+                           samples: u64) -> Option<RigContinuityReport> {
+    if mode > rig_skin_dual_quaternion() { return .None }
+    if samples == 0 || samples > 256 { return .None }
+    if joint >= skeleton.joint_count() { return .None }
+    if !r2_finite(axis) || r2_length(axis) == 0.0 { return .None }
+    if !(angle.is_finite() && angle != 0.0 && angle.abs() <= std.f64.PI) {
+        return .None
+    }
+    let vertex_count = mesh.vertex_count()
+    if vertex_count == 0 || vertex_count > 65536 { return .None }
+    if weights.vertex_count() != vertex_count { return .None }
+    if !weights.valid(skeleton.joint_count(), rig_max_influences()) { return .None }
+    let bind: Vec<Vec3> = []
+    for v in 0..vertex_count {
+        if mesh.vertex(v) is .Some(p) {
+            if !r2_finite(p) { return .None }
+            bind.push(p)
+        } else { return .None }
+    }
+    // Static weight quality: sum error and worst adjacent gradient.
+    let weight_sum_max_error = 0.0
+    for v in 0..vertex_count {
+        let list = weights.influences(v)
+        let total = 0.0
+        for i in 0..list.len() { total += list[i].weight }
+        let error = (total - 1.0).abs()
+        if error > weight_sum_max_error { weight_sum_max_error = error }
+    }
+    let edges = mesh.unique_edges()
+    let max_weight_gradient = 0.0
+    for e in 0..edges.len() {
+        let a = weights.influences(edges[e].a)
+        let b = weights.influences(edges[e].b)
+        let gradient = 0.0
+        for j in 0..skeleton.joint_count() {
+            let wa = 0.0
+            for i in 0..a.len() { if a[i].joint == j { wa = a[i].weight } }
+            let wb = 0.0
+            for i in 0..b.len() { if b[i].joint == j { wb = b[i].weight } }
+            gradient += (wa - wb).abs()
+        }
+        if gradient > max_weight_gradient { max_weight_gradient = gradient }
+    }
+    // Rest-pose identity: reset pose, no correctives, skin == bind.
+    let rest_skeleton = skeleton.clone()
+    rest_skeleton.reset_pose()
+    let rest_max_error = 0.0
+    if skin_points(bind.clone(), rest_skeleton, weights.clone(), mode) is .Some(rested) {
+        for v in 0..vertex_count {
+            let error = r2_length(rested[v].sub(bind[v]))
+            if error > rest_max_error { rest_max_error = error }
+        }
+    } else { return .None }
+    // Sweep poses: current pose -> axis/angle composed on the joint.
+    let base_pose = skeleton.pose()
+    let target_skeleton = skeleton.clone()
+    if skeleton.joint(joint) is .Some(joint_data) {
+        if Quaternion.axis_angle(axis, angle) is .Some(sweep) {
+            let target_rotation = sweep.compose(joint_data.pose_rotation)
+            if !target_skeleton.set_pose(joint, target_rotation,
+                                         joint_data.pose_translation) {
+                return .None
+            }
+        } else { return .None }
+    } else { return .None }
+    let target_pose = target_skeleton.pose()
+    let bind_volume = mesh.signed_volume()
+    let bind_normals: Vec<Vec3> = []
+    for f in 0..mesh.face_count() {
+        if mesh.face_unit_normal(f) is .Some(n) {
+            bind_normals.push(n)
+        } else {
+            bind_normals.push(r2_zero())
+        }
+    }
+    let max_vertex_step = 0.0
+    let max_edge_stretch = 0.0
+    let min_edge_ratio = 1.0
+    let min_normal_dot = 1.0
+    let flipped_faces: u64 = 0
+    let min_volume_ratio = 1.0
+    let max_volume_ratio = 1.0
+    let max_corrective_displacement = 0.0
+    let max_corrective_step = 0.0
+    let previous: Vec<Vec3> = []
+    let previous_corrective: Vec<Vec3> = []
+    let previous_normals: Vec<Vec3> = []
+    for step in 0..samples + 1 {
+        let t = step.to_f64() / samples.to_f64()
+        if pose_blend(base_pose.clone(), target_pose.clone(), t) is .Some(pose) {
+            let staged = skeleton.clone()
+            if !staged.apply_pose(pose) { return .None }
+            if skin_points_character(bind.clone(), staged.clone(), weights.clone(),
+                                     mode, shapes.clone(), shape_weights.clone(),
+                                     muscles.clone(), volumes.clone()) is .Some(deformed) {
+                // Corrective displacement: full stack minus bare skin.
+                if skin_points(bind.clone(), staged, weights.clone(), mode) is .Some(bare) {
+                    let corrective: Vec<Vec3> = []
+                    for v in 0..vertex_count {
+                        let delta = deformed[v].sub(bare[v])
+                        corrective.push(delta)
+                        let magnitude = r2_length(delta)
+                        if magnitude > max_corrective_displacement {
+                            max_corrective_displacement = magnitude
+                        }
+                        if step > 0 {
+                            let change = r2_length(delta.sub(previous_corrective[v]))
+                            if change > max_corrective_step {
+                                max_corrective_step = change
+                            }
+                            let moved = r2_length(deformed[v].sub(previous[v]))
+                            if moved > max_vertex_step { max_vertex_step = moved }
+                        }
+                    }
+                    previous_corrective = move corrective
+                } else { return .None }
+                for e in 0..edges.len() {
+                    let bind_length = r2_length(bind[edges[e].b].sub(bind[edges[e].a]))
+                    if bind_length > 0.000000000001 {
+                        let ratio = r2_length(deformed[edges[e].b]
+                            .sub(deformed[edges[e].a])) / bind_length
+                        if ratio > max_edge_stretch { max_edge_stretch = ratio }
+                        if ratio < min_edge_ratio { min_edge_ratio = ratio }
+                    }
+                }
+                if r2_mesh_with_vertices(mesh.clone(), deformed.clone()) is .Some(deformed_mesh) {
+                    // min_normal_dot is against bind (a large joint
+                    // rotation legitimately turns faces past 90
+                    // degrees); flipped_faces counts true local
+                    // inversions: a face normal reversing between
+                    // consecutive samples, or degenerating.
+                    let step_normals: Vec<Vec3> = []
+                    for f in 0..mesh.face_count() {
+                        if deformed_mesh.face_unit_normal(f) is .Some(n) {
+                            step_normals.push(n)
+                            if r2_length(bind_normals[f]) > 0.0 {
+                                let dot = n.dot(bind_normals[f])
+                                if dot < min_normal_dot { min_normal_dot = dot }
+                            }
+                            if step > 0 && r2_length(previous_normals[f]) > 0.0
+                                && n.dot(previous_normals[f]) < 0.0 {
+                                flipped_faces += 1
+                            }
+                        } else {
+                            step_normals.push(r2_zero())
+                            if r2_length(bind_normals[f]) > 0.0 {
+                                min_normal_dot = -1.0
+                                flipped_faces += 1
+                            }
+                        }
+                    }
+                    previous_normals = move step_normals
+                    if bind_volume.abs() > 0.000000000001 {
+                        let ratio = deformed_mesh.signed_volume() / bind_volume
+                        if step == 0 {
+                            min_volume_ratio = ratio
+                            max_volume_ratio = ratio
+                        } else {
+                            if ratio < min_volume_ratio { min_volume_ratio = ratio }
+                            if ratio > max_volume_ratio { max_volume_ratio = ratio }
+                        }
+                    }
+                } else { return .None }
+                previous = move deformed
+            } else { return .None }
+        } else { return .None }
+    }
+    .Some(RigContinuityReport {
+        samples: samples
+        vertex_count: vertex_count
+        joint_count: skeleton.joint_count()
+        max_vertex_step: max_vertex_step
+        max_step_per_radian: max_vertex_step * samples.to_f64() / angle.abs()
+        max_edge_stretch: max_edge_stretch
+        min_edge_ratio: min_edge_ratio
+        min_normal_dot: min_normal_dot
+        flipped_faces: flipped_faces
+        min_volume_ratio: min_volume_ratio
+        max_volume_ratio: max_volume_ratio
+        max_corrective_displacement: max_corrective_displacement
+        max_corrective_step: max_corrective_step
+        max_weight_gradient: max_weight_gradient
+        weight_sum_max_error: weight_sum_max_error
+        rest_max_error: rest_max_error
+    })
+}
+
+/// Bind vertices captured for a rig (the authored rest positions
+/// the skin deforms from). Read-only.
+pub fn Scene.rig_bind_vertices(s: Scene, id: u64) -> Option<Vec<Vec3>> {
+    if id >= s.rigs.len() { return .None }
+    .Some(s.rigs[id].bind_vertices.clone())
+}
+
+/// Validate a scene rig's continuous skin under its corrective
+/// stack: sweep `joint` through `angle` radians about `axis` in
+/// `samples` steps against the rig's bind mesh, weights, mode,
+/// shapes, muscles and pose volumes. Read-only; the authored
+/// pose, revision and output object are untouched.
+pub fn Scene.rig_validate(s: Scene, id: u64, joint: u64, axis: Vec3,
+                          angle: f64, samples: u64) -> Option<RigContinuityReport> {
+    if id >= s.rigs.len() { return .None }
+    let asset = s.rigs[id].clone()
+    if asset.output >= s.objects.len() { return .None }
+    if r2_mesh_with_vertices(s.objects[asset.output].mesh.clone(),
+                             asset.bind_vertices.clone()) is .Some(bind_mesh) {
+        return rig_skin_continuity(bind_mesh, asset.skeleton, asset.weights,
+                                   asset.mode, asset.shapes, asset.shape_weights,
+                                   asset.muscles, asset.pose_volumes,
+                                   joint, axis, angle, samples)
+    }
+    .None
+}

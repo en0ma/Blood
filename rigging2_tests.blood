@@ -1,0 +1,534 @@
+namespace spatial
+
+// M07 rigging acceptance depth matrix (#110): continuous weighted
+// skin under corrective deformation measured over joint sweeps,
+// weight/corrective propagation through vertex remaps and edge
+// insertion, scene validation read-only guarantees, and a
+// reload-at-sampled-frames humanoid check (bind pose, weights,
+// joint IDs, skin vertices and normals survive save/open, and one
+// control change leaves unaffected branches untouched).
+
+fn r2t_approx(a: f64, b: f64) -> bool { (a - b).abs() < 0.000001 }
+fn r2t_vec(a: Vec3, b: Vec3) -> bool {
+    r2t_approx(a.x, b.x) && r2t_approx(a.y, b.y) && r2t_approx(a.z, b.z)
+}
+fn r2t_v(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+fn r2t_zero() -> Vec3 { r2t_v(0.0, 0.0, 0.0) }
+fn r2t_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+fn r2t_chain3() -> Skeleton {
+    let skeleton = Skeleton.new()
+    assert skeleton.add_joint(.None, Transform.translation(r2t_zero()), JointLimit.none()).is_some()
+    assert skeleton.add_joint(.Some(0), Transform.translation(r2t_v(0.0, 1.0, 0.0)), JointLimit.none()).is_some()
+    assert skeleton.add_joint(.Some(1), Transform.translation(r2t_v(0.0, 1.0, 0.0)), JointLimit.none()).is_some()
+    skeleton
+}
+
+fn r2t_bar(segments: u64) -> Mesh {
+    let mesh = Mesh.new()
+    for ring in 0..segments + 1 {
+        let y = ring.to_f64() * 0.5
+        mesh.add_vertex(r2t_v(-0.25, y, -0.25))
+        mesh.add_vertex(r2t_v(0.25, y, -0.25))
+        mesh.add_vertex(r2t_v(0.25, y, 0.25))
+        mesh.add_vertex(r2t_v(-0.25, y, 0.25))
+    }
+    for ring in 0..segments {
+        let a = ring * 4
+        let b = (ring + 1) * 4
+        for side in 0..4 {
+            let next = (side + 1) % 4
+            assert mesh.add_quad(a + side, a + next, b + next, b + side)
+        }
+    }
+    assert mesh.add_quad(3, 2, 1, 0)
+    let top = segments * 4
+    assert mesh.add_quad(top, top + 1, top + 2, top + 3)
+    mesh
+}
+
+// Smooth gradient weights along the bar: ring r blends joint
+// floor(r/2) toward the next joint, so adjacent rings differ by
+// at most 0.5 in L1 weight distance.
+fn r2t_gradient_weights(segments: u64) -> SkinWeights {
+    let per_vertex: Vec<Vec<SkinInfluence>> = []
+    for ring in 0..segments + 1 {
+        let t = ring.to_f64() / segments.to_f64() * 2.0
+        let low = t.floor().to_u64()
+        let frac = t - low.to_f64()
+        for corner in 0..4 {
+            if frac == 0.0 || low >= 2 {
+                per_vertex.push([SkinInfluence { joint: 2, weight: 1.0 }])
+                if low < 2 {
+                    per_vertex[per_vertex.len() - 1] =
+                        [SkinInfluence { joint: low, weight: 1.0 }]
+                }
+            } else {
+                per_vertex.push([
+                    SkinInfluence { joint: low, weight: 1.0 - frac }
+                    SkinInfluence { joint: low + 1, weight: frac }
+                ])
+            }
+        }
+    }
+    SkinWeights.new(move per_vertex)
+}
+
+fn r2t_corrective(vertex_count: u64) -> BlendShape {
+    // Elbow corrective: bulge +Z growing toward the tip, driven by
+    // joint 1 reaching 90 degrees.
+    let deltas: Vec<Vec3> = []
+    for v in 0..vertex_count {
+        let ring = (v / 4).to_f64()
+        deltas.push(r2t_v(0.0, 0.0, 0.01 * ring))
+    }
+    BlendShape { deltas: move deltas, driver_joint: .Some(1), driver_angle: std.f64.PI / 2.0 }
+}
+
+test "weight remap welds averages deletes and names unresolved" {
+    let weights = SkinWeights.new([
+        [SkinInfluence { joint: 0, weight: 1.0 }]
+        [SkinInfluence { joint: 0, weight: 0.5 }, SkinInfluence { joint: 1, weight: 0.5 }]
+        [SkinInfluence { joint: 1, weight: 1.0 }]
+        [SkinInfluence { joint: 2, weight: 1.0 }]
+    ])
+    // Weld 0+1 -> 0, delete 2, keep 3 -> 1, vertex 2 is new.
+    let remap = MeshRemap {
+        vertices: [.Some(0), .Some(0), .None, .Some(1)]
+        faces: []
+    }
+    if skin_weights_remap(weights.clone(), remap, 3, 3, 4) is .Some(result) {
+        assert result.weights.vertex_count() == 3
+        assert result.unresolved.len() == 1
+        assert result.unresolved[0] == 2
+        assert result.weights.valid(3, 4)
+        // Welded average: joint0 (1+0.5)/2=0.75, joint1 0.25.
+        let welded = result.weights.influences(0)
+        assert welded.len() == 2
+        assert welded[0].joint == 0 && r2t_approx(welded[0].weight, 0.75)
+        assert welded[1].joint == 1 && r2t_approx(welded[1].weight, 0.25)
+        let kept = result.weights.influences(1)
+        assert kept.len() == 1 && kept[0].joint == 2
+        // Unresolved placeholder is valid but named above.
+        let placeholder = result.weights.influences(2)
+        assert placeholder.len() == 1 && placeholder[0].joint == 0
+    } else { assert false }
+    // Identity remap reproduces weights exactly, nothing unresolved.
+    let identity = MeshRemap {
+        vertices: [.Some(0), .Some(1), .Some(2), .Some(3)]
+        faces: []
+    }
+    if skin_weights_remap(weights, identity, 4, 3, 4) is .Some(result) {
+        assert result.unresolved.len() == 0
+        for v in 0..4 {
+            let list = result.weights.influences(v)
+            let total = 0.0
+            for i in 0..list.len() { total += list[i].weight }
+            assert r2t_approx(total, 1.0)
+        }
+    } else { assert false }
+}
+
+test "weight and shape remap rejection matrix" {
+    let weights = SkinWeights.new([
+        [SkinInfluence { joint: 0, weight: 1.0 }]
+        [SkinInfluence { joint: 1, weight: 1.0 }]
+    ])
+    let good = MeshRemap { vertices: [.Some(0), .Some(1)], faces: [] }
+    // Length mismatch, target out of range, zero new count, bad caps.
+    let short = MeshRemap { vertices: [.Some(0)], faces: [] }
+    assert skin_weights_remap(weights.clone(), short, 2, 2, 4).is_none()
+    let out_of_range = MeshRemap { vertices: [.Some(0), .Some(5)], faces: [] }
+    assert skin_weights_remap(weights.clone(), out_of_range, 2, 2, 4).is_none()
+    assert skin_weights_remap(weights.clone(), good.clone(), 0, 2, 4).is_none()
+    assert skin_weights_remap(weights.clone(), good.clone(), 2, 2, 0).is_none()
+    assert skin_weights_remap(weights.clone(), good.clone(), 2, 2, 99).is_none()
+    // Joint count smaller than the weights reference.
+    assert skin_weights_remap(weights.clone(), good.clone(), 2, 1, 4).is_none()
+    // Invalid weights (sum != 1) reject.
+    let bad = SkinWeights.new([
+        [SkinInfluence { joint: 0, weight: 0.5 }]
+        [SkinInfluence { joint: 1, weight: 1.0 }]
+    ])
+    assert skin_weights_remap(bad, good.clone(), 2, 2, 4).is_none()
+    // Shape remap: weld averages, unresolved zero, driver preserved.
+    let shape = BlendShape {
+        deltas: [r2t_v(0.0, 0.0, 0.2), r2t_v(0.0, 0.0, 0.4)]
+        driver_joint: .Some(1)
+        driver_angle: 1.0
+    }
+    let weld = MeshRemap { vertices: [.Some(0), .Some(0)], faces: [] }
+    if blend_shape_remap(shape.clone(), weld, 2) is .Some(moved) {
+        assert moved.deltas.len() == 2
+        assert r2t_vec(moved.deltas[0], r2t_v(0.0, 0.0, 0.3))
+        assert r2t_vec(moved.deltas[1], r2t_zero())
+        assert moved.driver_joint == .Some(1)
+        assert r2t_approx(moved.driver_angle, 1.0)
+    } else { assert false }
+    assert blend_shape_remap(shape, good, 0).is_none()
+}
+
+test "edge insert interpolates weights and corrective delta" {
+    let weights = SkinWeights.new([
+        [SkinInfluence { joint: 0, weight: 1.0 }]
+        [SkinInfluence { joint: 1, weight: 1.0 }]
+        [SkinInfluence { joint: 2, weight: 1.0 }]
+    ])
+    if skin_weights_edge_insert(weights.clone(), 0, 1, 0.25, 3, 4) is .Some(grown) {
+        assert grown.vertex_count() == 4
+        assert grown.valid(3, 4)
+        let inserted = grown.influences(3)
+        assert inserted.len() == 2
+        assert inserted[0].joint == 0 && r2t_approx(inserted[0].weight, 0.75)
+        assert inserted[1].joint == 1 && r2t_approx(inserted[1].weight, 0.25)
+        // Originals untouched.
+        assert grown.influences(2)[0].joint == 2
+    } else { assert false }
+    assert skin_weights_edge_insert(weights.clone(), 0, 0, 0.5, 3, 4).is_none()
+    assert skin_weights_edge_insert(weights.clone(), 0, 9, 0.5, 3, 4).is_none()
+    assert skin_weights_edge_insert(weights, 0, 1, 1.0, 3, 4).is_none()
+    let shape = BlendShape {
+        deltas: [r2t_zero(), r2t_v(0.0, 0.0, 0.4), r2t_zero()]
+        driver_joint: .None
+        driver_angle: 1.0
+    }
+    if blend_shape_edge_insert(shape, 0, 1, 0.25) is .Some(grown) {
+        assert grown.deltas.len() == 4
+        assert r2t_vec(grown.deltas[3], r2t_v(0.0, 0.0, 0.1))
+    } else { assert false }
+}
+
+test "split edge vertex skins between its endpoints under bend" {
+    // Modelling edit on a rigged bar: split a vertical edge, grow
+    // weights + corrective by interpolation, bend the elbow; the
+    // inserted vertex must land between its skinned endpoints
+    // (continuity), not at bind or at a joint origin.
+    let mesh = r2t_bar(4)
+    let skeleton = r2t_chain3()
+    let weights = r2t_gradient_weights(4)
+    // Edge from ring1 corner0 (vertex 4) to ring2 corner0 (vertex 8).
+    if mesh.split_edge(4, 8, 0.5) is .Some(inserted) {
+        assert inserted == 20
+        if skin_weights_edge_insert(weights, 4, 8, 0.5, 3, 4) is .Some(grown) {
+            if Quaternion.axis_angle(r2t_v(0.0, 0.0, 1.0), -1.2) is .Some(q) {
+                assert skeleton.set_pose(1, q, r2t_zero())
+            } else { assert false }
+            let points: Vec<Vec3> = []
+            for v in 0..mesh.vertex_count() {
+                if mesh.vertex(v) is .Some(p) { points.push(p) } else { assert false }
+            }
+            if skin_points(points, skeleton, grown, rig_skin_dual_quaternion()) is .Some(skinned) {
+                let midpoint = skinned[4].add(skinned[8]).scale(0.5)
+                assert r2t_len(skinned[20].sub(midpoint)) < 0.1
+                assert r2t_len(skinned[20].sub(skinned[4])) > 0.1
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+}
+
+test "continuity sweep is smooth deterministic and converges" {
+    let mesh = r2t_bar(4)
+    let skeleton = r2t_chain3()
+    let weights = r2t_gradient_weights(4)
+    let coarse = rig_skin_continuity(mesh.clone(), skeleton.clone(), weights.clone(),
+        rig_skin_dual_quaternion(), [], [], [], [],
+        1, r2t_v(0.0, 0.0, 1.0), -1.4, 8)
+    let fine = rig_skin_continuity(mesh.clone(), skeleton.clone(), weights.clone(),
+        rig_skin_dual_quaternion(), [], [], [], [],
+        1, r2t_v(0.0, 0.0, 1.0), -1.4, 32)
+    if coarse is .Some(a) {
+        if fine is .Some(b) {
+            assert a.rest_max_error < 0.000000001
+            assert a.weight_sum_max_error < 0.000000001
+            // Gradient weights: adjacent rings differ by <= 0.5 L1
+            // per joint pair; hard boundaries would read 2.0.
+            assert a.max_weight_gradient <= 1.0
+            assert a.flipped_faces == 0
+            assert a.min_normal_dot > 0.0
+            // No edge collapses or explodes under a smooth bend
+            // (face diagonals on the outside of the bend stretch
+            // most; measured ~1.64 at 80 degrees).
+            assert a.min_edge_ratio > 0.5
+            assert a.max_edge_stretch < 1.8
+            assert a.min_volume_ratio > 0.5
+            assert a.max_volume_ratio < 1.5
+            // Step size shrinks with sampling: continuity, not pops.
+            assert b.max_vertex_step < a.max_vertex_step * 0.6
+            assert b.max_vertex_step > 0.0
+            // Per-radian rate agrees across resolutions.
+            assert (a.max_step_per_radian - b.max_step_per_radian).abs()
+                < a.max_step_per_radian * 0.25
+            // No correctives: displacement exactly zero.
+            assert a.max_corrective_displacement == 0.0
+            assert a.max_corrective_step == 0.0
+        } else { assert false }
+    } else { assert false }
+    // Deterministic: identical inputs, identical report numbers.
+    if rig_skin_continuity(mesh, skeleton, weights, rig_skin_dual_quaternion(),
+                           [], [], [], [], 1, r2t_v(0.0, 0.0, 1.0), -1.4, 8) is .Some(again) {
+        if coarse is .Some(a) {
+            assert again.max_vertex_step == a.max_vertex_step
+            assert again.min_volume_ratio == a.min_volume_ratio
+            assert again.max_weight_gradient == a.max_weight_gradient
+        } else { assert false }
+    } else { assert false }
+}
+
+test "corrective fades in continuously under the sweep" {
+    let mesh = r2t_bar(4)
+    let skeleton = r2t_chain3()
+    let weights = r2t_gradient_weights(4)
+    let shape = r2t_corrective(mesh.vertex_count())
+    let coarse = rig_skin_continuity(mesh.clone(), skeleton.clone(), weights.clone(),
+        rig_skin_dual_quaternion(), [shape.clone()], [1.0], [], [],
+        1, r2t_v(0.0, 0.0, 1.0), -std.f64.PI / 2.0, 4)
+    let fine = rig_skin_continuity(mesh, skeleton, weights,
+        rig_skin_dual_quaternion(), [shape], [1.0], [], [],
+        1, r2t_v(0.0, 0.0, 1.0), -std.f64.PI / 2.0, 32)
+    if coarse is .Some(a) {
+        if fine is .Some(b) {
+            // Corrective reaches its authored tip bulge (0.04 at
+            // ring 4, driver saturated at 90 degrees).
+            assert a.max_corrective_displacement > 0.025
+            assert a.max_corrective_displacement < 0.06
+            assert r2t_approx(a.max_corrective_displacement,
+                              b.max_corrective_displacement)
+            // Per-step corrective change shrinks with sampling:
+            // the driver ramp is continuous, never a snap.
+            assert b.max_corrective_step < a.max_corrective_step * 0.5
+            assert b.max_corrective_step > 0.0
+            assert a.flipped_faces == 0
+        } else { assert false }
+    } else { assert false }
+}
+
+test "hard weight boundary and candy wrapper are measured" {
+    // Hard boundary: rings 0-1 joint 0, rings 2-4 joint 1. The
+    // gradient metric must expose the discontinuity (L1 = 2).
+    let mesh = r2t_bar(4)
+    let skeleton = r2t_chain3()
+    let per_vertex: Vec<Vec<SkinInfluence>> = []
+    for ring in 0..5 {
+        for corner in 0..4 {
+            if ring < 2 {
+                per_vertex.push([SkinInfluence { joint: 0, weight: 1.0 }])
+            } else {
+                per_vertex.push([SkinInfluence { joint: 1, weight: 1.0 }])
+            }
+        }
+    }
+    let hard = SkinWeights.new(move per_vertex)
+    if rig_skin_continuity(mesh.clone(), skeleton.clone(), hard,
+                           rig_skin_linear(), [], [], [], [],
+                           1, r2t_v(0.0, 0.0, 1.0), -1.4, 16) is .Some(report) {
+        assert r2t_approx(report.max_weight_gradient, 2.0)
+    } else { assert false }
+    // Twist: dual quaternion keeps volume where linear blend
+    // collapses the cross-section (candy wrapper), both measured
+    // on the same gradient skin.
+    let weights = r2t_gradient_weights(4)
+    let linear = rig_skin_continuity(mesh.clone(), skeleton.clone(), weights.clone(),
+        rig_skin_linear(), [], [], [], [],
+        1, r2t_v(0.0, 1.0, 0.0), 2.6, 16)
+    let dual = rig_skin_continuity(mesh, skeleton, weights,
+        rig_skin_dual_quaternion(), [], [], [], [],
+        1, r2t_v(0.0, 1.0, 0.0), 2.6, 16)
+    if linear is .Some(a) {
+        if dual is .Some(b) {
+            assert b.min_volume_ratio > a.min_volume_ratio + 0.1
+            assert b.min_edge_ratio > a.min_edge_ratio
+        } else { assert false }
+    } else { assert false }
+}
+
+test "continuity sweep rejection matrix" {
+    let mesh = r2t_bar(2)
+    let skeleton = r2t_chain3()
+    let weights = r2t_gradient_weights(2)
+    // Bad joint, zero axis, zero/oversized angle, bad samples, bad mode.
+    assert rig_skin_continuity(mesh.clone(), skeleton.clone(), weights.clone(),
+        1, [], [], [], [], 9, r2t_v(0.0, 0.0, 1.0), -1.0, 8).is_none()
+    assert rig_skin_continuity(mesh.clone(), skeleton.clone(), weights.clone(),
+        1, [], [], [], [], 1, r2t_zero(), -1.0, 8).is_none()
+    assert rig_skin_continuity(mesh.clone(), skeleton.clone(), weights.clone(),
+        1, [], [], [], [], 1, r2t_v(0.0, 0.0, 1.0), 0.0, 8).is_none()
+    assert rig_skin_continuity(mesh.clone(), skeleton.clone(), weights.clone(),
+        1, [], [], [], [], 1, r2t_v(0.0, 0.0, 1.0), 4.0, 8).is_none()
+    assert rig_skin_continuity(mesh.clone(), skeleton.clone(), weights.clone(),
+        1, [], [], [], [], 1, r2t_v(0.0, 0.0, 1.0), -1.0, 0).is_none()
+    assert rig_skin_continuity(mesh.clone(), skeleton.clone(), weights.clone(),
+        1, [], [], [], [], 1, r2t_v(0.0, 0.0, 1.0), -1.0, 999).is_none()
+    assert rig_skin_continuity(mesh.clone(), skeleton.clone(), weights.clone(),
+        7, [], [], [], [], 1, r2t_v(0.0, 0.0, 1.0), -1.0, 8).is_none()
+    // Weight count mismatch against the mesh.
+    let short = SkinWeights.new([[SkinInfluence { joint: 0, weight: 1.0 }]])
+    assert rig_skin_continuity(mesh, skeleton, short,
+        1, [], [], [], [], 1, r2t_v(0.0, 0.0, 1.0), -1.0, 8).is_none()
+}
+
+fn r2t_rig_scene() -> Scene {
+    let scene = Scene.new()
+    assert scene.add(move r2t_bar(4), Transform.translation(r2t_zero()), .None).is_some()
+    let skeleton = r2t_chain3()
+    assert scene.add_rig(scene.revision(), 0, skeleton,
+                         r2t_gradient_weights(4), rig_skin_dual_quaternion()).is_some()
+    scene
+}
+
+test "scene rig validate is read only and sees correctives" {
+    let scene = r2t_rig_scene()
+    let shape = r2t_corrective(20)
+    assert scene.add_blend_shape(scene.revision(), 0, shape).is_some()
+    assert scene.set_blend_shape_weight(scene.revision(), 0, 0, 1.0)
+    if Quaternion.axis_angle(r2t_v(0.0, 0.0, 1.0), -0.4) is .Some(q) {
+        assert scene.set_rig_pose(scene.revision(), 0, 1, q, r2t_zero())
+    } else { assert false }
+    let revision_before = scene.revision()
+    let output_before: Vec<Vec3> = []
+    for v in 0..20 {
+        if scene.vertex(1, v) is .Some(p) { output_before.push(p) } else { assert false }
+    }
+    if scene.rig_validate(0, 1, r2t_v(0.0, 0.0, 1.0), -1.0, 16) is .Some(report) {
+        assert report.samples == 16
+        assert report.vertex_count == 20
+        assert report.joint_count == 3
+        assert report.max_corrective_displacement > 0.0
+        assert report.flipped_faces == 0
+        assert report.rest_max_error < 0.000000001
+    } else { assert false }
+    // Read-only: revision, output vertices and pose unchanged.
+    assert scene.revision() == revision_before
+    for v in 0..20 {
+        if scene.vertex(1, v) is .Some(p) {
+            assert r2t_vec(p, output_before[v])
+        } else { assert false }
+    }
+    if scene.rig_bind_vertices(0) is .Some(bind) {
+        assert bind.len() == 20
+        assert r2t_vec(bind[0], r2t_v(-0.25, 0.0, -0.25))
+        assert r2t_vec(bind[19], r2t_v(-0.25, 2.0, 0.25))
+    } else { assert false }
+    assert scene.rig_validate(9, 1, r2t_v(0.0, 0.0, 1.0), -1.0, 16).is_none()
+    assert scene.rig_bind_vertices(9).is_none()
+}
+
+test "humanoid reload at sampled frames keeps skin and normals" {
+    // Gate D: template humanoid + corrective, animated through rig
+    // channels; at sampled frames save/open and compare joint IDs,
+    // weights, skin vertices and vertex normals. Then change one
+    // control (left elbow) and verify the right arm branch and the
+    // legs are untouched.
+    let scene = Scene.new()
+    if Mesh.box(0.6, 1.8, 0.35) is .Some(body) {
+        assert scene.add(move body, Transform.translation(r2t_v(0.0, 0.9, 0.0)), .None).is_some()
+    } else { assert false }
+    assert scene.add_template_rig(scene.revision(), 0, character_template_humanoid(),
+                                  1.8, 1, 4, 2.0, rig_skin_dual_quaternion()).is_some()
+    if scene.rig_skeleton(0) is .Some(skeleton) {
+        assert skeleton.joint_count() == 24
+    } else { assert false }
+    if scene.add_animation(scene.revision()) is .Some(animation) {
+        // Humanoid order: torso 0-5, left arm 6-10, right arm
+        // 11-15, legs 16-23. Drive the left forearm (joint 8).
+        let curve = Curve.new()
+        assert curve.set_key(CurveKey.linear(0.0, 0.0))
+        assert curve.set_key(CurveKey.linear(1.0, -1.2))
+        let stack = LayerStack.new(0.0)
+        if AnimLayer.new(curve, 1.0, 0) is .Some(layer) {
+            assert stack.add_layer(layer)
+        } else { assert false }
+        assert scene.bind_animation(scene.revision(), animation,
+                                    rig_anim_channel(8, 2), 0, 0, stack)
+        for frame in 0..5 {
+            let t = frame.to_f64() / 4.0
+            assert scene.evaluate_animation(scene.revision(), animation, t)
+            let saved = scene.project_save(.None, 1, 24)
+            assert saved.ok
+            let reopened = Scene.new()
+            assert reopened.project_open(reopened.revision(), saved.text.clone()).ok
+            assert reopened.rig_count() == 1
+            // Joint IDs/worlds, weights and bind vertices identical.
+            for j in 0..24 {
+                if scene.rig_joint_world(0, j) is .Some(a) {
+                    if reopened.rig_joint_world(0, j) is .Some(b) {
+                        assert r2t_vec(a.origin, b.origin)
+                    } else { assert false }
+                } else { assert false }
+            }
+            if scene.rig_weights(0) is .Some(before) {
+                if reopened.rig_weights(0) is .Some(after) {
+                    assert before.vertex_count() == after.vertex_count()
+                    for v in 0..before.vertex_count() {
+                        let a = before.influences(v)
+                        let b = after.influences(v)
+                        assert a.len() == b.len()
+                        for i in 0..a.len() {
+                            assert a[i].joint == b[i].joint
+                            assert r2t_approx(a[i].weight, b[i].weight)
+                        }
+                    }
+                } else { assert false }
+            } else { assert false }
+            // Skin vertices and normals identical after reopen.
+            let vertex_count = 0
+            if scene.rig_bind_vertices(0) is .Some(bind) {
+                vertex_count = bind.len()
+            } else { assert false }
+            for v in 0..vertex_count {
+                if scene.vertex(1, v) is .Some(a) {
+                    if reopened.vertex(1, v) is .Some(b) {
+                        assert r2t_vec(a, b)
+                    } else { assert false }
+                } else { assert false }
+                if scene.vertex_normal(1, v) is .Some(a) {
+                    if reopened.vertex_normal(1, v) is .Some(b) {
+                        assert r2t_vec(a, b)
+                    } else { assert false }
+                } else { assert false }
+            }
+        }
+        // One control change: right forearm (joint 13); torso,
+        // left arm and legs worlds must not move.
+        let before: Vec<Vec3> = []
+        for j in 0..24 {
+            if scene.rig_joint_world(0, j) is .Some(world) {
+                before.push(world.origin)
+            } else { assert false }
+        }
+        if Quaternion.axis_angle(r2t_v(0.0, 0.0, 1.0), 0.7) is .Some(q) {
+            assert scene.set_rig_pose(scene.revision(), 0, 13, q, r2t_zero())
+        } else { assert false }
+        for j in 0..24 {
+            if scene.rig_joint_world(0, j) is .Some(world) {
+                if j < 13 || j > 15 {
+                    assert r2t_vec(world.origin, before[j])
+                }
+            } else { assert false }
+        }
+    } else { assert false }
+}
+
+test "rig validate protocol end to end" {
+    let session = AgentSession.new()
+    let lines = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"object.create_box\",\"params\":{\"expected_revision\":0,\"size\":[0.5,2,0.5],\"origin\":[0,1,0]}}"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"rig.template\",\"params\":{\"expected_revision\":1,\"object\":0,\"template\":\"biped\",\"height\":2.0}}"
+    ]
+    for line in lines {
+        assert !session.handle_line(line).contains("\"error\"")
+    }
+    let report = session.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"rig.validate\",\"params\":{\"rig\":0,\"joint\":1,\"axis\":[0,0,1],\"angle\":-1.0,\"samples\":16}}")
+    assert !report.contains("\"error\"")
+    assert report.contains("\"max_vertex_step\"")
+    assert report.contains("\"flipped_faces\":0")
+    assert report.contains("\"rest_max_error\"")
+    // Reader role may validate; unknown rig and bad samples reject.
+    assert http_role_allows("reader", "rig.validate")
+    let bad_rig = session.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"rig.validate\",\"params\":{\"rig\":9,\"joint\":1}}")
+    assert bad_rig.contains("\"error\"")
+    let bad_samples = session.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"rig.validate\",\"params\":{\"rig\":0,\"joint\":1,\"samples\":999}}")
+    assert bad_samples.contains("\"error\"")
+}
