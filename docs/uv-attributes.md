@@ -104,11 +104,6 @@ orthogonalizes against the vertex normal.
   sample or partition by island first.
 - Vertex tangents smooth across UV seams by vertex; use
   `face_tangent_frame` where seam-exact frames matter.
-- Attributes are not yet stored on scene objects or serialized;
-  `AttributeSet` is the in-memory contract that propagation uses, and
-  scene integration currently covers UV unwrap/report. Persisting
-  named attributes through the scene lifecycle and interchange (M13)
-  remains open.
 - `Scene.unwrap_uv` requires an unsubdivided object whose evaluated
   faces are its mesh faces, so island topology is the authored
   topology; generated/subdivided geometry must be baked first.
@@ -143,7 +138,7 @@ validates names, domains, counts, masks and finiteness), propagate
 through modeling edits and Boolean results (merged from both
 operands through face origins), and copy on object duplicate.
 Subdivided/generated geometry rejects attribute authoring until
-baked. Interchange export of named attributes remains open.
+baked. Interchange export of named attributes is covered below.
 
 Large-mesh hot paths are near-linear: seam edges via one sorted
 edge-face record pass, distortion overlap via a UV-space uniform
@@ -158,3 +153,43 @@ Measured on the shared VM (Blood v0.0.22, `-O3`, bench medians, not
 dedicated-hardware p95): 32,768-face grid seam edges ~6.9 ms,
 distortion overlap ~77.9 ms, duplicate faces ~1.4 ms, shell census
 ~8.4 ms; 2,048-face conformal unwrap ~73.6 ms.
+
+## Channels through generated geometry and interchange (acceptance depth)
+
+Authored channels stay on the cage mesh and are never baked into
+generated geometry. `Scene.evaluated_attributes` (protocol
+`attribute.evaluated`, read-only) derives the channel set for the
+evaluated mesh on demand, one Loop pass at a time in
+`loop_subdivide_creased` vertex/face order: vertex channels keep
+original values and average edge endpoints (unauthored unless both
+endpoints are authored), corner channels average each face's own
+corners so seam discontinuities survive, and face channels copy to
+all four children. Cage channels remain editable while subdivided
+(counts always match the cage), lowering the level restores the
+exact cage set, and `attribute_set_digest` pins a set for
+round-trip comparison.
+
+Interchange preserves named channels without destructive baking:
+
+- USDA primvars keep the original domain (vertex / faceVarying /
+  uniform) plus authored masks, now including subdivided objects
+  whose primvars carry the evaluated channels.
+- glTF exports every channel as a per-corner custom attribute
+  `_NAME` (SCALAR/VEC3, unauthored corners zero) on each primitive,
+  with mesh extras `blood_attributes` records carrying the exact
+  name, kind, source domain and per-corner authored mask. Import
+  reconstructs corner-domain channels with values and masks
+  preserved per corner (glTF primitives are corner-expanded, so
+  vertex/face domains normalize to corner); external `_NAME`
+  attributes and `COLOR_0` import as authored corner channels.
+  Malformed extras or a channel missing from a primitive reject
+  the import atomically.
+- Scene JSON (`blood-scene/1`) carries exact domains, values and
+  masks in an `attributes` record, omitted when empty so
+  attribute-free documents stay byte-identical.
+
+Remaining gaps: OBJ/PLY/STL still drop named channels (declared in
+`io.losses`); modifier/cloner-generated topology beyond
+subdivision does not yet derive channels; independent visual
+review and dedicated-hardware timing remain open.
+
