@@ -128,3 +128,4 @@ attributes propagate through modeling edits (`fill_holes`,
 `collapse_edge`, `simplify_mesh`, `repair_mesh`) via the attribute
 remap; if propagation cannot align values with the new topology the
 attribute set is cleared rather than left misaligned.
+
