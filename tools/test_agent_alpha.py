@@ -1085,6 +1085,65 @@ class Character2(unittest.TestCase):
         self.assertEqual(out[4]["result"]["width"], 32)
         self.assertIn("result", out[5])
 
+    def test_camera_slice3_ops(self):
+        # M17 slice 3 (#160): stereo/360 GI + temporal, rolling
+        # scene motion, flare in jobs and streams.
+        def serve(lines):
+            proc = run_engine(["serve"], "\n".join(
+                json.dumps(x) for x in lines) + "\n")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return [json.loads(x) for x in proc.stdout.splitlines()]
+
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params}
+
+        flare = {"flare_strength": 1.0, "flare_threshold": 0.05}
+        stereo_gi = {"width": 16, "height": 12, "physical_camera": flare,
+                     "camera_output": "stereo_sbs",
+                     "stereo_baseline_m": 0.3,
+                     "gi_bounces": 1, "gi_samples": 4, "format": "ppm"}
+        out = serve([
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [2, 2, 2],
+                  "origin": [0, 0, -5]}),
+            call(2, "render.image", stereo_gi),
+            call(3, "job.submit",
+                 {"method": "render.image", "chunk_size": 5,
+                  "params": stereo_gi}),
+            call(4, "job.poll", {"job": 1, "chunks": 64}),
+            call(5, "observe.buffers",
+                 {"width": 24, "height": 12, "physical_camera": {},
+                  "camera_output": "equirect",
+                  "shutter_seconds": 0.1, "temporal_samples": 2,
+                  "buffers": ["motion_vectors"]}),
+            call(6, "render.image",
+                 {"width": 16, "height": 12,
+                  "physical_camera": {"rolling_readout_s": 0.2},
+                  "camera_output": "rolling_shutter",
+                  "gi_bounces": 1, "gi_samples": 4,
+                  "shutter_seconds": 0.05, "temporal_samples": 2}),
+            call(7, "stream.open",
+                 {"kind": "observe", "chunk_units": 5, "window": 4,
+                  "params": {"width": 16, "height": 12,
+                             "physical_camera": flare,
+                             "camera_output": "stereo_tb",
+                             "buffers": ["rgb"]}}),
+            call(8, "stream.next", {"stream": 1, "count": 4}),
+        ])
+        for item in out:
+            self.assertIn("result", item, item)
+        self.assertEqual(out[1]["result"]["width"], 32)
+        job_result = out[3]["result"]["result"]
+        self.assertEqual(job_result["width"], 32)
+        self.assertEqual(job_result["mean_rgb"],
+                         out[1]["result"]["mean_rgb"])
+        self.assertEqual(len(out[4]["result"]["motion_vectors"]), 24 * 12)
+        chunks = out[7]["result"]["chunks"]
+        self.assertTrue(chunks)
+        self.assertEqual(chunks[0]["width"], 16)
+        self.assertEqual(len(chunks[0]["buffers"]["rgb"]), 5 * 16)
+
 
 class RenderSlice4(unittest.TestCase):
     """M16 slice 4 (#159) over the real serve transport."""

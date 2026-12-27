@@ -1597,7 +1597,7 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("animation", "integer|null", false, "Animation ID evaluated at subframe times (temporal renders)")
             param("cloners", "array", false, "Cloner IDs re-evaluated at subframe times (max 64, no duplicates)")
             param("particles", "array", false, "Particle system IDs evaluated to time (subframe times when temporal) and rendered/composited by render mode (max 64, no duplicates; M21 slice 2)")
-            param("camera_output", "string", false, "M17 slice 2 dedicated output: mono (default) | stereo_sbs | stereo_tb | anaglyph | equirect | equirect_stereo | rolling_shutter; needs physical_camera/camera_id, still path only (not GI/temporal/volumes/particles/jobs)")
+            param("camera_output", "string", false, "M17 dedicated output: mono (default) | stereo_sbs | stereo_tb | anaglyph | equirect | equirect_stereo | rolling_shutter; needs physical_camera/camera_id; combines with GI and temporal (slice 3), rolling evaluates scene motion over rolling_readout_s; not volumes")
             param("stereo_baseline_m", "number", false, "Stereo baseline meters 0.001..10 (default 0.065)")
             param("stereo_convergence_m", "number", false, "Stereo convergence distance meters (default physical camera focus distance)")
             param("rolling_camera_end", "object", false, "Physical camera at readout end for camera_output rolling_shutter (default: same camera, global shutter)")
@@ -1635,7 +1635,7 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("animation", "integer|null", false, "Animation ID evaluated at subframe times (temporal renders)")
             param("cloners", "array", false, "Cloner IDs re-evaluated at subframe times (max 64, no duplicates)")
             param("particles", "array", false, "Particle system IDs evaluated to time (subframe times when temporal) and rendered/composited by render mode (max 64, no duplicates; M21 slice 2)")
-            param("camera_output", "string", false, "M17 slice 2 dedicated output: mono (default) | stereo_sbs | stereo_tb | anaglyph | equirect | equirect_stereo | rolling_shutter; needs physical_camera/camera_id, still path only")
+            param("camera_output", "string", false, "M17 dedicated output: mono (default) | stereo_sbs | stereo_tb | anaglyph | equirect | equirect_stereo | rolling_shutter; needs physical_camera/camera_id; combines with GI and temporal (slice 3)")
             param("stereo_baseline_m", "number", false, "Stereo baseline meters 0.001..10 (default 0.065)")
             param("stereo_convergence_m", "number", false, "Stereo convergence distance meters (default focus distance)")
             param("rolling_camera_end", "object", false, "Physical camera at readout end for rolling_shutter output")
@@ -6700,7 +6700,7 @@ struct RenderRequest {
     priv volumes: bool
     // M17 slice 2 dedicated camera output: 0 mono, 1 stereo_sbs,
     // 2 stereo_tb, 3 anaglyph, 4 equirect, 5 equirect_stereo,
-    // 6 rolling_shutter. Still path only.
+    // 6 rolling_shutter. Combines with GI/temporal (slice 3).
     priv camera_output: u64
     priv stereo_baseline_m: f64
     priv stereo_convergence_m: Option<f64>
@@ -7462,6 +7462,36 @@ fn evaluate_render_particles(mut staged: Scene, request: RenderRequest) -> bool 
     true
 }
 
+/// Pixel multiplier of a dedicated output vs per-eye settings
+/// (budget accounting: stereo layouts render two eyes).
+fn camera_output_factor(output: u64) -> u64 {
+    if output == 1 || output == 2 || output == 5 { return 2 }
+    1
+}
+
+fn camera_without_flare(camera: PhysicalCamera) -> PhysicalCamera {
+    let plain = camera
+    plain.flare_strength = 0.0
+    plain
+}
+
+/// Denoise (when authored) then flare: flare is a lens effect
+/// over the finished frame, so it lands after denoising in
+/// one-shot, job assembly and streams alike. Callers render with
+/// flare stripped when denoising, so this never double-applies.
+fn finish_gi_result(request: RenderRequest, move result: GiImage, camera: Option<PhysicalCamera>, flare_pending: bool) -> (GiImage, Option<(f64, f64)>) {
+    let denoised = apply_gi_denoise(request.clone(), move result)
+    let finished = denoised.0
+    if flare_pending {
+        if camera is .Some(physical) {
+            if apply_flare_to_gi(move finished.clone(), request.camera_output, physical) is .Some(flared) {
+                return (flared, denoised.1)
+            }
+        }
+    }
+    (finished, denoised.1)
+}
+
 fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Option<ProtocolError>) {
     let decoded = decode_render_request(s, params.clone())
     if decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
@@ -7489,8 +7519,11 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
         // Slice 3 combines GI with temporal motion blur / DoF and
         // physical cameras, emissive/portal sampling, adaptive
         // allocation, cryptomatte coverage and denoising.
-        if request.camera_output != 0 && (render_request_gi(request.clone()) || render_request_temporal(request.clone()) || wants_motion || request.volumes || request.particles.len() > 0) {
-            return (.None, .Some(invalid_params("camera_output stereo/equirect/rolling_shutter is still-path only (not GI/temporal/volumes/particles)")))
+        if request.camera_output != 0 && request.volumes && resolve_gi(request.clone()).is_none() {
+            return (.None, .Some(invalid_params("camera_output with volumes needs GI (gi_bounces/gi_samples) so volumetrics scatter in the path tracer")))
+        }
+        if (request.camera_output == 4 || request.camera_output == 5) && request.particles.len() > 0 {
+            return (.None, .Some(invalid_params("particles with equirect camera_output are not composited spherically yet; use stereo/rolling or mono")))
         }
         if request.gi_temporal_denoise {
             return (.None, .Some(invalid_params("gi_temporal_denoise needs a frame sequence (render.sequence); single frames have no history")))
@@ -7507,17 +7540,31 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
                 }
                 if spec is .Some(resolved) {
                     let effective_temporal = if resolved.shutter_seconds == 0.0 { 1 } else { resolved.temporal_samples }
-                    if settings.width * settings.height * settings.samples * resolved.aperture_samples * gi.path_samples * effective_temporal > 1048576 {
+                    if settings.width * settings.height * camera_output_factor(request.camera_output) * settings.samples * resolved.aperture_samples * gi.path_samples * effective_temporal > 1048576 {
                         return (.None, .Some(invalid_params("protocol GI budget: width * height * samples * aperture_samples * gi_samples * temporal_samples <= 1048576")))
                     }
                     if temporal_physical_camera(request.clone()) is .Some(physical) {
                         let staged = s.clone()
-                        if (if request.particles.len() > 0 {
-                            staged.render_temporal_gi_frame_particles(request.time, physical, .None, request.lights.clone(), settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), request.camera_id, request.particles.clone())
+                        let render_camera = if request.gi_denoise { camera_without_flare(physical) } else { physical }
+                        let convergence = physical.focus_distance_m
+                        if request.stereo_convergence_m is .Some(value) { convergence = value }
+                        let readout = if physical.rolling_readout_s > 0.0 { physical.rolling_readout_s } else { resolved.shutter_seconds }
+                        let end_camera = render_camera
+                        if request.rolling_camera_end is .Some(decoded) { end_camera = if request.gi_denoise { camera_without_flare(decoded) } else { decoded } }
+                        if (if request.camera_output == 1 || request.camera_output == 2 || request.camera_output == 3 {
+                            staged.render_stereo_temporal_gi(request.time, render_camera, request.camera_id, request.stereo_baseline_m, convergence, request.camera_output - 1, request.lights.clone(), settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), request.particles.clone())
+                        } else if request.camera_output == 4 {
+                            staged.render_equirect_temporal_gi(request.time, render_camera, request.camera_id, request.lights.clone(), settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), request.particles.clone())
+                        } else if request.camera_output == 5 {
+                            staged.render_equirect_stereo_temporal_gi(request.time, render_camera, request.camera_id, request.stereo_baseline_m, request.lights.clone(), settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), request.particles.clone())
+                        } else if request.camera_output == 6 {
+                            staged.render_rolling_shutter_temporal_gi(render_camera, end_camera, request.time, readout, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), request.particles.clone(), request.lights.clone(), settings)
+                        } else if request.particles.len() > 0 {
+                            staged.render_temporal_gi_frame_particles(request.time, render_camera, .None, request.lights.clone(), settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), request.camera_id, request.particles.clone())
                         } else {
-                            staged.render_temporal_gi_frame_systems(request.time, physical, .None, request.lights.clone(), settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), request.camera_id)
+                            staged.render_temporal_gi_frame_systems(request.time, render_camera, .None, request.lights.clone(), settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), request.camera_id)
                         }) is .Some(frame) {
-                            let denoised = apply_gi_denoise(request.clone(), move frame.gi.clone())
+                            let denoised = finish_gi_result(request.clone(), move frame.gi.clone(), .Some(physical), request.gi_denoise)
                             let result = denoised.0
                             result.image.revision = s.revision()
                             let temporal_image = TemporalImage {
@@ -7538,7 +7585,7 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
                     return (.None, .Some(invalid_params("temporal GI render needs a perspective camera or physical_camera/camera_id")))
                 }
             }
-            if settings.width * settings.height * settings.samples * aperture * gi.path_samples > 1048576 {
+            if settings.width * settings.height * camera_output_factor(request.camera_output) * settings.samples * aperture * gi.path_samples > 1048576 {
                 return (.None, .Some(invalid_params("protocol GI budget: width * height * samples * aperture_samples * gi_samples <= 1048576")))
             }
             let staged = s.clone()
@@ -7547,15 +7594,39 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
                     return (.None, .Some(rejected("particle evaluation rejected (time >= 0); scene unchanged")))
                 }
             }
-            let rendered: Option<GiImage> = if request.physical is .Some(physical) {
-                staged.render_image_gi_physical(physical, aperture, request.lights.clone(), settings, gi, request.gi_portals.clone())
+            let rendered: Option<GiImage> = if request.camera_output != 0 {
+                if request.physical is .Some(physical) {
+                    let render_camera = if request.gi_denoise { camera_without_flare(physical) } else { physical }
+                    let convergence = physical.focus_distance_m
+                    if request.stereo_convergence_m is .Some(value) { convergence = value }
+                    if request.camera_output == 6 {
+                        let end_camera = render_camera
+                        if request.rolling_camera_end is .Some(decoded) { end_camera = if request.gi_denoise { camera_without_flare(decoded) } else { decoded } }
+                        staged.render_rolling_shutter_gi_animated(render_camera, end_camera, request.time, physical.rolling_readout_s, request.animation, request.cloners.clone(), request.particles.clone(), aperture, request.lights.clone(), settings, gi, request.gi_portals.clone())
+                    } else if evaluate_render_particles(mut staged, request.clone()) {
+                        if request.camera_output == 1 || request.camera_output == 2 || request.camera_output == 3 {
+                            staged.render_stereo_gi(render_camera, request.stereo_baseline_m, convergence, request.camera_output - 1, aperture, request.lights.clone(), settings, gi, request.gi_portals.clone())
+                        } else if request.camera_output == 4 {
+                            staged.render_image_gi_equirect(render_camera, request.lights.clone(), settings, gi, request.gi_portals.clone())
+                        } else {
+                            staged.render_equirect_stereo_gi(render_camera, request.stereo_baseline_m, request.lights.clone(), settings, gi, request.gi_portals.clone())
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else if request.physical is .Some(physical) {
+                let render_camera = if request.gi_denoise { camera_without_flare(physical) } else { physical }
+                staged.render_image_gi_physical(render_camera, aperture, request.lights.clone(), settings, gi, request.gi_portals.clone())
             } else {
                 staged.render_image_gi_portals(request.camera, request.lights.clone(), settings, gi, request.gi_portals.clone())
             }
             if rendered is .Some(result) {
-                let denoised = apply_gi_denoise(request.clone(), move result)
+                let denoised = finish_gi_result(request.clone(), move result, request.physical, request.gi_denoise)
                 let gi_result = denoised.0
-                if request.particles.len() > 0 {
+                if request.particles.len() > 0 && request.camera_output == 0 {
                     if staged.composite_particles(move gi_result.image.clone(), request.camera, request.particles.clone(), 1.0) is .Some(composited) {
                         for i in 0..composited.pixels.len() {
                             let delta = composited.pixels[i].rgb.sub(gi_result.image.pixels[i].rgb)
@@ -7582,12 +7653,27 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
             }
             if spec is .Some(resolved) {
                 let settings = request.settings
-                if settings.width * settings.height * resolved.joint_samples(settings.samples) > 4194304 {
+                if settings.width * settings.height * camera_output_factor(request.camera_output) * resolved.joint_samples(settings.samples) > 4194304 {
                     return (.None, .Some(invalid_params("protocol temporal budget: width * height * samples * temporal_samples * aperture_samples <= 4194304")))
                 }
                 if temporal_physical_camera(request.clone()) is .Some(physical) {
                     let staged = s.clone()
-                    if staged.render_temporal_frame_systems(request.time, physical, .None, request.lights.clone(), settings, resolved, request.animation, request.cloners.clone(), request.particles.clone(), request.camera_id) is .Some(frame) {
+                    let convergence = physical.focus_distance_m
+                    if request.stereo_convergence_m is .Some(value) { convergence = value }
+                    let readout = if physical.rolling_readout_s > 0.0 { physical.rolling_readout_s } else { resolved.shutter_seconds }
+                    let end_camera = physical
+                    if request.rolling_camera_end is .Some(decoded) { end_camera = decoded }
+                    if (if request.camera_output == 1 || request.camera_output == 2 || request.camera_output == 3 {
+                        staged.render_stereo_temporal(request.time, physical, request.camera_id, request.stereo_baseline_m, convergence, request.camera_output - 1, request.lights.clone(), settings, resolved, request.animation, request.cloners.clone(), request.particles.clone())
+                    } else if request.camera_output == 4 {
+                        staged.render_equirect_temporal(request.time, physical, request.camera_id, request.lights.clone(), settings, resolved, request.animation, request.cloners.clone(), request.particles.clone())
+                    } else if request.camera_output == 5 {
+                        staged.render_equirect_stereo_temporal(request.time, physical, request.camera_id, request.stereo_baseline_m, request.lights.clone(), settings, resolved, request.animation, request.cloners.clone(), request.particles.clone())
+                    } else if request.camera_output == 6 {
+                        staged.render_rolling_shutter_temporal(physical, end_camera, request.time, readout, resolved, request.animation, request.cloners.clone(), request.particles.clone(), request.lights.clone(), settings)
+                    } else {
+                        staged.render_temporal_frame_systems(request.time, physical, .None, request.lights.clone(), settings, resolved, request.animation, request.cloners.clone(), request.particles.clone(), request.camera_id)
+                    }) is .Some(frame) {
                         // Observation identity binds to the live
                         // authored revision; subframe evaluation
                         // on the staged clone is derived state.
@@ -7602,8 +7688,17 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
         if request.volumes && request.physical.is_some() {
             return (.None, .Some(invalid_params("volumes compositing is not supported with physical_camera/camera_id yet")))
         }
+        if request.camera_output != 0 && request.particles.len() > 0 && request.animation.is_none() && request.cloners.len() == 0 {
+            // Still dedicated outputs render evaluated scene
+            // geometry; particle sprites need temporal/GI paths.
+            // (Animation/cloners present still routes rolling
+            // scene motion below with particles evaluated.)
+            if request.camera_output != 6 {
+                return (.None, .Some(invalid_params("particles with still camera_output need temporal or GI options")))
+            }
+        }
         let staged = s.clone()
-        if request.particles.len() > 0 {
+        if request.particles.len() > 0 || request.camera_output != 0 {
             if !evaluate_render_particles(mut staged, request.clone()) {
                 return (.None, .Some(rejected("particle evaluation rejected (time >= 0); scene unchanged")))
             }
@@ -7625,7 +7720,14 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
                 } else {
                     let end_camera = physical
                     if request.rolling_camera_end is .Some(decoded) { end_camera = decoded }
-                    staged.render_rolling_shutter(physical, end_camera, request.lights.clone(), request.settings)
+                    if request.animation.is_some() || request.cloners.len() > 0 || request.particles.len() > 0 {
+                        // Scene motion during readout: top row at
+                        // request time, bottom row one readout
+                        // later (rolling_readout_s).
+                        s.render_rolling_shutter_animated(physical, end_camera, request.time, physical.rolling_readout_s, request.animation, request.cloners.clone(), request.particles.clone(), request.lights.clone(), request.settings)
+                    } else {
+                        staged.render_rolling_shutter(physical, end_camera, request.lights.clone(), request.settings)
+                    }
                 }
             } else {
                 .None
@@ -7638,7 +7740,7 @@ fn execute_render(s: Scene, params: Json, observe: bool) -> (Option<Json>, Optio
             staged.render_image(request.camera, request.lights.clone(), request.settings)
         }
         if image is .Some(rendered) {
-            if request.particles.len() > 0 {
+            if request.particles.len() > 0 && request.camera_output == 0 {
                 if staged.composite_particles(move rendered, request.camera, request.particles.clone(), 1.0) is .Some(composited) {
                     composited.revision = s.revision()
                     return render_result_json(s, composited, request.camera, params, observe, .None, .None, .None)
