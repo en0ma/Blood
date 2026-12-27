@@ -48,7 +48,7 @@ declared hypothesis:
 
 Generation modes: `spline` (editable profile asset), `extrude`
 (closed profiles, depth along the plane normal or away from
-camera), `sweep` (tube linework of `tube_radius`), `card` (crop
+camera; open strokes in a layered sketch stay spline-only), `sweep` (tube linework of `tube_radius`), `card` (crop
 rectangle as a closed profile), `none` (world points only).
 Results link every created spline/generator/object back to its
 source layer and stroke name, include world points and UVs in crop
