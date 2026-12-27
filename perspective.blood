@@ -1,0 +1,937 @@
+namespace spatial
+
+// M30 perspective construction and screen-space geometry (issue #195).
+//
+// Read-only perspective measurement over the calibrated PhysicalCamera
+// (#160): finite and infinite vanishing points in homogeneous image
+// coordinates, horizon lines derived from a ground-plane orientation
+// (independent of camera height), one-/two-/three-point classification
+// of an explicitly declared orthogonal triad, frustum-clipped segment
+// measurement (world length, projected span, foreshortening reported
+// separately), vector overlays, unprojection by axial depth or plane
+// intersection, and recovery of a vanishing point / focal length from
+// image lines and orthogonal vanishing points.
+//
+// Conventions: guides are computed in undistorted sensor space (the
+// space camera.project reports before distortion is re-applied is the
+// normalized ideal; vanishing points additionally carry display
+// coordinates with distortion applied when that mapping is bounded).
+// A distant vanishing point is never clamped to the viewport: finite
+// points report their true pixel coordinates however far offscreen,
+// and points at infinity report a unit image direction with
+// homogeneous w = 0. Missing depth, near-parallel plane intersections
+// and ambiguous axes return explicit unknown status, never a guess.
+// Orthographic projection is handled separately: parallel world
+// directions stay parallel, so every vanishing point is infinite.
+
+/// Default angular tolerance (radians) for treating a direction as
+/// parallel to the image plane, i.e. its vanishing point at infinity.
+pub fn perspective_default_tolerance_rad() -> f64 { 0.000001 }
+
+fn persp_finite3(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn persp_dims_ok(width: u64, height: u64) -> bool {
+    width > 0 && height > 0 && width <= 16384 && height <= 16384
+}
+
+// Pixel intrinsics, mirroring camera.blood (effective focal, squeeze,
+// film shift) so perspective guides agree with camera.project.
+fn persp_fx(c: PhysicalCamera, width: u64) -> f64 {
+    c.effective_focal_mm() / c.sensor_width_mm * width.to_f64()
+}
+
+fn persp_fy(c: PhysicalCamera, height: u64) -> f64 {
+    c.effective_focal_mm() / c.sensor_height_mm * height.to_f64()
+}
+
+fn persp_principal(c: PhysicalCamera, width: u64, height: u64) -> (f64, f64) {
+    let cx = width.to_f64() / 2.0 + c.shift_x_mm / c.sensor_width_mm * width.to_f64()
+    let cy = height.to_f64() / 2.0 - c.shift_y_mm / c.sensor_height_mm * height.to_f64()
+    (cx, cy)
+}
+
+/// World direction in camera-local coordinates (rotation only; the
+/// camera translation never moves a vanishing point).
+fn persp_local_direction(c: PhysicalCamera, direction: Vec3) -> Option<Vec3> {
+    if !persp_finite3(direction) { return .None }
+    if direction.unit() is .Some(unit) {
+        if c.pose() is .Some(pose) {
+            if pose.inverse() is .Some(inverse) {
+                return inverse.vector(unit).unit()
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct VanishingPoint {
+    /// False when the direction is parallel to the image plane within
+    /// the angular tolerance: the point is at infinity and u/v are
+    /// meaningless (reported as 0, never clamped into the viewport).
+    pub finite: bool
+    /// Undistorted pixel coordinates (true position, may be far
+    /// offscreen; only meaningful when finite).
+    pub u: f64
+    pub v: f64
+    /// Display pixel coordinates with lens distortion applied.
+    /// display_valid is false when the undistorted point is so far
+    /// off-axis that the distortion polynomial is not trustworthy.
+    pub display_u: f64
+    pub display_v: f64
+    pub display_valid: bool
+    /// Homogeneous image coordinates: pixel = (hx/hw, hy/hw) when
+    /// hw != 0; at infinity (hx, hy) is the image direction.
+    pub homogeneous_x: f64
+    pub homogeneous_y: f64
+    pub homogeneous_w: f64
+    /// Unit image-space direction from the principal point toward the
+    /// vanishing point (the direction itself when infinite).
+    pub image_dir_x: f64
+    pub image_dir_y: f64
+    /// Signed forward component of the unit direction (-local z):
+    /// 1 looking straight along it, 0 parallel to the image plane,
+    /// negative when it points behind the camera (the vanishing
+    /// point is still well defined and identical for -direction).
+    pub forward: f64
+    /// Conditioning in [0, 1]: |forward|. Near 0 the pixel position
+    /// is ill-conditioned and moves a long way per degree.
+    pub conditioning: f64
+    pub in_frame: bool
+    /// Undistorted normalized sensor coordinates of the finite point.
+    pub normalized_x: f64
+    pub normalized_y: f64
+}
+
+/// Vanishing point of a world direction through a physical camera.
+/// tolerance_rad is the angular band around the image plane treated
+/// as infinite; pass perspective_default_tolerance_rad() normally.
+pub fn PhysicalCamera.vanishing_point(c: PhysicalCamera, direction: Vec3, width: u64, height: u64, tolerance_rad: f64) -> Option<VanishingPoint> {
+    if !persp_dims_ok(width, height) { return .None }
+    if !tolerance_rad.is_finite() || tolerance_rad < 0.0 || tolerance_rad > 0.5 { return .None }
+    if persp_local_direction(c, direction) is .Some(local) {
+        let fx = persp_fx(c, width)
+        let fy = persp_fy(c, height)
+        let principal = persp_principal(c, width, height)
+        let forward = 0.0 - local.z
+        // Homogeneous pixel coordinates, exact for finite and
+        // infinite points alike.
+        let hx = principal.0 * forward + fx * local.x / c.anamorphic_squeeze
+        let hy = principal.1 * forward - fy * local.y
+        let dir_x = fx * local.x / c.anamorphic_squeeze
+        let dir_y = 0.0 - fy * local.y
+        let dir_len = (dir_x * dir_x + dir_y * dir_y).sqrt()
+        let image_dir_x = if dir_len > 0.0 { dir_x / dir_len } else { 0.0 }
+        let image_dir_y = if dir_len > 0.0 { dir_y / dir_len } else { 0.0 }
+        let finite = forward.abs() > tolerance_rad.sin()
+        if !finite {
+            return .Some(VanishingPoint {
+                finite: false, u: 0.0, v: 0.0
+                display_u: 0.0, display_v: 0.0, display_valid: false
+                homogeneous_x: hx, homogeneous_y: hy, homogeneous_w: 0.0
+                image_dir_x: image_dir_x, image_dir_y: image_dir_y
+                forward: forward, conditioning: forward.abs()
+                in_frame: false, normalized_x: 0.0, normalized_y: 0.0
+            })
+        }
+        let u = hx / forward
+        let v = hy / forward
+        let normalized_x = local.x / (forward * c.anamorphic_squeeze)
+        let normalized_y = local.y / forward
+        // Distortion is a polynomial in normalized coordinates; far
+        // off-axis it folds, so only report display coordinates in
+        // the bounded region where the model is meaningful.
+        let display_valid = normalized_x.abs() <= 4.0 && normalized_y.abs() <= 4.0
+        let display_u = u
+        let display_v = v
+        if display_valid {
+            let distorted = c.distort_normalized(normalized_x, normalized_y)
+            display_u = principal.0 + fx * distorted.0
+            display_v = principal.1 - fy * distorted.1
+        }
+        return .Some(VanishingPoint {
+            finite: true, u: u, v: v
+            display_u: display_u, display_v: display_v, display_valid: display_valid
+            homogeneous_x: hx, homogeneous_y: hy, homogeneous_w: forward
+            image_dir_x: image_dir_x, image_dir_y: image_dir_y
+            forward: forward, conditioning: forward.abs()
+            in_frame: u >= 0.0 && u <= width.to_f64() && v >= 0.0 && v <= height.to_f64()
+            normalized_x: normalized_x, normalized_y: normalized_y
+        })
+    }
+    .None
+}
+
+/// Orthographic vanishing point: parallel directions stay parallel,
+/// so the point is always at infinity with the projected direction.
+/// ortho_width is the world width spanned by the image width.
+pub fn PhysicalCamera.vanishing_point_ortho(c: PhysicalCamera, direction: Vec3, width: u64, height: u64, ortho_width: f64) -> Option<VanishingPoint> {
+    if !persp_dims_ok(width, height) { return .None }
+    if !ortho_width.is_finite() || ortho_width <= 0.0 { return .None }
+    if persp_local_direction(c, direction) is .Some(local) {
+        let scale = width.to_f64() / ortho_width
+        let dir_x = local.x * scale
+        let dir_y = 0.0 - local.y * scale
+        let dir_len = (dir_x * dir_x + dir_y * dir_y).sqrt()
+        // A direction along the view axis projects to a point: its
+        // image direction is undefined, reported as (0, 0).
+        let image_dir_x = if dir_len > 0.0 { dir_x / dir_len } else { 0.0 }
+        let image_dir_y = if dir_len > 0.0 { dir_y / dir_len } else { 0.0 }
+        return .Some(VanishingPoint {
+            finite: false, u: 0.0, v: 0.0
+            display_u: 0.0, display_v: 0.0, display_valid: false
+            homogeneous_x: dir_x, homogeneous_y: dir_y, homogeneous_w: 0.0
+            image_dir_x: image_dir_x, image_dir_y: image_dir_y
+            forward: 0.0 - local.z, conditioning: 0.0
+            in_frame: false, normalized_x: 0.0, normalized_y: 0.0
+        })
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct HorizonLine {
+    /// False when the camera looks along the ground normal (straight
+    /// down/up): the horizon is at infinity and no line exists.
+    pub valid: bool
+    /// Normalized line a*u + b*v + c = 0 in pixel coordinates,
+    /// (a, b) unit length.
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    /// Direction angle of the line in image space, (-pi/2, pi/2].
+    /// Non-zero means a rolled horizon.
+    pub angle_rad: f64
+    /// v coordinate of the horizon at the image center column;
+    /// has_center_v is false for a (near-)vertical horizon.
+    pub center_v: f64
+    pub has_center_v: bool
+    /// Segment of the line clipped to the viewport, for overlays.
+    /// has_segment is false when the line misses the viewport.
+    pub seg_x0: f64
+    pub seg_y0: f64
+    pub seg_x1: f64
+    pub seg_y1: f64
+    pub has_segment: bool
+    /// Conditioning in [0, 1]: sine of the angle between the view
+    /// axis and the ground plane. Near 0 (looking along the normal)
+    /// the horizon position is ill-conditioned.
+    pub conditioning: f64
+}
+
+fn persp_horizon_from_line(a: f64, b: f64, c: f64, width: u64, height: u64, conditioning: f64) -> HorizonLine {
+    let norm = (a * a + b * b).sqrt()
+    if !(norm > 0.0) || !norm.is_finite() {
+        return HorizonLine {
+            valid: false, a: 0.0, b: 0.0, c: 0.0, angle_rad: 0.0
+            center_v: 0.0, has_center_v: false
+            seg_x0: 0.0, seg_y0: 0.0, seg_x1: 0.0, seg_y1: 0.0
+            has_segment: false, conditioning: conditioning
+        }
+    }
+    let na = a / norm
+    let nb = b / norm
+    let nc = c / norm
+    // Line direction (-b, a); fold the angle into (-pi/2, pi/2].
+    let angle = (na).atan2(0.0 - nb)
+    if angle > std.f64.PI / 2.0 { angle -= std.f64.PI }
+    if angle <= 0.0 - std.f64.PI / 2.0 { angle += std.f64.PI }
+    let has_center_v = nb.abs() > 0.000000001
+    let center_v = if has_center_v { (0.0 - nc - na * width.to_f64() / 2.0) / nb } else { 0.0 }
+    // Clip the line to the viewport rectangle by edge intersection.
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let px: Vec<f64> = []
+    let py: Vec<f64> = []
+    if nb.abs() > 0.000000001 {
+        let v0 = (0.0 - nc) / nb
+        if v0 >= 0.0 && v0 <= h { px.push(0.0); py.push(v0) }
+        let v1 = (0.0 - nc - na * w) / nb
+        if v1 >= 0.0 && v1 <= h { px.push(w); py.push(v1) }
+    }
+    if na.abs() > 0.000000001 {
+        let u0 = (0.0 - nc) / na
+        if u0 > 0.0 && u0 < w { px.push(u0); py.push(0.0) }
+        let u1 = (0.0 - nc - nb * h) / na
+        if u1 > 0.0 && u1 < w { px.push(u1); py.push(h) }
+    }
+    let has_segment = px.len() >= 2
+    HorizonLine {
+        valid: true, a: na, b: nb, c: nc, angle_rad: angle
+        center_v: center_v, has_center_v: has_center_v
+        seg_x0: if has_segment { px[0] } else { 0.0 }
+        seg_y0: if has_segment { py[0] } else { 0.0 }
+        seg_x1: if has_segment { px[1] } else { 0.0 }
+        seg_y1: if has_segment { py[1] } else { 0.0 }
+        has_segment: has_segment, conditioning: conditioning
+    }
+}
+
+/// Horizon line for a ground plane with the given world normal.
+/// Derived from orientation alone: raising or lowering the camera
+/// does not move the horizon, only pitching/rolling does.
+pub fn PhysicalCamera.horizon(c: PhysicalCamera, ground_normal: Vec3, width: u64, height: u64) -> Option<HorizonLine> {
+    if !persp_dims_ok(width, height) { return .None }
+    if persp_local_direction(c, ground_normal) is .Some(n) {
+        // Image ray direction (xn*squeeze, yn, -1) is horizontal
+        // (perpendicular to the ground normal) exactly on the line
+        // n.x*squeeze*xn + n.y*yn - n.z = 0 in normalized coords.
+        let fx = persp_fx(c, width)
+        let fy = persp_fy(c, height)
+        let principal = persp_principal(c, width, height)
+        let a = n.x * c.anamorphic_squeeze / fx
+        let b = 0.0 - n.y / fy
+        let cc = 0.0 - n.x * c.anamorphic_squeeze * principal.0 / fx
+            + n.y * principal.1 / fy - n.z
+        // Sine of the angle between view axis and ground plane.
+        let conditioning = (n.x * n.x + n.y * n.y).sqrt()
+        return .Some(persp_horizon_from_line(a, b, cc, width, height, conditioning))
+    }
+    .None
+}
+
+/// Horizon through two finite vanishing points (recovery path).
+/// None when either point is infinite or they coincide.
+pub fn horizon_from_vanishing_points(p: VanishingPoint, q: VanishingPoint, width: u64, height: u64) -> Option<HorizonLine> {
+    if !persp_dims_ok(width, height) { return .None }
+    if !p.finite || !q.finite { return .None }
+    let dx = q.u - p.u
+    let dy = q.v - p.v
+    let length = (dx * dx + dy * dy).sqrt()
+    if !(length > 0.000001) { return .None }
+    // Line through p with direction (dx, dy): dy*u - dx*v + c = 0.
+    let a = dy
+    let b = 0.0 - dx
+    let cc = dx * p.v - dy * p.u
+    .Some(persp_horizon_from_line(a, b, cc, width, height, 1.0))
+}
+
+@derive(Copy)
+pub struct PerspectiveClass {
+    /// Number of finite vanishing points of the triad: 0..3, the
+    /// classic zero-/one-/two-/three-point perspective count.
+    pub points: u64
+    /// Bit i set when triad axis i has a finite vanishing point.
+    pub finite_mask: u64
+    /// Worst |forward| among the axes: near 0 one axis sits almost
+    /// parallel to the image plane and the count is fragile.
+    pub conditioning: f64
+    /// Max |dot| between axis pairs: 0 for a truly orthogonal triad.
+    pub orthogonality_residual: f64
+    /// True when an axis lies inside the tolerance band around the
+    /// image plane, so finite/infinite is ambiguous at this
+    /// tolerance and the count should not be trusted blindly.
+    pub ambiguous: bool
+    pub tolerance_rad: f64
+}
+
+/// Classify perspective from an explicitly declared orthogonal triad.
+pub fn PhysicalCamera.perspective_class(c: PhysicalCamera, axis0: Vec3, axis1: Vec3, axis2: Vec3, width: u64, height: u64, tolerance_rad: f64) -> Option<PerspectiveClass> {
+    if !persp_dims_ok(width, height) { return .None }
+    if !tolerance_rad.is_finite() || tolerance_rad < 0.0 || tolerance_rad > 0.5 { return .None }
+    let axes = [axis0, axis1, axis2]
+    let units: Vec<Vec3> = []
+    for i in 0..3 {
+        if !persp_finite3(axes[i]) { return .None }
+        if axes[i].unit() is .Some(unit) { units.push(unit) } else { return .None }
+    }
+    let residual = 0.0
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            let d = units[i].dot(units[j]).abs()
+            if d > residual { residual = d }
+        }
+    }
+    let points: u64 = 0
+    let mask: u64 = 0
+    let conditioning = 1.0
+    let ambiguous = false
+    let band = tolerance_rad.sin()
+    for i in 0..3 {
+        if c.vanishing_point(units[i], width, height, tolerance_rad) is .Some(vp) {
+            if vp.finite {
+                points += 1
+                if i == 0 { mask += 1 }
+                if i == 1 { mask += 2 }
+                if i == 2 { mask += 4 }
+            }
+            if vp.conditioning < conditioning { conditioning = vp.conditioning }
+            // Near the tolerance band edge the finite/infinite call
+            // flips with tiny pose changes. Exactly parallel
+            // (conditioning ~0) is certain, not ambiguous.
+            if vp.conditioning > band * 0.5 && vp.conditioning <= band * 2.0 { ambiguous = true }
+        } else { return .None }
+    }
+    .Some(PerspectiveClass {
+        points: points, finite_mask: mask, conditioning: conditioning
+        orthogonality_residual: residual, ambiguous: ambiguous
+        tolerance_rad: tolerance_rad
+    })
+}
+
+@derive(Copy)
+pub struct PerspectivePoint {
+    /// 0 visible in frame, 1 offscreen (in front, outside frame),
+    /// 2 behind camera, 3 inside near plane, 4 beyond far plane.
+    pub status: u64
+    /// Undistorted pixel coordinates; meaningful unless behind.
+    pub u: f64
+    pub v: f64
+    /// Axial depth from the eye plane, meters (negative behind).
+    pub depth: f64
+    pub ndc_x: f64
+    pub ndc_y: f64
+    pub in_frame: bool
+}
+
+/// Project a world point with explicit visibility classification;
+/// unlike camera.project this never collapses behind/offscreen/
+/// clipped into a bare None.
+pub fn PhysicalCamera.perspective_point(c: PhysicalCamera, world: Vec3, width: u64, height: u64) -> Option<PerspectivePoint> {
+    if !persp_dims_ok(width, height) || !persp_finite3(world) { return .None }
+    if c.pose() is .Some(pose) {
+        if pose.inverse() is .Some(inverse) {
+            let local = inverse.point(world)
+            let depth = 0.0 - local.z
+            if depth <= 0.0 {
+                return .Some(PerspectivePoint {
+                    status: 2, u: 0.0, v: 0.0, depth: depth
+                    ndc_x: 0.0, ndc_y: 0.0, in_frame: false
+                })
+            }
+            let fx = persp_fx(c, width)
+            let fy = persp_fy(c, height)
+            let principal = persp_principal(c, width, height)
+            let u = principal.0 + fx * local.x / (depth * c.anamorphic_squeeze)
+            let v = principal.1 - fy * local.y / depth
+            let in_frame = u >= 0.0 && u <= width.to_f64() && v >= 0.0 && v <= height.to_f64()
+            let status: u64 = if depth < c.near { 3 } else if depth > c.far { 4 } else if in_frame { 0 } else { 1 }
+            return .Some(PerspectivePoint {
+                status: status, u: u, v: v, depth: depth
+                ndc_x: 2.0 * u / width.to_f64() - 1.0
+                ndc_y: 1.0 - 2.0 * v / height.to_f64()
+                in_frame: in_frame
+            })
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct SegmentMeasure {
+    /// 0 fully visible, 1 clipped by the frustum, 2 entirely
+    /// behind/inside near, 3 misses the frustum in front.
+    pub status: u64
+    /// True world length of the authored segment, meters. Scene
+    /// scale is preserved: measurement never edits the segment.
+    pub world_length: f64
+    /// World length of the frustum-clipped portion.
+    pub clipped_length: f64
+    /// Projected span of the clipped portion, pixels.
+    pub span_px: f64
+    /// Image-space angle of the clipped segment, radians.
+    pub angle_rad: f64
+    /// Foreshortening ratio: projected px-per-meter divided by the
+    /// px-per-meter of a fronto-parallel segment at the clipped
+    /// midpoint depth. 1 = fronto-parallel, near 0 = pointing at
+    /// the camera.
+    pub foreshortening: f64
+    pub depth_min: f64
+    pub depth_max: f64
+    /// Clipped parameter range along a->b.
+    pub t0: f64
+    pub t1: f64
+    /// Undistorted pixel endpoints of the clipped portion.
+    pub u0: f64
+    pub v0: f64
+    pub u1: f64
+    pub v1: f64
+}
+
+/// Measure a world segment after clipping against the frustum
+/// (near/far and the four frame sides, undistorted space).
+pub fn PhysicalCamera.measure_segment(c: PhysicalCamera, a: Vec3, b: Vec3, width: u64, height: u64) -> Option<SegmentMeasure> {
+    if !persp_dims_ok(width, height) || !persp_finite3(a) || !persp_finite3(b) { return .None }
+    if c.pose() is .Some(pose) {
+        if pose.inverse() is .Some(inverse) {
+            let la = inverse.point(a)
+            let lb = inverse.point(b)
+            let world_length = b.sub(a).dot(b.sub(a)).sqrt()
+            let fx = persp_fx(c, width)
+            let fy = persp_fy(c, height)
+            let principal = persp_principal(c, width, height)
+            let w = width.to_f64()
+            let h = height.to_f64()
+            // Six frustum half-spaces f(p) >= 0 in camera-local
+            // coordinates, as (nx, ny, nz, constant).
+            let planes: Vec<(f64, f64, f64, f64)> = [
+                (0.0, 0.0, -1.0, 0.0 - c.near)
+                (0.0, 0.0, 1.0, c.far)
+                (1.0, 0.0, 0.0 - (principal.0 / fx) * c.anamorphic_squeeze, 0.0)
+                (-1.0, 0.0, 0.0 - ((w - principal.0) / fx) * c.anamorphic_squeeze, 0.0)
+                (0.0, -1.0, 0.0 - principal.1 / fy, 0.0)
+                (0.0, 1.0, 0.0 - (h - principal.1) / fy, 0.0)
+            ]
+            let t0 = 0.0
+            let t1 = 1.0
+            let visible = true
+            for i in 0..6 {
+                let plane = planes[i]
+                let fa = plane.0 * la.x + plane.1 * la.y + plane.2 * la.z + plane.3
+                let fb = plane.0 * lb.x + plane.1 * lb.y + plane.2 * lb.z + plane.3
+                let slope = fb - fa
+                if slope.abs() < 0.000000000001 {
+                    if fa < 0.0 { visible = false }
+                } else {
+                    let t = (0.0 - fa) / slope
+                    if slope > 0.0 {
+                        if t > t0 { t0 = t }
+                    } else {
+                        if t < t1 { t1 = t }
+                    }
+                }
+            }
+            if !visible || t0 > t1 {
+                let depth_a = 0.0 - la.z
+                let depth_b = 0.0 - lb.z
+                let status: u64 = if depth_a < c.near && depth_b < c.near { 2 } else { 3 }
+                return .Some(SegmentMeasure {
+                    status: status, world_length: world_length
+                    clipped_length: 0.0, span_px: 0.0, angle_rad: 0.0
+                    foreshortening: 0.0
+                    depth_min: depth_a.min(depth_b), depth_max: depth_a.max(depth_b)
+                    t0: t0, t1: t1, u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0
+                })
+            }
+            let ca = la.add(lb.sub(la).scale(t0))
+            let cb = la.add(lb.sub(la).scale(t1))
+            let depth_a = 0.0 - ca.z
+            let depth_b = 0.0 - cb.z
+            let u0 = principal.0 + fx * ca.x / (depth_a * c.anamorphic_squeeze)
+            let v0 = principal.1 - fy * ca.y / depth_a
+            let u1 = principal.0 + fx * cb.x / (depth_b * c.anamorphic_squeeze)
+            let v1 = principal.1 - fy * cb.y / depth_b
+            let span = ((u1 - u0) * (u1 - u0) + (v1 - v0) * (v1 - v0)).sqrt()
+            let clipped_length = world_length * (t1 - t0)
+            let depth_mid = (depth_a + depth_b) / 2.0
+            let foreshortening = if clipped_length > 0.0 && depth_mid > 0.0 {
+                (span / clipped_length) / (fx / depth_mid)
+            } else { 0.0 }
+            let status: u64 = if t0 == 0.0 && t1 == 1.0 { 0 } else { 1 }
+            return .Some(SegmentMeasure {
+                status: status, world_length: world_length
+                clipped_length: clipped_length, span_px: span
+                angle_rad: (v1 - v0).atan2(u1 - u0)
+                foreshortening: foreshortening
+                depth_min: depth_a.min(depth_b), depth_max: depth_a.max(depth_b)
+                t0: t0, t1: t1, u0: u0, v0: v0, u1: u1, v1: v1
+            })
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct OverlaySegment {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    /// 0 horizon, 1 vanishing-point direction indicator,
+    /// 2 axis guide through the anchor toward the vanishing point.
+    pub kind: u64
+    /// Index into the caller's direction list, or 0 for the horizon.
+    pub index: u64
+}
+
+/// Clip a 2D segment to the viewport rectangle; None when it misses.
+fn persp_clip_2d(x0: f64, y0: f64, x1: f64, y1: f64, width: u64, height: u64) -> Option<(f64, f64, f64, f64)> {
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let t0 = 0.0
+    let t1 = 1.0
+    let dx = x1 - x0
+    let dy = y1 - y0
+    // Liang-Barsky against the four sides.
+    let p = [0.0 - dx, dx, 0.0 - dy, dy]
+    let q = [x0, w - x0, y0, h - y0]
+    for i in 0..4 {
+        if p[i].abs() < 0.000000000001 {
+            if q[i] < 0.0 { return .None }
+        } else {
+            let t = q[i] / p[i]
+            if p[i] < 0.0 {
+                if t > t0 { t0 = t }
+            } else {
+                if t < t1 { t1 = t }
+            }
+            if t0 > t1 { return .None }
+        }
+    }
+    .Some((x0 + dx * t0, y0 + dy * t0, x0 + dx * t1, y0 + dy * t1))
+}
+
+/// Vector overlay: horizon segment, a direction indicator from the
+/// principal point toward each vanishing point (clipped to the
+/// viewport for drawing; the vanishing point itself is reported
+/// unclamped by vanishing_point), and axis guides through an
+/// optional world anchor converging on each vanishing point.
+pub fn PhysicalCamera.perspective_overlay(c: PhysicalCamera, directions: Vec<Vec3>, anchor: Vec3, has_anchor: bool, ground_normal: Vec3, has_ground: bool, width: u64, height: u64, tolerance_rad: f64) -> Vec<OverlaySegment> {
+    let overlay: Vec<OverlaySegment> = []
+    if !persp_dims_ok(width, height) || directions.len() > 64 { return overlay }
+    if has_ground {
+        if c.horizon(ground_normal, width, height) is .Some(horizon) {
+            if horizon.valid && horizon.has_segment {
+                overlay.push(OverlaySegment {
+                    x0: horizon.seg_x0, y0: horizon.seg_y0
+                    x1: horizon.seg_x1, y1: horizon.seg_y1
+                    kind: 0, index: 0
+                })
+            }
+        }
+    }
+    let principal = persp_principal(c, width, height)
+    let diagonal = (width.to_f64() * width.to_f64() + height.to_f64() * height.to_f64()).sqrt()
+    let anchor_u = principal.0
+    let anchor_v = principal.1
+    let anchor_ok = false
+    if has_anchor {
+        if c.perspective_point(anchor, width, height) is .Some(point) {
+            if point.status != 2 {
+                anchor_u = point.u
+                anchor_v = point.v
+                anchor_ok = true
+            }
+        }
+    }
+    for i in 0..directions.len() {
+        if c.vanishing_point(directions[i], width, height, tolerance_rad) is .Some(vp) {
+            // Direction indicator: principal point toward the VP,
+            // extended to the viewport edge. For a finite VP inside
+            // the frame the segment ends at the VP itself.
+            let end_x = principal.0 + vp.image_dir_x * diagonal
+            let end_y = principal.1 + vp.image_dir_y * diagonal
+            if vp.finite && vp.in_frame {
+                end_x = vp.u
+                end_y = vp.v
+            }
+            if persp_clip_2d(principal.0, principal.1, end_x, end_y, width, height) is .Some(seg) {
+                overlay.push(OverlaySegment {
+                    x0: seg.0, y0: seg.1, x1: seg.2, y1: seg.3
+                    kind: 1, index: i
+                })
+            }
+            if anchor_ok {
+                // Axis guide: the image line through the anchor and
+                // the vanishing point (parallel lines converge
+                // there), extended both ways and clipped.
+                let gx = vp.image_dir_x
+                let gy = vp.image_dir_y
+                if vp.finite {
+                    let dx = vp.u - anchor_u
+                    let dy = vp.v - anchor_v
+                    let length = (dx * dx + dy * dy).sqrt()
+                    if length > 0.000001 {
+                        gx = dx / length
+                        gy = dy / length
+                    }
+                }
+                if gx != 0.0 || gy != 0.0 {
+                    if persp_clip_2d(
+                        anchor_u - gx * diagonal, anchor_v - gy * diagonal
+                        anchor_u + gx * diagonal, anchor_v + gy * diagonal
+                        width, height
+                    ) is .Some(seg) {
+                        overlay.push(OverlaySegment {
+                            x0: seg.0, y0: seg.1, x1: seg.2, y1: seg.3
+                            kind: 2, index: i
+                        })
+                    }
+                }
+            }
+        }
+    }
+    overlay
+}
+
+@derive(Copy)
+pub struct UnprojectResult {
+    /// False means unknown: missing depth, near-parallel plane or
+    /// behind the camera. point is then meaningless.
+    pub known: bool
+    /// 0 ok, 1 missing depth, 2 near-parallel plane intersection,
+    /// 3 behind camera / outside near-far, 4 invalid input.
+    pub status: u64
+    pub point: Vec3
+    /// Axial depth of the recovered point, meters.
+    pub depth: f64
+    /// Distance from the eye, meters.
+    pub distance: f64
+}
+
+fn persp_unknown(status: u64) -> UnprojectResult {
+    UnprojectResult {
+        known: false, status: status
+        point: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        depth: 0.0, distance: 0.0
+    }
+}
+
+/// World direction of the chief ray through a pixel (undistorted).
+pub fn PhysicalCamera.direction_for_pixel(c: PhysicalCamera, u: f64, v: f64, width: u64, height: u64) -> Option<Vec3> {
+    if !persp_dims_ok(width, height) || !u.is_finite() || !v.is_finite() { return .None }
+    if c.ray(width, height, u, v) is .Some(ray) {
+        return .Some(ray.direction)
+    }
+    .None
+}
+
+/// Unproject a pixel at a known axial depth. depth <= 0 is the
+/// explicit missing-depth unknown, never a guessed point.
+pub fn PhysicalCamera.unproject_depth(c: PhysicalCamera, u: f64, v: f64, width: u64, height: u64, depth: f64) -> UnprojectResult {
+    if !persp_dims_ok(width, height) || !u.is_finite() || !v.is_finite() || !depth.is_finite() {
+        return persp_unknown(4)
+    }
+    if depth <= 0.0 { return persp_unknown(1) }
+    if depth < c.near || depth > c.far { return persp_unknown(3) }
+    if c.ray(width, height, u, v) is .Some(ray) {
+        if c.pose() is .Some(pose) {
+            let forward = pose.z.scale(-1.0)
+            let axial = ray.direction.dot(forward)
+            if axial > 0.0 {
+                let distance = depth / axial
+                return UnprojectResult {
+                    known: true, status: 0
+                    point: ray.origin.add(ray.direction.scale(distance))
+                    depth: depth, distance: distance
+                }
+            }
+        }
+    }
+    persp_unknown(4)
+}
+
+/// Unproject a pixel onto a world plane. Near-parallel rays (within
+/// tolerance_rad of the plane) return unknown instead of a point at
+/// a meaningless distance.
+pub fn PhysicalCamera.unproject_plane(c: PhysicalCamera, u: f64, v: f64, width: u64, height: u64, plane_point: Vec3, plane_normal: Vec3, tolerance_rad: f64) -> UnprojectResult {
+    if !persp_dims_ok(width, height) || !u.is_finite() || !v.is_finite() { return persp_unknown(4) }
+    if !persp_finite3(plane_point) || !persp_finite3(plane_normal) { return persp_unknown(4) }
+    if !tolerance_rad.is_finite() || tolerance_rad < 0.0 || tolerance_rad > 0.5 { return persp_unknown(4) }
+    if plane_normal.unit() is .Some(normal) {
+        if c.ray(width, height, u, v) is .Some(ray) {
+            let denom = ray.direction.dot(normal)
+            if denom.abs() <= tolerance_rad.sin() { return persp_unknown(2) }
+            let distance = plane_point.sub(ray.origin).dot(normal) / denom
+            if distance <= 0.0 { return persp_unknown(3) }
+            if c.pose() is .Some(pose) {
+                let forward = pose.z.scale(-1.0)
+                let depth = ray.direction.dot(forward) * distance
+                if depth < c.near || depth > c.far { return persp_unknown(3) }
+                return UnprojectResult {
+                    known: true, status: 0
+                    point: ray.origin.add(ray.direction.scale(distance))
+                    depth: depth, distance: distance
+                }
+            }
+        }
+    }
+    persp_unknown(4)
+}
+
+@derive(Copy)
+pub struct ApparentSize {
+    /// Projected span of a fronto-parallel disc of the given radius
+    /// at the center depth, pixels.
+    pub span_px: f64
+    /// Angular diameter from the eye, radians.
+    pub angular_rad: f64
+    pub depth: f64
+    pub px_per_meter: f64
+}
+
+/// Apparent size of an object of known radius at a world center:
+/// the measurement behind equal-size-at-depth and forced-perspective
+/// checks. World dimensions are inputs, never altered.
+pub fn PhysicalCamera.apparent_size(c: PhysicalCamera, center: Vec3, radius: f64, width: u64, height: u64) -> Option<ApparentSize> {
+    if !persp_dims_ok(width, height) || !persp_finite3(center) { return .None }
+    if !radius.is_finite() || radius <= 0.0 { return .None }
+    if c.perspective_point(center, width, height) is .Some(point) {
+        if point.depth <= 0.0 { return .None }
+        let distance = center.sub(c.eye).dot(center.sub(c.eye)).sqrt()
+        if distance <= radius { return .None }
+        let fx = persp_fx(c, width)
+        return .Some(ApparentSize {
+            span_px: 2.0 * radius * fx / point.depth
+            angular_rad: 2.0 * (radius / distance).asin()
+            depth: point.depth
+            px_per_meter: fx / point.depth
+        })
+    }
+    .None
+}
+
+// --- Residuals against agent-requested targets -----------------------------
+
+/// Signed horizon angle error (measured - target), radians,
+/// wrapped to (-pi/2, pi/2] because a line has no direction.
+pub fn PhysicalCamera.horizon_angle_residual(c: PhysicalCamera, ground_normal: Vec3, width: u64, height: u64, target_angle_rad: f64) -> Option<f64> {
+    if !target_angle_rad.is_finite() { return .None }
+    if c.horizon(ground_normal, width, height) is .Some(horizon) {
+        if horizon.valid {
+            let error = horizon.angle_rad - target_angle_rad
+            while error > std.f64.PI / 2.0 { error -= std.f64.PI }
+            while error <= 0.0 - std.f64.PI / 2.0 { error += std.f64.PI }
+            return .Some(error)
+        }
+    }
+    .None
+}
+
+/// Pixel distance from a direction's vanishing point to a requested
+/// screen position. None when the vanishing point is infinite
+/// (convergence to a finite target is then undefined, not huge).
+pub fn PhysicalCamera.convergence_residual_px(c: PhysicalCamera, direction: Vec3, width: u64, height: u64, target_u: f64, target_v: f64) -> Option<f64> {
+    if !target_u.is_finite() || !target_v.is_finite() { return .None }
+    if c.vanishing_point(direction, width, height, perspective_default_tolerance_rad()) is .Some(vp) {
+        if vp.finite {
+            return .Some(((vp.u - target_u) * (vp.u - target_u) + (vp.v - target_v) * (vp.v - target_v)).sqrt())
+        }
+    }
+    .None
+}
+
+/// Pixel distance from a world anchor's projection to a requested
+/// screen anchor. None when the anchor is behind the camera.
+pub fn PhysicalCamera.anchor_residual_px(c: PhysicalCamera, anchor: Vec3, width: u64, height: u64, target_u: f64, target_v: f64) -> Option<f64> {
+    if !target_u.is_finite() || !target_v.is_finite() { return .None }
+    if c.perspective_point(anchor, width, height) is .Some(point) {
+        if point.status != 2 {
+            return .Some(((point.u - target_u) * (point.u - target_u) + (point.v - target_v) * (point.v - target_v)).sqrt())
+        }
+    }
+    .None
+}
+
+/// Apparent-size ratio error: measured span ratio of two segments
+/// minus the requested ratio. None when either segment is not
+/// measurable in the frustum.
+pub fn PhysicalCamera.size_ratio_residual(c: PhysicalCamera, a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3, width: u64, height: u64, target_ratio: f64) -> Option<f64> {
+    if !target_ratio.is_finite() || target_ratio < 0.0 { return .None }
+    if c.measure_segment(a0, a1, width, height) is .Some(first) {
+        if c.measure_segment(b0, b1, width, height) is .Some(second) {
+            if first.span_px > 0.0 && second.span_px > 0.0 {
+                return .Some(first.span_px / second.span_px - target_ratio)
+            }
+        }
+    }
+    .None
+}
+
+// --- Recovery ---------------------------------------------------------------
+
+@derive(Copy)
+pub struct VanishingRecovery {
+    /// False when the lines are too parallel to locate a point.
+    pub known: bool
+    pub u: f64
+    pub v: f64
+    /// RMS / max perpendicular distance from the recovered point to
+    /// each input line, pixels.
+    pub rms_px: f64
+    pub max_px: f64
+    /// Conditioning in [0, 1]: 1 when line orientations are
+    /// isotropically spread, near 0 when they are near-parallel.
+    pub conditioning: f64
+    pub lines: u64
+}
+
+/// Recover a vanishing point from image line segments (pixel
+/// endpoints x0, y0, x1, y1) by least-squares line intersection.
+/// Degenerate (near-parallel) sets return known = false.
+pub fn recover_vanishing_point(segments: Vec<(f64, f64, f64, f64)>) -> VanishingRecovery {
+    let unknown = VanishingRecovery {
+        known: false, u: 0.0, v: 0.0, rms_px: 0.0, max_px: 0.0
+        conditioning: 0.0, lines: segments.len()
+    }
+    if segments.len() < 2 || segments.len() > 4096 { return unknown }
+    // Normal equations for min sum (a u + b v + c)^2, (a, b) unit.
+    let s_aa = 0.0
+    let s_ab = 0.0
+    let s_bb = 0.0
+    let s_ac = 0.0
+    let s_bc = 0.0
+    let lines_a: Vec<f64> = []
+    let lines_b: Vec<f64> = []
+    let lines_c: Vec<f64> = []
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        if !seg.0.is_finite() || !seg.1.is_finite() || !seg.2.is_finite() || !seg.3.is_finite() {
+            return unknown
+        }
+        let dx = seg.2 - seg.0
+        let dy = seg.3 - seg.1
+        let length = (dx * dx + dy * dy).sqrt()
+        if !(length > 0.000001) { return unknown }
+        let a = dy / length
+        let b = (0.0 - dx) / length
+        let cc = (dx * seg.1 - dy * seg.0) / length
+        lines_a.push(a)
+        lines_b.push(b)
+        lines_c.push(cc)
+        s_aa += a * a
+        s_ab += a * b
+        s_bb += b * b
+        s_ac += a * cc
+        s_bc += b * cc
+    }
+    let det = s_aa * s_bb - s_ab * s_ab
+    let trace = s_aa + s_bb
+    let conditioning = if trace > 0.0 { det / (trace * trace / 4.0) } else { 0.0 }
+    if !(det > 0.000000000001) || conditioning < 0.000001 {
+        unknown.conditioning = conditioning.max(0.0).min(1.0)
+        return unknown
+    }
+    let u = (s_ab * s_bc - s_bb * s_ac) / det
+    let v = (s_ab * s_ac - s_aa * s_bc) / det
+    if !u.is_finite() || !v.is_finite() { return unknown }
+    let sum_sq = 0.0
+    let max_px = 0.0
+    for i in 0..lines_a.len() {
+        let residual = (lines_a[i] * u + lines_b[i] * v + lines_c[i]).abs()
+        sum_sq += residual * residual
+        if residual > max_px { max_px = residual }
+    }
+    VanishingRecovery {
+        known: true, u: u, v: v
+        rms_px: (sum_sq / lines_a.len().to_f64()).sqrt()
+        max_px: max_px
+        conditioning: conditioning.max(0.0).min(1.0)
+        lines: segments.len()
+    }
+}
+
+/// Recover focal length (mm) from the vanishing points of two
+/// orthogonal world directions, given the camera's gate, shift and
+/// squeeze. None when the pair cannot come from orthogonal
+/// directions under any focal length (the classic sign test).
+pub fn recover_focal_mm(c: PhysicalCamera, width: u64, height: u64, first: VanishingPoint, second: VanishingPoint) -> Option<f64> {
+    if !persp_dims_ok(width, height) { return .None }
+    if !first.finite || !second.finite { return .None }
+    let principal = persp_principal(c, width, height)
+    let ratio = persp_fy(c, height) / persp_fx(c, width)
+    if !(ratio > 0.0) { return .None }
+    let a0 = first.u - principal.0
+    let b0 = principal.1 - first.v
+    let a1 = second.u - principal.0
+    let b1 = principal.1 - second.v
+    // Orthogonality of the two ray directions gives
+    // fx^2 = -(squeeze^2 a0 a1 + b0 b1 / ratio^2).
+    let fx_sq = 0.0 - (c.anamorphic_squeeze * c.anamorphic_squeeze * a0 * a1
+        + b0 * b1 / (ratio * ratio))
+    if !(fx_sq > 0.0) { return .None }
+    let focal = fx_sq.sqrt() * c.sensor_width_mm / width.to_f64()
+    if focal.is_finite() && focal > 0.0 { .Some(focal) } else { .None }
+}
