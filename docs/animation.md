@@ -202,16 +202,102 @@ checkpoints, markers, takes, active take) round-trips through
 slots, driver/constraint acyclicity); animations without depth
 data serialize byte-identically to earlier writers.
 
+## Quaternion tracks and random-access springs (M06 acceptance depth, #109)
+
+Implementation: `animation3.blood`, tests in
+`animation3_tests.blood`, protocol `animate.quaternion` /
+`animate.quaternion_sample` (registry 247 operations).
+
+### Quaternion track bindings
+
+A `QuatCurve` is authored rotation keyframes (`QuatKey`: time,
+unit quaternion, `slerp` or `step` segment interpolation) with
+independent pre/post extrapolation (`clamp`, `loop`, `pingpong`;
+an exact loop boundary wraps to phase 0, matching clip maps).
+Keys are stored hemisphere-corrected: inserting, replacing or
+removing a key sign-flips neighbours as needed so every segment
+takes the short arc (a 0° → 350° swing samples through −5°, never
+the 350° sweep). `quaternion_slerp` is shortest-arc with exact
+endpoints and a normalized-lerp fallback for near-parallel inputs;
+`quaternion_angular_distance` is hemisphere-invariant in [0, π].
+
+`QuatLayerStack` blends weighted layers over a base rotation in
+order: `override` slerps toward the layer sample by weight;
+`additive` treats the sample as a delta, scales it toward identity
+by weight, and premultiplies (world-space composition). Empty
+curves contribute nothing.
+
+A quaternion binding (`Scene.bind_animation_quaternion`) targets
+one object's local rotation. The base rotation and basis column
+lengths are captured from the authored local basis at bind time;
+evaluation preserves the origin, writes exactly the captured
+lengths (so repeated evaluation cannot drift scale), and drops
+shear. Binding
+mode `override` replaces the rotation with the stack sample
+(stack base = captured base); `additive` composes the stack delta
+(sampled from identity) onto the captured base. Clip maps, mask
+weight (mask slerps the result back toward the base; for additive
+bindings it scales the delta) and takes apply exactly as for
+scalar bindings. One basis writer per object: a quaternion
+binding conflicts with scalar `rotation.x/y/z` and `scale.x/y/z`
+bindings and drivers on the same object, in both directions,
+including on project load. Position and material/light/camera
+channels compose freely. Evaluation order is scalar bindings, quaternion
+bindings, drivers, then constraints. `animate.inspect` lists
+quaternion bindings; `animate.sample` returns their rotations
+alongside scalar values; `animate.quaternion_sample` samples one
+binding without mutating the scene.
+
+Quaternion bindings round-trip through `blood-project/1`
+(`quaternion_bindings`, written only when non-empty so older
+documents stay byte-identical) and through the authored-animation
+interchange (`blood-animation/1`), with target remapping and the
+same staged validation as scalar bindings. Retargeting does not
+copy quaternion bindings (like drivers, constraints and takes);
+re-author them against the destination.
+
+### Random-access spring playback
+
+Spring constraints are no longer checkpoint-integrated. Authoring
+captures an anchor (the object's world origin and the asset time
+at authoring, zero velocity). Evaluating at time *t* re-simulates
+semi-implicit Euler substeps from the anchor to *t*, sampling the
+goal at each substep midpoint by re-evaluating scalar/quaternion
+bindings, drivers and non-spring constraints on the
+pre-evaluation scene. The state at *t* is therefore a pure
+function of the authored scene and *t*: sequential playback,
+scrubbing, backward seeks and jumps land bit-for-bit identically,
+including after save/reopen. The stored checkpoint
+(`spring_pos/vel/time/live`) is inspection state only, never an
+input; `residual` measures distance to the live goal. Before the
+anchor time the object holds the anchor position.
+
+Bounds: the substep rate is `max(240 Hz, 4·√stiffness)` capped at
+7,680 Hz, and at most 9,600 substeps are re-simulated. When the
+anchor is older than that window (20 s at 240 Hz), simulation
+starts at the window edge from the goal there with zero velocity;
+the transient error decays with the spring's own damping.
+Sequential and random access still agree exactly, because both
+evaluate the same bounded function. When nothing can move the
+spring target or its ancestors, the goal is sampled once instead
+of per substep.
+
+Known spring limitations: a spring whose target is itself
+spring-driven samples the target's pre-spring pose for its goal
+trajectory (springs are skipped during goal sampling to keep it
+acyclic), and non-spring constraints blended at weight < 1 remain
+dependent on the staged pose, as before. Older project documents
+without `spring_anchor_pos/spring_anchor_time` load with the
+anchor defaulted to the stored checkpoint position/time.
+
 ## Limitations / remaining M06 gaps
 
-- Scalar parameter animation only: Euler rotation channels exist
-  (above) but no quaternion tracks in bindings (pose `Motion`
-  still covers TRS keyframes separately). Constraints, drivers,
-  clip time maps/masks, markers/takes, retargeting and adaptive
-  bake landed in M25 slice 2 (above); remaining M25 gaps include a
-  shared motion-clip library across assets, quaternion-track
-  blending with hemisphere correction, and independent review of
-  the 480-frame fixture.
+- Quaternion tracks cover `slerp`/`step` segments only: no squad
+  or tangent-continuous quaternion interpolation, and no
+  quaternion channels for rig joints (pose `Motion` still covers
+  TRS keyframes separately). Remaining gaps include a shared
+  motion-clip library across assets, retargeting of quaternion
+  bindings, and independent review of the 480-frame fixture.
 - Animation/text authored records serialize in `blood-project/1`;
   interchange formats (glTF skins/animation) remain M27.
 - Cloner effector parameters are not bindable channels yet; animate

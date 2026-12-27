@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 245)
+        self.assertEqual(data["evidence"]["operation_count"], 247)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 245)
+        self.assertEqual(out[3]["result"]["operation_count"], 247)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2034,7 +2034,7 @@ class LightingDesign(unittest.TestCase):
         compare = out[2]["result"]
         self.assertTrue(compare["geometry_unchanged"])
         self.assertLess(compare["drift"][0]["drift_stops"], 0)
-        self.assertEqual(out[3]["result"]["operation_count"], 245)
+        self.assertEqual(out[3]["result"]["operation_count"], 247)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2149,7 +2149,7 @@ class Painterly(unittest.TestCase):
         self.assertEqual(len(report["histogram"]), 16)
         self.assertEqual(len(report["depth_layers"]), 4)
         self.assertEqual(len(report["palette_coverage"]), 1)
-        self.assertEqual(out[4]["result"]["operation_count"], 245)
+        self.assertEqual(out[4]["result"]["operation_count"], 247)
         self.assertTrue(out[4]["result"]["conforming"])
 
 
@@ -2212,7 +2212,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 245)
+        self.assertEqual(out[4]["result"]["operation_count"], 247)
 
 
 class ProductivityM39(unittest.TestCase):
@@ -2299,7 +2299,7 @@ class ProductivityM39(unittest.TestCase):
             merged["merged"]["lighting"]["intensity"], 1.2)
         self.assertEqual(
             merged["merged"]["framing"]["height"], 0.4)
-        self.assertEqual(out[6]["result"]["operation_count"], 245)
+        self.assertEqual(out[6]["result"]["operation_count"], 247)
 
 
 class IntentM41(unittest.TestCase):
@@ -2369,7 +2369,7 @@ class IntentM41(unittest.TestCase):
         self.assertEqual(out[3]["result"]["revision"], 4)
         self.assertEqual(
             out[4]["result"]["protected_changed"], [])
-        self.assertEqual(out[5]["result"]["operation_count"], 245)
+        self.assertEqual(out[5]["result"]["operation_count"], 247)
 
 
 class McpAdapter(unittest.TestCase):
@@ -2810,7 +2810,7 @@ class CompositingM38(unittest.TestCase):
         self.assertEqual(out[1]["result"]["vertices"], 12)
         # Closed housing has no boundary loops to bridge.
         self.assertIn("error", out[2], out[2])
-        self.assertEqual(out[3]["result"]["total"], 245)
+        self.assertEqual(out[3]["result"]["total"], 247)
         names = [op["name"] for op in out[3]["result"]["operations"]]
         for name in ("modeling.bevel", "modeling.bridge",
                      "modeling.bridge_loops"):
@@ -2860,8 +2860,100 @@ class Foundation3(unittest.TestCase):
         self.assertEqual(len(out[4]["result"]["shells"]), 2)
         # Edge-pinch union rejects; registry at 239 ops.
         self.assertIn("error", out[6], out[6])
-        self.assertEqual(out[7]["result"]["operation_count"], 245)
+        self.assertEqual(out[7]["result"]["operation_count"], 247)
         self.assertTrue(out[7]["result"]["conforming"])
+
+
+class Animation3M06(unittest.TestCase):
+    """M06 acceptance depth (#109): quaternion track binding/sample
+    and spring random-access seek equality through the protocol."""
+
+    def test_quaternion_track_and_spring_seek(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        lines = [
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [1, 1, 1],
+                  "origin": [0, 0, 0]}),
+            call(2, "object.create_box",
+                 {"expected_revision": 1, "size": [1, 1, 1],
+                  "origin": [0, 0, 0]}),
+            call(3, "animate.create", {"expected_revision": 2}),
+            call(4, "animate.bind",
+                 {"expected_revision": 3, "animation": 0,
+                  "channel": "position.x", "target": 0,
+                  "layers": [{"keys": [
+                      {"time": 0, "value": 0},
+                      {"time": 0.25, "value": 2},
+                      {"time": 4, "value": 2}]}]}),
+            call(5, "animate.constraint",
+                 {"expected_revision": 4, "animation": 0,
+                  "action": "add", "kind": "spring", "object": 1,
+                  "target": 0, "stiffness": 60, "damping": 8}),
+            call(6, "object.create_box",
+                 {"expected_revision": 5, "size": [1, 1, 1],
+                  "origin": [0, 3, 0]}),
+            call(7, "animate.quaternion",
+                 {"expected_revision": 6, "animation": 0,
+                  "action": "bind", "target": 2,
+                  "layers": [{"keys": [
+                      {"time": 0, "rotation": [0, 0, 0, 1]},
+                      {"time": 1, "rotation": [
+                          0, 0, 0.7071067811865476,
+                          0.7071067811865476]}]}]}),
+            call(8, "animate.quaternion_sample",
+                 {"animation": 0, "binding": 0, "time": 0.5}),
+        ]
+        revision = 7
+        next_id = 9
+        # Sequential playback 0 -> 1 s at 24 fps.
+        for frame in range(25):
+            lines.append(call(next_id, "animate.evaluate",
+                              {"expected_revision": revision,
+                               "animation": 0, "time": frame / 24}))
+            revision += 1
+            next_id += 1
+            if frame == 12:
+                lines.append(call(next_id, "animate.inspect",
+                                  {"animation": 0}))
+                next_id += 1
+        # Seek forward to 2 s, then back to 0.5 s.
+        lines.append(call(next_id, "animate.evaluate",
+                          {"expected_revision": revision,
+                           "animation": 0, "time": 2}))
+        revision += 1
+        next_id += 1
+        lines.append(call(next_id, "animate.evaluate",
+                          {"expected_revision": revision,
+                           "animation": 0, "time": 0.5}))
+        revision += 1
+        next_id += 1
+        lines.append(call(next_id, "animate.inspect",
+                          {"animation": 0}))
+        next_id += 1
+        lines.append(call(next_id, "protocol.conformance"))
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertIn("result", entry, entry)
+        # Quaternion midpoint is 45 degrees about Z.
+        rotation = out[7]["result"]["rotation"]
+        self.assertAlmostEqual(rotation[2], 0.3826834323650898,
+                               places=12)
+        self.assertAlmostEqual(rotation[3], 0.9238795325112867,
+                               places=12)
+        # Spring position at 0.5 s is identical after the seek.
+        sequential = out[8 + 13]["result"]["constraint_list"][0]
+        seeked = out[-2]["result"]["constraint_list"][0]
+        self.assertEqual(sequential["kind"], "spring")
+        self.assertEqual(sequential["spring_pos"],
+                         seeked["spring_pos"])
+        self.assertEqual(sequential["residual"], seeked["residual"])
+        self.assertEqual(out[-1]["result"]["operation_count"], 247)
+        self.assertTrue(out[-1]["result"]["conforming"])
 
 
 if __name__ == "__main__":
