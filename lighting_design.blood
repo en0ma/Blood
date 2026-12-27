@@ -1,0 +1,1049 @@
+namespace spatial
+
+// M36 lighting design and visual storytelling (#275).
+//
+// Editable light groups with key/fill/rim/practical roles, colour
+// temperature, exposure zones, receiver and shadow links by stable
+// object ID, geographic sky (solar position) and IES photometry.
+// lighting.design validates and normalizes a design document
+// (units, profile digest, intensity, transform, temperature, link
+// sets) without touching the shot; lighting.evaluate measures
+// per-group linear passes at agent-defined receiver points/regions
+// with shared analytical sampling (inverse-square, cosine, spot
+// cone, IES lobe, selective shadow isolation against declared
+// occluder spheres), exposure histograms, key-to-fill ratios and
+// clipped/unlit flags; lighting.compare relights the same receiver
+// geometry under two briefs/takes and reports drift, undefined
+// ratios and incompatible profiles. Nothing moves geometry; the
+// agent owns creative choices. Preview and final share this
+// sampling core, so a measured pass is the rendered pass shape.
+
+pub fn lighting_design_version() -> str { "m36-lighting/1" }
+pub fn lighting_max_lights() -> u64 { 64 }
+pub fn lighting_max_groups() -> u64 { 16 }
+pub fn lighting_max_receivers() -> u64 { 512 }
+
+fn ld_finite(v: f64) -> bool { v.is_finite() }
+fn ld_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+fn ld_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+// --- Colour temperature ---------------------------------------------------
+// Planckian-locus approximation (Kim et al. / Tanner Helland fit),
+// returned as linear-ish RGB normalized so the largest channel is 1.
+// Valid 1000..40000 K; outside rejects instead of extrapolating.
+
+pub fn kelvin_to_rgb(kelvin: f64) -> Option<Vec3> {
+    if !ld_finite(kelvin) || kelvin < 1000.0 || kelvin > 40000.0 {
+        return .None
+    }
+    let t = kelvin / 100.0
+    let r = if t <= 66.0 { 255.0 } else {
+        ld_clamp(329.698727446 * (t - 60.0).pow(-0.1332047592), 0.0, 255.0)
+    }
+    let g = if t <= 66.0 {
+        ld_clamp(99.4708025861 * t.ln() - 161.1195681661, 0.0, 255.0)
+    } else {
+        ld_clamp(288.1221695283 * (t - 60.0).pow(-0.0755148492), 0.0, 255.0)
+    }
+    let b = if t >= 66.0 { 255.0 } else if t <= 19.0 { 0.0 } else {
+        ld_clamp(138.5177312231 * (t - 10.0).ln() - 305.0447927307, 0.0, 255.0)
+    }
+    let peak = r.max(g).max(b)
+    if peak <= 0.0 { return .None }
+    // Decode the sRGB-shaped fit to linear so passes stay linear.
+    .Some(Vec3 {
+        x: (r / peak).pow(2.2)
+        y: (g / peak).pow(2.2)
+        z: (b / peak).pow(2.2)
+    })
+}
+
+// --- Geographic sky -------------------------------------------------------
+// NOAA solar-position approximation: fractional year, equation of
+// time, declination, hour angle. Returns direction TO the sun in
+// world space where +Y is up and the north axis is rotated
+// north_deg clockwise from -Z (so north_deg=0 puts north at -Z,
+// east at +X). Also altitude/azimuth degrees (azimuth clockwise
+// from north). Below-horizon sun is reported, not hidden.
+
+pub struct SolarPosition {
+    pub direction: Vec3
+    pub altitude_deg: f64
+    pub azimuth_deg: f64
+    pub declination_deg: f64
+}
+
+pub fn solar_position(latitude_deg: f64, longitude_deg: f64,
+                      day_of_year: u64, utc_hours: f64,
+                      utc_offset_hours: f64, north_deg: f64)
+    -> Option<SolarPosition> {
+    if !ld_finite(latitude_deg) || latitude_deg < -90.0 || latitude_deg > 90.0 {
+        return .None
+    }
+    if !ld_finite(longitude_deg) || longitude_deg < -180.0 || longitude_deg > 180.0 {
+        return .None
+    }
+    if day_of_year < 1 || day_of_year > 366 { return .None }
+    if !ld_finite(utc_hours) || utc_hours < 0.0 || utc_hours >= 24.0 {
+        return .None
+    }
+    if !ld_finite(utc_offset_hours) || utc_offset_hours < -14.0 || utc_offset_hours > 14.0 {
+        return .None
+    }
+    if !ld_finite(north_deg) { return .None }
+    let pi = std.f64.PI
+    let gamma = 2.0 * pi / 365.0 *
+        ((day_of_year - 1).to_f64() + (utc_hours - 12.0) / 24.0)
+    let eqtime = 229.18 * (0.000075 + 0.001868 * gamma.cos() -
+        0.032077 * gamma.sin() - 0.014615 * (2.0 * gamma).cos() -
+        0.040849 * (2.0 * gamma).sin())
+    let decl = 0.006918 - 0.399912 * gamma.cos() + 0.070257 * gamma.sin() -
+        0.006758 * (2.0 * gamma).cos() + 0.000907 * (2.0 * gamma).sin() -
+        0.002697 * (3.0 * gamma).cos() + 0.00148 * (3.0 * gamma).sin()
+    let local_hours = utc_hours + utc_offset_hours
+    let time_offset = eqtime + 4.0 * longitude_deg - 60.0 * utc_offset_hours
+    let true_solar_min = local_hours * 60.0 + time_offset
+    let hour_angle_deg = true_solar_min / 4.0 - 180.0
+    let lat = latitude_deg * pi / 180.0
+    let ha = hour_angle_deg * pi / 180.0
+    let cos_zenith = ld_clamp(lat.sin() * decl.sin() +
+        lat.cos() * decl.cos() * ha.cos(), -1.0, 1.0)
+    let altitude = pi / 2.0 - cos_zenith.acos()
+    // Sun vector in east/up/north coordinates from declination,
+    // hour angle and latitude; azimuth clockwise from north.
+    let east = -decl.cos() * ha.sin()
+    let up_component = decl.sin() * lat.sin() +
+        decl.cos() * lat.cos() * ha.cos()
+    let north_component = decl.sin() * lat.cos() -
+        decl.cos() * lat.sin() * ha.cos()
+    let azimuth = east.atan2(north_component) * 180.0 / pi
+    let az = (azimuth + north_deg) * pi / 180.0
+    // North -Z, east +X: azimuth 0 -> -Z, 90 -> +X.
+    let horizontal = altitude.cos()
+    let direction = Vec3 {
+        x: horizontal * az.sin()
+        y: altitude.sin()
+        z: -horizontal * az.cos()
+    }
+    .Some(SolarPosition {
+        direction: direction
+        altitude_deg: altitude * 180.0 / pi
+        azimuth_deg: azimuth - 360.0 * (azimuth / 360.0).floor()
+        declination_deg: decl * 180.0 / pi
+    })
+}
+
+// --- IES photometry -------------------------------------------------------
+// Validated angular table: vertical angles ascending within
+// 0..180, horizontal angles ascending within 0..360 with declared
+// symmetry (none|bilateral|quadrant|axial), candela rows matching
+// the grid, finite non-negative, positive peak. Normalization
+// scales peak to 1 and reports the raw peak + digest so a profile
+// swap is detectable. Sampling is bilinear with symmetry folding.
+
+pub struct IesProfile {
+    pub vertical_deg: Vec<f64>
+    pub horizontal_deg: Vec<f64>
+    pub candela: Vec<Vec<f64>>
+    pub symmetry: str
+    pub peak: f64
+    pub digest: str
+}
+
+fn ld_digest(text: str) -> str {
+    let hash: u64 = 14695981039346656037u64
+    for i in 0..text.len() {
+        hash = (hash ^ text.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+    }
+    "fnv1a64:${hash}"
+}
+
+pub fn ies_validate(vertical: Vec<f64>, horizontal: Vec<f64>,
+                    candela: Vec<Vec<f64>>, symmetry: str)
+    -> Option<IesProfile> {
+    if vertical.len() < 2 || vertical.len() > 181 { return .None }
+    if horizontal.len() < 1 || horizontal.len() > 361 { return .None }
+    if symmetry != "none" && symmetry != "bilateral" &&
+        symmetry != "quadrant" && symmetry != "axial" { return .None }
+    for i in 0..vertical.len() {
+        if !ld_finite(vertical[i]) || vertical[i] < 0.0 || vertical[i] > 180.0 {
+            return .None
+        }
+        if i > 0 && vertical[i] <= vertical[i - 1] { return .None }
+    }
+    for i in 0..horizontal.len() {
+        if !ld_finite(horizontal[i]) || horizontal[i] < 0.0 || horizontal[i] > 360.0 {
+            return .None
+        }
+        if i > 0 && horizontal[i] <= horizontal[i - 1] { return .None }
+    }
+    if symmetry == "axial" && horizontal.len() != 1 { return .None }
+    if symmetry == "bilateral" && horizontal[horizontal.len() - 1] > 180.0 {
+        return .None
+    }
+    if symmetry == "quadrant" && horizontal[horizontal.len() - 1] > 90.0 {
+        return .None
+    }
+    if candela.len() != horizontal.len() { return .None }
+    let peak = 0.0
+    let text = symmetry.clone()
+    for row in candela {
+        if row.len() != vertical.len() { return .None }
+        for value in row {
+            if !ld_finite(value) || value < 0.0 { return .None }
+            if value > peak { peak = value }
+            text = "${text},${value}"
+        }
+    }
+    if peak <= 0.0 { return .None }
+    .Some(IesProfile {
+        vertical_deg: vertical.clone()
+        horizontal_deg: horizontal.clone()
+        candela: candela.clone()
+        symmetry: symmetry.clone()
+        peak: peak
+        digest: ld_digest(text)
+    })
+}
+
+fn ld_bracket(angles: Vec<f64>, angle: f64) -> (u64, u64, f64) {
+    if angles.len() == 1 || angle <= angles[0] { return (0, 0, 0.0) }
+    let last = angles.len() - 1
+    if angle >= angles[last] { return (last, last, 0.0) }
+    for i in 1..angles.len() {
+        if angle <= angles[i] {
+            let span = angles[i] - angles[i - 1]
+            return (i - 1, i, (angle - angles[i - 1]) / span)
+        }
+    }
+    (last, last, 0.0)
+}
+
+/// Normalized (peak = 1) candela shape at vertical/horizontal
+/// degrees from the luminaire axis.
+pub fn ies_sample(profile: IesProfile, vertical_deg: f64,
+                  horizontal_deg: f64) -> Option<f64> {
+    if !ld_finite(vertical_deg) || !ld_finite(horizontal_deg) {
+        return .None
+    }
+    let v = ld_clamp(vertical_deg, 0.0, 180.0)
+    let h = horizontal_deg - 360.0 * (horizontal_deg / 360.0).floor()
+    if profile.symmetry == "bilateral" && h > 180.0 { h = 360.0 - h }
+    if profile.symmetry == "quadrant" {
+        if h > 180.0 { h = 360.0 - h }
+        if h > 90.0 { h = 180.0 - h }
+    }
+    let vb = ld_bracket(profile.vertical_deg.clone(), v)
+    let hb = ld_bracket(profile.horizontal_deg.clone(), h)
+    let c00 = profile.candela[hb.0][vb.0]
+    let c01 = profile.candela[hb.0][vb.1]
+    let c10 = profile.candela[hb.1][vb.0]
+    let c11 = profile.candela[hb.1][vb.1]
+    let top = c00 + (c01 - c00) * vb.2
+    let bottom = c10 + (c11 - c10) * vb.2
+    .Some((top + (bottom - top) * hb.2) / profile.peak)
+}
+
+// --- Design document ------------------------------------------------------
+
+struct LdLight {
+    priv name: str
+    priv group: str
+    priv role: str
+    priv kind: str
+    priv position: Vec3
+    priv direction: Vec3
+    priv intensity: f64
+    priv unit: str
+    priv temperature_k: f64
+    priv color: Vec3
+    priv inner_deg: f64
+    priv outer_deg: f64
+    priv receiver_links: Vec<u64>
+    priv shadow_links: Vec<u64>
+    priv has_shadow_links: bool
+    priv profile: Option<IesProfile>
+    priv profile_digest: str
+    priv solar: Option<SolarPosition>
+}
+
+struct LdDesign {
+    priv name: str
+    priv lights: Vec<LdLight>
+    priv groups: Vec<str>
+    priv digest: str
+}
+
+fn ld_str(params: Json, key: str, fallback: str) -> Option<str> {
+    if params.clone().field(key) is .Some(value) {
+        return value.as_text()
+    }
+    .Some(fallback.clone())
+}
+
+fn ld_num(params: Json, key: str, fallback: f64, lo: f64, hi: f64)
+    -> Option<f64> {
+    if params.clone().field(key) is .Some(value) {
+        let n = finite_number(value) ?? return .None
+        if n < lo || n > hi { return .None }
+        return .Some(n)
+    }
+    .Some(fallback)
+}
+
+fn ld_vec3(params: Json, key: str, fallback: Vec3) -> Option<Vec3> {
+    if params.clone().field(key) is .Some(value) {
+        let items = value.as_array() ?? return .None
+        if items.len() != 3 { return .None }
+        let x = finite_number(items[0].clone()) ?? return .None
+        let y = finite_number(items[1].clone()) ?? return .None
+        let z = finite_number(items[2].clone()) ?? return .None
+        return .Some(Vec3 { x: x, y: y, z: z })
+    }
+    .Some(fallback)
+}
+
+fn ld_id_list(params: Json, key: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if params.clone().field(key) is .Some(value) {
+        let items = value.as_array() ?? return .None
+        if items.len() > 256 { return .None }
+        for item in items {
+            let id = item.clone().as_u64() ?? return .None
+            for seen in out { if seen == id { return .None } }
+            out.push(id)
+        }
+    }
+    .Some(out)
+}
+
+fn ld_parse_ies(raw: Json) -> Option<IesProfile> {
+    if check_known_fields(raw.clone(), [
+        "vertical_deg", "horizontal_deg", "candela", "symmetry"
+    ]) is .Some(_) { return .None }
+    let vertical_raw = raw.clone().field("vertical_deg") ?? return .None
+    let vertical_items = vertical_raw.as_array() ?? return .None
+    let vertical: Vec<f64> = []
+    for item in vertical_items {
+        vertical.push(finite_number(item.clone()) ?? return .None)
+    }
+    let horizontal: Vec<f64> = [0.0]
+    if raw.clone().field("horizontal_deg") is .Some(value) {
+        horizontal = []
+        let items = value.as_array() ?? return .None
+        for item in items {
+            horizontal.push(finite_number(item.clone()) ?? return .None)
+        }
+    }
+    let candela_raw = raw.clone().field("candela") ?? return .None
+    let rows = candela_raw.as_array() ?? return .None
+    let candela: Vec<Vec<f64>> = []
+    for row_raw in rows {
+        let cells = row_raw.clone().as_array() ?? return .None
+        let row: Vec<f64> = []
+        for cell in cells {
+            row.push(finite_number(cell.clone()) ?? return .None)
+        }
+        candela.push(row)
+    }
+    let symmetry = ld_str(raw, "symmetry", "axial") ?? return .None
+    ies_validate(vertical, horizontal, candela, symmetry)
+}
+
+fn ld_parse_design(raw: Json) -> (Option<LdDesign>, str) {
+    match raw.clone() {
+        .Object(_) => {}
+        _ => { return (.None, "design must be an object") }
+    }
+    if check_known_fields(raw.clone(), ["name", "lights"]) is .Some(e) {
+        return (.None, e.reason)
+    }
+    let name = ld_str(raw.clone(), "name", "untitled") ?? return (
+        .None, "design name must be text")
+    let lights_raw = raw.clone().field("lights") ?? return (
+        .None, "design lights is required")
+    let items = lights_raw.as_array() ?? return (
+        .None, "design lights must be an array")
+    if items.len() < 1 || items.len() > lighting_max_lights() {
+        return (.None, "design must name 1..64 lights")
+    }
+    let lights: Vec<LdLight> = []
+    let groups: Vec<str> = []
+    let names: Vec<str> = []
+    for item in items {
+        if check_known_fields(item.clone(), [
+            "name", "group", "role", "kind", "position", "direction",
+            "intensity", "unit", "temperature_k", "color", "inner_deg",
+            "outer_deg", "receiver_links", "shadow_links", "ies", "sun"
+        ]) is .Some(e) { return (.None, e.reason) }
+        let lname = ld_str(item.clone(), "name", "") ?? return (
+            .None, "light name must be text")
+        if lname.len() == 0 { return (.None, "each light needs a name") }
+        for seen in names {
+            if seen == lname { return (.None, "duplicate light name: ${lname}") }
+        }
+        names.push(lname.clone())
+        let group = ld_str(item.clone(), "group", "default") ?? return (
+            .None, "light group must be text")
+        if group.len() == 0 { return (.None, "light group must not be empty") }
+        let known_group = false
+        for seen in groups { if seen == group { known_group = true } }
+        if !known_group {
+            if groups.len() >= lighting_max_groups() {
+                return (.None, "at most 16 light groups")
+            }
+            groups.push(group.clone())
+        }
+        let role = ld_str(item.clone(), "role", "practical") ?? return (
+            .None, "light role must be text")
+        if role != "key" && role != "fill" && role != "rim" &&
+            role != "practical" && role != "ambient" {
+            return (.None, "role must be key|fill|rim|practical|ambient")
+        }
+        let kind = ld_str(item.clone(), "kind", "point") ?? return (
+            .None, "light kind must be text")
+        if kind != "point" && kind != "directional" && kind != "spot" &&
+            kind != "sun" {
+            return (.None, "kind must be point|directional|spot|sun")
+        }
+        let unit = ld_str(item.clone(), "unit", "candela") ?? return (
+            .None, "light unit must be text")
+        if unit != "candela" && unit != "lux" && unit != "unitless" {
+            return (.None, "unit must be candela|lux|unitless")
+        }
+        if kind == "directional" || kind == "sun" {
+            if unit == "candela" {
+                return (.None, "directional/sun intensity is illuminance: use lux or unitless")
+            }
+        }
+        let intensity = ld_num(item.clone(), "intensity", 1.0, 0.0, 1.0e9)
+            ?? return (.None, "intensity must be 0..1e9")
+        let temperature = ld_num(item.clone(), "temperature_k", 6500.0,
+            1000.0, 40000.0) ?? return (
+            .None, "temperature_k must be 1000..40000")
+        let tint = ld_vec3(item.clone(), "color",
+            Vec3 { x: 1.0, y: 1.0, z: 1.0 }) ?? return (
+            .None, "color must be [r,g,b]")
+        if tint.x < 0.0 || tint.y < 0.0 || tint.z < 0.0 {
+            return (.None, "color channels must be non-negative")
+        }
+        let kelvin = kelvin_to_rgb(temperature) ?? return (
+            .None, "temperature_k outside Planckian fit")
+        let color = Vec3 {
+            x: kelvin.x * tint.x, y: kelvin.y * tint.y, z: kelvin.z * tint.z
+        }
+        let position = ld_vec3(item.clone(), "position",
+            Vec3 { x: 0.0, y: 0.0, z: 0.0 }) ?? return (
+            .None, "position must be [x,y,z]")
+        let direction = ld_vec3(item.clone(), "direction",
+            Vec3 { x: 0.0, y: -1.0, z: 0.0 }) ?? return (
+            .None, "direction must be [x,y,z]")
+        let inner = ld_num(item.clone(), "inner_deg", 30.0, 0.0, 90.0)
+            ?? return (.None, "inner_deg must be 0..90")
+        let outer = ld_num(item.clone(), "outer_deg", 45.0, 0.0, 90.0)
+            ?? return (.None, "outer_deg must be 0..90")
+        if outer < inner { return (.None, "outer_deg must be >= inner_deg") }
+        let receiver_links = ld_id_list(item.clone(), "receiver_links")
+            ?? return (.None, "receiver_links must be unique object IDs")
+        let has_shadow_links = item.has_field("shadow_links")
+        let shadow_links = ld_id_list(item.clone(), "shadow_links")
+            ?? return (.None, "shadow_links must be unique object IDs")
+        let profile: Option<IesProfile> = .None
+        let profile_digest = ""
+        if item.clone().field("ies") is .Some(ies_raw) {
+            if kind == "directional" || kind == "sun" {
+                return (.None, "IES photometry needs a point/spot luminaire")
+            }
+            profile = .Some(ld_parse_ies(ies_raw) ?? return (
+                .None, "invalid IES profile (angles, symmetry, grid or candela)"))
+            if profile is .Some(p) { profile_digest = p.digest.clone() }
+        }
+        let solar: Option<SolarPosition> = .None
+        if kind == "sun" {
+            let sun_raw = item.clone().field("sun") ?? return (
+                .None, "sun lights need a sun {latitude_deg, longitude_deg, day_of_year, utc_hours, utc_offset_hours?, north_deg?} object")
+            if check_known_fields(sun_raw.clone(), [
+                "latitude_deg", "longitude_deg", "day_of_year",
+                "utc_hours", "utc_offset_hours", "north_deg"
+            ]) is .Some(e) { return (.None, e.reason) }
+            let lat = ld_num(sun_raw.clone(), "latitude_deg", 999.0, -90.0, 90.0)
+                ?? return (.None, "latitude_deg must be -90..90")
+            let lon = ld_num(sun_raw.clone(), "longitude_deg", 999.0, -180.0, 180.0)
+                ?? return (.None, "longitude_deg must be -180..180")
+            if lat == 999.0 || lon == 999.0 {
+                return (.None, "sun needs latitude_deg and longitude_deg")
+            }
+            let day_raw = sun_raw.clone().field("day_of_year") ?? return (
+                .None, "sun needs day_of_year")
+            let day = day_raw.as_u64() ?? return (
+                .None, "day_of_year must be an integer 1..366")
+            let utc = ld_num(sun_raw.clone(), "utc_hours", 999.0, 0.0, 23.999999)
+                ?? return (.None, "utc_hours must be 0..24")
+            if utc == 999.0 { return (.None, "sun needs utc_hours") }
+            let offset = ld_num(sun_raw.clone(), "utc_offset_hours", 0.0, -14.0, 14.0)
+                ?? return (.None, "utc_offset_hours must be -14..14")
+            let north = ld_num(sun_raw.clone(), "north_deg", 0.0, -360.0, 360.0)
+                ?? return (.None, "north_deg must be -360..360")
+            solar = .Some(solar_position(lat, lon, day, utc, offset, north)
+                ?? return (.None, "invalid geographic sun inputs"))
+            if solar is .Some(s) {
+                // Directional convention: direction of travel.
+                direction = s.direction.scale(-1.0)
+            }
+        } else if item.has_field("sun") {
+            return (.None, "sun object is only valid on kind sun")
+        }
+        if kind != "point" && ld_len(direction) < 0.000000001 {
+            return (.None, "direction must be non-zero")
+        }
+        lights.push(LdLight {
+            name: lname
+            group: group
+            role: role
+            kind: kind
+            position: position
+            direction: direction
+            intensity: intensity
+            unit: unit
+            temperature_k: temperature
+            color: color
+            inner_deg: inner
+            outer_deg: outer
+            receiver_links: receiver_links
+            shadow_links: shadow_links
+            has_shadow_links: has_shadow_links
+            profile: profile
+            profile_digest: profile_digest
+            solar: solar
+        })
+    }
+    let text = name.clone()
+    for light in lights {
+        text = "${text}|${light.name}:${light.group}:${light.role}:${light.kind}:${light.intensity}:${light.temperature_k}:${light.profile_digest}"
+    }
+    (.Some(LdDesign {
+        name: name, lights: lights, groups: groups,
+        digest: ld_digest(text)
+    }), "")
+}
+
+fn ld_design_json(design: LdDesign) -> Json {
+    let lights: Vec<Json> = []
+    for light in design.lights {
+        let fields: Vec<JsonField> = [
+            JsonField { key: "name", value: Json.Text(light.name.clone()) }
+            JsonField { key: "group", value: Json.Text(light.group.clone()) }
+            JsonField { key: "role", value: Json.Text(light.role.clone()) }
+            JsonField { key: "kind", value: Json.Text(light.kind.clone()) }
+            JsonField { key: "position", value: json_vec3(light.position) }
+            JsonField { key: "direction", value: json_vec3(light.direction) }
+            JsonField { key: "intensity", value: Json.Number(light.intensity) }
+            JsonField { key: "unit", value: Json.Text(light.unit.clone()) }
+            JsonField { key: "temperature_k", value: Json.Number(light.temperature_k) }
+            JsonField { key: "linear_color", value: json_vec3(light.color) }
+            JsonField { key: "receiver_links", value: Json.Number(light.receiver_links.len().to_f64()) }
+            JsonField { key: "shadow_links", value: Json.Number(light.shadow_links.len().to_f64()) }
+            JsonField { key: "profile_digest", value: Json.Text(light.profile_digest.clone()) }
+        ]
+        if light.solar is .Some(s) {
+            fields.push(JsonField { key: "sun_altitude_deg", value: Json.Number(s.altitude_deg) })
+            fields.push(JsonField { key: "sun_azimuth_deg", value: Json.Number(s.azimuth_deg) })
+            fields.push(JsonField { key: "sun_below_horizon", value: Json.Bool(s.altitude_deg < 0.0) })
+        }
+        lights.push(Json.Object(fields))
+    }
+    let groups: Vec<Json> = []
+    for group in design.groups { groups.push(Json.Text(group.clone())) }
+    Json.Object([
+        JsonField { key: "name", value: Json.Text(design.name.clone()) }
+        JsonField { key: "digest", value: Json.Text(design.digest.clone()) }
+        JsonField { key: "groups", value: Json.Array(groups) }
+        JsonField { key: "lights", value: Json.Array(lights) }
+    ])
+}
+
+// --- Evaluation -----------------------------------------------------------
+
+struct LdReceiver {
+    priv name: str
+    priv zone: str
+    priv object: u64
+    priv point: Vec3
+    priv normal: Vec3
+    priv albedo: Vec3
+}
+
+struct LdOccluder {
+    priv object: u64
+    priv center: Vec3
+    priv radius: f64
+}
+
+fn ld_parse_receivers(raw: Json) -> (Vec<LdReceiver>, str) {
+    let items = raw.clone().as_array() ?? return ([], "receivers must be an array")
+    if items.len() < 1 || items.len() > lighting_max_receivers() {
+        return ([], "receivers must name 1..512 tracked surfaces")
+    }
+    let out: Vec<LdReceiver> = []
+    for item in items {
+        if check_known_fields(item.clone(), [
+            "name", "region", "object", "point", "normal", "albedo"
+        ]) is .Some(e) { return ([], e.reason) }
+        let name = ld_str(item.clone(), "name", "") ?? return ([], "receiver name must be text")
+        if name.len() == 0 { return ([], "each receiver needs a name") }
+        for seen in out {
+            if seen.name == name { return ([], "duplicate receiver name: ${name}") }
+        }
+        let zone = ld_str(item.clone(), "region", "default") ?? return ([], "receiver region must be text")
+        let object_raw = item.clone().field("object") ?? return ([], "receiver object (stable ID) is required")
+        let object = object_raw.as_u64() ?? return ([], "receiver object must be a stable ID")
+        let point = ld_vec3(item.clone(), "point", Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+            ?? return ([], "receiver point must be [x,y,z]")
+        if !item.has_field("point") { return ([], "receiver point is required") }
+        let normal_raw = ld_vec3(item.clone(), "normal", Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+            ?? return ([], "receiver normal must be [x,y,z]")
+        let normal = normal_raw.unit() ?? return ([], "receiver normal must be non-zero")
+        let albedo = ld_vec3(item.clone(), "albedo", Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+            ?? return ([], "receiver albedo must be [r,g,b]")
+        if albedo.x < 0.0 || albedo.y < 0.0 || albedo.z < 0.0 {
+            return ([], "receiver albedo must be non-negative")
+        }
+        out.push(LdReceiver {
+            name: name, zone: zone, object: object,
+            point: point, normal: normal, albedo: albedo
+        })
+    }
+    (out, "")
+}
+
+fn ld_parse_occluders(params: Json) -> (Vec<LdOccluder>, str) {
+    let out: Vec<LdOccluder> = []
+    if params.clone().field("occluders") is .Some(raw) {
+        let items = raw.clone().as_array() ?? return ([], "occluders must be an array")
+        if items.len() > 256 { return ([], "at most 256 occluders") }
+        for item in items {
+            if check_known_fields(item.clone(), ["object", "center", "radius"])
+                is .Some(e) { return ([], e.reason) }
+            let object_raw = item.clone().field("object") ?? return ([], "occluder object is required")
+            let object = object_raw.as_u64() ?? return ([], "occluder object must be a stable ID")
+            let center = ld_vec3(item.clone(), "center", Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+                ?? return ([], "occluder center must be [x,y,z]")
+            if !item.has_field("center") { return ([], "occluder center is required") }
+            let radius = ld_num(item.clone(), "radius", 0.0, 0.000001, 1.0e6)
+                ?? return ([], "occluder radius must be positive")
+            if radius == 0.0 { return ([], "occluder radius is required") }
+            out.push(LdOccluder { object: object, center: center, radius: radius })
+        }
+    }
+    (out, "")
+}
+
+fn ld_shadowed(light: LdLight, receiver: LdReceiver,
+               occluders: Vec<LdOccluder>, to_light: Vec3,
+               distance: f64) -> bool {
+    // Selective shadow isolation: when shadow_links are declared,
+    // only those stable IDs cast for this light; otherwise all do.
+    for occluder in occluders {
+        if occluder.object == receiver.object { continue }
+        if light.has_shadow_links {
+            let linked = false
+            for id in light.shadow_links {
+                if id == occluder.object { linked = true }
+            }
+            if !linked { continue }
+        }
+        let rel = occluder.center.sub(receiver.point)
+        let along = rel.dot(to_light)
+        if along <= 0.000001 || along >= distance { continue }
+        let closest = receiver.point.add(to_light.scale(along))
+        if ld_len(occluder.center.sub(closest)) < occluder.radius {
+            return true
+        }
+    }
+    false
+}
+
+/// Linear irradiance contribution of one light at one receiver.
+/// Point/spot: intensity / d^2 (inverse-square). Directional/sun:
+/// intensity as illuminance. Cosine, spot cone and IES lobe shape
+/// it; receiver links gate by stable ID; shadow links isolate.
+fn ld_contribution(light: LdLight, receiver: LdReceiver,
+                   occluders: Vec<LdOccluder>) -> Vec3 {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if light.receiver_links.len() > 0 {
+        let linked = false
+        for id in light.receiver_links {
+            if id == receiver.object { linked = true }
+        }
+        if !linked { return zero }
+    }
+    let to_light = zero
+    let distance = 1.0e18
+    let falloff = light.intensity
+    if light.kind == "point" || light.kind == "spot" {
+        let delta = light.position.sub(receiver.point)
+        distance = ld_len(delta)
+        if distance < 0.000001 { return zero }
+        to_light = delta.scale(1.0 / distance)
+        falloff = light.intensity / (distance * distance)
+        if light.kind == "spot" || light.profile.is_some() {
+            let axis = light.direction.unit() ?? return zero
+            let cos_angle = ld_clamp(axis.dot(to_light.scale(-1.0)), -1.0, 1.0)
+            let angle_deg = cos_angle.acos() * 180.0 / std.f64.PI
+            if light.kind == "spot" {
+                if angle_deg >= light.outer_deg { return zero }
+                if angle_deg > light.inner_deg {
+                    let span = light.outer_deg - light.inner_deg
+                    let t = if span > 0.0 {
+                        (angle_deg - light.inner_deg) / span
+                    } else { 1.0 }
+                    falloff = falloff * (1.0 - t * t * (3.0 - 2.0 * t))
+                }
+            }
+            if light.profile is .Some(profile) {
+                // Horizontal angle around the axis, from world up.
+                let side = axis.cross(Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+                let horizontal = if ld_len(side) < 0.000001 { 0.0 } else {
+                    let s = side.unit() ?? return zero
+                    let u = s.cross(axis)
+                    let from_receiver = to_light.scale(-1.0)
+                    let h = from_receiver.dot(s).atan2(from_receiver.dot(u))
+                    h * 180.0 / std.f64.PI
+                }
+                let lobe = ies_sample(profile, angle_deg, horizontal)
+                    ?? return zero
+                falloff = falloff * lobe
+            }
+        }
+    } else {
+        let travel = light.direction.unit() ?? return zero
+        to_light = travel.scale(-1.0)
+    }
+    let cosine = receiver.normal.dot(to_light)
+    if cosine <= 0.0 { return zero }
+    if ld_shadowed(light, receiver, occluders, to_light, distance) {
+        return zero
+    }
+    let scale = falloff * cosine
+    Vec3 {
+        x: light.color.x * receiver.albedo.x * scale
+        y: light.color.y * receiver.albedo.y * scale
+        z: light.color.z * receiver.albedo.z * scale
+    }
+}
+
+fn ld_luminance(v: Vec3) -> f64 {
+    0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z
+}
+
+struct LdEvaluation {
+    priv report: Json
+    priv receiver_luminance: Vec<f64>
+    priv receiver_names: Vec<str>
+    priv geometry_digest: str
+}
+
+fn ld_evaluate(design: LdDesign, receivers: Vec<LdReceiver>,
+               occluders: Vec<LdOccluder>, exposure: f64,
+               clip_level: f64, unlit_level: f64) -> LdEvaluation {
+    let receiver_reports: Vec<Json> = []
+    let luminances: Vec<f64> = []
+    let names: Vec<str> = []
+    // Region role sums for key-to-fill ratios.
+    let regions: Vec<str> = []
+    let region_key: Vec<f64> = []
+    let region_fill: Vec<f64> = []
+    let region_count: Vec<u64> = []
+    let histogram: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let group_sums: Vec<Vec3> = []
+    for _group in design.groups {
+        group_sums.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+    let clipped: Vec<Json> = []
+    let unlit: Vec<Json> = []
+    for receiver in receivers {
+        names.push(receiver.name.clone())
+        let per_group: Vec<Vec3> = []
+        for _group in design.groups {
+            per_group.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+        }
+        let key_lum = 0.0
+        let fill_lum = 0.0
+        for light in design.lights {
+            let contribution = ld_contribution(
+                light.clone(), receiver.clone(), occluders.clone())
+            for gi in 0..design.groups.len() {
+                if design.groups[gi] == light.group {
+                    per_group[gi] = per_group[gi].add(contribution)
+                }
+            }
+            if light.role == "key" {
+                key_lum = key_lum + ld_luminance(contribution)
+            }
+            if light.role == "fill" || light.role == "ambient" {
+                fill_lum = fill_lum + ld_luminance(contribution)
+            }
+        }
+        let total = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let group_fields: Vec<JsonField> = []
+        for gi in 0..design.groups.len() {
+            total = total.add(per_group[gi])
+            group_sums[gi] = group_sums[gi].add(per_group[gi])
+            group_fields.push(JsonField {
+                key: design.groups[gi].clone()
+                value: json_vec3(per_group[gi])
+            })
+        }
+        let luminance = ld_luminance(total)
+        luminances.push(luminance)
+        let exposed = luminance * exposure
+        // Exposure zones in stops relative to clip_level.
+        let zone = if exposed <= 0.0 { 0 } else {
+            let stops = (exposed / clip_level).log2()
+            if stops < -6.0 { 0 } else if stops < -4.0 { 1 }
+            else if stops < -2.0 { 2 } else if stops < -1.0 { 3 }
+            else if stops < 0.0 { 4 } else if stops < 1.0 { 5 }
+            else if stops < 2.0 { 6 } else { 7 }
+        }
+        histogram[zone] = histogram[zone] + 1
+        if exposed >= clip_level {
+            clipped.push(Json.Text(receiver.name.clone()))
+        }
+        if exposed <= unlit_level {
+            unlit.push(Json.Text(receiver.name.clone()))
+        }
+        let region_index: Option<u64> = .None
+        for ri in 0..regions.len() {
+            if regions[ri] == receiver.zone { region_index = .Some(ri) }
+        }
+        if region_index is .Some(ri) {
+            region_key[ri] = region_key[ri] + key_lum
+            region_fill[ri] = region_fill[ri] + fill_lum
+            region_count[ri] = region_count[ri] + 1
+        } else {
+            regions.push(receiver.zone.clone())
+            region_key.push(key_lum)
+            region_fill.push(fill_lum)
+            region_count.push(1)
+        }
+        receiver_reports.push(Json.Object([
+            JsonField { key: "name", value: Json.Text(receiver.name.clone()) }
+            JsonField { key: "region", value: Json.Text(receiver.zone.clone()) }
+            JsonField { key: "object", value: json_number(receiver.object) }
+            JsonField { key: "linear_total", value: json_vec3(total) }
+            JsonField { key: "luminance", value: Json.Number(luminance) }
+            JsonField { key: "exposed_luminance", value: Json.Number(exposed) }
+            JsonField { key: "exposure_zone", value: json_number(zone) }
+            JsonField { key: "group_passes", value: Json.Object(group_fields) }
+        ]))
+    }
+    let region_reports: Vec<Json> = []
+    for ri in 0..regions.len() {
+        let fields: Vec<JsonField> = [
+            JsonField { key: "region", value: Json.Text(regions[ri].clone()) }
+            JsonField { key: "receivers", value: json_number(region_count[ri]) }
+            JsonField { key: "key_luminance", value: Json.Number(region_key[ri]) }
+            JsonField { key: "fill_luminance", value: Json.Number(region_fill[ri]) }
+        ]
+        if region_fill[ri] > 0.0 {
+            let ratio = region_key[ri] / region_fill[ri]
+            fields.push(JsonField { key: "key_to_fill_ratio", value: Json.Number(ratio) })
+            fields.push(JsonField { key: "key_to_fill_stops", value: Json.Number(ratio.max(0.000000001).log2()) })
+        } else {
+            fields.push(JsonField { key: "key_to_fill_ratio", value: Json.Null })
+            fields.push(JsonField { key: "ratio_undefined", value: Json.Text("fill luminance is zero in this region") })
+        }
+        region_reports.push(Json.Object(fields))
+    }
+    let group_fields: Vec<JsonField> = []
+    let grand = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for gi in 0..design.groups.len() {
+        grand = grand.add(group_sums[gi])
+        group_fields.push(JsonField {
+            key: design.groups[gi].clone()
+            value: json_vec3(group_sums[gi])
+        })
+    }
+    let histogram_json: Vec<Json> = []
+    for count in histogram { histogram_json.push(json_number(count)) }
+    let geometry_text = ""
+    for receiver in receivers {
+        geometry_text = "${geometry_text}|${receiver.name}:${receiver.object}:${receiver.point.x},${receiver.point.y},${receiver.point.z}:${receiver.normal.x},${receiver.normal.y},${receiver.normal.z}"
+    }
+    LdEvaluation {
+        report: Json.Object([
+            JsonField { key: "design", value: ld_design_json(design.clone()) }
+            JsonField { key: "receivers", value: Json.Array(receiver_reports) }
+            JsonField { key: "group_pass_sums", value: Json.Object(group_fields) }
+            JsonField { key: "grand_total", value: json_vec3(grand) }
+            JsonField { key: "regions", value: Json.Array(region_reports) }
+            JsonField { key: "exposure_histogram_stops", value: Json.Array(histogram_json) }
+            JsonField { key: "histogram_zones", value: Json.Text("stops vs clip: <-6,-6..-4,-4..-2,-2..-1,-1..0,0..1,1..2,>=2") }
+            JsonField { key: "clipped", value: Json.Array(clipped) }
+            JsonField { key: "unlit", value: Json.Array(unlit) }
+        ])
+        receiver_luminance: luminances
+        receiver_names: names
+        geometry_digest: ld_digest(geometry_text)
+    }
+}
+
+fn ld_eval_params(params: Json)
+    -> (Option<LdDesign>, Vec<LdReceiver>, Vec<LdOccluder>, f64, f64, f64, str) {
+    let design_raw = params.clone().field("design") ?? return (
+        .None, [], [], 1.0, 1.0, 0.001, "design is required")
+    let parsed = ld_parse_design(design_raw)
+    if parsed.0.is_none() {
+        return (.None, [], [], 1.0, 1.0, 0.001, parsed.1)
+    }
+    let receivers_raw = params.clone().field("receivers") ?? return (
+        .None, [], [], 1.0, 1.0, 0.001, "receivers is required")
+    let receivers = ld_parse_receivers(receivers_raw)
+    if receivers.1.len() > 0 {
+        return (.None, [], [], 1.0, 1.0, 0.001, receivers.1)
+    }
+    let occluders = ld_parse_occluders(params.clone())
+    if occluders.1.len() > 0 {
+        return (.None, [], [], 1.0, 1.0, 0.001, occluders.1)
+    }
+    let exposure = ld_num(params.clone(), "exposure", 1.0, 0.000001, 1.0e6)
+        ?? return (.None, [], [], 1.0, 1.0, 0.001, "exposure must be positive")
+    let clip = ld_num(params.clone(), "clip_level", 1.0, 0.000001, 1.0e9)
+        ?? return (.None, [], [], 1.0, 1.0, 0.001, "clip_level must be positive")
+    let unlit = ld_num(params.clone(), "unlit_level", 0.001, 0.0, 1.0e9)
+        ?? return (.None, [], [], 1.0, 1.0, 0.001, "unlit_level must be non-negative")
+    (parsed.0, receivers.0, occluders.0, exposure, clip, unlit, "")
+}
+
+// --- Protocol operations --------------------------------------------------
+
+fn execute_lighting_design(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "design"])
+        is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let raw = params.clone().field("design") ?? return (
+        .None, .Some(invalid_params("design is required")))
+    let parsed = ld_parse_design(raw)
+    let design = parsed.0 ?? return (.None, .Some(invalid_params(parsed.1)))
+    (.Some(result_with_revision(s, [
+        JsonField { key: "format", value: Json.Text("blood-lighting-design/1") }
+        JsonField { key: "version", value: Json.Text(lighting_design_version()) }
+        JsonField { key: "design", value: ld_design_json(design) }
+        JsonField { key: "meaning", value: Json.Text("validated lighting design: groups, roles, units, temperature, link sets, IES profile digests and geographic sun resolved; the shot was not changed") }
+    ])), .None)
+}
+
+fn execute_lighting_evaluate(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "design", "receivers", "occluders",
+        "exposure", "clip_level", "unlit_level"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let input = ld_eval_params(params.clone())
+    let design = input.0 ?? return (.None, .Some(invalid_params(input.6)))
+    let evaluation = ld_evaluate(design, input.1, input.2,
+        input.3, input.4, input.5)
+    (.Some(result_with_revision(s, [
+        JsonField { key: "format", value: Json.Text("blood-lighting-evaluate/1") }
+        JsonField { key: "evaluation", value: evaluation.report }
+        JsonField { key: "geometry_digest", value: Json.Text(evaluation.geometry_digest) }
+        JsonField { key: "meaning", value: Json.Text("per-group linear passes at tracked receivers with exposure zones, key-to-fill ratios and clipped/unlit flags; shared analytical sampling, nothing moved") }
+    ])), .None)
+}
+
+fn execute_lighting_compare(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "design_a", "design_b", "receivers",
+        "occluders", "exposure", "clip_level", "unlit_level"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let raw_a = params.clone().field("design_a") ?? return (
+        .None, .Some(invalid_params("design_a is required")))
+    let raw_b = params.clone().field("design_b") ?? return (
+        .None, .Some(invalid_params("design_b is required")))
+    // Reuse the evaluate input path per design on identical
+    // receivers, so geometry cannot drift between briefs/takes.
+    let params_a = params.clone()
+    params_a = Json.Object([
+        JsonField { key: "design", value: raw_a }
+        JsonField { key: "receivers", value: params.clone().field("receivers") ?? Json.Null }
+        JsonField { key: "occluders", value: params.clone().field("occluders") ?? Json.Array([]) }
+        JsonField { key: "exposure", value: params.clone().field("exposure") ?? Json.Number(1.0) }
+        JsonField { key: "clip_level", value: params.clone().field("clip_level") ?? Json.Number(1.0) }
+        JsonField { key: "unlit_level", value: params.clone().field("unlit_level") ?? Json.Number(0.001) }
+    ])
+    let input_a = ld_eval_params(params_a)
+    let design_a = input_a.0 ?? return (.None, .Some(invalid_params(input_a.6)))
+    let params_b = Json.Object([
+        JsonField { key: "design", value: raw_b }
+        JsonField { key: "receivers", value: params.clone().field("receivers") ?? Json.Null }
+        JsonField { key: "occluders", value: params.clone().field("occluders") ?? Json.Array([]) }
+        JsonField { key: "exposure", value: params.clone().field("exposure") ?? Json.Number(1.0) }
+        JsonField { key: "clip_level", value: params.clone().field("clip_level") ?? Json.Number(1.0) }
+        JsonField { key: "unlit_level", value: params.clone().field("unlit_level") ?? Json.Number(0.001) }
+    ])
+    let input_b = ld_eval_params(params_b)
+    let design_b = input_b.0 ?? return (.None, .Some(invalid_params(input_b.6)))
+    let eval_a = ld_evaluate(design_a.clone(), input_a.1.clone(),
+        input_a.2.clone(), input_a.3, input_a.4, input_a.5)
+    let eval_b = ld_evaluate(design_b.clone(), input_b.1,
+        input_b.2, input_b.3, input_b.4, input_b.5)
+    // Incompatible profiles: same light name, different IES digest.
+    let incompatible: Vec<Json> = []
+    for light_a in design_a.lights {
+        for light_b in design_b.lights {
+            if light_a.name == light_b.name &&
+                light_a.profile_digest != light_b.profile_digest {
+                incompatible.push(Json.Object([
+                    JsonField { key: "light", value: Json.Text(light_a.name.clone()) }
+                    JsonField { key: "profile_digest_a", value: Json.Text(light_a.profile_digest.clone()) }
+                    JsonField { key: "profile_digest_b", value: Json.Text(light_b.profile_digest.clone()) }
+                ]))
+            }
+        }
+    }
+    let drift: Vec<Json> = []
+    let max_drift_stops = 0.0
+    for i in 0..eval_a.receiver_names.len() {
+        let a = eval_a.receiver_luminance[i]
+        let b = eval_b.receiver_luminance[i]
+        let fields: Vec<JsonField> = [
+            JsonField { key: "receiver", value: Json.Text(eval_a.receiver_names[i].clone()) }
+            JsonField { key: "luminance_a", value: Json.Number(a) }
+            JsonField { key: "luminance_b", value: Json.Number(b) }
+        ]
+        if a > 0.0 && b > 0.0 {
+            let stops = (b / a).log2()
+            if stops.abs() > max_drift_stops { max_drift_stops = stops.abs() }
+            fields.push(JsonField { key: "drift_stops", value: Json.Number(stops) })
+        } else {
+            fields.push(JsonField { key: "drift_stops", value: Json.Null })
+            fields.push(JsonField { key: "drift_undefined", value: Json.Text("a tracked surface is unlit under one brief") })
+        }
+        drift.push(Json.Object(fields))
+    }
+    (.Some(result_with_revision(s, [
+        JsonField { key: "format", value: Json.Text("blood-lighting-compare/1") }
+        JsonField { key: "geometry_digest", value: Json.Text(eval_a.geometry_digest.clone()) }
+        JsonField { key: "geometry_unchanged", value: Json.Bool(eval_a.geometry_digest == eval_b.geometry_digest) }
+        JsonField { key: "evaluation_a", value: eval_a.report }
+        JsonField { key: "evaluation_b", value: eval_b.report }
+        JsonField { key: "drift", value: Json.Array(drift) }
+        JsonField { key: "max_drift_stops", value: Json.Number(max_drift_stops) }
+        JsonField { key: "incompatible_profiles", value: Json.Array(incompatible) }
+        JsonField { key: "meaning", value: Json.Text("same tracked geometry relit under two briefs/takes; drift in stops per surface, undefined ratios and profile swaps reported, shot unchanged") }
+    ])), .None)
+}
