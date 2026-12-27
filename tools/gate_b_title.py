@@ -302,7 +302,7 @@ class Fixture:
         return result
 
     def build(self, engine):
-        discovered = engine.call("protocol.discover", limit=200)
+        discovered = engine.call("protocol.discover", limit=300)
         names = {op["name"] for op in discovered["operations"]}
         self.check(REQUIRED_OPS <= names,
                    f"discovery missing {REQUIRED_OPS - names}")

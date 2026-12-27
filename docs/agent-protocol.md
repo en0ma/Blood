@@ -326,6 +326,41 @@ protocol version 0.2:
   band, at recompute cost). Denoised streams (assembled-frame
   filter) and `camera_output` streams still reject explicitly.
 
+### M31 composition depth (composition_depth.blood, #196)
+
+- **Pinned-frame inspect**: `composition.inspect` measures one
+  frame on matched observation evidence (visible + isolated subject
+  masks): anchor distances to thirds/center/safe-frame defaults
+  plus agent custom anchors, negative-space pockets and per-region
+  clearance from a mask distance transform, leading-line alignment
+  from weighted projected edges (object boundaries + luminance
+  steps, orientation histogram reported raw), hierarchy cues
+  individually (coverage share, projected area, luminance contrast,
+  sharpness, motion via temporal vectors on request, mean depth),
+  subject depth distributions (512-bin histogram quantiles),
+  pairwise occlusion order, and an annotated overlay (guides,
+  bboxes, pockets, leading segments) retained only with
+  `overlay:true`. Coordinates are normalized, so measurements are
+  resolution-invariant up to mask rasterization. Hidden,
+  out-of-frame, transmissive and partial-coverage subjects are
+  flagged uncertain with named reasons.
+- **Constraints and compare**: agent constraints carry kind,
+  subject/anchor, target, tolerance, weight, hard-vs-preference and
+  a validated unit (normalized / meters / luminance /
+  frame_diagonals); conflicting accepted intervals are reported
+  individually. `composition.compare` measures 2..16 candidate
+  frames at one resolution/seed (mismatched resolutions reject),
+  ranks lexicographically by hard violations, hard excess, then
+  preference excess, and exposes per-constraint residuals,
+  tradeoffs and the Pareto set. There is no beauty score and
+  nothing moves to satisfy a heuristic; opposing briefs rank
+  differently by construction.
+- Limits: center-ray masks at bounded resolution (8..256),
+  leading lines from raster edges (not vector geometry), depth
+  quantiles bin-width accurate, motion cue needs `motion:true`.
+  Independent visual review and the 120-frame defect-injection
+  acceptance remain open for #196.
+
 ### M28 limitations
 
 - Journal restore replays render/sequence checkpoints by recomputing
@@ -341,8 +376,9 @@ protocol version 0.2:
   certificates are operator-supplied; no ACME/rotation automation.
 - Composition/pose measurement uses center-ray subject masks at
   bounded resolution and agent-supplied correspondences; automatic
-  reference-image landmark detection, leading-line estimation and
-  independent visual review remain open for #196/#197.
+  reference-image landmark detection and independent visual review
+  remain open for #196/#197 (leading-line estimation landed with
+  M31 composition depth above).
 - Plugin records are data-only: no plugin code execution, signing,
   or marketplace. Cost is deterministic work counters, not
   wall-clock or billing.
