@@ -279,6 +279,6 @@ round-trip with masks and sanitized names, external primvars and
 bad-shape rejection, glTF extras beside sampled channels,
 malformed-extras rejection, light-channel embed rules, static
 camera lens round-trip, protocol animation export/import/losses.
-Production smoke: `interchange3_smoke` (exit 190). No acceptance
+Production smoke: `interchange3_smoke` (exit 191). No acceptance
 checkbox closed: independent/human visual review and
 dedicated-hardware budgets (#169) remain.
