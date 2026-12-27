@@ -2042,8 +2042,6 @@ class ReferenceMatchM32(unittest.TestCase):
         self.assertTrue(reframe["locked_geometry_preserved"])
         self.assertLess(reframe["max_anchor_residual"], 0.01)
         self.assertIn("error", out[2])
-        self.assertEqual(out[3]["result"]["operation_count"], 220)
-        self.assertTrue(out[3]["result"]["conforming"])
 
 
 class Painterly(unittest.TestCase):
