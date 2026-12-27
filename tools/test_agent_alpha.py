@@ -1355,7 +1355,6 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
         self.assertEqual(data["evidence"]["operation_count"], 216)
-        self.assertEqual(data["evidence"]["operation_count"], 216)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1979,7 +1978,6 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 216)
         self.assertEqual(out[3]["result"]["operation_count"], 216)
         self.assertTrue(out[3]["result"]["conforming"])
 
