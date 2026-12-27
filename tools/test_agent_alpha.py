@@ -2149,7 +2149,7 @@ class Painterly(unittest.TestCase):
         self.assertEqual(len(report["histogram"]), 16)
         self.assertEqual(len(report["depth_layers"]), 4)
         self.assertEqual(len(report["palette_coverage"]), 1)
-        self.assertEqual(out[4]["result"]["operation_count"], 242)
+        self.assertEqual(out[4]["result"]["operation_count"], 243)
         self.assertTrue(out[4]["result"]["conforming"])
 
 
@@ -2865,7 +2865,7 @@ class Foundation3(unittest.TestCase):
         self.assertEqual(len(out[4]["result"]["shells"]), 2)
         # Edge-pinch union rejects; registry at 239 ops.
         self.assertIn("error", out[6], out[6])
-        self.assertEqual(out[7]["result"]["operation_count"], 242)
+        self.assertEqual(out[7]["result"]["operation_count"], 243)
         self.assertTrue(out[7]["result"]["conforming"])
 
 
