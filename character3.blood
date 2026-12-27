@@ -1,0 +1,577 @@
+namespace spatial
+
+// M24 character depth slice 3 (issue #167): facial landmark
+// solving over blend shapes, BVH key reduction with a measured
+// error bound, and iterative solving for conflicting constraint
+// locks. Shear-exact dual-quaternion skinning lives in rig.blood
+// (polar decomposition of each skin matrix).
+//
+// Facial landmarks are bind-space shaped positions: the solver
+// finds blend-shape weights whose shaped bind vertices best match
+// authored landmark targets (least squares with ridge
+// regularization and the [-4, 4] weight bounds enforced by an
+// active-set loop). Driver factors at the current pose scale each
+// shape's effective delta, so a corrective shape at factor 0 is
+// unobservable and ridge keeps its weight at 0 instead of letting
+// it explode. Muscle / pose-volume deltas and skinning apply after
+// shaping as before and are not part of the landmark fit.
+
+pub fn character3_slice() -> u64 { 3 }
+pub fn character3_max_landmarks() -> u64 { 4096 }
+pub fn character3_max_facial_shapes() -> u64 { 128 }
+pub fn character3_max_constraint_passes() -> u64 { 256 }
+
+fn c3_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn c3_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn c3_length(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn c3_identity_q() -> Quaternion { Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+// --- Facial landmark solver -------------------------------------------
+
+pub struct FacialLandmark {
+    pub vertex: u64
+    pub target: Vec3
+    pub weight: f64
+}
+
+pub struct FacialSolveResult {
+    pub weights: Vec<f64>
+    pub residual_rms: f64
+    pub max_residual: f64
+}
+
+/// Solve a dense linear system by Gaussian elimination with partial
+/// pivoting. Deterministic; .None when (near-)singular.
+fn c3_solve_linear(matrix: Vec<Vec<f64>>, rhs: Vec<f64>) -> Option<Vec<f64>> {
+    let n = rhs.len()
+    if n == 0 || matrix.len() != n { return .None }
+    let rows: Vec<Vec<f64>> = []
+    for i in 0..n {
+        if matrix[i].len() != n { return .None }
+        let row: Vec<f64> = []
+        for j in 0..n {
+            if !matrix[i][j].is_finite() { return .None }
+            row.push(matrix[i][j])
+        }
+        if !rhs[i].is_finite() { return .None }
+        row.push(rhs[i])
+        rows.push(move row)
+    }
+    for col in 0..n {
+        let pivot = col
+        let best = rows[col][col].abs()
+        for r in col + 1..n {
+            if rows[r][col].abs() > best {
+                best = rows[r][col].abs()
+                pivot = r
+            }
+        }
+        if !(best > 0.000000000001) { return .None }
+        if pivot != col {
+            let swap = rows[col].clone()
+            rows[col] = rows[pivot].clone()
+            rows[pivot] = swap
+        }
+        for r in col + 1..n {
+            let factor = rows[r][col] / rows[col][col]
+            if factor != 0.0 {
+                for c in col..n + 1 {
+                    rows[r][c] = rows[r][c] - factor * rows[col][c]
+                }
+            }
+        }
+    }
+    let solution: Vec<f64> = []
+    for i in 0..n { solution.push(0.0) }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let sum = rows[i][n]
+        for c in i + 1..n {
+            sum -= rows[i][c] * solution[c]
+        }
+        solution[i] = sum / rows[i][i]
+        if !solution[i].is_finite() { return .None }
+    }
+    .Some(move solution)
+}
+
+/// Least-squares blend-shape weights for landmark targets.
+/// `bind` is the bind-vertex list, `shapes` the rig's blend shapes
+/// (driver factors taken at `skeleton`'s current pose), `ridge` >= 0
+/// Tikhonov regularization added to the normal-equation diagonal.
+/// Weights are bounded to [-4, 4] by fixing violators at the bound
+/// and re-solving the free subset (active set, at most one extra
+/// round per shape). Residuals are unweighted landmark distances in
+/// bind-space meters. Atomic: invalid input returns .None.
+pub fn solve_facial_landmarks(bind: Vec<Vec3>, shapes: Vec<BlendShape>, skeleton: Skeleton, landmarks: Vec<FacialLandmark>, ridge: f64) -> Option<FacialSolveResult> {
+    if bind.len() == 0 { return .None }
+    if shapes.len() == 0 || shapes.len() > character3_max_facial_shapes() { return .None }
+    if landmarks.len() == 0 || landmarks.len() > character3_max_landmarks() { return .None }
+    if !(ridge.is_finite() && ridge >= 0.0) { return .None }
+    for v in 0..bind.len() {
+        if !c3_finite(bind[v]) { return .None }
+    }
+    let factors: Vec<f64> = []
+    for i in 0..shapes.len() {
+        if !shapes[i].valid(bind.len(), skeleton.joint_count()) { return .None }
+        let factor = blend_shape_driver_factor(shapes[i], skeleton) ?? return .None
+        factors.push(factor)
+    }
+    for i in 0..landmarks.len() {
+        let landmark = landmarks[i].clone()
+        if landmark.vertex >= bind.len() { return .None }
+        if !c3_finite(landmark.target) { return .None }
+        if !(landmark.weight.is_finite() && landmark.weight > 0.0) { return .None }
+    }
+    let n = shapes.len()
+    let weights: Vec<f64> = []
+    let fixed: Vec<bool> = []
+    for i in 0..n {
+        weights.push(0.0)
+        fixed.push(false)
+    }
+    // Active-set rounds: solve free weights, fix bound violators.
+    for _round in 0..n + 1 {
+        let free: Vec<u64> = []
+        for i in 0..n {
+            if !fixed[i] { free.push(i) }
+        }
+        if free.len() > 0 {
+            let m = free.len()
+            let normal: Vec<Vec<f64>> = []
+            for i in 0..m {
+                let row: Vec<f64> = []
+                for j in 0..m { row.push(0.0) }
+                normal.push(move row)
+            }
+            let rhs: Vec<f64> = []
+            for i in 0..m { rhs.push(0.0) }
+            for k in 0..landmarks.len() {
+                let landmark = landmarks[k].clone()
+                // b = target - bind - fixed shape contribution.
+                let b = landmark.target.sub(bind[landmark.vertex])
+                for i in 0..n {
+                    if fixed[i] && weights[i] != 0.0 {
+                        b = b.sub(shapes[i].deltas[landmark.vertex].scale(weights[i] * factors[i]))
+                    }
+                }
+                let w = landmark.weight
+                for a in 0..m {
+                    let da = shapes[free[a]].deltas[landmark.vertex].scale(factors[free[a]])
+                    rhs[a] = rhs[a] + w * da.dot(b)
+                    for c in 0..m {
+                        let dc = shapes[free[c]].deltas[landmark.vertex].scale(factors[free[c]])
+                        normal[a][c] = normal[a][c] + w * da.dot(dc)
+                    }
+                }
+            }
+            for a in 0..m {
+                normal[a][a] = normal[a][a] + ridge
+            }
+            let solution = c3_solve_linear(normal, rhs) ?? return .None
+            for a in 0..m {
+                weights[free[a]] = solution[a]
+            }
+        }
+        let violated = false
+        for i in 0..n {
+            if !fixed[i] && (weights[i] < -4.0 || weights[i] > 4.0) {
+                weights[i] = weights[i].max(-4.0).min(4.0)
+                fixed[i] = true
+                violated = true
+            }
+        }
+        if !violated { break }
+    }
+    let sum_sq = 0.0
+    let max_residual: f64 = 0.0
+    for k in 0..landmarks.len() {
+        let landmark = landmarks[k].clone()
+        let shaped = bind[landmark.vertex]
+        for i in 0..n {
+            if weights[i] != 0.0 {
+                shaped = shaped.add(shapes[i].deltas[landmark.vertex].scale(weights[i] * factors[i]))
+            }
+        }
+        let residual = c3_length(shaped.sub(landmark.target))
+        sum_sq += residual * residual
+        max_residual = max_residual.max(residual)
+    }
+    .Some(FacialSolveResult {
+        weights: weights
+        residual_rms: (sum_sq / landmarks.len().to_f64()).sqrt()
+        max_residual: max_residual
+    })
+}
+
+/// Solve facial landmarks on a rig and install the resulting blend
+/// weights as one atomic, revision-guarded edit (re-skins output).
+pub fn Scene.solve_rig_facial_landmarks(mut s: Scene, expected: u64, id: u64, landmarks: Vec<FacialLandmark>, ridge: f64) -> Option<FacialSolveResult> {
+    if expected != s.revision || id >= s.rigs.len() { return .None }
+    let asset = s.rigs[id].clone()
+    let result = solve_facial_landmarks(asset.bind_vertices, asset.shapes, asset.skeleton, landmarks, ridge) ?? return .None
+    asset.shape_weights = result.weights.clone()
+    if char_commit_asset(mut s, expected, id, asset) {
+        return .Some(result)
+    }
+    .None
+}
+
+// --- BVH key reduction --------------------------------------------------
+
+/// Douglas-Peucker key reduction for one scalar series sampled at
+/// uniform frame times: returns kept frame indices (endpoints
+/// always kept) such that linear interpolation between kept keys
+/// deviates from the original series by at most `tolerance` at
+/// every original frame. Deterministic (lowest index wins ties).
+pub fn reduce_series_indices(values: Vec<f64>, tolerance: f64) -> Option<Vec<u64>> {
+    if values.len() == 0 { return .None }
+    if !(tolerance.is_finite() && tolerance >= 0.0) { return .None }
+    for i in 0..values.len() {
+        if !values[i].is_finite() { return .None }
+    }
+    let kept: Vec<bool> = []
+    for i in 0..values.len() { kept.push(false) }
+    kept[0] = true
+    kept[values.len() - 1] = true
+    // Explicit stack of [lo, hi] segments still to check.
+    let stack_lo: Vec<u64> = [0]
+    let stack_hi: Vec<u64> = [values.len() - 1]
+    while stack_lo.len() > 0 {
+        let top = stack_lo.len() - 1
+        let lo = stack_lo[top]
+        let hi = stack_hi[top]
+        let _ = try { stack_lo.pop()? } catch { std.NotFound { .. } => 0 }
+        let _ = try { stack_hi.pop()? } catch { std.NotFound { .. } => 0 }
+        if hi <= lo + 1 { continue }
+        let worst: u64 = lo
+        let worst_error = 0.0
+        for i in lo + 1..hi {
+            let t = (i - lo).to_f64() / (hi - lo).to_f64()
+            let interpolated = values[lo] + (values[hi] - values[lo]) * t
+            let error = (values[i] - interpolated).abs()
+            if error > worst_error {
+                worst_error = error
+                worst = i
+            }
+        }
+        if worst_error > tolerance {
+            kept[worst] = true
+            stack_lo.push(lo)
+            stack_hi.push(worst)
+            stack_lo.push(worst)
+            stack_hi.push(hi)
+        }
+    }
+    let indices: Vec<u64> = []
+    for i in 0..values.len() {
+        if kept[i] { indices.push(i) }
+    }
+    .Some(move indices)
+}
+
+/// Maximum deviation between a series and its linear interpolation
+/// over kept indices (the measured reduction error).
+pub fn series_max_error(values: Vec<f64>, kept: Vec<u64>) -> Option<f64> {
+    if values.len() == 0 || kept.len() == 0 { return .None }
+    if kept[0] != 0 || kept[kept.len() - 1] != values.len() - 1 { return .None }
+    for i in 0..values.len() {
+        if !values[i].is_finite() { return .None }
+    }
+    let worst: f64 = 0.0
+    for k in 0..kept.len() - 1 {
+        let lo = kept[k]
+        let hi = kept[k + 1]
+        if hi <= lo || hi >= values.len() { return .None }
+        for i in lo + 1..hi {
+            let t = (i - lo).to_f64() / (hi - lo).to_f64()
+            let interpolated = values[lo] + (values[hi] - values[lo]) * t
+            worst = worst.max((values[i] - interpolated).abs())
+        }
+    }
+    .Some(worst)
+}
+
+pub struct BvhReductionResult {
+    pub animation: u64
+    pub keys_before: u64
+    pub keys_after: u64
+    pub max_rotation_error: f64
+    pub max_translation_error: f64
+}
+
+/// Import a BVH clip like `import_bvh_animation`, but reduce each
+/// component series first: rotation components (Euler XYZ radians,
+/// unwrapped) to `rotation_tolerance`, translation components to
+/// `translation_tolerance`, both measured at the original frames.
+/// The result reports key counts before/after and the measured
+/// maximum errors, which never exceed the tolerances. One atomic
+/// revision bump; invalid input changes nothing.
+pub fn Scene.import_bvh_animation_reduced(mut s: Scene, expected: u64, rig: u64, clip: BvhClip, joint_map: Vec<u64>, start_time: f64, rotation_tolerance: f64, translation_tolerance: f64) -> Option<BvhReductionResult> {
+    if expected != s.revision || rig >= s.rigs.len() { return .None }
+    if !start_time.is_finite() { return .None }
+    if !(rotation_tolerance.is_finite() && rotation_tolerance >= 0.0) { return .None }
+    if !(translation_tolerance.is_finite() && translation_tolerance >= 0.0) { return .None }
+    if joint_map.len() != clip.skeleton.joint_count() { return .None }
+    if clip.poses.len() == 0 || clip.poses.len() > character2_max_bvh_frames() { return .None }
+    if !(clip.frame_time.is_finite() && clip.frame_time > 0.0) { return .None }
+    let rig_joints = s.rigs[rig].skeleton.joint_count()
+    let mapped: u64 = 0
+    for i in 0..joint_map.len() {
+        if joint_map[i] > rig_joints { return .None }
+        if joint_map[i] < rig_joints {
+            mapped += 1
+            for j in 0..i {
+                if joint_map[j] == joint_map[i] { return .None }
+            }
+        }
+    }
+    if mapped == 0 { return .None }
+    if mapped * 6 > animation_max_bindings() { return .None }
+    if clip.poses.len() * mapped * 6 > 2000000 { return .None }
+    let staged = s.clone()
+    let bindings: Vec<AnimBinding> = []
+    let keys_before: u64 = 0
+    let keys_after: u64 = 0
+    let max_rotation_error: f64 = 0.0
+    let max_translation_error: f64 = 0.0
+    for cj in 0..joint_map.len() {
+        if joint_map[cj] >= rig_joints { continue }
+        let rig_joint = joint_map[cj]
+        let series: Vec<Vec<f64>> = [[], [], [], [], [], []]
+        for f in 0..clip.poses.len() {
+            let euler = rig_pose_euler(clip.poses[f].rotations[cj]) ?? return .None
+            let t = clip.poses[f].translations[cj]
+            if !c3_finite(t) { return .None }
+            let values = [euler.x, euler.y, euler.z, t.x, t.y, t.z]
+            for comp in 0..6 {
+                let value = values[comp]
+                if comp <= 2 && f > 0 {
+                    let previous = series[comp][f - 1]
+                    while value - previous > std.f64.PI { value -= 2.0 * std.f64.PI }
+                    while value - previous < -std.f64.PI { value += 2.0 * std.f64.PI }
+                }
+                series[comp].push(value)
+            }
+        }
+        for comp in 0..6 {
+            let tolerance = translation_tolerance
+            if comp <= 2 { tolerance = rotation_tolerance }
+            let kept = reduce_series_indices(series[comp], tolerance) ?? return .None
+            let error = series_max_error(series[comp].clone(), kept.clone()) ?? return .None
+            if comp <= 2 {
+                max_rotation_error = max_rotation_error.max(error)
+            } else {
+                max_translation_error = max_translation_error.max(error)
+            }
+            keys_before += clip.poses.len()
+            keys_after += kept.len()
+            let curve = Curve.new()
+            for k in 0..kept.len() {
+                let f = kept[k]
+                let key = CurveKey.linear(start_time + f.to_f64() * clip.frame_time, series[comp][f])
+                if !curve.set_key(key) { return .None }
+            }
+            let stack = LayerStack.new(0.0)
+            if AnimLayer.new(curve, 1.0, 0) is .Some(layer) {
+                if !stack.add_layer(layer) { return .None }
+            } else { return .None }
+            bindings.push(AnimBinding {
+                channel: rig_anim_channel(rig_joint, comp)
+                target: rig
+                mode: 0
+                base: series[comp][0]
+                stack: stack
+                clip: .None
+            })
+        }
+    }
+    let animation_id = staged.animations.len()
+    staged.animations.push(AnimationAsset {
+        bindings: bindings, time: start_time, evaluations: 0,
+        drivers: [], constraints: [], markers: [], takes: [], active_take: .None
+    })
+    staged.revision += 1
+    s = move staged
+    .Some(BvhReductionResult {
+        animation: animation_id
+        keys_before: keys_before
+        keys_after: keys_after
+        max_rotation_error: max_rotation_error
+        max_translation_error: max_translation_error
+    })
+}
+
+// --- Iterative conflicting-lock solving ---------------------------------
+
+pub struct ConstraintSolveReport {
+    pub residual: f64
+    pub passes: u64
+    pub converged: bool
+}
+
+/// True final residual of one constraint on a skeleton (meters for
+/// point, radians for orient/aim, max of both for parent), measured
+/// after solving rather than mid-stack. Scene-object targets must
+/// already be resolved into target_position/target_rotation.
+pub fn rig_constraint_residual(skeleton: Skeleton, constraint: RigConstraint) -> Option<f64> {
+    if !constraint.valid(skeleton.joint_count()) { return .None }
+    let world = skeleton.joint_world(constraint.joint) ?? return .None
+    if constraint.kind == rig_constraint_point() {
+        return .Some(c3_length(world.origin.sub(constraint.target_position)))
+    }
+    if constraint.kind == rig_constraint_aim() {
+        let axis = world.vector(constraint.aim_axis).unit() ?? return .None
+        let direction = constraint.target_position.sub(world.origin).unit() ?? return .None
+        return .Some(axis.dot(direction).max(-1.0).min(1.0).acos())
+    }
+    // Orient / parent share the orientation term.
+    let desired_q = constraint.target_rotation
+    let desired_position = constraint.target_position
+    if constraint.target_joint is .Some(target) {
+        let target_world = skeleton.joint_world(target) ?? return .None
+        let target_q = rig_quat_from_basis(target_world.x, target_world.y, target_world.z) ?? return .None
+        if constraint.kind == rig_constraint_parent() && constraint.maintain_offset {
+            desired_q = target_q.compose(constraint.offset_rotation)
+            desired_position = target_world.point(constraint.offset_position)
+        } else {
+            desired_q = target_q
+            desired_position = target_world.origin
+        }
+    }
+    let current_q = rig_quat_from_basis(world.x, world.y, world.z) ?? return .None
+    let angle = char_quat_angle(char_quat_inverse(current_q).compose(desired_q)) ?? return .None
+    if constraint.kind == rig_constraint_orient() {
+        return .Some(angle)
+    }
+    .Some(angle.max(c3_length(world.origin.sub(desired_position))))
+}
+
+fn c3_is_ancestor(skeleton: Skeleton, ancestor: u64, joint: u64) -> bool {
+    let cursor = joint
+    while true {
+        if cursor == ancestor { return true }
+        if skeleton.joint(cursor) is .Some(record) {
+            if record.parent is .Some(parent) {
+                cursor = parent
+            } else { return false }
+        } else { return false }
+    }
+    false
+}
+
+/// Two enabled constraints conflict when their joints are the same
+/// or ancestor-related (solving one moves the other), or one
+/// targets a joint the other constrains.
+pub fn rig_constraints_conflict(skeleton: Skeleton, constraints: Vec<RigConstraint>) -> bool {
+    for i in 0..constraints.len() {
+        if constraints[i].weight == 0.0 { continue }
+        for j in i + 1..constraints.len() {
+            if constraints[j].weight == 0.0 { continue }
+            let a = constraints[i].joint
+            let b = constraints[j].joint
+            if c3_is_ancestor(skeleton, a, b) { return true }
+            if c3_is_ancestor(skeleton, b, a) { return true }
+            if constraints[i].target_joint is .Some(target) {
+                if target == b { return true }
+            }
+            if constraints[j].target_joint is .Some(target) {
+                if target == a { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Solve a constraint stack iteratively. The first pass is exactly
+/// the slice-1 stack solve (authored weights, stack order), so a
+/// non-conflicting stack — including a partial-weight constraint
+/// whose residual is intentional — behaves identically and stops
+/// after one pass. When enabled constraints conflict (same or
+/// ancestor-related joints) and the true final residual exceeds
+/// `tolerance`, further passes alternate direction with relaxed
+/// weights (0.5 while the residual improves, then diminishing
+/// harmonically once it plateaus), converging to a compromise
+/// (e.g. two point locks on one joint settle at their midpoint
+/// instead of last-wins).
+/// Atomic; the report carries the true final residual, passes used
+/// and whether tolerance was reached.
+pub fn Skeleton.apply_constraints_iterative(mut s: Skeleton, constraints: Vec<RigConstraint>, max_passes: u64, tolerance: f64) -> Option<ConstraintSolveReport> {
+    if max_passes == 0 || max_passes > character3_max_constraint_passes() { return .None }
+    if !(tolerance.is_finite() && tolerance >= 0.0) { return .None }
+    if constraints.len() > character_max_constraints() { return .None }
+    for i in 0..constraints.len() {
+        if !constraints[i].valid(s.joint_count()) { return .None }
+    }
+    let conflict = rig_constraints_conflict(s, constraints)
+    let staged = s.clone()
+    let residual: f64 = 0.0
+    let passes: u64 = 0
+    // Relaxation starts at 0.5 (fast geometric convergence while the
+    // residual keeps improving). A fixed relaxation limit-cycles
+    // around a true compromise (the last lock applied each pass
+    // biases the result), so once the residual plateaus over a
+    // forward+reverse cycle the relaxation diminishes harmonically,
+    // which converges to the compromise itself.
+    let relaxation: f64 = 0.5
+    let decay_passes: u64 = 0
+    let residual_history: Vec<f64> = []
+    for pass in 0..max_passes {
+        let ordered: Vec<RigConstraint> = []
+        if pass % 2 == 1 {
+            let i = constraints.len()
+            while i > 0 {
+                i -= 1
+                let constraint = constraints[i].clone()
+                constraint.weight = constraint.weight * relaxation
+                ordered.push(constraint)
+            }
+        } else {
+            for i in 0..constraints.len() {
+                let constraint = constraints[i].clone()
+                if pass > 0 {
+                    constraint.weight = constraint.weight * relaxation
+                }
+                ordered.push(constraint)
+            }
+        }
+        if staged.apply_constraints(ordered).is_none() { return .None }
+        passes += 1
+        residual = 0.0
+        for i in 0..constraints.len() {
+            if constraints[i].weight == 0.0 { continue }
+            let value = rig_constraint_residual(staged, constraints[i]) ?? return .None
+            residual = residual.max(value)
+        }
+        residual_history.push(residual)
+        if residual <= tolerance { break }
+        if !conflict { break }
+        if decay_passes > 0 {
+            decay_passes += 1
+            relaxation = 1.0 / (decay_passes.to_f64() + 1.0)
+        } else if pass >= 2 && residual > residual_history[pass - 2] * 0.99 {
+            decay_passes = 1
+            relaxation = 0.5
+        }
+    }
+    s = move staged
+    .Some(ConstraintSolveReport {
+        residual: residual
+        passes: passes
+        converged: residual <= tolerance
+    })
+}
+
+/// Re-solve a rig's constraint stack iteratively and re-skin, as
+/// one atomic revision-guarded edit.
+pub fn Scene.apply_rig_constraints_iterative(mut s: Scene, expected: u64, id: u64, max_passes: u64, tolerance: f64) -> Option<ConstraintSolveReport> {
+    if expected != s.revision || id >= s.rigs.len() { return .None }
+    let skeleton = s.rigs[id].skeleton.clone()
+    let resolved = rig_resolve_constraints(s, s.rigs[id].constraints.clone()) ?? return .None
+    let report = skeleton.apply_constraints_iterative(resolved, max_passes, tolerance) ?? return .None
+    if rig_commit(mut s, expected, id, skeleton) {
+        return .Some(report)
+    }
+    .None
+}
