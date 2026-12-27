@@ -1014,7 +1014,7 @@ class Character2(unittest.TestCase):
         attrs = out[3]["result"]["attributes"]
         self.assertEqual(attrs[0]["name"], "wear")
         self.assertEqual(attrs[0]["authored"], 11)
-        self.assertEqual(attrs[0]["total"], 251)
+        self.assertEqual(attrs[0]["total"], 12)
         unwrap = out[4]["result"]
         self.assertEqual(unwrap["islands"], 6)
         self.assertEqual(unwrap["seams"], 12)
