@@ -64,3 +64,4 @@ north rotation. Sun lights emit along −direction-to-sun.
 - No independent visual review or dedicated-hardware timing yet;
   no acceptance checkbox closes on this slice (Refs #275).
 
+
