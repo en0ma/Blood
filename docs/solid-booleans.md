@@ -383,3 +383,4 @@ signs decide classification), gaps below epsilon x 1e-6 are
 indistinguishable from contact, edge-pinched results reject by
 contract, and large-mesh scaling / dedicated-hardware timing /
 independent review remain acceptance work.
+
