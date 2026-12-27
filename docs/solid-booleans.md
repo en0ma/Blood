@@ -331,3 +331,55 @@ scaling is bounded by the BVH candidate search rather than a
 published curve; see `foundation_benchmarks.blood` for the
 near-linear hot-path fixtures (seam edges, distortion overlap,
 duplicate faces, shells, conformal unwrap).
+
+## Foundation acceptance depth: near-degenerate placement and edge pinch
+
+Vertex placement near degeneracy is regression-covered across the
+contact epsilon: overlap slabs of thickness 1e-4 down to 1e-9,
+gaps above/at/below epsilon, exact face contact, vertex contact
+and edge contact, in all three modes with analytical volume
+bounds, operand-order agreement and determinism at the epsilon
+boundary (`foundation3_tests.blood`).
+
+Touching and near-touching operand pairs with no transverse or
+coplanar interaction (gap below epsilon, point contact) are
+constructed from containment under the pinched multi-shell
+contract (`GeometryPacket.boolean_touching`, reached from
+`boolean_solid_multi` when the arrangement solvers reject):
+union appends disjoint shells with UVs and provenance exact,
+intersection of disjoint operands is empty, difference keeps the
+untouched operand, and a nested difference appends the reversed
+cavity. The contact gate judges geometry at epsilon x 1e-6, not
+the contact search radius, so collinear-but-disjoint edges across
+a sub-epsilon gap are not misread as edge contact.
+
+Edge pinch remains a rejection, documented as such: two solids
+meeting along an edge (or one mesh whose shells share an edge)
+form a non-manifold edge, the union rejects atomically at packet,
+scene and protocol level (revision and object count unchanged),
+and `Mesh.degeneracy_report(epsilon)` — also returned by
+`modeling.shells` — classifies it 2 with the offending edges
+named, ahead of invalid (4), near-degenerate features at epsilon
+(3: short edges / tiny faces), pinched-but-valid (1) and clean
+(0). Difference and intersection of edge-touching operands stay
+well-defined. Vertex pinch is the supported counterpart: the
+union succeeds as two shells under the contract.
+
+Signed volume (mesh and per-shell) is measured relative to a
+vertex on the solid, so it is translation-invariant in floating
+point: a 2 m box at 1e8 keeps volume 8 exactly, and crossing
+Booleans far from the origin pass their analytical volume bounds
+in all modes. Small (2 mm, epsilon 1e-9) and large (2 km,
+epsilon 1e-3) scales are covered with proportional epsilon.
+
+The Gate A editable cut round-trips through `blood-project/1`:
+volume, winding (closed, positive), UV assignment and per-source
+provenance counts compare identical after reopen (per-face
+origins persist in the document), and editing the cutter source afterwards
+re-cuts with the new analytical volume while the earlier result
+keeps its identity and volume. Remaining limits: arrangement
+fragmentation still places vertices in floating point (exact
+signs decide classification), gaps below epsilon x 1e-6 are
+indistinguishable from contact, edge-pinched results reject by
+contract, and large-mesh scaling / dedicated-hardware timing /
+independent review remain acceptance work.

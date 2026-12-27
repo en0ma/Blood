@@ -99,3 +99,11 @@ attributes propagate through modeling edits (`fill_holes`,
 `collapse_edge`, `simplify_mesh`, `repair_mesh`) via the attribute
 remap; if propagation cannot align values with the new topology the
 attribute set is cleared rather than left misaligned.
+
+`modeling.shells` also returns a degeneracy census
+(`Mesh.degeneracy_report`): classification 0 clean, 1
+pinched-but-valid, 2 edge-pinch/non-manifold edge (reject, edges
+named), 3 near-degenerate features at the given epsilon (short
+edges, tiny faces), 4 invalid/open — plus pinch vertices,
+boundary-edge count and minimum edge length / face area, so an
+agent can check placement before attempting a Boolean (#104).

@@ -2662,5 +2662,52 @@ class CompositingM38(unittest.TestCase):
         self.assertEqual(len(report["shots"]["rerender_ranges"]), 2)
 
 
+
+class Foundation3(unittest.TestCase):
+    """M01 acceptance depth (#104): degeneracy census in
+    modeling.shells, vertex-pinch union, edge-pinch rejection."""
+
+    def test_degeneracy_and_pinch_boolean(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        lines = [
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [2, 2, 2]}),
+            call(2, "object.create_box",
+                 {"expected_revision": 1, "size": [2, 2, 2],
+                  "origin": [2, 2, 2]}),
+            call(3, "modeling.shells", {"object": 0}),
+            call(4, "boolean.create",
+                 {"expected_revision": 2, "a": 0, "b": 1,
+                  "mode": "union"}),
+            call(5, "modeling.shells", {"object": 2}),
+            call(6, "object.create_box",
+                 {"expected_revision": 3, "size": [2, 2, 2],
+                  "origin": [2, 2, 0]}),
+            call(7, "boolean.create",
+                 {"expected_revision": 4, "a": 0, "b": 3,
+                  "mode": "union"}),
+            call(8, "protocol.conformance"),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out[:6]:
+            self.assertIn("result", entry, entry)
+        degeneracy = out[2]["result"]["degeneracy"]
+        self.assertEqual(degeneracy["classification"], 0)
+        self.assertEqual(degeneracy["edge_pinch_edges"], [])
+        self.assertGreater(degeneracy["min_edge_length"], 0)
+        self.assertEqual(out[3]["result"]["object"], 2)
+        self.assertTrue(out[4]["result"]["multi_shell_valid"])
+        self.assertEqual(len(out[4]["result"]["shells"]), 2)
+        # Edge-pinch union rejects; registry at 234 ops.
+        self.assertIn("error", out[6], out[6])
+        self.assertEqual(out[7]["result"]["operation_count"], 234)
+        self.assertTrue(out[7]["result"]["conforming"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
