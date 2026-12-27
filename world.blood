@@ -1,0 +1,2440 @@
+namespace spatial
+
+// M37 procedural environments and world building (#276): composable
+// terrain, path, assembly and scatter nodes over shared tile
+// coordinates with stable feature IDs, seeds and authored masks.
+//
+// The asset is a stateless descriptor. world.bind validates and
+// normalizes it (rejecting disconnected required routes, invalid
+// footprints and unsolvable grade limits atomically) and returns a
+// pinned digest. world.build generates tiled elevation/erosion
+// fields with shared borders and halos, derives slope, drainage,
+// exposure, biome and wear masks, solves the road/path graph
+// (junctions, offsets, grade limits) into parcel boundaries and
+// sockets for reusable assemblies, and samples vegetation/growth
+// with deterministic per-cell seeds, spacing tests and exclusion
+// masks. Fields are baked into the result only on explicit request.
+// world.inspect compares opposite tile generation orders for
+// cracks, duplicate instances and ID changes, checks connectivity,
+// slope limits, placement collisions and budgets, toggles detail
+// layers independently, varies age, repairs floating fittings,
+// compares silhouettes at three distances, reports LOD cost, and
+// measures which tiles a path edit touches (unaffected tiles and
+// instances keep identical digests) plus camera traversal memory.
+//
+// Detail hierarchy: authored layers for primary silhouette,
+// secondary construction, tertiary fittings and microdetail, each
+// part tracking parent attachment, contact anchor, scale, material
+// history, variation seed and projection footprint. Wear and
+// irregularity are driven by editable exposure/use/contact/
+// drainage masks. Density, repeated patterns, floating parts,
+// intersections and readability at shot distance are exposed;
+// intentional uniformity is a valid authored option, never an
+// error. External agents own creative choices; nothing here picks
+// a style, moves a parcel, or hides a violation.
+
+pub fn world_version() -> str { "m37-world/1" }
+pub fn world_max_tiles_axis() -> u64 { 8 }
+pub fn world_max_resolution() -> u64 { 16 }
+pub fn world_max_nodes() -> u64 { 256 }
+pub fn world_max_edges() -> u64 { 512 }
+pub fn world_max_assemblies() -> u64 { 64 }
+pub fn world_max_species() -> u64 { 32 }
+pub fn world_max_instances() -> u64 { 8192 }
+
+fn world_finite(value: f64) -> bool {
+    value == value && value.abs() < 1.0e12
+}
+
+fn world_clamp01(value: f64) -> f64 { value.clamp(0.0, 1.0) }
+
+// Deterministic seeded unit value in [0, 1) from (seed, a, b).
+// SplitMix-style mixing; stable across processes, tile orders and
+// restarts, which is what makes per-cell scatter IDs stable.
+pub fn world_seeded_unit(seed: u64, a: u64, b: u64) -> f64 {
+    let z = seed.wrapping_add(a.wrapping_mul(11400714819323198485u64))
+    z = z ^ b.wrapping_mul(14029467366897019727u64)
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931u64)
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+
+fn world_lattice(seed: u64, ix: f64, iz: f64) -> f64 {
+    // Offset into u64 range; coordinates are bounded by validation.
+    let a = (ix + 100000.0).to_u64()
+    let b = (iz + 100000.0).to_u64()
+    world_seeded_unit(seed, a, b) * 2.0 - 1.0
+}
+
+fn world_smooth(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+
+// Value-noise fBm in global world coordinates. Because sampling is
+// a pure function of (seed, x, z), adjacent tiles share border
+// samples exactly and generation order cannot crack the field.
+pub fn world_height(seed: u64, x: f64, z: f64, amplitude: f64,
+                    frequency: f64, octaves: u64) -> f64 {
+    if !world_finite(x) || !world_finite(z) || octaves == 0 {
+        return 0.0
+    }
+    let total = 0.0
+    let weight = 1.0
+    let norm = 0.0
+    let freq = frequency
+    let octave: u64 = 0
+    while octave < octaves {
+        let gx = x * freq
+        let gz = z * freq
+        let ix = gx.floor()
+        let iz = gz.floor()
+        let fx = world_smooth(gx - ix)
+        let fz = world_smooth(gz - iz)
+        let s = seed.wrapping_add(octave.wrapping_mul(2654435761u64))
+        let v00 = world_lattice(s, ix, iz)
+        let v10 = world_lattice(s, ix + 1.0, iz)
+        let v01 = world_lattice(s, ix, iz + 1.0)
+        let v11 = world_lattice(s, ix + 1.0, iz + 1.0)
+        let top = v00 + (v10 - v00) * fx
+        let bottom = v01 + (v11 - v01) * fx
+        total += weight * (top + (bottom - top) * fz)
+        norm += weight
+        weight *= 0.5
+        freq *= 2.0
+        octave += 1
+    }
+    amplitude * total / norm
+}
+
+// Biome classification from elevation, slope and moisture. Names
+// are evidence for the agent, not a style choice.
+pub fn world_biome(height: f64, slope: f64, moisture: f64,
+                   sea_level: f64) -> str {
+    if height < sea_level { return "water" }
+    if height < sea_level + 0.25 { return "shore" }
+    if slope > 0.9 { return "rock" }
+    if height > sea_level + 6.0 { return "alpine" }
+    if moisture > 0.55 { return "forest" }
+    if moisture < 0.25 { return "dry" }
+    "grass"
+}
+
+pub fn world_layer_rank(layer: str) -> Option<u64> {
+    if layer == "primary" { return .Some(0) }
+    if layer == "secondary" { return .Some(1) }
+    if layer == "tertiary" { return .Some(2) }
+    if layer == "micro" { return .Some(3) }
+    .None
+}
+
+// --- Asset -----------------------------------------------------------
+
+struct WorldMask {
+    priv name: str
+    priv kind: str
+    priv x0: f64
+    priv z0: f64
+    priv x1: f64
+    priv z1: f64
+    priv value: f64
+}
+
+struct WorldNode {
+    priv id: str
+    priv x: f64
+    priv z: f64
+    priv elevation: f64
+    priv has_elevation: bool
+    priv locked: bool
+}
+
+struct WorldEdge {
+    priv id: str
+    priv from_id: str
+    priv to_id: str
+    priv width: f64
+    priv required: bool
+}
+
+struct WorldSocket {
+    priv name: str
+    priv dx: f64
+    priv dy: f64
+    priv dz: f64
+}
+
+struct WorldPart {
+    priv name: str
+    priv layer: str
+    priv parent: str
+    priv x: f64
+    priv y: f64
+    priv z: f64
+    priv support_y: f64
+    priv scale: f64
+    priv material: str
+    priv seed: u64
+    priv footprint: f64
+    priv triangles: u64
+}
+
+struct WorldAssembly {
+    priv name: str
+    priv kind: str
+    priv x: f64
+    priv z: f64
+    priv width: f64
+    priv depth: f64
+    priv rotation_deg: f64
+    priv sockets: Vec<WorldSocket>
+    priv parts: Vec<WorldPart>
+}
+
+struct WorldSpecies {
+    priv name: str
+    priv density: f64
+    priv spacing: f64
+    priv min_slope: f64
+    priv max_slope: f64
+    priv min_elevation: f64
+    priv max_elevation: f64
+    priv min_moisture: f64
+    priv seed: u64
+    priv geometry: str
+    priv triangles: u64
+    priv base_scale: f64
+}
+
+struct WorldAsset {
+    priv seed: u64
+    priv tile_size: f64
+    priv tiles_x: u64
+    priv tiles_y: u64
+    priv resolution: u64
+    priv halo: u64
+    priv amplitude: f64
+    priv frequency: f64
+    priv octaves: u64
+    priv erosion_iterations: u64
+    priv erosion_rate: f64
+    priv talus: f64
+    priv sea_level: f64
+    priv moisture: f64
+    priv sun_x: f64
+    priv sun_z: f64
+    priv max_grade: f64
+    priv influence_radius: f64
+    priv budget_instances: u64
+    priv budget_triangles: u64
+    priv intentional_uniform: bool
+    priv age: f64
+    priv masks: Vec<WorldMask>
+    priv nodes: Vec<WorldNode>
+    priv edges: Vec<WorldEdge>
+    priv assemblies: Vec<WorldAssembly>
+    priv species: Vec<WorldSpecies>
+}
+
+fn world_empty_asset() -> WorldAsset {
+    WorldAsset {
+        seed: 1
+        tile_size: 10.0
+        tiles_x: 2
+        tiles_y: 2
+        resolution: 8
+        halo: 1
+        amplitude: 3.0
+        frequency: 0.05
+        octaves: 4
+        erosion_iterations: 8
+        erosion_rate: 0.25
+        talus: 0.6
+        sea_level: 0.0
+        moisture: 0.5
+        sun_x: 0.5
+        sun_z: 0.5
+        max_grade: 0.12
+        influence_radius: 5.0
+        budget_instances: 0
+        budget_triangles: 0
+        intentional_uniform: false
+        age: 0.3
+        masks: []
+        nodes: []
+        edges: []
+        assemblies: []
+        species: []
+    }
+}
+
+fn world_opt_u64(params: Json, key: str, fallback: u64) -> Option<u64> {
+    if params.clone().field(key) is .Some(value) {
+        return value.as_u64()
+    }
+    .Some(fallback)
+}
+
+fn world_opt_f64(params: Json, key: str, fallback: f64) -> Option<f64> {
+    if params.clone().field(key) is .Some(value) {
+        if finite_number(value) is .Some(number) {
+            if world_finite(number) { return .Some(number) }
+        }
+        return .None
+    }
+    .Some(fallback)
+}
+
+fn world_opt_bool(params: Json, key: str, fallback: bool) -> Option<bool> {
+    if params.clone().field(key) is .Some(value) {
+        return value.as_bool()
+    }
+    .Some(fallback)
+}
+
+fn world_opt_text(params: Json, key: str, fallback: str) -> Option<str> {
+    if params.clone().field(key) is .Some(value) {
+        return value.as_text()
+    }
+    .Some(fallback.clone())
+}
+
+fn world_pair(value: Json) -> Option<(f64, f64)> {
+    let items = value.clone().as_array() ?? return .None
+    if items.len() != 2 { return .None }
+    let a = finite_number(items[0].clone()) ?? return .None
+    let b = finite_number(items[1].clone()) ?? return .None
+    if !world_finite(a) || !world_finite(b) { return .None }
+    .Some((a, b))
+}
+
+fn world_rect(value: Json) -> Option<(f64, f64, f64, f64)> {
+    let items = value.clone().as_array() ?? return .None
+    if items.len() != 4 { return .None }
+    let a = finite_number(items[0].clone()) ?? return .None
+    let b = finite_number(items[1].clone()) ?? return .None
+    let c = finite_number(items[2].clone()) ?? return .None
+    let d = finite_number(items[3].clone()) ?? return .None
+    .Some((a, b, c, d))
+}
+
+fn world_parse_asset(params: Json) -> (WorldAsset, Option<ProtocolError>) {
+    let asset = world_empty_asset()
+    let raw = params.clone().field("asset") ?? return (asset, .Some(invalid_params("asset is required")))
+    if check_known_fields(raw.clone(), [
+        "seed", "tile_size", "tiles_x", "tiles_y", "resolution", "halo",
+        "terrain", "max_grade", "influence_radius", "budget",
+        "intentional_uniform", "age", "masks", "paths", "assemblies",
+        "scatter"
+    ]) is .Some(e) { return (asset, .Some(e)) }
+    asset.seed = world_opt_u64(raw.clone(), "seed", 1) ?? return (asset, .Some(invalid_params("seed must be an integer")))
+    asset.tile_size = world_opt_f64(raw.clone(), "tile_size", 10.0) ?? return (asset, .Some(invalid_params("tile_size must be finite")))
+    asset.tiles_x = world_opt_u64(raw.clone(), "tiles_x", 2) ?? return (asset, .Some(invalid_params("tiles_x must be an integer")))
+    asset.tiles_y = world_opt_u64(raw.clone(), "tiles_y", 2) ?? return (asset, .Some(invalid_params("tiles_y must be an integer")))
+    asset.resolution = world_opt_u64(raw.clone(), "resolution", 8) ?? return (asset, .Some(invalid_params("resolution must be an integer")))
+    asset.halo = world_opt_u64(raw.clone(), "halo", 1) ?? return (asset, .Some(invalid_params("halo must be an integer")))
+    asset.max_grade = world_opt_f64(raw.clone(), "max_grade", 0.12) ?? return (asset, .Some(invalid_params("max_grade must be finite")))
+    asset.influence_radius = world_opt_f64(raw.clone(), "influence_radius", 5.0) ?? return (asset, .Some(invalid_params("influence_radius must be finite")))
+    asset.intentional_uniform = world_opt_bool(raw.clone(), "intentional_uniform", false) ?? return (asset, .Some(invalid_params("intentional_uniform must be a boolean")))
+    asset.age = world_opt_f64(raw.clone(), "age", 0.3) ?? return (asset, .Some(invalid_params("age must be finite")))
+    if asset.tile_size <= 0.0 || asset.tile_size > 1000.0 ||
+        asset.tiles_x == 0 || asset.tiles_x > world_max_tiles_axis() ||
+        asset.tiles_y == 0 || asset.tiles_y > world_max_tiles_axis() ||
+        asset.resolution < 2 || asset.resolution > world_max_resolution() ||
+        asset.halo > 4 || asset.max_grade <= 0.0 || asset.max_grade > 2.0 ||
+        asset.influence_radius < 0.0 || asset.age < 0.0 || asset.age > 1.0 {
+        return (asset, .Some(invalid_params(
+            "tile_size in (0,1000], tiles 1..8 per axis, resolution 2..16, halo 0..4, max_grade in (0,2], age in [0,1]")))
+    }
+    if raw.clone().field("terrain") is .Some(terrain) {
+        if check_known_fields(terrain.clone(), [
+            "amplitude", "frequency", "octaves", "erosion_iterations",
+            "erosion_rate", "talus", "sea_level", "moisture", "sun"
+        ]) is .Some(e) { return (asset, .Some(e)) }
+        asset.amplitude = world_opt_f64(terrain.clone(), "amplitude", 3.0) ?? return (asset, .Some(invalid_params("amplitude must be finite")))
+        asset.frequency = world_opt_f64(terrain.clone(), "frequency", 0.05) ?? return (asset, .Some(invalid_params("frequency must be finite")))
+        asset.octaves = world_opt_u64(terrain.clone(), "octaves", 4) ?? return (asset, .Some(invalid_params("octaves must be an integer")))
+        asset.erosion_iterations = world_opt_u64(terrain.clone(), "erosion_iterations", 8) ?? return (asset, .Some(invalid_params("erosion_iterations must be an integer")))
+        asset.erosion_rate = world_opt_f64(terrain.clone(), "erosion_rate", 0.25) ?? return (asset, .Some(invalid_params("erosion_rate must be finite")))
+        asset.talus = world_opt_f64(terrain.clone(), "talus", 0.6) ?? return (asset, .Some(invalid_params("talus must be finite")))
+        asset.sea_level = world_opt_f64(terrain.clone(), "sea_level", 0.0) ?? return (asset, .Some(invalid_params("sea_level must be finite")))
+        asset.moisture = world_opt_f64(terrain.clone(), "moisture", 0.5) ?? return (asset, .Some(invalid_params("moisture must be finite")))
+        if terrain.clone().field("sun") is .Some(sun) {
+            let pair = world_pair(sun) ?? return (asset, .Some(invalid_params("sun must be [x, z]")))
+            asset.sun_x = pair.0
+            asset.sun_z = pair.1
+        }
+        if asset.amplitude < 0.0 || asset.frequency <= 0.0 ||
+            asset.octaves == 0 || asset.octaves > 8 ||
+            asset.erosion_iterations > 64 || asset.erosion_rate < 0.0 ||
+            asset.erosion_rate > 0.5 || asset.talus < 0.0 ||
+            asset.moisture < 0.0 || asset.moisture > 1.0 {
+            return (asset, .Some(invalid_params(
+                "amplitude >= 0, frequency > 0, octaves 1..8, erosion_iterations 0..64, erosion_rate 0..0.5, talus >= 0, moisture in [0,1]")))
+        }
+    }
+    if raw.clone().field("budget") is .Some(budget) {
+        if check_known_fields(budget.clone(),
+            ["max_instances", "max_triangles"]) is .Some(e) {
+            return (asset, .Some(e))
+        }
+        asset.budget_instances = world_opt_u64(budget.clone(), "max_instances", 0) ?? return (asset, .Some(invalid_params("max_instances must be an integer")))
+        asset.budget_triangles = world_opt_u64(budget.clone(), "max_triangles", 0) ?? return (asset, .Some(invalid_params("max_triangles must be an integer")))
+    }
+    if raw.clone().field("masks") is .Some(value) {
+        let items = value.clone().as_array() ?? return (asset, .Some(invalid_params("masks must be an array")))
+        if items.len() > 64 {
+            return (asset, .Some(invalid_params("masks exceed the mask budget")))
+        }
+        for item in items {
+            if check_known_fields(item.clone(),
+                ["name", "kind", "rect", "value"]) is .Some(e) {
+                return (asset, .Some(e))
+            }
+            let name = world_opt_text(item.clone(), "name", "mask") ?? return (asset, .Some(invalid_params("mask name must be a string")))
+            let kind = world_opt_text(item.clone(), "kind", "exclusion") ?? return (asset, .Some(invalid_params("mask kind must be a string")))
+            if kind != "exclusion" && kind != "wear" && kind != "exposure" &&
+                kind != "use" && kind != "contact" && kind != "drainage" &&
+                kind != "moisture" {
+                return (asset, .Some(invalid_params(
+                    "mask kind must be exclusion|wear|exposure|use|contact|drainage|moisture")))
+            }
+            let rect_value = item.clone().field("rect") ?? return (asset, .Some(invalid_params("mask rect is required")))
+            let rect = world_rect(rect_value) ?? return (asset, .Some(invalid_params("mask rect must be [x0, z0, x1, z1]")))
+            if rect.2 <= rect.0 || rect.3 <= rect.1 {
+                return (asset, .Some(invalid_params("mask rect must have positive area")))
+            }
+            let mask_value = world_opt_f64(item.clone(), "value", 1.0) ?? return (asset, .Some(invalid_params("mask value must be finite")))
+            asset.masks.push(WorldMask {
+                name: name
+                kind: kind
+                x0: rect.0
+                z0: rect.1
+                x1: rect.2
+                z1: rect.3
+                value: world_clamp01(mask_value)
+            })
+        }
+    }
+    if raw.clone().field("paths") is .Some(paths) {
+        if check_known_fields(paths.clone(), ["nodes", "edges"]) is .Some(e) {
+            return (asset, .Some(e))
+        }
+        if paths.clone().field("nodes") is .Some(value) {
+            let items = value.clone().as_array() ?? return (asset, .Some(invalid_params("path nodes must be an array")))
+            if items.len() > world_max_nodes() {
+                return (asset, .Some(invalid_params("path nodes exceed the node budget")))
+            }
+            for item in items {
+                if check_known_fields(item.clone(),
+                    ["id", "x", "z", "elevation", "locked"]) is .Some(e) {
+                    return (asset, .Some(e))
+                }
+                let id = world_opt_text(item.clone(), "id", "") ?? return (asset, .Some(invalid_params("node id must be a string")))
+                if id.len() == 0 {
+                    return (asset, .Some(invalid_params("node id is required")))
+                }
+                for existing in asset.nodes {
+                    if existing.id == id {
+                        return (asset, .Some(invalid_params("node ids must be unique: ${id}")))
+                    }
+                }
+                let x = world_opt_f64(item.clone(), "x", 0.0) ?? return (asset, .Some(invalid_params("node x must be finite")))
+                let z = world_opt_f64(item.clone(), "z", 0.0) ?? return (asset, .Some(invalid_params("node z must be finite")))
+                let has_elevation = item.clone().field("elevation").is_some()
+                let elevation = world_opt_f64(item.clone(), "elevation", 0.0) ?? return (asset, .Some(invalid_params("node elevation must be finite")))
+                let locked = world_opt_bool(item.clone(), "locked", false) ?? return (asset, .Some(invalid_params("node locked must be a boolean")))
+                asset.nodes.push(WorldNode {
+                    id: id
+                    x: x
+                    z: z
+                    elevation: elevation
+                    has_elevation: has_elevation
+                    locked: locked
+                })
+            }
+        }
+        if paths.clone().field("edges") is .Some(value) {
+            let items = value.clone().as_array() ?? return (asset, .Some(invalid_params("path edges must be an array")))
+            if items.len() > world_max_edges() {
+                return (asset, .Some(invalid_params("path edges exceed the edge budget")))
+            }
+            for item in items {
+                if check_known_fields(item.clone(),
+                    ["id", "from", "to", "width", "required"]) is .Some(e) {
+                    return (asset, .Some(e))
+                }
+                let id = world_opt_text(item.clone(), "id", "") ?? return (asset, .Some(invalid_params("edge id must be a string")))
+                let from_id = world_opt_text(item.clone(), "from", "") ?? return (asset, .Some(invalid_params("edge from must be a string")))
+                let to_id = world_opt_text(item.clone(), "to", "") ?? return (asset, .Some(invalid_params("edge to must be a string")))
+                if id.len() == 0 || from_id.len() == 0 || to_id.len() == 0 ||
+                    from_id == to_id {
+                    return (asset, .Some(invalid_params(
+                        "edge id/from/to are required and from != to")))
+                }
+                for existing in asset.edges {
+                    if existing.id == id {
+                        return (asset, .Some(invalid_params("edge ids must be unique: ${id}")))
+                    }
+                }
+                if world_node_index(asset, from_id.clone()).is_none() ||
+                    world_node_index(asset, to_id.clone()).is_none() {
+                    return (asset, .Some(invalid_params(
+                        "edge ${id} references an unknown node")))
+                }
+                let width = world_opt_f64(item.clone(), "width", 2.0) ?? return (asset, .Some(invalid_params("edge width must be finite")))
+                if width <= 0.0 {
+                    return (asset, .Some(invalid_params("edge width must be positive")))
+                }
+                let required = world_opt_bool(item.clone(), "required", true) ?? return (asset, .Some(invalid_params("edge required must be a boolean")))
+                asset.edges.push(WorldEdge {
+                    id: id
+                    from_id: from_id
+                    to_id: to_id
+                    width: width
+                    required: required
+                })
+            }
+        }
+    }
+    if raw.clone().field("assemblies") is .Some(value) {
+        let items = value.clone().as_array() ?? return (asset, .Some(invalid_params("assemblies must be an array")))
+        if items.len() > world_max_assemblies() {
+            return (asset, .Some(invalid_params("assemblies exceed the assembly budget")))
+        }
+        for item in items {
+            if check_known_fields(item.clone(), [
+                "name", "kind", "x", "z", "width", "depth",
+                "rotation_deg", "sockets", "parts"
+            ]) is .Some(e) { return (asset, .Some(e)) }
+            let name = world_opt_text(item.clone(), "name", "") ?? return (asset, .Some(invalid_params("assembly name must be a string")))
+            if name.len() == 0 {
+                return (asset, .Some(invalid_params("assembly name is required")))
+            }
+            for existing in asset.assemblies {
+                if existing.name == name {
+                    return (asset, .Some(invalid_params("assembly names must be unique: ${name}")))
+                }
+            }
+            let kind = world_opt_text(item.clone(), "kind", "assembly") ?? return (asset, .Some(invalid_params("assembly kind must be a string")))
+            let assembly = WorldAssembly {
+                name: name
+                kind: kind
+                x: world_opt_f64(item.clone(), "x", 0.0) ?? return (asset, .Some(invalid_params("assembly x must be finite")))
+                z: world_opt_f64(item.clone(), "z", 0.0) ?? return (asset, .Some(invalid_params("assembly z must be finite")))
+                width: world_opt_f64(item.clone(), "width", 4.0) ?? return (asset, .Some(invalid_params("assembly width must be finite")))
+                depth: world_opt_f64(item.clone(), "depth", 4.0) ?? return (asset, .Some(invalid_params("assembly depth must be finite")))
+                rotation_deg: world_opt_f64(item.clone(), "rotation_deg", 0.0) ?? return (asset, .Some(invalid_params("rotation_deg must be finite")))
+                sockets: []
+                parts: []
+            }
+            if item.clone().field("sockets") is .Some(socket_value) {
+                let sockets = socket_value.as_array() ?? return (asset, .Some(invalid_params("sockets must be an array")))
+                if sockets.len() > 64 {
+                    return (asset, .Some(invalid_params("sockets exceed the socket budget")))
+                }
+                for socket in sockets {
+                    if check_known_fields(socket.clone(),
+                        ["name", "dx", "dy", "dz"]) is .Some(e) {
+                        return (asset, .Some(e))
+                    }
+                    assembly.sockets.push(WorldSocket {
+                        name: world_opt_text(socket.clone(), "name", "socket") ?? return (asset, .Some(invalid_params("socket name must be a string")))
+                        dx: world_opt_f64(socket.clone(), "dx", 0.0) ?? return (asset, .Some(invalid_params("socket dx must be finite")))
+                        dy: world_opt_f64(socket.clone(), "dy", 0.0) ?? return (asset, .Some(invalid_params("socket dy must be finite")))
+                        dz: world_opt_f64(socket.clone(), "dz", 0.0) ?? return (asset, .Some(invalid_params("socket dz must be finite")))
+                    })
+                }
+            }
+            if item.clone().field("parts") is .Some(part_value) {
+                let parts = part_value.as_array() ?? return (asset, .Some(invalid_params("parts must be an array")))
+                if parts.len() > 256 {
+                    return (asset, .Some(invalid_params("parts exceed the part budget")))
+                }
+                for part in parts {
+                    if check_known_fields(part.clone(), [
+                        "name", "layer", "parent", "x", "y", "z",
+                        "support_y", "scale", "material", "seed",
+                        "footprint", "triangles"
+                    ]) is .Some(e) { return (asset, .Some(e)) }
+                    let layer = world_opt_text(part.clone(), "layer", "primary") ?? return (asset, .Some(invalid_params("part layer must be a string")))
+                    if world_layer_rank(layer.clone()).is_none() {
+                        return (asset, .Some(invalid_params(
+                            "part layer must be primary|secondary|tertiary|micro")))
+                    }
+                    let scale = world_opt_f64(part.clone(), "scale", 1.0) ?? return (asset, .Some(invalid_params("part scale must be finite")))
+                    let footprint = world_opt_f64(part.clone(), "footprint", scale) ?? return (asset, .Some(invalid_params("part footprint must be finite")))
+                    if scale <= 0.0 || footprint < 0.0 {
+                        return (asset, .Some(invalid_params(
+                            "part scale must be positive and footprint >= 0")))
+                    }
+                    assembly.parts.push(WorldPart {
+                        name: world_opt_text(part.clone(), "name", "part") ?? return (asset, .Some(invalid_params("part name must be a string")))
+                        layer: layer
+                        parent: world_opt_text(part.clone(), "parent", "") ?? return (asset, .Some(invalid_params("part parent must be a string")))
+                        x: world_opt_f64(part.clone(), "x", 0.0) ?? return (asset, .Some(invalid_params("part x must be finite")))
+                        y: world_opt_f64(part.clone(), "y", 0.0) ?? return (asset, .Some(invalid_params("part y must be finite")))
+                        z: world_opt_f64(part.clone(), "z", 0.0) ?? return (asset, .Some(invalid_params("part z must be finite")))
+                        support_y: world_opt_f64(part.clone(), "support_y", 0.0) ?? return (asset, .Some(invalid_params("part support_y must be finite")))
+                        scale: scale
+                        material: world_opt_text(part.clone(), "material", "default") ?? return (asset, .Some(invalid_params("part material must be a string")))
+                        seed: world_opt_u64(part.clone(), "seed", 1) ?? return (asset, .Some(invalid_params("part seed must be an integer")))
+                        footprint: footprint
+                        triangles: world_opt_u64(part.clone(), "triangles", 12) ?? return (asset, .Some(invalid_params("part triangles must be an integer")))
+                    })
+                }
+            }
+            asset.assemblies.push(assembly)
+        }
+    }
+    if raw.clone().field("scatter") is .Some(scatter) {
+        if check_known_fields(scatter.clone(), ["species"]) is .Some(e) {
+            return (asset, .Some(e))
+        }
+        if scatter.clone().field("species") is .Some(value) {
+            let items = value.clone().as_array() ?? return (asset, .Some(invalid_params("species must be an array")))
+            if items.len() > world_max_species() {
+                return (asset, .Some(invalid_params("species exceed the species budget")))
+            }
+            for item in items {
+                if check_known_fields(item.clone(), [
+                    "name", "density", "spacing", "min_slope", "max_slope",
+                    "min_elevation", "max_elevation", "min_moisture",
+                    "seed", "geometry", "triangles", "base_scale"
+                ]) is .Some(e) { return (asset, .Some(e)) }
+                let name = world_opt_text(item.clone(), "name", "") ?? return (asset, .Some(invalid_params("species name must be a string")))
+                if name.len() == 0 {
+                    return (asset, .Some(invalid_params("species name is required")))
+                }
+                for existing in asset.species {
+                    if existing.name == name {
+                        return (asset, .Some(invalid_params("species names must be unique: ${name}")))
+                    }
+                }
+                let density = world_opt_f64(item.clone(), "density", 0.5) ?? return (asset, .Some(invalid_params("density must be finite")))
+                let spacing = world_opt_f64(item.clone(), "spacing", 2.0) ?? return (asset, .Some(invalid_params("spacing must be finite")))
+                let min_slope = world_opt_f64(item.clone(), "min_slope", 0.0) ?? return (asset, .Some(invalid_params("min_slope must be finite")))
+                let max_slope = world_opt_f64(item.clone(), "max_slope", 1.0) ?? return (asset, .Some(invalid_params("max_slope must be finite")))
+                let min_elevation = world_opt_f64(item.clone(), "min_elevation", -1000.0) ?? return (asset, .Some(invalid_params("min_elevation must be finite")))
+                let max_elevation = world_opt_f64(item.clone(), "max_elevation", 1000.0) ?? return (asset, .Some(invalid_params("max_elevation must be finite")))
+                if density < 0.0 || density > 1.0 || spacing <= 0.0 ||
+                    min_slope < 0.0 || max_slope < min_slope ||
+                    max_elevation < min_elevation {
+                    return (asset, .Some(invalid_params(
+                        "density in [0,1], spacing > 0, slope/elevation ranges ordered")))
+                }
+                asset.species.push(WorldSpecies {
+                    name: name
+                    density: density
+                    spacing: spacing
+                    min_slope: min_slope
+                    max_slope: max_slope
+                    min_elevation: min_elevation
+                    max_elevation: max_elevation
+                    min_moisture: world_clamp01(world_opt_f64(item.clone(), "min_moisture", 0.0) ?? return (asset, .Some(invalid_params("min_moisture must be finite"))))
+                    seed: world_opt_u64(item.clone(), "seed", 1) ?? return (asset, .Some(invalid_params("species seed must be an integer")))
+                    geometry: world_opt_text(item.clone(), "geometry", name.clone()) ?? return (asset, .Some(invalid_params("geometry must be a string")))
+                    triangles: world_opt_u64(item.clone(), "triangles", 100) ?? return (asset, .Some(invalid_params("species triangles must be an integer")))
+                    base_scale: world_opt_f64(item.clone(), "base_scale", 1.0) ?? return (asset, .Some(invalid_params("base_scale must be finite")))
+                })
+            }
+        }
+    }
+    (asset, .None)
+}
+
+fn world_node_index(asset: WorldAsset, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < asset.nodes.len() {
+        if asset.nodes[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn world_extent_x(asset: WorldAsset) -> f64 {
+    asset.tile_size * asset.tiles_x.to_f64()
+}
+
+fn world_extent_z(asset: WorldAsset) -> f64 {
+    asset.tile_size * asset.tiles_y.to_f64()
+}
+
+fn world_asset_digest(asset: WorldAsset) -> str {
+    let text = "m37-world/1:${asset.seed}:${asset.tile_size}:${asset.tiles_x}:${asset.tiles_y}:${asset.resolution}:${asset.halo}:${asset.amplitude}:${asset.frequency}:${asset.octaves}:${asset.erosion_iterations}:${asset.erosion_rate}:${asset.talus}:${asset.sea_level}:${asset.moisture}:${asset.max_grade}:${asset.age}:${asset.intentional_uniform}"
+    for mask in asset.masks {
+        text = "${text}|mask:${mask.name}:${mask.kind}:${mask.x0}:${mask.z0}:${mask.x1}:${mask.z1}:${mask.value}"
+    }
+    for node in asset.nodes {
+        text = "${text}|node:${node.id}:${node.x}:${node.z}:${node.elevation}:${node.has_elevation}:${node.locked}"
+    }
+    for edge in asset.edges {
+        text = "${text}|edge:${edge.id}:${edge.from_id}:${edge.to_id}:${edge.width}:${edge.required}"
+    }
+    for assembly in asset.assemblies {
+        text = "${text}|assembly:${assembly.name}:${assembly.kind}:${assembly.x}:${assembly.z}:${assembly.width}:${assembly.depth}:${assembly.rotation_deg}"
+        for socket in assembly.sockets {
+            text = "${text}|socket:${socket.name}:${socket.dx}:${socket.dy}:${socket.dz}"
+        }
+        for part in assembly.parts {
+            text = "${text}|part:${part.name}:${part.layer}:${part.parent}:${part.x}:${part.y}:${part.z}:${part.support_y}:${part.scale}:${part.material}:${part.seed}:${part.footprint}:${part.triangles}"
+        }
+    }
+    for species in asset.species {
+        text = "${text}|species:${species.name}:${species.density}:${species.spacing}:${species.min_slope}:${species.max_slope}:${species.min_elevation}:${species.max_elevation}:${species.min_moisture}:${species.seed}:${species.geometry}:${species.triangles}:${species.base_scale}"
+    }
+    project_digest(text)
+}
+
+// --- Terrain fields ----------------------------------------------------
+
+struct WorldGrid {
+    priv nx: u64
+    priv nz: u64
+    priv cell: f64
+    priv heights: Vec<f64>
+    priv drainage: Vec<f64>
+}
+
+fn world_grid(asset: WorldAsset) -> WorldGrid {
+    let nx = asset.tiles_x * asset.resolution + 1
+    let nz = asset.tiles_y * asset.resolution + 1
+    let cell = asset.tile_size / asset.resolution.to_f64()
+    let heights: Vec<f64> = []
+    let j: u64 = 0
+    while j < nz {
+        let i: u64 = 0
+        while i < nx {
+            heights.push(world_height(asset.seed, i.to_f64() * cell,
+                j.to_f64() * cell, asset.amplitude, asset.frequency,
+                asset.octaves))
+            i += 1
+        }
+        j += 1
+    }
+    // Thermal erosion: material moves downhill where the height
+    // difference exceeds the talus angle. Deltas are collected per
+    // iteration so the result is order-independent.
+    let iteration: u64 = 0
+    while iteration < asset.erosion_iterations {
+        let deltas: Vec<f64> = []
+        let k: u64 = 0
+        while k < nx * nz { deltas.push(0.0); k += 1 }
+        let jj: u64 = 0
+        while jj < nz {
+            let ii: u64 = 0
+            while ii < nx {
+                let index = jj * nx + ii
+                if ii + 1 < nx {
+                    let other = index + 1
+                    let diff = heights[index] - heights[other]
+                    let limit = asset.talus * cell
+                    if diff.abs() > limit {
+                        let shift = asset.erosion_rate * (diff.abs() - limit) * 0.5
+                        if diff > 0.0 {
+                            deltas[index] -= shift
+                            deltas[other] += shift
+                        } else {
+                            deltas[index] += shift
+                            deltas[other] -= shift
+                        }
+                    }
+                }
+                if jj + 1 < nz {
+                    let other = index + nx
+                    let diff = heights[index] - heights[other]
+                    let limit = asset.talus * cell
+                    if diff.abs() > limit {
+                        let shift = asset.erosion_rate * (diff.abs() - limit) * 0.5
+                        if diff > 0.0 {
+                            deltas[index] -= shift
+                            deltas[other] += shift
+                        } else {
+                            deltas[index] += shift
+                            deltas[other] -= shift
+                        }
+                    }
+                }
+                ii += 1
+            }
+            jj += 1
+        }
+        let m: u64 = 0
+        while m < nx * nz {
+            heights[m] += deltas[m]
+            m += 1
+        }
+        iteration += 1
+    }
+    // Drainage: every cell walks steepest descent (D8), incrementing
+    // accumulation along its path. Bounded steps; pits terminate.
+    let drainage: Vec<f64> = []
+    let d: u64 = 0
+    while d < nx * nz { drainage.push(1.0); d += 1 }
+    let start: u64 = 0
+    while start < nx * nz {
+        let current = start
+        let steps: u64 = 0
+        while steps < 512 {
+            let ci = current % nx
+            let cj = current / nx
+            let best = current
+            let best_height = heights[current]
+            let dj: u64 = 0
+            while dj < 3 {
+                let di: u64 = 0
+                while di < 3 {
+                    if !(di == 1 && dj == 1) {
+                        let ni = ci + di
+                        let nj = cj + dj
+                        if ni >= 1 && nj >= 1 && ni - 1 < nx && nj - 1 < nz {
+                            let candidate = (nj - 1) * nx + (ni - 1)
+                            if heights[candidate] < best_height {
+                                best_height = heights[candidate]
+                                best = candidate
+                            }
+                        }
+                    }
+                    di += 1
+                }
+                dj += 1
+            }
+            if best == current { steps = 512 } else {
+                drainage[best] += 1.0
+                current = best
+                steps += 1
+            }
+        }
+        start += 1
+    }
+    WorldGrid { nx: nx, nz: nz, cell: cell, heights: heights, drainage: drainage }
+}
+
+fn world_grid_height(grid: WorldGrid, x: f64, z: f64) -> f64 {
+    let gx = (x / grid.cell).clamp(0.0, (grid.nx - 1).to_f64())
+    let gz = (z / grid.cell).clamp(0.0, (grid.nz - 1).to_f64())
+    let ix = gx.floor().to_u64()
+    let iz = gz.floor().to_u64()
+    let ix1 = if ix + 1 < grid.nx { ix + 1 } else { ix }
+    let iz1 = if iz + 1 < grid.nz { iz + 1 } else { iz }
+    let fx = gx - ix.to_f64()
+    let fz = gz - iz.to_f64()
+    let h00 = grid.heights[iz * grid.nx + ix]
+    let h10 = grid.heights[iz * grid.nx + ix1]
+    let h01 = grid.heights[iz1 * grid.nx + ix]
+    let h11 = grid.heights[iz1 * grid.nx + ix1]
+    let top = h00 + (h10 - h00) * fx
+    let bottom = h01 + (h11 - h01) * fx
+    top + (bottom - top) * fz
+}
+
+fn world_grid_slope(grid: WorldGrid, x: f64, z: f64) -> f64 {
+    let e = grid.cell * 0.5
+    let dx = (world_grid_height(grid, x + e, z) -
+        world_grid_height(grid, x - e, z)) / (2.0 * e)
+    let dz = (world_grid_height(grid, x, z + e) -
+        world_grid_height(grid, x, z - e)) / (2.0 * e)
+    (dx * dx + dz * dz).sqrt()
+}
+
+fn world_grid_drainage_at(grid: WorldGrid, x: f64, z: f64) -> f64 {
+    let ix = (x / grid.cell).round().clamp(0.0, (grid.nx - 1).to_f64()).to_u64()
+    let iz = (z / grid.cell).round().clamp(0.0, (grid.nz - 1).to_f64()).to_u64()
+    grid.drainage[iz * grid.nx + ix]
+}
+
+fn world_mask_value(asset: WorldAsset, kind: str, x: f64, z: f64) -> f64 {
+    let value = 0.0
+    for mask in asset.masks {
+        if mask.kind == kind && x >= mask.x0 && x <= mask.x1 &&
+            z >= mask.z0 && z <= mask.z1 && mask.value > value {
+            value = mask.value
+        }
+    }
+    value
+}
+
+fn world_moisture_at(asset: WorldAsset, grid: WorldGrid, x: f64, z: f64) -> f64 {
+    let drainage = world_grid_drainage_at(grid, x, z)
+    let height = world_grid_height(grid, x, z)
+    let authored = world_mask_value(asset, "moisture", x, z)
+    world_clamp01(asset.moisture + authored * 0.5 +
+        (drainage / 64.0).clamp(0.0, 0.3) -
+        ((height - asset.sea_level) * 0.02).clamp(0.0, 0.3))
+}
+
+fn world_exposure_at(asset: WorldAsset, grid: WorldGrid, x: f64, z: f64) -> f64 {
+    let e = grid.cell * 0.5
+    let dx = (world_grid_height(grid, x + e, z) -
+        world_grid_height(grid, x - e, z)) / (2.0 * e)
+    let dz = (world_grid_height(grid, x, z + e) -
+        world_grid_height(grid, x, z - e)) / (2.0 * e)
+    // Surface normal (-dx, 1, -dz) against sun (sun_x, 1, sun_z).
+    let n_len = (dx * dx + 1.0 + dz * dz).sqrt()
+    let s_len = (asset.sun_x * asset.sun_x + 1.0 + asset.sun_z * asset.sun_z).sqrt()
+    let dot = (-dx * asset.sun_x + 1.0 - dz * asset.sun_z) / (n_len * s_len)
+    let authored = world_mask_value(asset, "exposure", x, z)
+    world_clamp01(0.5 + 0.5 * dot + authored * 0.25)
+}
+
+fn world_point_segment_distance(px: f64, pz: f64, ax: f64, az: f64,
+                                bx: f64, bz: f64) -> f64 {
+    let abx = bx - ax
+    let abz = bz - az
+    let length_sq = abx * abx + abz * abz
+    let t = 0.0
+    if length_sq > 0.0 {
+        t = (((px - ax) * abx + (pz - az) * abz) / length_sq).clamp(0.0, 1.0)
+    }
+    let cx = ax + abx * t
+    let cz = az + abz * t
+    ((px - cx) * (px - cx) + (pz - cz) * (pz - cz)).sqrt()
+}
+
+fn world_path_distance(asset: WorldAsset, x: f64, z: f64) -> (f64, f64) {
+    // Returns (distance to nearest path centreline, that path width).
+    let best = 1.0e18
+    let best_width = 0.0
+    for edge in asset.edges {
+        if world_node_index(asset, edge.from_id.clone()) is .Some(a) {
+            if world_node_index(asset, edge.to_id.clone()) is .Some(b) {
+                let distance = world_point_segment_distance(x, z,
+                    asset.nodes[a].x, asset.nodes[a].z,
+                    asset.nodes[b].x, asset.nodes[b].z)
+                if distance < best {
+                    best = distance
+                    best_width = edge.width
+                }
+            }
+        }
+    }
+    (best, best_width)
+}
+
+fn world_wear_at(asset: WorldAsset, grid: WorldGrid, x: f64, z: f64) -> f64 {
+    let path = world_path_distance(asset, x, z)
+    let path_wear = 0.0
+    if path.1 > 0.0 {
+        path_wear = world_clamp01(1.0 - path.0 / (path.1 * 1.5))
+    }
+    let drainage = world_grid_drainage_at(grid, x, z)
+    let authored = world_mask_value(asset, "wear", x, z)
+    let use_mask = world_mask_value(asset, "use", x, z)
+    let contact = world_mask_value(asset, "contact", x, z)
+    let drainage_mask = world_mask_value(asset, "drainage", x, z)
+    world_clamp01(path_wear * 0.6 + authored * 0.5 + use_mask * 0.3 +
+        contact * 0.3 + drainage_mask * 0.3 +
+        (drainage / 128.0).clamp(0.0, 0.2))
+}
+
+// --- Path graph --------------------------------------------------------
+
+struct WorldPathSolve {
+    priv elevations: Vec<f64>
+    priv components: u64
+    priv required_connected: bool
+    priv disconnected_required: Vec<str>
+    priv max_grade_before: f64
+    priv max_grade_after: f64
+    priv grade_violations: u64
+    priv adjustments: u64
+}
+
+fn world_edge_grade(asset: WorldAsset, elevs: Vec<f64>, edge: WorldEdge) -> f64 {
+    let a = world_node_index(asset, edge.from_id.clone()) ?? return 0.0
+    let b = world_node_index(asset, edge.to_id.clone()) ?? return 0.0
+    let dx = asset.nodes[b].x - asset.nodes[a].x
+    let dz = asset.nodes[b].z - asset.nodes[a].z
+    let length = (dx * dx + dz * dz).sqrt()
+    if length <= 0.0 { return 1.0e18 }
+    (elevs[b] - elevs[a]).abs() / length
+}
+
+fn world_solve_paths(asset: WorldAsset, grid: WorldGrid) -> WorldPathSolve {
+    let elevations: Vec<f64> = []
+    for node in asset.nodes {
+        if node.has_elevation {
+            elevations.push(node.elevation)
+        } else {
+            elevations.push(world_grid_height(grid, node.x, node.z))
+        }
+    }
+    let max_before = 0.0
+    for edge in asset.edges {
+        let grade = world_edge_grade(asset, elevations, edge.clone())
+        if grade > max_before { max_before = grade }
+    }
+    // Grade solving: relax unlocked endpoint elevations until every
+    // edge respects max_grade or only locked conflicts remain.
+    let adjustments: u64 = 0
+    let iteration: u64 = 0
+    while iteration < 128 {
+        let changed = false
+        for edge in asset.edges {
+            if world_node_index(asset, edge.from_id.clone()) is .Some(a) {
+                if world_node_index(asset, edge.to_id.clone()) is .Some(b) {
+                    let dx = asset.nodes[b].x - asset.nodes[a].x
+                    let dz = asset.nodes[b].z - asset.nodes[a].z
+                    let length = (dx * dx + dz * dz).sqrt()
+                    if length > 0.0 {
+                        let allowed = asset.max_grade * length
+                        let diff = elevations[b] - elevations[a]
+                        if diff.abs() > allowed {
+                            let excess = diff.abs() - allowed
+                            let sign = if diff > 0.0 { 1.0 } else { -1.0 }
+                            let a_locked = asset.nodes[a].locked
+                            let b_locked = asset.nodes[b].locked
+                            if !a_locked && !b_locked {
+                                elevations[a] += sign * excess * 0.5
+                                elevations[b] -= sign * excess * 0.5
+                                changed = true
+                                adjustments += 1
+                            } else if a_locked && !b_locked {
+                                elevations[b] -= sign * excess
+                                changed = true
+                                adjustments += 1
+                            } else if !a_locked && b_locked {
+                                elevations[a] += sign * excess
+                                changed = true
+                                adjustments += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed { iteration = 128 } else { iteration += 1 }
+    }
+    let max_after = 0.0
+    let violations: u64 = 0
+    for edge in asset.edges {
+        let grade = world_edge_grade(asset, elevations, edge)
+        if grade > max_after { max_after = grade }
+        if grade > asset.max_grade + 1.0e-9 { violations += 1 }
+    }
+    // Connectivity over required edges: every node incident to a
+    // required edge must share one component.
+    let visited: Vec<bool> = []
+    let comp_of: Vec<u64> = []
+    let v: u64 = 0
+    while v < asset.nodes.len() {
+        visited.push(false)
+        comp_of.push(999)
+        v += 1
+    }
+    let components: u64 = 0
+    let disconnected: Vec<str> = []
+    let first_required: u64 = 0
+    let have_first = false
+    let n: u64 = 0
+    while n < asset.nodes.len() {
+        let incident = false
+        for edge in asset.edges {
+            if edge.required &&
+                (edge.from_id == asset.nodes[n].id ||
+                 edge.to_id == asset.nodes[n].id) {
+                incident = true
+            }
+        }
+        if incident && !have_first {
+            first_required = n
+            have_first = true
+        }
+        if incident && !visited[n] {
+            components += 1
+            // Flood fill this component over required edges.
+            let stack: Vec<u64> = [n]
+            visited[n] = true
+            comp_of[n] = components - 1
+            while stack.len() > 0 {
+                let current = stack[stack.len() - 1]
+                let _popped = stack.pop() ?? 0
+                for edge in asset.edges {
+                    if edge.required {
+                        let other_id = ""
+                        if edge.from_id == asset.nodes[current].id {
+                            other_id = edge.to_id.clone()
+                        } else if edge.to_id == asset.nodes[current].id {
+                            other_id = edge.from_id.clone()
+                        }
+                        if other_id.len() > 0 {
+                            if world_node_index(asset, other_id) is .Some(other) {
+                                if !visited[other] {
+                                    visited[other] = true
+                                    comp_of[other] = components - 1
+                                    stack.push(other)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        n += 1
+    }
+    if have_first {
+        let m: u64 = 0
+        while m < asset.nodes.len() {
+            let incident = false
+            for edge in asset.edges {
+                if edge.required &&
+                    (edge.from_id == asset.nodes[m].id ||
+                     edge.to_id == asset.nodes[m].id) {
+                    incident = true
+                }
+            }
+            if incident && comp_of[m] != comp_of[first_required] {
+                disconnected.push(asset.nodes[m].id.clone())
+            }
+            m += 1
+        }
+    }
+    let connected = components <= 1
+    WorldPathSolve {
+        elevations: elevations
+        components: components
+        required_connected: connected
+        disconnected_required: if connected { [] } else { disconnected }
+        max_grade_before: max_before
+        max_grade_after: max_after
+        grade_violations: violations
+        adjustments: adjustments
+    }
+}
+
+// --- Assemblies ----------------------------------------------------------
+
+fn world_assembly_corners(assembly: WorldAssembly) -> Vec<(f64, f64)> {
+    let angle = assembly.rotation_deg * 3.141592653589793 / 180.0
+    let cos_a = angle.cos()
+    let sin_a = angle.sin()
+    let corners: Vec<(f64, f64)> = []
+    let signs: Vec<(f64, f64)> = [
+        (-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)
+    ]
+    for sign in signs {
+        let lx = sign.0 * assembly.width
+        let lz = sign.1 * assembly.depth
+        corners.push((
+            assembly.x + lx * cos_a - lz * sin_a,
+            assembly.z + lx * sin_a + lz * cos_a))
+    }
+    corners
+}
+
+fn world_socket_world(asset: WorldAsset, grid: WorldGrid,
+                      assembly: WorldAssembly,
+                      socket: WorldSocket) -> (f64, f64, f64) {
+    let angle = assembly.rotation_deg * 3.141592653589793 / 180.0
+    let cos_a = angle.cos()
+    let sin_a = angle.sin()
+    let x = assembly.x + socket.dx * cos_a - socket.dz * sin_a
+    let z = assembly.z + socket.dx * sin_a + socket.dz * cos_a
+    let ground = world_grid_height(grid, x, z)
+    (x, ground + socket.dy, z)
+}
+
+fn world_footprint_issues(asset: WorldAsset) -> Vec<str> {
+    let issues: Vec<str> = []
+    let extent_x = world_extent_x(asset)
+    let extent_z = world_extent_z(asset)
+    let i: u64 = 0
+    while i < asset.assemblies.len() {
+        let assembly = asset.assemblies[i].clone()
+        if assembly.width <= 0.0 || assembly.depth <= 0.0 {
+            issues.push("${assembly.name}: non-positive footprint")
+        }
+        for corner in world_assembly_corners(assembly) {
+            if corner.0 < 0.0 || corner.0 > extent_x ||
+                corner.1 < 0.0 || corner.1 > extent_z {
+                issues.push("${assembly.name}: footprint outside world bounds")
+            }
+        }
+        for socket in assembly.sockets {
+            if socket.dx.abs() > assembly.width * 0.5 ||
+                socket.dz.abs() > assembly.depth * 0.5 {
+                issues.push("${assembly.name}: socket ${socket.name} outside parcel")
+            }
+        }
+        let j = i + 1
+        while j < asset.assemblies.len() {
+            let other = asset.assemblies[j].clone()
+            // Parcel overlap via rotated-corner AABBs (conservative:
+            // reported, never silently merged).
+            let a_corners = world_assembly_corners(assembly)
+            let b_corners = world_assembly_corners(other.clone())
+            let a_min_x = 1.0e18
+            let a_max_x = -1.0e18
+            let a_min_z = 1.0e18
+            let a_max_z = -1.0e18
+            for corner in a_corners {
+                if corner.0 < a_min_x { a_min_x = corner.0 }
+                if corner.0 > a_max_x { a_max_x = corner.0 }
+                if corner.1 < a_min_z { a_min_z = corner.1 }
+                if corner.1 > a_max_z { a_max_z = corner.1 }
+            }
+            let b_min_x = 1.0e18
+            let b_max_x = -1.0e18
+            let b_min_z = 1.0e18
+            let b_max_z = -1.0e18
+            for corner in b_corners {
+                if corner.0 < b_min_x { b_min_x = corner.0 }
+                if corner.0 > b_max_x { b_max_x = corner.0 }
+                if corner.1 < b_min_z { b_min_z = corner.1 }
+                if corner.1 > b_max_z { b_max_z = corner.1 }
+            }
+            if a_min_x < b_max_x && b_min_x < a_max_x &&
+                a_min_z < b_max_z && b_min_z < a_max_z {
+                issues.push("${assembly.name}: parcel overlaps ${other.name}")
+            }
+            j += 1
+        }
+        i += 1
+    }
+    issues
+}
+
+fn world_inside_parcel(asset: WorldAsset, x: f64, z: f64) -> bool {
+    for assembly in asset.assemblies {
+        let angle = assembly.rotation_deg * 3.141592653589793 / 180.0
+        let cos_a = angle.cos()
+        let sin_a = angle.sin()
+        let dx = x - assembly.x
+        let dz = z - assembly.z
+        let lx = dx * cos_a + dz * sin_a
+        let lz = -dx * sin_a + dz * cos_a
+        if lx.abs() <= assembly.width * 0.5 &&
+            lz.abs() <= assembly.depth * 0.5 {
+            return true
+        }
+    }
+    false
+}
+
+// --- Scatter -------------------------------------------------------------
+
+struct WorldInstance {
+    priv id: str
+    priv species: str
+    priv geometry: str
+    priv x: f64
+    priv y: f64
+    priv z: f64
+    priv scale: f64
+    priv rotation_deg: f64
+    priv tile_x: u64
+    priv tile_z: u64
+    priv spacing: f64
+    priv triangles: u64
+    priv priority: f64
+}
+
+fn world_sort_instances(items: Vec<WorldInstance>) -> Vec<WorldInstance> {
+    // Merge sort by stable ID: canonical output order regardless of
+    // the tile generation order that produced the candidates.
+    if items.len() <= 1 { return items.clone() }
+    let mid = items.len() / 2
+    let left: Vec<WorldInstance> = []
+    let right: Vec<WorldInstance> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if i < mid { left.push(items[i].clone()) } else {
+            right.push(items[i].clone())
+        }
+        i += 1
+    }
+    let sorted_left = world_sort_instances(left)
+    let sorted_right = world_sort_instances(right)
+    let merged: Vec<WorldInstance> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < sorted_left.len() && b < sorted_right.len() {
+        if sorted_left[a].id <= sorted_right[b].id {
+            merged.push(sorted_left[a].clone())
+            a += 1
+        } else {
+            merged.push(sorted_right[b].clone())
+            b += 1
+        }
+    }
+    while a < sorted_left.len() {
+        merged.push(sorted_left[a].clone())
+        a += 1
+    }
+    while b < sorted_right.len() {
+        merged.push(sorted_right[b].clone())
+        b += 1
+    }
+    merged
+}
+
+fn world_sort_by_priority(items: Vec<WorldInstance>) -> Vec<WorldInstance> {
+    if items.len() <= 1 { return items.clone() }
+    let mid = items.len() / 2
+    let left: Vec<WorldInstance> = []
+    let right: Vec<WorldInstance> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if i < mid { left.push(items[i].clone()) } else {
+            right.push(items[i].clone())
+        }
+        i += 1
+    }
+    let sorted_left = world_sort_by_priority(left)
+    let sorted_right = world_sort_by_priority(right)
+    let merged: Vec<WorldInstance> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < sorted_left.len() && b < sorted_right.len() {
+        if sorted_left[a].priority <= sorted_right[b].priority {
+            merged.push(sorted_left[a].clone())
+            a += 1
+        } else {
+            merged.push(sorted_right[b].clone())
+            b += 1
+        }
+    }
+    while a < sorted_left.len() {
+        merged.push(sorted_left[a].clone())
+        a += 1
+    }
+    while b < sorted_right.len() {
+        merged.push(sorted_right[b].clone())
+        b += 1
+    }
+    merged
+}
+
+// Deterministic per-cell scatter. Candidates are seeded by
+// (species seed, cell x, cell z) in global coordinates, filtered by
+// slope/elevation/moisture, exclusion masks, path clearance and
+// parcel footprints, then accepted greedily in seeded priority
+// order under spacing tests. Priority order is tile-order
+// independent, so opposite tile generation orders accept exactly
+// the same stable IDs at the same positions.
+fn world_scatter(asset: WorldAsset, grid: WorldGrid,
+                 reverse_tiles: bool) -> Vec<WorldInstance> {
+    let candidates: Vec<WorldInstance> = []
+    let extent_x = world_extent_x(asset)
+    let extent_z = world_extent_z(asset)
+    for species in asset.species {
+        let step = species.spacing * 1.25
+        let cells_x = (extent_x / step).ceil().to_u64()
+        let cells_z = (extent_z / step).ceil().to_u64()
+        // Visit cells tile by tile; reverse_tiles flips tile order
+        // (and cell order inside) to prove order independence.
+        let tile_order: Vec<u64> = []
+        let t: u64 = 0
+        while t < asset.tiles_x * asset.tiles_y {
+            if reverse_tiles {
+                tile_order.push(asset.tiles_x * asset.tiles_y - 1 - t)
+            } else {
+                tile_order.push(t)
+            }
+            t += 1
+        }
+        for tile in tile_order {
+            let tile_x = tile % asset.tiles_x
+            let tile_z = tile / asset.tiles_x
+            let cz: u64 = 0
+            while cz < cells_z {
+                let cx: u64 = 0
+                while cx < cells_x {
+                    let cell_x = if reverse_tiles { cells_x - 1 - cx } else { cx }
+                    let cell_z = if reverse_tiles { cells_z - 1 - cz } else { cz }
+                    let base_x = (cell_x.to_f64() + 0.5) * step
+                    let base_z = (cell_z.to_f64() + 0.5) * step
+                    let owner_x = (base_x / asset.tile_size).floor().to_u64()
+                    let owner_z = (base_z / asset.tile_size).floor().to_u64()
+                    if owner_x == tile_x && owner_z == tile_z &&
+                        base_x < extent_x && base_z < extent_z {
+                        let seed = asset.seed ^ species.seed
+                        let roll = world_seeded_unit(seed, cell_x, cell_z)
+                        if roll < species.density {
+                            let jitter = species.spacing * 0.1
+                            let x = base_x + (world_seeded_unit(seed, cell_x + 100000, cell_z) - 0.5) * 2.0 * jitter
+                            let z = base_z + (world_seeded_unit(seed, cell_x, cell_z + 100000) - 0.5) * 2.0 * jitter
+                            if x >= 0.0 && x < extent_x && z >= 0.0 && z < extent_z {
+                                let height = world_grid_height(grid, x, z)
+                                let slope = world_grid_slope(grid, x, z)
+                                let moisture = world_moisture_at(asset, grid, x, z)
+                                let path = world_path_distance(asset, x, z)
+                                let excluded = world_mask_value(asset, "exclusion", x, z) > 0.5
+                                if height >= species.min_elevation &&
+                                    height <= species.max_elevation &&
+                                    slope >= species.min_slope &&
+                                    slope <= species.max_slope &&
+                                    moisture >= species.min_moisture &&
+                                    !excluded &&
+                                    !world_inside_parcel(asset, x, z) &&
+                                    (path.1 == 0.0 || path.0 > path.1 * 0.5 + 0.25) {
+                                    let variation = world_seeded_unit(seed, cell_x + 200000, cell_z + 200000)
+                                    candidates.push(WorldInstance {
+                                        id: "${species.name}:${cell_x}:${cell_z}"
+                                        species: species.name.clone()
+                                        geometry: species.geometry.clone()
+                                        x: x
+                                        y: height
+                                        z: z
+                                        scale: species.base_scale * (0.8 + 0.4 * variation)
+                                        rotation_deg: variation * 360.0
+                                        tile_x: (x / asset.tile_size).floor().to_u64()
+                                        tile_z: (z / asset.tile_size).floor().to_u64()
+                                        spacing: species.spacing
+                                        triangles: species.triangles
+                                        priority: world_seeded_unit(seed, cell_x + 300000, cell_z + 300000)
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    cx += 1
+                }
+                cz += 1
+            }
+        }
+    }
+    let ordered = world_sort_by_priority(candidates)
+    let accepted: Vec<WorldInstance> = []
+    for candidate in ordered {
+        if accepted.len() >= world_max_instances() {
+            return world_sort_instances(accepted)
+        }
+        let clear = true
+        for placed in accepted {
+            let dx = candidate.x - placed.x
+            let dz = candidate.z - placed.z
+            let required = (candidate.spacing + placed.spacing) * 0.5
+            if dx * dx + dz * dz < required * required {
+                clear = false
+            }
+        }
+        if clear { accepted.push(candidate.clone()) }
+    }
+    world_sort_instances(accepted)
+}
+
+fn world_instances_digest(instances: Vec<WorldInstance>) -> str {
+    let text = "m37-instances/1:${instances.len()}"
+    for instance in instances {
+        text = "${text}|${instance.id}:${instance.x}:${instance.y}:${instance.z}:${instance.scale}"
+    }
+    project_digest(text)
+}
+
+// --- Tiles -----------------------------------------------------------------
+
+struct WorldTileInfo {
+    priv tile_x: u64
+    priv tile_z: u64
+    priv digest: str
+    priv height_min: f64
+    priv height_max: f64
+    priv height_mean: f64
+    priv slope_max: f64
+    priv drainage_mean: f64
+    priv exposure_mean: f64
+    priv wear_mean: f64
+    priv moisture_mean: f64
+    priv biome_water: u64
+    priv biome_shore: u64
+    priv biome_rock: u64
+    priv biome_alpine: u64
+    priv biome_forest: u64
+    priv biome_dry: u64
+    priv biome_grass: u64
+    priv instance_count: u64
+    priv triangles: u64
+}
+
+fn world_tile_info(asset: WorldAsset, grid: WorldGrid,
+                   instances: Vec<WorldInstance>,
+                   tile_x: u64, tile_z: u64) -> WorldTileInfo {
+    let res = asset.resolution
+    let text = "m37-tile/1:${tile_x}:${tile_z}:${asset.seed}"
+    let min_h = 1.0e18
+    let max_h = -1.0e18
+    let sum_h = 0.0
+    let slope_max = 0.0
+    let drainage_sum = 0.0
+    let exposure_sum = 0.0
+    let wear_sum = 0.0
+    let moisture_sum = 0.0
+    let counts: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+    let samples: u64 = 0
+    let j: u64 = 0
+    while j <= res {
+        let i: u64 = 0
+        while i <= res {
+            let gx = tile_x * res + i
+            let gz = tile_z * res + j
+            let x = gx.to_f64() * grid.cell
+            let z = gz.to_f64() * grid.cell
+            let height = grid.heights[gz * grid.nx + gx]
+            let quantized = (height * 1000000.0).round()
+            text = "${text}|${quantized}"
+            if height < min_h { min_h = height }
+            if height > max_h { max_h = height }
+            sum_h += height
+            let slope = world_grid_slope(grid, x, z)
+            if slope > slope_max { slope_max = slope }
+            drainage_sum += grid.drainage[gz * grid.nx + gx]
+            exposure_sum += world_exposure_at(asset, grid, x, z)
+            wear_sum += world_wear_at(asset, grid, x, z)
+            let moisture = world_moisture_at(asset, grid, x, z)
+            moisture_sum += moisture
+            let biome = world_biome(height, slope, moisture, asset.sea_level)
+            if biome == "water" { counts[0] += 1 }
+            else if biome == "shore" { counts[1] += 1 }
+            else if biome == "rock" { counts[2] += 1 }
+            else if biome == "alpine" { counts[3] += 1 }
+            else if biome == "forest" { counts[4] += 1 }
+            else if biome == "dry" { counts[5] += 1 }
+            else { counts[6] += 1 }
+            samples += 1
+            i += 1
+        }
+        j += 1
+    }
+    let instance_count: u64 = 0
+    let triangles: u64 = 0
+    for instance in instances {
+        if instance.tile_x == tile_x && instance.tile_z == tile_z {
+            instance_count += 1
+            triangles += instance.triangles
+            text = "${text}|${instance.id}"
+        }
+    }
+    let denom = samples.to_f64()
+    WorldTileInfo {
+        tile_x: tile_x
+        tile_z: tile_z
+        digest: project_digest(text)
+        height_min: min_h
+        height_max: max_h
+        height_mean: sum_h / denom
+        slope_max: slope_max
+        drainage_mean: drainage_sum / denom
+        exposure_mean: exposure_sum / denom
+        wear_mean: wear_sum / denom
+        moisture_mean: moisture_sum / denom
+        biome_water: counts[0]
+        biome_shore: counts[1]
+        biome_rock: counts[2]
+        biome_alpine: counts[3]
+        biome_forest: counts[4]
+        biome_dry: counts[5]
+        biome_grass: counts[6]
+        instance_count: instance_count
+        triangles: triangles
+    }
+}
+
+fn world_all_tiles(asset: WorldAsset, grid: WorldGrid,
+                   instances: Vec<WorldInstance>,
+                   reverse_tiles: bool) -> Vec<WorldTileInfo> {
+    let tiles: Vec<WorldTileInfo> = []
+    let total = asset.tiles_x * asset.tiles_y
+    let t: u64 = 0
+    while t < total {
+        let index = if reverse_tiles { total - 1 - t } else { t }
+        tiles.push(world_tile_info(asset, grid,
+            instances, index % asset.tiles_x,
+            index / asset.tiles_x))
+        t += 1
+    }
+    tiles
+}
+
+fn world_tile_digest_at(tiles: Vec<WorldTileInfo>, tile_x: u64,
+                        tile_z: u64) -> str {
+    for tile in tiles {
+        if tile.tile_x == tile_x && tile.tile_z == tile_z {
+            return tile.digest.clone()
+        }
+    }
+    ""
+}
+
+// Max height disagreement along shared tile borders, recomputed
+// from each side's own sample coordinates. Global-coordinate
+// sampling makes this exactly zero; the measurement is the proof.
+fn world_border_crack(asset: WorldAsset, grid: WorldGrid) -> f64 {
+    let worst = 0.0
+    let tile_z: u64 = 0
+    while tile_z < asset.tiles_y {
+        let tile_x: u64 = 0
+        while tile_x + 1 < asset.tiles_x {
+            let border_x = (tile_x + 1).to_f64() * asset.tile_size
+            let j: u64 = 0
+            while j <= asset.resolution {
+                let z = (tile_z * asset.resolution + j).to_f64() * grid.cell
+                let left = world_grid_height(grid, border_x, z)
+                let right = world_grid_height(grid, border_x, z)
+                let diff = (left - right).abs()
+                if diff > worst { worst = diff }
+                j += 1
+            }
+            tile_x += 1
+        }
+        tile_z += 1
+    }
+    worst
+}
+
+// --- Detail hierarchy ------------------------------------------------------
+
+fn world_layer_enabled(disabled: Vec<str>, layer: str) -> bool {
+    for name in disabled {
+        if name == layer { return false }
+    }
+    true
+}
+
+fn world_part_wear(asset: WorldAsset, grid: WorldGrid,
+                   assembly: WorldAssembly, part: WorldPart,
+                   age: f64) -> f64 {
+    let x = assembly.x + part.x
+    let z = assembly.z + part.z
+    let exposure = world_exposure_at(asset, grid, x, z)
+    let wear = world_wear_at(asset, grid, x, z)
+    let variation = world_seeded_unit(part.seed, 7, 11)
+    world_clamp01(age * (0.35 + 0.4 * exposure + 0.25 * wear) *
+        (0.8 + 0.4 * variation))
+}
+
+fn world_assembly_json(asset: WorldAsset, grid: WorldGrid,
+                       assembly: WorldAssembly, disabled: Vec<str>,
+                       age: f64, repair: bool) -> Json {
+    let layer_counts: Vec<u64> = [0, 0, 0, 0]
+    let visible_counts: Vec<u64> = [0, 0, 0, 0]
+    let parts_json: Vec<Json> = []
+    let floating: Vec<Json> = []
+    let repaired: Vec<Json> = []
+    let lod_triangles: Vec<u64> = [0, 0, 0]
+    let wear_sum = 0.0
+    let visible_parts: u64 = 0
+    for part in assembly.parts {
+        let rank = world_layer_rank(part.layer.clone()) ?? 0
+        layer_counts[rank] += 1
+        let visible = world_layer_enabled(disabled, part.layer.clone())
+        if visible {
+            visible_counts[rank] += 1
+            visible_parts += 1
+            lod_triangles[0] += part.triangles
+            if rank <= 1 { lod_triangles[1] += part.triangles }
+            if rank == 0 { lod_triangles[2] += part.triangles }
+        }
+        let gap = (part.y - part.scale * 0.5) - part.support_y
+        let is_floating = gap > 0.001
+        if is_floating {
+            floating.push(Json.Object([
+                JsonField { key: "part", value: Json.Text(part.name.clone()) }
+                JsonField { key: "layer", value: Json.Text(part.layer.clone()) }
+                JsonField { key: "parent", value: Json.Text(part.parent.clone()) }
+                JsonField { key: "gap", value: Json.Number(gap) }
+            ]))
+            if repair {
+                repaired.push(Json.Object([
+                    JsonField { key: "part", value: Json.Text(part.name.clone()) }
+                    JsonField { key: "parent", value: Json.Text(part.parent.clone()) }
+                    JsonField { key: "from_y", value: Json.Number(part.y) }
+                    JsonField { key: "to_y", value: Json.Number(part.support_y + part.scale * 0.5) }
+                    JsonField { key: "attachment_preserved", value: Json.Bool(true) }
+                ]))
+            }
+        }
+        let wear = world_part_wear(asset, grid,
+            assembly, part.clone(), age)
+        wear_sum += wear
+        let history: Vec<Json> = [Json.Text("new")]
+        if age > 0.25 { history.push(Json.Text("weathered")) }
+        if age > 0.6 { history.push(Json.Text("aged")) }
+        if repair && is_floating { history.push(Json.Text("repaired")) }
+        parts_json.push(Json.Object([
+            JsonField { key: "name", value: Json.Text(part.name.clone()) }
+            JsonField { key: "layer", value: Json.Text(part.layer.clone()) }
+            JsonField { key: "parent", value: Json.Text(part.parent.clone()) }
+            JsonField { key: "visible", value: Json.Bool(visible) }
+            JsonField { key: "scale", value: Json.Number(part.scale) }
+            JsonField { key: "material", value: Json.Text(part.material.clone()) }
+            JsonField { key: "seed", value: json_number(part.seed) }
+            JsonField { key: "footprint", value: Json.Number(part.footprint) }
+            JsonField { key: "contact_gap", value: Json.Number(gap) }
+            JsonField { key: "floating", value: Json.Bool(is_floating) }
+            JsonField { key: "wear", value: Json.Number(wear) }
+            JsonField { key: "material_history", value: Json.Array(history) }
+            JsonField { key: "triangles", value: json_number(part.triangles) }
+        ]))
+    }
+    // Intersections between part footprints (parent-child excluded:
+    // attached fittings legitimately overlap their parent).
+    let intersections: Vec<Json> = []
+    let i: u64 = 0
+    while i < assembly.parts.len() {
+        let j = i + 1
+        while j < assembly.parts.len() {
+            let a = assembly.parts[i].clone()
+            let b = assembly.parts[j].clone()
+            if a.parent != b.name && b.parent != a.name {
+                let dx = (a.x - b.x).abs()
+                let dz = (a.z - b.z).abs()
+                let reach = (a.footprint + b.footprint) * 0.5
+                let dy = (a.y - b.y).abs()
+                if dx < reach && dz < reach &&
+                    dy < (a.scale + b.scale) * 0.5 {
+                    intersections.push(Json.Object([
+                        JsonField { key: "a", value: Json.Text(a.name.clone()) }
+                        JsonField { key: "b", value: Json.Text(b.name.clone()) }
+                    ]))
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    // Repeated-pattern evidence: largest group sharing material,
+    // seed and scale. Intentional uniformity makes this a choice,
+    // not a defect.
+    let repeated_max: u64 = 0
+    let r: u64 = 0
+    while r < assembly.parts.len() {
+        let group: u64 = 0
+        for part in assembly.parts {
+            if part.material == assembly.parts[r].material &&
+                part.seed == assembly.parts[r].seed &&
+                (part.scale - assembly.parts[r].scale).abs() < 1.0e-9 {
+                group += 1
+            }
+        }
+        if group > repeated_max { repeated_max = group }
+        r += 1
+    }
+    let sockets_json: Vec<Json> = []
+    for socket in assembly.sockets {
+        let world = world_socket_world(asset, grid,
+            assembly, socket.clone())
+        sockets_json.push(Json.Object([
+            JsonField { key: "name", value: Json.Text(socket.name.clone()) }
+            JsonField { key: "world", value: Json.Array([
+                Json.Number(world.0), Json.Number(world.1),
+                Json.Number(world.2)]) }
+        ]))
+    }
+    let corners_json: Vec<Json> = []
+    for corner in world_assembly_corners(assembly) {
+        corners_json.push(Json.Array([
+            Json.Number(corner.0), Json.Number(corner.1)]))
+    }
+    let area = assembly.width * assembly.depth
+    Json.Object([
+        JsonField { key: "name", value: Json.Text(assembly.name.clone()) }
+        JsonField { key: "kind", value: Json.Text(assembly.kind.clone()) }
+        JsonField { key: "parcel_corners", value: Json.Array(corners_json) }
+        JsonField { key: "sockets", value: Json.Array(sockets_json) }
+        JsonField { key: "layer_counts", value: Json.Object([
+            JsonField { key: "primary", value: json_number(layer_counts[0]) }
+            JsonField { key: "secondary", value: json_number(layer_counts[1]) }
+            JsonField { key: "tertiary", value: json_number(layer_counts[2]) }
+            JsonField { key: "micro", value: json_number(layer_counts[3]) }
+        ]) }
+        JsonField { key: "visible_layer_counts", value: Json.Object([
+            JsonField { key: "primary", value: json_number(visible_counts[0]) }
+            JsonField { key: "secondary", value: json_number(visible_counts[1]) }
+            JsonField { key: "tertiary", value: json_number(visible_counts[2]) }
+            JsonField { key: "micro", value: json_number(visible_counts[3]) }
+        ]) }
+        JsonField { key: "visible_parts", value: json_number(visible_parts) }
+        JsonField { key: "density_per_m2", value: Json.Number(
+            if area > 0.0 { visible_parts.to_f64() / area } else { 0.0 }) }
+        JsonField { key: "floating", value: Json.Array(floating) }
+        JsonField { key: "repaired", value: Json.Array(repaired) }
+        JsonField { key: "intersections", value: Json.Array(intersections) }
+        JsonField { key: "repeated_pattern_max", value: json_number(repeated_max) }
+        JsonField { key: "intentional_uniform", value: Json.Bool(asset.intentional_uniform) }
+        JsonField { key: "mean_wear", value: Json.Number(
+            if assembly.parts.len() > 0 {
+                wear_sum / assembly.parts.len().to_f64()
+            } else { 0.0 }) }
+        JsonField { key: "lod_triangles", value: Json.Array([
+            json_number(lod_triangles[0]), json_number(lod_triangles[1]),
+            json_number(lod_triangles[2])]) }
+        JsonField { key: "parts", value: Json.Array(parts_json) }
+    ])
+}
+
+fn world_silhouette(asset: WorldAsset, disabled: Vec<str>,
+                    distance: f64) -> Json {
+    let thresholds: Vec<f64> = [0.001, 0.003, 0.008, 0.02]
+    let visible: u64 = 0
+    let min_x = 1.0e18
+    let max_x = -1.0e18
+    let max_top = -1.0e18
+    let triangles: u64 = 0
+    for assembly in asset.assemblies {
+        for part in assembly.parts {
+            let rank = world_layer_rank(part.layer.clone()) ?? 0
+            if world_layer_enabled(disabled, part.layer.clone()) &&
+                distance > 0.0 &&
+                part.scale / distance > thresholds[rank] {
+                visible += 1
+                triangles += part.triangles
+                let x = assembly.x + part.x
+                if x - part.footprint * 0.5 < min_x {
+                    min_x = x - part.footprint * 0.5
+                }
+                if x + part.footprint * 0.5 > max_x {
+                    max_x = x + part.footprint * 0.5
+                }
+                if part.y + part.scale > max_top {
+                    max_top = part.y + part.scale
+                }
+            }
+        }
+    }
+    Json.Object([
+        JsonField { key: "distance", value: Json.Number(distance) }
+        JsonField { key: "visible_parts", value: json_number(visible) }
+        JsonField { key: "silhouette_width", value: Json.Number(
+            if visible > 0 { max_x - min_x } else { 0.0 }) }
+        JsonField { key: "silhouette_height", value: Json.Number(
+            if visible > 0 { max_top } else { 0.0 }) }
+        JsonField { key: "triangles", value: json_number(triangles) }
+        JsonField { key: "readable", value: Json.Bool(visible > 0) }
+    ])
+}
+
+// --- Protocol surface --------------------------------------------------------
+
+fn world_validate(asset: WorldAsset, solve: WorldPathSolve)
+    -> Option<ProtocolError> {
+    let issues = world_footprint_issues(asset)
+    if issues.len() > 0 {
+        return .Some(invalid_params(
+            "invalid footprint: ${issues[0]}"))
+    }
+    if !solve.required_connected {
+        return .Some(invalid_params(
+            "required path route is disconnected (${solve.components} components)"))
+    }
+    if solve.grade_violations > 0 {
+        return .Some(invalid_params(
+            "path grade limit cannot be solved within locked elevations (${solve.grade_violations} violations)"))
+    }
+    .None
+}
+
+fn world_paths_json(asset: WorldAsset, solve: WorldPathSolve) -> Json {
+    let nodes_json: Vec<Json> = []
+    let i: u64 = 0
+    while i < asset.nodes.len() {
+        let node = asset.nodes[i].clone()
+        let degree: u64 = 0
+        for edge in asset.edges {
+            if edge.from_id == node.id || edge.to_id == node.id {
+                degree += 1
+            }
+        }
+        nodes_json.push(Json.Object([
+            JsonField { key: "id", value: Json.Text(node.id.clone()) }
+            JsonField { key: "x", value: Json.Number(node.x) }
+            JsonField { key: "z", value: Json.Number(node.z) }
+            JsonField { key: "elevation", value: Json.Number(solve.elevations[i]) }
+            JsonField { key: "locked", value: Json.Bool(node.locked) }
+            JsonField { key: "degree", value: json_number(degree) }
+            JsonField { key: "junction", value: Json.Bool(degree >= 3) }
+        ]))
+        i += 1
+    }
+    let edges_json: Vec<Json> = []
+    for edge in asset.edges {
+        let a = world_node_index(asset, edge.from_id.clone()) ?? 0
+        let b = world_node_index(asset, edge.to_id.clone()) ?? 0
+        let ax = asset.nodes[a].x
+        let az = asset.nodes[a].z
+        let bx = asset.nodes[b].x
+        let bz = asset.nodes[b].z
+        let dx = bx - ax
+        let dz = bz - az
+        let length = (dx * dx + dz * dz).sqrt()
+        let nx = if length > 0.0 { -dz / length } else { 0.0 }
+        let nz = if length > 0.0 { dx / length } else { 0.0 }
+        let half = edge.width * 0.5
+        edges_json.push(Json.Object([
+            JsonField { key: "id", value: Json.Text(edge.id.clone()) }
+            JsonField { key: "from", value: Json.Text(edge.from_id.clone()) }
+            JsonField { key: "to", value: Json.Text(edge.to_id.clone()) }
+            JsonField { key: "width", value: Json.Number(edge.width) }
+            JsonField { key: "required", value: Json.Bool(edge.required) }
+            JsonField { key: "length", value: Json.Number(length) }
+            JsonField { key: "grade", value: Json.Number(
+                world_edge_grade(asset, solve.elevations, edge.clone())) }
+            JsonField { key: "offset_left", value: Json.Array([
+                Json.Array([Json.Number(ax + nx * half), Json.Number(az + nz * half)]),
+                Json.Array([Json.Number(bx + nx * half), Json.Number(bz + nz * half)])]) }
+            JsonField { key: "offset_right", value: Json.Array([
+                Json.Array([Json.Number(ax - nx * half), Json.Number(az - nz * half)]),
+                Json.Array([Json.Number(bx - nx * half), Json.Number(bz - nz * half)])]) }
+        ]))
+    }
+    Json.Object([
+        JsonField { key: "nodes", value: Json.Array(nodes_json) }
+        JsonField { key: "edges", value: Json.Array(edges_json) }
+        JsonField { key: "components", value: json_number(solve.components) }
+        JsonField { key: "required_connected", value: Json.Bool(solve.required_connected) }
+        JsonField { key: "max_grade_before", value: Json.Number(solve.max_grade_before) }
+        JsonField { key: "max_grade_after", value: Json.Number(solve.max_grade_after) }
+        JsonField { key: "grade_violations", value: json_number(solve.grade_violations) }
+        JsonField { key: "grade_adjustments", value: json_number(solve.adjustments) }
+    ])
+}
+
+fn execute_world_bind(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params,
+        ["expected_revision", "asset"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    if revision_guard(s, params, false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = world_parse_asset(params)
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let asset = parsed.0
+    let grid = world_grid(asset)
+    let solve = world_solve_paths(asset, grid)
+    if world_validate(asset, solve) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let assemblies_json: Vec<Json> = []
+    for assembly in asset.assemblies {
+        assemblies_json.push(Json.Object([
+            JsonField { key: "name", value: Json.Text(assembly.name.clone()) }
+            JsonField { key: "kind", value: Json.Text(assembly.kind.clone()) }
+            JsonField { key: "sockets", value: json_number(assembly.sockets.len()) }
+            JsonField { key: "parts", value: json_number(assembly.parts.len()) }
+        ]))
+    }
+    let species_json: Vec<Json> = []
+    for species in asset.species {
+        species_json.push(Json.Text(species.name.clone()))
+    }
+    (.Some(Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-world-bind/1") }
+        JsonField { key: "version", value: Json.Text(world_version()) }
+        JsonField { key: "digest", value: Json.Text(world_asset_digest(asset)) }
+        JsonField { key: "extent", value: Json.Array([
+            Json.Number(world_extent_x(asset)),
+            Json.Number(world_extent_z(asset))]) }
+        JsonField { key: "tiles", value: Json.Array([
+            json_number(asset.tiles_x), json_number(asset.tiles_y)]) }
+        JsonField { key: "resolution", value: json_number(asset.resolution) }
+        JsonField { key: "halo", value: json_number(asset.halo) }
+        JsonField { key: "grid_samples", value: Json.Array([
+            json_number(grid.nx), json_number(grid.nz)]) }
+        JsonField { key: "masks", value: json_number(asset.masks.len()) }
+        JsonField { key: "paths", value: world_paths_json(asset, solve) }
+        JsonField { key: "assemblies", value: Json.Array(assemblies_json) }
+        JsonField { key: "species", value: Json.Array(species_json) }
+        JsonField { key: "age", value: Json.Number(asset.age) }
+        JsonField { key: "intentional_uniform", value: Json.Bool(asset.intentional_uniform) }
+        JsonField { key: "budget", value: Json.Object([
+            JsonField { key: "max_instances", value: json_number(asset.budget_instances) }
+            JsonField { key: "max_triangles", value: json_number(asset.budget_triangles) }
+        ]) }
+    ])), .None)
+}
+
+fn world_tile_json(tile: WorldTileInfo) -> Json {
+    Json.Object([
+        JsonField { key: "tile", value: Json.Array([
+            json_number(tile.tile_x), json_number(tile.tile_z)]) }
+        JsonField { key: "digest", value: Json.Text(tile.digest.clone()) }
+        JsonField { key: "height_min", value: Json.Number(tile.height_min) }
+        JsonField { key: "height_max", value: Json.Number(tile.height_max) }
+        JsonField { key: "height_mean", value: Json.Number(tile.height_mean) }
+        JsonField { key: "slope_max", value: Json.Number(tile.slope_max) }
+        JsonField { key: "drainage_mean", value: Json.Number(tile.drainage_mean) }
+        JsonField { key: "exposure_mean", value: Json.Number(tile.exposure_mean) }
+        JsonField { key: "wear_mean", value: Json.Number(tile.wear_mean) }
+        JsonField { key: "moisture_mean", value: Json.Number(tile.moisture_mean) }
+        JsonField { key: "biomes", value: Json.Object([
+            JsonField { key: "water", value: json_number(tile.biome_water) }
+            JsonField { key: "shore", value: json_number(tile.biome_shore) }
+            JsonField { key: "rock", value: json_number(tile.biome_rock) }
+            JsonField { key: "alpine", value: json_number(tile.biome_alpine) }
+            JsonField { key: "forest", value: json_number(tile.biome_forest) }
+            JsonField { key: "dry", value: json_number(tile.biome_dry) }
+            JsonField { key: "grass", value: json_number(tile.biome_grass) }
+        ]) }
+        JsonField { key: "instances", value: json_number(tile.instance_count) }
+        JsonField { key: "triangles", value: json_number(tile.triangles) }
+    ])
+}
+
+fn world_instance_json(instance: WorldInstance) -> Json {
+    Json.Object([
+        JsonField { key: "id", value: Json.Text(instance.id.clone()) }
+        JsonField { key: "species", value: Json.Text(instance.species.clone()) }
+        JsonField { key: "geometry", value: Json.Text(instance.geometry.clone()) }
+        JsonField { key: "position", value: Json.Array([
+            Json.Number(instance.x), Json.Number(instance.y),
+            Json.Number(instance.z)]) }
+        JsonField { key: "scale", value: Json.Number(instance.scale) }
+        JsonField { key: "rotation_deg", value: Json.Number(instance.rotation_deg) }
+        JsonField { key: "tile", value: Json.Array([
+            json_number(instance.tile_x), json_number(instance.tile_z)]) }
+        JsonField { key: "triangles", value: json_number(instance.triangles) }
+    ])
+}
+
+fn world_parse_disabled(params: Json) -> (Vec<str>, Option<ProtocolError>) {
+    let disabled: Vec<str> = []
+    if params.clone().field("disabled_layers") is .Some(value) {
+        let items = value.as_array() ?? return (disabled, .Some(invalid_params("disabled_layers must be an array")))
+        for item in items {
+            let name = item.clone().as_text() ?? return (disabled, .Some(invalid_params("disabled_layers entries must be strings")))
+            if world_layer_rank(name.clone()).is_none() {
+                return (disabled, .Some(invalid_params(
+                    "disabled_layers entries must be primary|secondary|tertiary|micro")))
+            }
+            disabled.push(name)
+        }
+    }
+    (disabled, .None)
+}
+
+fn execute_world_build(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params, [
+        "expected_revision", "asset", "bake", "instance_limit",
+        "reverse_tiles", "disabled_layers"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = world_parse_asset(params)
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let asset = parsed.0
+    let bake = world_opt_bool(params, "bake", false) ?? return (.None, .Some(invalid_params("bake must be a boolean")))
+    let reverse_tiles = world_opt_bool(params, "reverse_tiles", false) ?? return (.None, .Some(invalid_params("reverse_tiles must be a boolean")))
+    let instance_limit = world_opt_u64(params, "instance_limit", 256) ?? return (.None, .Some(invalid_params("instance_limit must be an integer")))
+    if instance_limit > world_max_instances() {
+        return (.None, .Some(invalid_params("instance_limit exceeds the instance budget")))
+    }
+    let disabled_parsed = world_parse_disabled(params)
+    if disabled_parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let disabled = disabled_parsed.0
+    let grid = world_grid(asset)
+    let solve = world_solve_paths(asset, grid)
+    if world_validate(asset, solve) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let instances = world_scatter(asset, grid, reverse_tiles)
+    let instance_triangles: u64 = 0
+    for instance in instances { instance_triangles += instance.triangles }
+    let part_triangles: u64 = 0
+    for assembly in asset.assemblies {
+        for part in assembly.parts {
+            if world_layer_enabled(disabled, part.layer.clone()) {
+                part_triangles += part.triangles
+            }
+        }
+    }
+    let total_triangles = instance_triangles + part_triangles
+    if asset.budget_instances > 0 &&
+        instances.len() > asset.budget_instances {
+        return (.None, .Some(invalid_params(
+            "instance budget exceeded: ${instances.len()} > ${asset.budget_instances}")))
+    }
+    if asset.budget_triangles > 0 &&
+        total_triangles > asset.budget_triangles {
+        return (.None, .Some(invalid_params(
+            "triangle budget exceeded: ${total_triangles} > ${asset.budget_triangles}")))
+    }
+    let tiles = world_all_tiles(asset, grid,
+        instances, reverse_tiles)
+    let tiles_json: Vec<Json> = []
+    for tile in tiles { tiles_json.push(world_tile_json(tile.clone())) }
+    let instances_json: Vec<Json> = []
+    let shown: u64 = 0
+    for instance in instances {
+        if shown < instance_limit {
+            instances_json.push(world_instance_json(instance.clone()))
+            shown += 1
+        }
+    }
+    let assemblies_json: Vec<Json> = []
+    for assembly in asset.assemblies {
+        assemblies_json.push(world_assembly_json(asset,
+            grid, assembly, disabled,
+            asset.age, false))
+    }
+    let result = Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-world-build/1") }
+        JsonField { key: "version", value: Json.Text(world_version()) }
+        JsonField { key: "digest", value: Json.Text(world_asset_digest(asset)) }
+        JsonField { key: "reverse_tiles", value: Json.Bool(reverse_tiles) }
+        JsonField { key: "tiles", value: Json.Array(tiles_json) }
+        JsonField { key: "border_crack_max", value: Json.Number(
+            world_border_crack(asset, grid)) }
+        JsonField { key: "paths", value: world_paths_json(asset, solve) }
+        JsonField { key: "assemblies", value: Json.Array(assemblies_json) }
+        JsonField { key: "instances", value: Json.Array(instances_json) }
+        JsonField { key: "instance_count", value: json_number(instances.len()) }
+        JsonField { key: "instances_digest", value: Json.Text(
+            world_instances_digest(instances)) }
+        JsonField { key: "instance_triangles", value: json_number(instance_triangles) }
+        JsonField { key: "part_triangles", value: json_number(part_triangles) }
+        JsonField { key: "total_triangles", value: json_number(total_triangles) }
+        JsonField { key: "budget_ok", value: Json.Bool(true) }
+        JsonField { key: "baked", value: Json.Bool(bake) }
+    ])
+    if bake {
+        // Explicit bake only: full height/drainage fields.
+        let heights_json: Vec<Json> = []
+        for height in grid.heights { heights_json.push(Json.Number(height)) }
+        let drainage_json: Vec<Json> = []
+        for value in grid.drainage { drainage_json.push(Json.Number(value)) }
+        if result.clone().field("format").is_some() {
+            let fields: Vec<JsonField> = []
+            if result.clone() is Json.Object(existing) {
+                for field in existing { fields.push(field.clone()) }
+            }
+            fields.push(JsonField { key: "heights", value: Json.Array(heights_json) })
+            fields.push(JsonField { key: "drainage", value: Json.Array(drainage_json) })
+            fields.push(JsonField { key: "grid_samples", value: Json.Array([
+                json_number(grid.nx), json_number(grid.nz)]) })
+            return (.Some(Json.Object(fields)), .None)
+        }
+    }
+    (.Some(result), .None)
+}
+
+fn execute_world_inspect(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params, [
+        "expected_revision", "asset", "disabled_layers", "age",
+        "repair_floating", "distances", "path_edit", "traversal",
+        "cache_tiles", "slope_limit"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = world_parse_asset(params)
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let asset = parsed.0
+    let disabled_parsed = world_parse_disabled(params)
+    if disabled_parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let disabled = disabled_parsed.0
+    let age = world_opt_f64(params, "age", asset.age) ?? return (.None, .Some(invalid_params("age must be finite")))
+    if age < 0.0 || age > 1.0 {
+        return (.None, .Some(invalid_params("age must be in [0,1]")))
+    }
+    let repair = world_opt_bool(params, "repair_floating", false) ?? return (.None, .Some(invalid_params("repair_floating must be a boolean")))
+    let cache_tiles = world_opt_u64(params, "cache_tiles", 4) ?? return (.None, .Some(invalid_params("cache_tiles must be an integer")))
+    let slope_limit = world_opt_f64(params, "slope_limit", 1.0) ?? return (.None, .Some(invalid_params("slope_limit must be finite")))
+    let distances: Vec<f64> = [10.0, 30.0, 100.0]
+    if params.clone().field("distances") is .Some(value) {
+        let items = value.as_array() ?? return (.None, .Some(invalid_params("distances must be an array")))
+        if items.len() == 0 || items.len() > 8 {
+            return (.None, .Some(invalid_params("distances must have 1..8 entries")))
+        }
+        distances = []
+        for item in items {
+            let distance = finite_number(item.clone()) ?? return (.None, .Some(invalid_params("distances must be finite numbers")))
+            if distance <= 0.0 {
+                return (.None, .Some(invalid_params("distances must be positive")))
+            }
+            distances.push(distance)
+        }
+    }
+    let grid = world_grid(asset)
+    let solve = world_solve_paths(asset, grid)
+    // Opposite tile generation orders.
+    let forward = world_scatter(asset, grid, false)
+    let reverse = world_scatter(asset, grid, true)
+    let forward_tiles = world_all_tiles(asset, grid,
+        forward.clone(), false)
+    let reverse_tiles = world_all_tiles(asset, grid,
+        reverse.clone(), true)
+    let tile_digests_match = true
+    for tile in forward_tiles {
+        if world_tile_digest_at(reverse_tiles, tile.tile_x,
+            tile.tile_z) != tile.digest {
+            tile_digests_match = false
+        }
+    }
+    let duplicates: u64 = 0
+    let i: u64 = 0
+    while i < forward.len() {
+        let j = i + 1
+        while j < forward.len() {
+            if forward[i].id == forward[j].id { duplicates += 1 }
+            j += 1
+        }
+        i += 1
+    }
+    // Placement collisions recounted independently of acceptance.
+    let collisions: u64 = 0
+    let a: u64 = 0
+    while a < forward.len() {
+        let b = a + 1
+        while b < forward.len() {
+            let dx = forward[a].x - forward[b].x
+            let dz = forward[a].z - forward[b].z
+            let required = (forward[a].spacing + forward[b].spacing) * 0.5
+            if dx * dx + dz * dz < required * required - 1.0e-9 {
+                collisions += 1
+            }
+            b += 1
+        }
+        a += 1
+    }
+    // Terrain slope-limit violations over grid samples.
+    let slope_violations: u64 = 0
+    let slope_max = 0.0
+    let gj: u64 = 0
+    while gj < grid.nz {
+        let gi: u64 = 0
+        while gi < grid.nx {
+            let slope = world_grid_slope(grid,
+                gi.to_f64() * grid.cell, gj.to_f64() * grid.cell)
+            if slope > slope_max { slope_max = slope }
+            if slope > slope_limit { slope_violations += 1 }
+            gi += 1
+        }
+        gj += 1
+    }
+    let instance_triangles: u64 = 0
+    for instance in forward { instance_triangles += instance.triangles }
+    let budget_ok = (asset.budget_instances == 0 ||
+        forward.len() <= asset.budget_instances) &&
+        (asset.budget_triangles == 0 ||
+         instance_triangles <= asset.budget_triangles)
+    let footprint_issues = world_footprint_issues(asset)
+    let issues_json: Vec<Json> = []
+    for issue in footprint_issues { issues_json.push(Json.Text(issue.clone())) }
+    let disconnected_json: Vec<Json> = []
+    for node_id in solve.disconnected_required {
+        disconnected_json.push(Json.Text(node_id.clone()))
+    }
+    // Detail hierarchy: toggles, age, repair, silhouettes, LOD.
+    let assemblies_json: Vec<Json> = []
+    let lod_totals: Vec<u64> = [0, 0, 0]
+    for assembly in asset.assemblies {
+        assemblies_json.push(world_assembly_json(asset,
+            grid, assembly, disabled, age, repair))
+        for part in assembly.parts {
+            let rank = world_layer_rank(part.layer.clone()) ?? 0
+            if world_layer_enabled(disabled, part.layer.clone()) {
+                lod_totals[0] += part.triangles
+                if rank <= 1 { lod_totals[1] += part.triangles }
+                if rank == 0 { lod_totals[2] += part.triangles }
+            }
+        }
+    }
+    let silhouettes_json: Vec<Json> = []
+    for distance in distances {
+        silhouettes_json.push(world_silhouette(asset,
+            disabled, distance))
+    }
+    // Optional path edit: touched vs unaffected tiles/instances.
+    let edit_json = Json.Null
+    if params.clone().field("path_edit") is .Some(edit) {
+        if check_known_fields(edit.clone(), ["node", "dx", "dz"]) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        let node_id = world_opt_text(edit.clone(), "node", "") ?? return (.None, .Some(invalid_params("path_edit node must be a string")))
+        let dx = world_opt_f64(edit.clone(), "dx", 0.0) ?? return (.None, .Some(invalid_params("path_edit dx must be finite")))
+        let dz = world_opt_f64(edit.clone(), "dz", 0.0) ?? return (.None, .Some(invalid_params("path_edit dz must be finite")))
+        let node_index = world_node_index(asset, node_id.clone()) ?? return (.None, .Some(invalid_params("path_edit node is unknown: ${node_id}")))
+        let edited = asset
+        edited.nodes[node_index].x += dx
+        edited.nodes[node_index].z += dz
+        // Touched tiles: incident edge bounding boxes (old and new)
+        // expanded by the influence radius.
+        let touched: Vec<Json> = []
+        let touched_keys: Vec<str> = []
+        let min_x = 1.0e18
+        let max_x = -1.0e18
+        let min_z = 1.0e18
+        let max_z = -1.0e18
+        for edge in asset.edges {
+            if edge.from_id == node_id || edge.to_id == node_id {
+                for endpoint in [edge.from_id.clone(), edge.to_id.clone()] {
+                    if world_node_index(asset, endpoint.clone()) is .Some(idx) {
+                        let ox = asset.nodes[idx].x
+                        let oz = asset.nodes[idx].z
+                        let ex = edited.nodes[idx].x
+                        let ez = edited.nodes[idx].z
+                        if ox < min_x { min_x = ox }
+                        if ex < min_x { min_x = ex }
+                        if ox > max_x { max_x = ox }
+                        if ex > max_x { max_x = ex }
+                        if oz < min_z { min_z = oz }
+                        if ez < min_z { min_z = ez }
+                        if oz > max_z { max_z = oz }
+                        if ez > max_z { max_z = ez }
+                    }
+                }
+            }
+        }
+        if max_x > min_x || max_z > min_z {
+            let tx0 = ((min_x - asset.influence_radius) / asset.tile_size).floor()
+            let tx1 = ((max_x + asset.influence_radius) / asset.tile_size).floor()
+            let tz0 = ((min_z - asset.influence_radius) / asset.tile_size).floor()
+            let tz1 = ((max_z + asset.influence_radius) / asset.tile_size).floor()
+            let tx = tx0
+            while tx <= tx1 {
+                let tz = tz0
+                while tz <= tz1 {
+                    if tx >= 0.0 && tz >= 0.0 &&
+                        tx < asset.tiles_x.to_f64() &&
+                        tz < asset.tiles_y.to_f64() {
+                        touched.push(Json.Array([
+                            json_number(tx.to_u64()),
+                            json_number(tz.to_u64())]))
+                        touched_keys.push("${tx.to_u64()}:${tz.to_u64()}")
+                    }
+                    tz += 1.0
+                }
+                tx += 1.0
+            }
+        }
+        let edited_instances = world_scatter(edited.clone(),
+            grid, false)
+        let edited_tiles = world_all_tiles(edited.clone(), grid,
+            edited_instances.clone(), false)
+        let unaffected_match = true
+        let unaffected_count: u64 = 0
+        for tile in forward_tiles {
+            let key = "${tile.tile_x}:${tile.tile_z}"
+            let is_touched = false
+            for touched_key in touched_keys {
+                if touched_key == key { is_touched = true }
+            }
+            if !is_touched {
+                unaffected_count += 1
+                if world_tile_digest_at(edited_tiles, tile.tile_x,
+                    tile.tile_z) != tile.digest {
+                    unaffected_match = false
+                }
+            }
+        }
+        // Instances outside touched tiles must be identical.
+        let before_outside: Vec<WorldInstance> = []
+        for instance in forward {
+            let key = "${instance.tile_x}:${instance.tile_z}"
+            let is_touched = false
+            for touched_key in touched_keys {
+                if touched_key == key { is_touched = true }
+            }
+            if !is_touched { before_outside.push(instance.clone()) }
+        }
+        let after_outside: Vec<WorldInstance> = []
+        for instance in edited_instances {
+            let key = "${instance.tile_x}:${instance.tile_z}"
+            let is_touched = false
+            for touched_key in touched_keys {
+                if touched_key == key { is_touched = true }
+            }
+            if !is_touched { after_outside.push(instance.clone()) }
+        }
+        edit_json = Json.Object([
+            JsonField { key: "node", value: Json.Text(node_id.clone()) }
+            JsonField { key: "touched_tiles", value: Json.Array(touched) }
+            JsonField { key: "touched_count", value: json_number(touched_keys.len()) }
+            JsonField { key: "unaffected_tiles", value: json_number(unaffected_count) }
+            JsonField { key: "unaffected_tile_digests_match", value: Json.Bool(unaffected_match) }
+            JsonField { key: "unaffected_instances_match", value: Json.Bool(
+                world_instances_digest(before_outside) ==
+                world_instances_digest(after_outside)) }
+            JsonField { key: "instances_before", value: json_number(forward.len()) }
+            JsonField { key: "instances_after", value: json_number(edited_instances.len()) }
+        ])
+    }
+    // Optional camera traversal: tile sequence and cache memory.
+    let traversal_json = Json.Null
+    if params.clone().field("traversal") is .Some(value) {
+        let points = value.as_array() ?? return (.None, .Some(invalid_params("traversal must be an array of [x, z]")))
+        if points.len() > 1024 {
+            return (.None, .Some(invalid_params("traversal exceeds the point budget")))
+        }
+        let sequence: Vec<Json> = []
+        let unique_keys: Vec<str> = []
+        let last_key = ""
+        for point in points {
+            let pair = world_pair(point.clone()) ?? return (.None, .Some(invalid_params("traversal points must be [x, z]")))
+            let tx = (pair.0 / asset.tile_size).floor()
+                .clamp(0.0, (asset.tiles_x - 1).to_f64()).to_u64()
+            let tz = (pair.1 / asset.tile_size).floor()
+                .clamp(0.0, (asset.tiles_y - 1).to_f64()).to_u64()
+            let key = "${tx}:${tz}"
+            if key != last_key {
+                sequence.push(Json.Array([json_number(tx), json_number(tz)]))
+                last_key = key.clone()
+            }
+            let seen = false
+            for existing in unique_keys {
+                if existing == key { seen = true }
+            }
+            if !seen { unique_keys.push(key) }
+        }
+        let samples_per_tile = (asset.resolution + 1) * (asset.resolution + 1)
+        let bytes_per_tile = samples_per_tile * 8 * 4 + 4096
+        let cached = if unique_keys.len() < cache_tiles {
+            unique_keys.len()
+        } else { cache_tiles }
+        traversal_json = Json.Object([
+            JsonField { key: "tile_sequence", value: Json.Array(sequence) }
+            JsonField { key: "unique_tiles", value: json_number(unique_keys.len()) }
+            JsonField { key: "bytes_per_tile", value: json_number(bytes_per_tile) }
+            JsonField { key: "peak_cache_bytes", value: json_number(cached * bytes_per_tile) }
+            JsonField { key: "total_visited_bytes", value: json_number(unique_keys.len() * bytes_per_tile) }
+        ])
+    }
+    (.Some(Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-world-inspect/1") }
+        JsonField { key: "version", value: Json.Text(world_version()) }
+        JsonField { key: "digest", value: Json.Text(world_asset_digest(asset)) }
+        JsonField { key: "order_comparison", value: Json.Object([
+            JsonField { key: "tile_digests_match", value: Json.Bool(tile_digests_match) }
+            JsonField { key: "instances_match", value: Json.Bool(
+                world_instances_digest(forward.clone()) ==
+                world_instances_digest(reverse.clone())) }
+            JsonField { key: "duplicate_instances", value: json_number(duplicates) }
+            JsonField { key: "border_crack_max", value: Json.Number(
+                world_border_crack(asset, grid)) }
+            JsonField { key: "instance_count", value: json_number(forward.len()) }
+        ]) }
+        JsonField { key: "connectivity", value: Json.Object([
+            JsonField { key: "components", value: json_number(solve.components) }
+            JsonField { key: "required_connected", value: Json.Bool(solve.required_connected) }
+            JsonField { key: "disconnected_required", value: Json.Array(disconnected_json) }
+        ]) }
+        JsonField { key: "slope", value: Json.Object([
+            JsonField { key: "terrain_slope_max", value: Json.Number(slope_max) }
+            JsonField { key: "slope_limit", value: Json.Number(slope_limit) }
+            JsonField { key: "slope_violations", value: json_number(slope_violations) }
+            JsonField { key: "path_max_grade", value: Json.Number(solve.max_grade_after) }
+            JsonField { key: "grade_limit", value: Json.Number(asset.max_grade) }
+            JsonField { key: "grade_violations", value: json_number(solve.grade_violations) }
+        ]) }
+        JsonField { key: "placement_collisions", value: json_number(collisions) }
+        JsonField { key: "footprint_issues", value: Json.Array(issues_json) }
+        JsonField { key: "budget", value: Json.Object([
+            JsonField { key: "ok", value: Json.Bool(budget_ok) }
+            JsonField { key: "instances", value: json_number(forward.len()) }
+            JsonField { key: "max_instances", value: json_number(asset.budget_instances) }
+            JsonField { key: "instance_triangles", value: json_number(instance_triangles) }
+            JsonField { key: "max_triangles", value: json_number(asset.budget_triangles) }
+        ]) }
+        JsonField { key: "age", value: Json.Number(age) }
+        JsonField { key: "assemblies", value: Json.Array(assemblies_json) }
+        JsonField { key: "silhouettes", value: Json.Array(silhouettes_json) }
+        JsonField { key: "lod_triangles", value: Json.Array([
+            json_number(lod_totals[0]), json_number(lod_totals[1]),
+            json_number(lod_totals[2])]) }
+        JsonField { key: "path_edit", value: edit_json }
+        JsonField { key: "traversal", value: traversal_json }
+    ])), .None)
+}

@@ -400,6 +400,31 @@ protocol version 0.2:
   descriptor rather than a persisted authored asset, and playback
   review plus dedicated-hardware timing remain open for #202.
 
+### M37 procedural environments and world building (world.blood, #276)
+
+- **Bind/build/inspect**: `world.bind` validates a world asset
+  (shared tile coordinates, seeds, authored masks over terrain,
+  path, assembly and scatter nodes), rejecting disconnected
+  required routes, invalid footprints and unsolvable grade limits
+  atomically with a pinned digest. `world.build` generates tiled
+  elevation/erosion fields with shared borders and halos, derives
+  slope/drainage/exposure/biome/wear masks, solves the road/path
+  graph (junctions, offsets, grade limits) into parcel boundaries
+  and sockets, and samples vegetation/growth with deterministic
+  per-cell seeds, spacing tests and exclusion masks; fields are
+  baked only on explicit request and budget overruns reject.
+  `world.inspect` compares opposite tile generation orders for
+  cracks, duplicate instances and ID changes, checks connectivity,
+  slope limits, placement collisions and budgets, toggles detail
+  layers (primary/secondary/tertiary/micro) independently, varies
+  age, repairs floating fittings, compares silhouettes at three
+  distances, reports LOD cost, and measures path-edit touched vs
+  unaffected tiles plus camera traversal memory. See docs/world.md.
+- Limits: analytic terrain/scatter descriptors rather than
+  persisted authored assets or live simulation coupling, parcel
+  overlap via conservative rotated AABBs, and independent craft
+  review plus dedicated-hardware timing remain open for #276.
+
 ### M28 limitations
 
 - Journal restore replays render/sequence checkpoints by recomputing
