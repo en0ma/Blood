@@ -30,6 +30,7 @@ pub fn mograph_max_clones() -> u64 { 10000 }
 pub fn mograph_max_effectors() -> u64 { 64 }
 pub fn mograph_max_field_layers() -> u64 { 16 }
 pub fn mograph_max_fracture_cells() -> u64 { 512 }
+pub fn mograph_max_sources() -> u64 { 64 }
 
 @derive(Copy)
 pub struct ClonerDistribution {
@@ -119,6 +120,17 @@ pub struct ClonerSpec {
     pub distribution: ClonerDistribution
     pub effectors: Vec<MoEffector>
     pub seed: u64
+    /// Multi-source array (M04 acceptance depth, #107): when
+    /// non-empty this is the full ordered source list and `source`
+    /// mirrors `sources[0]`; empty means the legacy single source.
+    /// Assignment is keyed by the stable clone ID, never by index,
+    /// so survivors keep their source when the array grows, shrinks
+    /// or is restored. Modes: 0 cycle (clone ID modulo source
+    /// count), 1 seeded random (hash of seed + clone ID),
+    /// 2 weighted random (same hash against `source_weights`).
+    pub sources: Vec<u64>
+    pub source_mode: u64
+    pub source_weights: Vec<f64>
 }
 
 @derive(Copy)
@@ -398,7 +410,56 @@ pub fn MoEffector.delay_history(delay: f64, offset: Vec3, rotation: Vec3, scale:
 }
 
 pub fn ClonerSpec.new(source: u64, distribution: ClonerDistribution, seed: u64) -> ClonerSpec {
-    ClonerSpec { source: source, distribution: distribution, effectors: [], seed: seed }
+    ClonerSpec { source: source, distribution: distribution, effectors: [], seed: seed, sources: [], source_mode: 0, source_weights: [] }
+}
+
+/// Multi-source cloner: clones cycle / hash across `sources`
+/// (mode 0 cycle, 1 seeded random, 2 weighted random with
+/// `source_weights` set afterwards). An empty list is invalid at
+/// evaluation; a one-element list behaves exactly like `new`.
+pub fn ClonerSpec.multi(sources: Vec<u64>, distribution: ClonerDistribution, seed: u64, source_mode: u64) -> ClonerSpec {
+    let primary: u64 = 0
+    if sources.len() > 0 { primary = sources[0] }
+    ClonerSpec { source: primary, distribution: distribution, effectors: [], seed: seed, sources: sources.clone(), source_mode: source_mode, source_weights: [] }
+}
+
+/// The ordered source list actually cloned from.
+pub fn ClonerSpec.effective_sources(spec: ClonerSpec) -> Vec<u64> {
+    if spec.sources.len() > 0 { return spec.sources.clone() }
+    [spec.source]
+}
+
+/// Source object assigned to a clone, keyed by its stable clone ID
+/// so the assignment survives count and distribution edits that
+/// keep the clone. Editing the source list itself may reassign
+/// survivors (documented); their clone and instance IDs do not
+/// change. `.None` only for an invalid spec.
+pub fn ClonerSpec.clone_source(spec: ClonerSpec, clone_id: u64) -> Option<u64> {
+    let sources = spec.effective_sources()
+    if sources.len() == 0 || sources.len() > mograph_max_sources() { return .None }
+    if spec.source_mode == 0 {
+        return .Some(sources[clone_id % sources.len()])
+    }
+    if spec.source_mode == 1 {
+        return .Some(sources[mo_hash(spec.seed, clone_id, 701) % sources.len()])
+    }
+    if spec.source_mode == 2 {
+        if spec.source_weights.len() != sources.len() { return .None }
+        let total: f64 = 0.0
+        for i in 0..spec.source_weights.len() {
+            let w = spec.source_weights[i]
+            if !w.is_finite() || w <= 0.0 { return .None }
+            total += w
+        }
+        let pick = mo_unit(spec.seed, clone_id, 702) * total
+        let cumulative: f64 = 0.0
+        for i in 0..sources.len() {
+            cumulative += spec.source_weights[i]
+            if pick < cumulative { return .Some(sources[i]) }
+        }
+        return .Some(sources[sources.len() - 1])
+    }
+    .None
 }
 
 // Splitmix64 finalizer: deterministic across platforms and runs, keyed by
@@ -721,6 +782,17 @@ pub fn ClonerSpec.valid(spec: ClonerSpec) -> bool {
         if d.radius == 0.0 && !(d.step.x > 0.0 && d.step.y > 0.0 && d.step.z > 0.0) { return false }
     }
     if d.kind > 10 { return false }
+    if spec.sources.len() > mograph_max_sources() { return false }
+    if spec.sources.len() > 0 && spec.sources[0] != spec.source { return false }
+    if spec.source_mode > 2 { return false }
+    if spec.source_weights.len() > 0 {
+        if spec.source_weights.len() != spec.effective_sources().len() { return false }
+        for i in 0..spec.source_weights.len() {
+            let w = spec.source_weights[i]
+            if !w.is_finite() || w <= 0.0 { return false }
+        }
+    }
+    if spec.source_mode == 2 && spec.source_weights.len() == 0 { return false }
     if spec.effectors.len() > mograph_max_effectors() { return false }
     for i in 0..spec.effectors.len() {
         if !mo_effector_valid(spec.effectors[i]) { return false }
@@ -929,7 +1001,7 @@ fn mo_evaluate_inner(spec: ClonerSpec, anchors: Vec<CloneAnchor>, time: f64, dep
     let extra_samples: u64 = 0
     for e in 0..spec.effectors.len() {
         if spec.effectors[e].kind == 8 {
-            let upstream = ClonerSpec { source: spec.source, distribution: spec.distribution, effectors: [], seed: spec.seed }
+            let upstream = ClonerSpec { source: spec.source, distribution: spec.distribution, effectors: [], seed: spec.seed, sources: spec.sources.clone(), source_mode: spec.source_mode, source_weights: spec.source_weights.clone() }
             for k in 0..e { upstream.effectors.push(spec.effectors[k].clone()) }
             let past = mo_evaluate_inner(upstream, anchors, time - spec.effectors[e].delay, depth + 1) ?? return .None
             extra_samples += past.counters.field_samples
@@ -946,8 +1018,9 @@ fn mo_evaluate_inner(spec: ClonerSpec, anchors: Vec<CloneAnchor>, time: f64, dep
         for i in 0..total {
             let fraction: f64 = 0.0
             if total > 1 { fraction = i.to_f64() / (total.to_f64() - 1.0) }
+            let assigned = spec.clone_source(ids[i]) ?? return .None
             let clone = CloneInstance {
-                id: ids[i], index: i, source: spec.source,
+                id: ids[i], index: i, source: assigned,
                 transform: transforms[i], weight: fraction,
                 color: mo_one(), material: .None, field_weights: []
             }
@@ -1128,7 +1201,18 @@ pub fn cloner_surface_anchors(triangles: Vec<Triangle>, count: u64, seed: u64) -
 pub struct ClonerAsset {
     priv spec: ClonerSpec
     priv parent: Option<u64>
+    /// Every instance object ever materialized for this cloner, in
+    /// slot order. Slots are keyed by stable clone ID
+    /// (`slot_clone_ids`): a survivor reuses its slot across grow /
+    /// shrink / restore and source edits, and a slot is never
+    /// recycled for a different clone ID, so restored clones get
+    /// their original instance object back. Surplus slots stay
+    /// hidden. `active_instances` / `clone_sources` are in current
+    /// clone (index) order.
     priv instances: Vec<u64>
+    priv slot_clone_ids: Vec<u64>
+    priv active_instances: Vec<u64>
+    priv clone_sources: Vec<u64>
     priv active_clones: u64
     priv evaluations: u64
     priv time: f64
@@ -1262,7 +1346,11 @@ fn mo_scene_evaluate(s: Scene, spec: ClonerSpec, time: f64) -> Option<ClonerEval
 
 fn mo_scene_evaluate_inner(s: Scene, spec: ClonerSpec, time: f64, depth: u64) -> Option<ClonerEvaluation> {
     if depth > 8 { return .None }
-    if spec.source >= s.object_count() { return .None }
+    let sources = spec.effective_sources()
+    for i in 0..sources.len() {
+        if sources[i] >= s.object_count() { return .None }
+        if s.objects[sources[i]].deleted { return .None }
+    }
     for i in 0..spec.effectors.len() {
         if spec.effectors[i].material is .Some(material) {
             if s.material(material).is_none() { return .None }
@@ -1285,20 +1373,101 @@ fn mo_transform_equal(a: Transform, b: Transform) -> bool {
     mo_vec_equal(a.x, b.x) && mo_vec_equal(a.y, b.y) && mo_vec_equal(a.z, b.z) && mo_vec_equal(a.origin, b.origin)
 }
 
-// Materialize an evaluation into instance objects on a staged scene,
-// reusing existing instance objects by clone index (stable object IDs
-// across count/parameter changes) and hiding surplus instances.
-// Unchanged clones are not rewritten: a visibility or transform write
-// per clone churned two revisions per instance and invalidated the
-// geometry cache on every re-evaluation, even when nothing moved
-// (transaction-cost P0, #169). Skipping no-op writes keeps the cache
-// refittable and makes an unchanged re-evaluation one revision.
+// Materialize an evaluation into instance objects on a staged scene.
+// Slots are keyed by stable clone ID: a survivor reuses its instance
+// object across grow / shrink / restore, distribution edits that
+// renumber clone indices (grid axis growth), and source-list edits;
+// a slot is never recycled for a different clone ID, so a restored
+// clone gets its original instance back and surplus slots stay
+// hidden. When a survivor's assigned source changes (source-list
+// edit, mode change, or the source object itself was replaced in
+// the list) the instance relinks to the new source geometry in
+// place — same object ID, new shared geometry, material follows
+// the new source unless an effector overrides it. Unchanged clones
+// are not rewritten: a visibility or transform write per clone
+// churned two revisions per instance and invalidated the geometry
+// cache on every re-evaluation, even when nothing moved
+// (transaction-cost P0, #169). Skipping no-op writes keeps the
+// cache refittable and makes an unchanged re-evaluation one
+// revision.
 fn mo_materialize(mut staged: Scene, asset: ClonerAsset, evaluation: ClonerEvaluation) -> Option<ClonerAsset> {
     let instances = asset.instances.clone()
+    let slot_ids = asset.slot_clone_ids.clone()
+    if slot_ids.len() != instances.len() {
+        // Legacy asset (authored before slot keying, or instance
+        // list edited by object deletion): active slots were in
+        // clone order, so seed their IDs from the stored active
+        // clone IDs; surplus slots get unmatchable sentinels and
+        // stay hidden rather than being recycled.
+        slot_ids = []
+        for i in 0..instances.len() {
+            if i < asset.clone_ids.len() {
+                slot_ids.push(asset.clone_ids[i])
+            } else {
+                slot_ids.push(18446744073709551615u64 - i)
+            }
+        }
+    }
+    let active_instances: Vec<u64> = []
+    let clone_sources: Vec<u64> = []
+    let used_slots: Vec<bool> = []
+    for k in 0..instances.len() { used_slots.push(false) }
+    // Open-addressing clone-ID -> slot map: a linear scan per clone
+    // is O(n^2) when materializing a fresh 10k array (every clone
+    // misses), which timed out large-array evaluations.
+    let map_capacity: u64 = 16
+    while map_capacity < (instances.len() + evaluation.clones.len()) * 2 + 16 {
+        map_capacity *= 2
+    }
+    let map_keys: Vec<u64> = []
+    let map_slots: Vec<u64> = []
+    for k in 0..map_capacity {
+        map_keys.push(18446744073709551615u64)
+        map_slots.push(0)
+    }
+    for k in 0..slot_ids.len() {
+        let key = slot_ids[k]
+        if key < 9223372036854775808u64 {
+            let at = mo_hash(0, key, 907) % map_capacity
+            while map_keys[at] != 18446744073709551615u64 && map_keys[at] != key {
+                at = (at + 1) % map_capacity
+            }
+            map_keys[at] = key
+            map_slots[at] = k
+        }
+    }
     for i in 0..evaluation.clones.len() {
         let clone = evaluation.clones[i].clone()
-        if i < instances.len() {
-            let object = instances[i]
+        // Fast path: slot at the clone's index (unchanged arrays),
+        // then a scan by stable clone ID (renumbered survivors).
+        let slot: u64 = instances.len()
+        if i < instances.len() && slot_ids[i] == clone.id {
+            slot = i
+        } else if clone.id < 9223372036854775808u64 {
+            let at = mo_hash(0, clone.id, 907) % map_capacity
+            while map_keys[at] != 18446744073709551615u64 {
+                if map_keys[at] == clone.id { slot = map_slots[at]; break }
+                at = (at + 1) % map_capacity
+            }
+        }
+        if slot < instances.len() {
+            used_slots[slot] = true
+            let object = instances[slot]
+            if object >= staged.object_count() || staged.objects[object].deleted { return .None }
+            // Relink when the assigned source changed. The linked
+            // geometry owner is what rendering reads; material and
+            // smoothing follow the new source like a fresh instance.
+            let owner = staged.geometry_owner(clone.source)
+            if staged.objects[object].source != .Some(owner) {
+                staged.objects[object].source = .Some(owner)
+                staged.objects[object].material = staged.objects[clone.source].material
+                staged.objects[object].smooth = staged.objects[clone.source].smooth
+                staged.objects[object].smooth_angle = staged.objects[clone.source].smooth_angle
+                staged.objects[object].local_cache = .None
+                staged.cached_tlas = .None
+                staged.cached_bvh = .None
+                staged.geometry_revision += 1
+            }
             if !staged.visible(object) {
                 if !staged.set_visible(staged.revision, object, true) { return .None }
             }
@@ -1311,22 +1480,30 @@ fn mo_materialize(mut staged: Scene, asset: ClonerAsset, evaluation: ClonerEvalu
                     if !staged.assign_material(object, material) { return .None }
                 }
             }
+            active_instances.push(object)
         } else {
-            if staged.add_instance(staged.revision, evaluation.source, clone.transform, asset.parent) is .Some(object) {
+            if staged.add_instance(staged.revision, clone.source, clone.transform, asset.parent) is .Some(object) {
                 instances.push(object)
+                slot_ids.push(clone.id)
+                used_slots.push(true)
                 if clone.material is .Some(material) {
                     if !staged.assign_material(object, material) { return .None }
                 }
+                active_instances.push(object)
             } else { return .None }
         }
+        clone_sources.push(clone.source)
     }
-    for i in evaluation.clones.len()..instances.len() {
-        if staged.visible(instances[i]) {
-            if !staged.set_visible(staged.revision, instances[i], false) { return .None }
+    for k in 0..instances.len() {
+        if !used_slots[k] && staged.visible(instances[k]) {
+            if !staged.set_visible(staged.revision, instances[k], false) { return .None }
         }
     }
     let updated = asset.clone()
     updated.instances = move instances
+    updated.slot_clone_ids = move slot_ids
+    updated.active_instances = move active_instances
+    updated.clone_sources = move clone_sources
     updated.active_clones = evaluation.clones.len()
     updated.clone_weights = []
     updated.clone_colors = []
@@ -1358,7 +1535,7 @@ pub fn Scene.add_cloner(mut s: Scene, expected: u64, spec: ClonerSpec, parent: O
     }
     if mo_scene_evaluate(s, spec.clone(), time) is .Some(evaluation) {
         let staged = s.clone()
-        let asset = ClonerAsset { spec: spec.clone(), parent: parent, instances: [], active_clones: 0, evaluations: 1, time: time, clone_weights: [], clone_colors: [], clone_ids: [], counters: ClonerCounters { clones: 0, effectors: 0, anchors: 0, field_samples: 0, transform_composes: 0 } }
+        let asset = ClonerAsset { spec: spec.clone(), parent: parent, instances: [], slot_clone_ids: [], active_instances: [], clone_sources: [], active_clones: 0, evaluations: 1, time: time, clone_weights: [], clone_colors: [], clone_ids: [], counters: ClonerCounters { clones: 0, effectors: 0, anchors: 0, field_samples: 0, transform_composes: 0 } }
         if mo_materialize(mut staged, asset.clone(), evaluation) is .Some(materialized) {
             let id = staged.cloners.len()
             staged.cloners.push(move materialized)
@@ -1375,6 +1552,14 @@ pub fn Scene.add_cloner(mut s: Scene, expected: u64, spec: ClonerSpec, parent: O
 pub fn Scene.set_cloner(mut s: Scene, expected: u64, id: u64, spec: ClonerSpec, time: f64) -> bool {
     if expected != s.revision || id >= s.cloners.len() { return false }
     if spec.distribution.kind == 10 && spec.distribution.object == id { return false }
+    // A cloner cannot clone its own instances (feedback loop):
+    // source edits must name objects outside this cloner's slots.
+    let own_sources = spec.effective_sources()
+    for i in 0..own_sources.len() {
+        for k in 0..s.cloners[id].instances.len() {
+            if s.cloners[id].instances[k] == own_sources[i] { return false }
+        }
+    }
     for i in 0..spec.effectors.len() {
         if spec.effectors[i].inherit_from is .Some(source) {
             if source == id { return false }
@@ -1423,7 +1608,34 @@ pub fn Scene.cloner_clone_count(s: Scene, id: u64) -> Option<u64> {
 pub fn Scene.cloner_instance(s: Scene, id: u64, index: u64) -> Option<u64> {
     if id >= s.cloners.len() { return .None }
     if index >= s.cloners[id].active_clones { return .None }
+    if index < s.cloners[id].active_instances.len() {
+        return .Some(s.cloners[id].active_instances[index])
+    }
     .Some(s.cloners[id].instances[index])
+}
+
+/// Instance object currently materializing stable clone ID
+/// `clone_id`, or `.None` when that clone is not active. This is
+/// the survivor-identity lookup: the same clone ID keeps the same
+/// instance object across grow/shrink/restore and source edits.
+pub fn Scene.cloner_instance_for_clone(s: Scene, id: u64, clone_id: u64) -> Option<u64> {
+    if id >= s.cloners.len() { return .None }
+    let asset = s.cloners[id].clone()
+    for i in 0..asset.clone_ids.len() {
+        if asset.clone_ids[i] == clone_id {
+            return s.cloner_instance(id, i)
+        }
+    }
+    .None
+}
+
+/// Source object assigned to the active clone at `index` in the
+/// last materialized evaluation (multi-source arrays cycle/hash
+/// across the source list by stable clone ID).
+pub fn Scene.cloner_clone_source(s: Scene, id: u64, index: u64) -> Option<u64> {
+    if id >= s.cloners.len() { return .None }
+    if index >= s.cloners[id].clone_sources.len() { return .None }
+    .Some(s.cloners[id].clone_sources[index])
 }
 
 pub fn Scene.cloner_spec(s: Scene, id: u64) -> Option<ClonerSpec> {
@@ -1460,11 +1672,12 @@ pub fn Scene.cloner_counters(s: Scene, id: u64) -> Option<ClonerCounters> {
 pub fn Scene.cloner_instance_attribute(s: Scene, object: u64) -> Option<(f64, Vec3)> {
     for c in 0..s.cloners.len() {
         let asset = s.cloners[c].clone()
+        let active = if asset.active_instances.len() == asset.active_clones { asset.active_instances.clone() } else { asset.instances.clone() }
         // Fast path: instance IDs are appended in clone order, so the
         // index is usually object - first_instance (renderer hot path).
-        if asset.active_clones > 0 && object >= asset.instances[0] {
-            let guess = object - asset.instances[0]
-            if guess < asset.active_clones && asset.instances[guess] == object {
+        if asset.active_clones > 0 && active.len() > 0 && object >= active[0] {
+            let guess = object - active[0]
+            if guess < asset.active_clones && guess < active.len() && active[guess] == object {
                 if guess < asset.clone_weights.len() && guess < asset.clone_colors.len() {
                     return .Some((asset.clone_weights[guess], asset.clone_colors[guess]))
                 }
@@ -1472,7 +1685,7 @@ pub fn Scene.cloner_instance_attribute(s: Scene, object: u64) -> Option<(f64, Ve
             }
         }
         for i in 0..asset.active_clones {
-            if asset.instances[i] == object {
+            if i < active.len() && active[i] == object {
                 if i < asset.clone_weights.len() && i < asset.clone_colors.len() {
                     return .Some((asset.clone_weights[i], asset.clone_colors[i]))
                 }
@@ -1492,8 +1705,9 @@ pub fn Scene.cloner_instance_attribute(s: Scene, object: u64) -> Option<(f64, Ve
 pub fn Scene.cloner_instance_identity(s: Scene, object: u64) -> Option<(u64, f64, f64, Vec3, f64)> {
     for c in 0..s.cloners.len() {
         let asset = s.cloners[c].clone()
+        let active = if asset.active_instances.len() == asset.active_clones { asset.active_instances.clone() } else { asset.instances.clone() }
         for i in 0..asset.active_clones {
-            if asset.instances[i] == object {
+            if i < active.len() && active[i] == object {
                 if i >= asset.clone_weights.len() || i >= asset.clone_colors.len() { return .None }
                 let id = if i < asset.clone_ids.len() { asset.clone_ids[i] } else { i }
                 let fraction: f64 = 0.0

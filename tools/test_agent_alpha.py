@@ -3021,5 +3021,55 @@ class EvaluationM05(unittest.TestCase):
 
 
 
+class MoGraphMultiSource(unittest.TestCase):
+    """M04 acceptance depth (#107): multi-source cloner arrays with
+    survivor-stable clone/instance IDs, via generic ops only."""
+
+    def test_multi_source_survivors(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        lines = []
+        rev = 0
+        for i in range(3):
+            lines.append(call(i + 1, "object.create_box",
+                              {"expected_revision": rev,
+                               "size": [1, 1, 1]}))
+            rev += 1
+        lines.append(call(4, "mograph.create_cloner",
+                          {"expected_revision": rev, "source": 0,
+                           "sources": [0, 1, 2],
+                           "source_mode": "cycle",
+                           "distribution": "linear", "count": 9,
+                           "step": [2, 0, 0], "seed": 5}))
+        lines.append(call(5, "mograph.inspect", {"cloner": 0}))
+        # Weighted without weights must reject (stale revision here
+        # also rejects; the native protocol test pins the weighted
+        # rejection itself).
+        lines.append(call(6, "mograph.create_cloner",
+                          {"expected_revision": 999, "source": 0,
+                           "sources": [0, 1],
+                           "source_mode": "weighted",
+                           "distribution": "linear", "count": 4}))
+        lines.append(call(7, "server.shutdown"))
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        created = out[3]["result"]
+        self.assertEqual(created["sources"], [0, 1, 2])
+        self.assertEqual(created["source_mode"], "cycle")
+        self.assertEqual(created["clones"], 9)
+        inspected = out[4]["result"]
+        self.assertEqual(inspected["sources"], [0, 1, 2])
+        self.assertEqual([c["source"] for c in inspected["sample"]],
+                         [i % 3 for i in range(9)])
+        instances = [c["instance"] for c in inspected["sample"]]
+        self.assertEqual(len(set(instances)), 9)
+        self.assertIn("error", out[5])
+
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
