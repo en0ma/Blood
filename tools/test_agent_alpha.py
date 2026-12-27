@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 203)
+        self.assertEqual(data["evidence"]["operation_count"], 205)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1862,6 +1862,63 @@ class PerspectiveM30(unittest.TestCase):
         ortho = out[3]["result"]
         self.assertEqual(ortho["projection"], "orthographic")
         self.assertFalse(ortho["vanishing_points"][0]["finite"])
+class CompositionDepth(unittest.TestCase):
+    """M31 composition depth (#196): inspect + compare ops."""
+
+    def test_composition_inspect_and_compare_ops(self):
+        camera = {"eye": [0, 0, 5], "target": [0, 0, 0],
+                  "focal_mm": 50, "aperture_fstop": 8,
+                  "focus_distance_m": 5}
+        offset = dict(camera, eye=[2.5, 1.5, 5], focus_distance_m=6)
+        constraint = {"name": "centred", "kind": "anchor_distance",
+                      "subject": 0, "anchor": "center", "target": 0,
+                      "tolerance": 0.05, "hard": True}
+        lines = [
+            {"jsonrpc": "2.0", "id": 1, "method": "object.create_box",
+             "params": {"expected_revision": 0, "size": [1, 1, 1]}},
+            {"jsonrpc": "2.0", "id": 2, "method": "composition.inspect",
+             "params": {"subjects": [0], "width": 48, "height": 36,
+                        "overlay": True, "physical_camera": camera,
+                        "regions": [{"name": "left",
+                                     "rect": [0, 0, 0.5, 1]}],
+                        "constraints": [constraint]}},
+            {"jsonrpc": "2.0", "id": 3, "method": "composition.compare",
+             "params": {"subjects": [0], "width": 48, "height": 36,
+                        "candidates": [
+                            {"label": "centred",
+                             "physical_camera": camera},
+                            {"label": "offset",
+                             "physical_camera": offset}],
+                        "constraints": [constraint]}},
+            {"jsonrpc": "2.0", "id": 4,
+             "method": "protocol.conformance", "params": {}},
+        ]
+        proc = run_engine(["serve"], "\n".join(
+            json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        inspect = out[1]["result"]
+        self.assertEqual(inspect["format"],
+                         "blood-composition-inspect/1")
+        frame = inspect["frame"]
+        self.assertTrue(frame["overlay_retained"])
+        self.assertEqual(frame["overlay"]["format"],
+                         "blood-composition-overlay/1")
+        hero = frame["subject_reports"][0]
+        self.assertLess(hero["nearest_anchor"]["distance"], 0.05)
+        self.assertGreater(frame["negative_space"]["clearance"], 0)
+        self.assertEqual(len(frame["regions"]), 1)
+        self.assertGreaterEqual(
+            frame["leading_lines"]["alignment"], 0)
+        self.assertEqual(
+            inspect["constraint_report"]["hard_violations"], 0)
+        compare = out[2]["result"]
+        self.assertEqual(compare["format"],
+                         "blood-composition-compare/1")
+        self.assertEqual(compare["ranking"][0], "centred")
+        self.assertEqual(len(compare["tradeoffs"]), 1)
+        self.assertEqual(out[3]["result"]["operation_count"], 205)
+        self.assertTrue(out[3]["result"]["conforming"])
 
 
 class McpAdapter(unittest.TestCase):
