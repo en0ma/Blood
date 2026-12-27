@@ -1,0 +1,305 @@
+namespace spatial
+
+// Interchange depth slice 3 (M27, issue #170).
+//
+// Closes the slice-2 gaps:
+//  - Animated USDA carries Camera prims: transform, focalLength,
+//    fStop, focusDistance, blood:target/up/iso/shift timeSamples
+//    sampled from camera animation channels, imported back into
+//    camera-channel bindings (interchange_depth / interchange2).
+//  - Layered animation export beyond sampled channels: the authored
+//    animation asset (layer stacks with curve keys/tangents/
+//    extrapolation, clip maps/masks, drivers, constraints, markers,
+//    takes, captured bases) travels as a `blood-animation/1`
+//    document, embedded in animated USDA (`custom string
+//    blood:animation` on World) and in glTF `extras.blood_animations`
+//    alongside the sampled channels other consumers read. Import
+//    prefers the authored document and remaps targets to the
+//    appended scene, so a round trip preserves the authored
+//    structure instead of flattening it to linear samples.
+//  - Named attributes export as USDA primvars (scalar float[],
+//    color color3f[]; vertex/faceVarying/uniform interpolation for
+//    the vertex/corner/face domains) with blood:attr metadata
+//    carrying the exact authored name/kind and an authored mask so
+//    `.None` (not authored) survives; import reconstructs them.
+//
+// The authored document reuses the blood-project/1 animation record
+// encoding (janimation/danimation in project.blood) so the two
+// formats cannot drift apart.
+
+pub fn animation_authored_format() -> str { "blood-animation/1" }
+
+pub fn interchange3_format() -> str { "blood-animation/1" }
+
+// Channel target kinds: 0 object, 1 material, 2 light, 3 camera,
+// 4 rig, 5 invalid.
+fn ix3_channel_kind(channel: u64) -> u64 {
+    if channel <= 5 || (channel >= 15 && channel <= 17) { return 0 }
+    if channel >= 6 && channel <= 13 { return 1 }
+    if channel == 14 { return 2 }
+    if channel >= 18 && channel <= 29 { return 3 }
+    if channel >= 30 && channel < 30 + rig_max_joints() * 6 { return 4 }
+    5
+}
+
+fn ix3_expr_embeddable(expr: AnimExpr, allow_light: bool, allow_rig: bool) -> bool {
+    for dep in expr.clone().dependencies() {
+        let kind = ix3_channel_kind(dep.0)
+        if kind == 5 { return false }
+        if kind == 2 && !allow_light { return false }
+        if kind == 4 && !allow_rig { return false }
+    }
+    true
+}
+
+/// True when every slot this animation writes or reads can travel in
+/// a container that carries objects/materials/cameras (USDA) and
+/// optionally lights (glTF punctual). Rig channels never embed:
+/// neither container reconstructs rig identity on import, so those
+/// animations keep the sampled-channel representation only.
+pub fn Scene.animation_embeddable(s: Scene, animation: u64, allow_light: bool) -> bool {
+    if animation >= s.animations.len() { return false }
+    let asset = s.animations[animation].clone()
+    for i in 0..asset.bindings.len() {
+        let kind = ix3_channel_kind(asset.bindings[i].channel)
+        if kind == 5 || kind == 4 { return false }
+        if kind == 2 && !allow_light { return false }
+    }
+    for i in 0..asset.drivers.len() {
+        let driver = asset.drivers[i].clone()
+        let kind = ix3_channel_kind(driver.channel)
+        if kind == 5 || kind == 4 { return false }
+        if kind == 2 && !allow_light { return false }
+        if !ix3_expr_embeddable(driver.expr, allow_light, false) { return false }
+    }
+    true
+}
+
+/// The authored animation record as JSON (the blood-project/1
+/// animation object), for embedding in USDA/glTF containers.
+fn ix3_animation_json(s: Scene, animation: u64) -> Option<Json> {
+    if animation >= s.animations.len() { return .None }
+    .Some(janimation(s.animations[animation].clone(), animation))
+}
+
+/// Export one authored animation asset as a `blood-animation/1`
+/// document: bindings with full layer stacks, clip maps, drivers,
+/// constraints, markers, takes and captured bases. Targets are
+/// scene IDs in the exporting scene; import remaps by offset.
+pub fn Scene.export_animation_authored(s: Scene, animation: u64) -> Option<str> {
+    let record = ix3_animation_json(s, animation) ?? return .None
+    .Some(Json.Object([
+        ixd_json_field("format", Json.Text(animation_authored_format()))
+        ixd_json_field("animation", record)
+    ]).encode())
+}
+
+fn ix3_remap_target(channel: u64, target: u64, maps: Vec<Vec<u64>>, offsets: Vec<u64>, allow_rig: bool) -> Option<u64> {
+    let kind = ix3_channel_kind(channel)
+    if kind == 5 { return .None }
+    if kind == 4 && !allow_rig { return .None }
+    let map = maps[kind].clone()
+    if map.len() > 0 {
+        if target >= map.len() { return .None }
+        return .Some(map[target])
+    }
+    .Some(offsets[kind] + target)
+}
+
+fn ix3_remap_expr(expr: AnimExpr, maps: Vec<Vec<u64>>, offsets: Vec<u64>, allow_rig: bool) -> Option<AnimExpr> {
+    let out = expr.clone()
+    if out.kind == 1 {
+        out.target = ix3_remap_target(expr.channel, expr.target, maps, offsets, allow_rig) ?? return .None
+    }
+    for i in 0..out.children.len() {
+        out.children[i] = ix3_remap_expr(out.children[i].clone(), maps, offsets, allow_rig) ?? return .None
+    }
+    .Some(out)
+}
+
+/// Import one authored animation record (JSON object) into the
+/// scene, remapping targets. `maps[kind]` (object/material/light/
+/// camera/rig) maps exported IDs to scene IDs when non-empty;
+/// otherwise `offsets[kind]` is added. Atomicity is the caller's
+/// staged clone; this validates ranges, duplicates and driver/
+/// constraint ordering after remapping before pushing anything.
+fn ix3_import_animation_json(mut s: Scene, record: Json, maps: Vec<Vec<u64>>, offsets: Vec<u64>, allow_rig: bool) -> Option<u64> {
+    if maps.len() != 5 || offsets.len() != 5 { return .None }
+    let new_id = s.animations.len()
+    let staged_record = ixd_json_set(record, "id", json_number(new_id))
+    // Decode against unbounded counts first; exported IDs are
+    // remapped below and range-checked against this scene after.
+    let huge: u64 = 1000000000
+    let asset = danimation(staged_record, new_id, huge, huge, huge, huge, huge) ?? return .None
+    for i in 0..asset.bindings.len() {
+        let channel = asset.bindings[i].channel
+        asset.bindings[i].target = ix3_remap_target(channel, asset.bindings[i].target, maps, offsets, allow_rig) ?? return .None
+        if !anim_slot_in_range(channel, asset.bindings[i].target, s.object_count(), s.material_count(), s.light_count(), s.camera_count(), s.rigs.len()) { return .None }
+    }
+    for i in 0..asset.drivers.len() {
+        let channel = asset.drivers[i].channel
+        asset.drivers[i].target = ix3_remap_target(channel, asset.drivers[i].target, maps, offsets, allow_rig) ?? return .None
+        if !anim_slot_in_range(channel, asset.drivers[i].target, s.object_count(), s.material_count(), s.light_count(), s.camera_count(), s.rigs.len()) { return .None }
+        asset.drivers[i].expr = ix3_remap_expr(asset.drivers[i].expr.clone(), maps, offsets, allow_rig) ?? return .None
+        for dep in asset.drivers[i].expr.clone().dependencies() {
+            if !anim_slot_in_range(dep.0, dep.1, s.object_count(), s.material_count(), s.light_count(), s.camera_count(), s.rigs.len()) { return .None }
+        }
+    }
+    if asset.drivers.len() > 0 && anim2_driver_order(asset.drivers.clone()).is_none() { return .None }
+    let object_map = maps[0].clone()
+    for i in 0..asset.constraints.len() {
+        if object_map.len() > 0 {
+            if asset.constraints[i].object >= object_map.len() || asset.constraints[i].target >= object_map.len() { return .None }
+            asset.constraints[i].object = object_map[asset.constraints[i].object]
+            asset.constraints[i].target = object_map[asset.constraints[i].target]
+        } else {
+            asset.constraints[i].object += offsets[0]
+            asset.constraints[i].target += offsets[0]
+        }
+        if asset.constraints[i].object >= s.object_count() || asset.constraints[i].target >= s.object_count() { return .None }
+        if asset.constraints[i].object == asset.constraints[i].target { return .None }
+    }
+    if asset.constraints.len() > 0 && anim2_constraint_order(asset.constraints.clone()).is_none() { return .None }
+    s.animations.push(asset)
+    s.revision += 1
+    .Some(new_id)
+}
+
+/// Import a `blood-animation/1` document, adding the exported
+/// target offsets (object/material/light/camera/rig) so it can land
+/// on an appended scene. Malformed or out-of-range documents leave
+/// the scene bit-identical.
+pub fn Scene.import_animation_authored(mut s: Scene, text: str, object_offset: u64, material_offset: u64, light_offset: u64, camera_offset: u64, rig_offset: u64) -> Option<u64> {
+    if text.len() > io_max_input_bytes() { return .None }
+    let root = json_parse(text) ?? return .None
+    let format = (root.clone().field("format") ?? return .None).as_text() ?? return .None
+    if format != animation_authored_format() { return .None }
+    let record = root.field("animation") ?? return .None
+    let staged = s.clone()
+    let id = ix3_import_animation_json(mut staged, record, [[], [], [], [], []], [object_offset, material_offset, light_offset, camera_offset, rig_offset], true) ?? return .None
+    s = move staged
+    .Some(id)
+}
+
+// --- USDA named-attribute primvars -------------------------------------------
+// Scalar attributes become float[] primvars, color attributes
+// color3f[] primvars; domains map vertex->vertex, corner->
+// faceVarying, face->uniform. The exact authored name and kind ride
+// in blood:attr_<sanitized> metadata (the primvar name itself is
+// sanitized to a USD identifier), and a blood:authored_<sanitized>
+// bool mask is written when any element is not authored, so
+// `.None` round-trips instead of flattening to zero. Attributes
+// whose domain size does not match the evaluated geometry (cage
+// attributes under subdivision/modifiers) are omitted and
+// loss-reported; they are never resampled silently.
+
+fn ix3_usda_primvar_name(name: str, used: Vec<str>) -> str {
+    let base = ixd_usd_name(name, "attribute")
+    let candidate = if base == "st" { "st_attr" } else { base.clone() }
+    let attempt: u64 = 1
+    loop {
+        let taken = false
+        for i in 0..used.len() {
+            if used[i] == candidate { taken = true }
+        }
+        if !taken { return candidate }
+        attempt += 1
+        candidate = "${base}_${attempt}"
+    }
+}
+
+fn ix3_usda_interpolation(domain: u64) -> str {
+    if domain == 0 { return "vertex" }
+    if domain == 1 { return "faceVarying" }
+    "uniform"
+}
+
+fn ix3_usda_domain_size(domain: u64, vertices: u64, faces: u64) -> u64 {
+    if domain == 0 { return vertices }
+    if domain == 1 { return faces * 3 }
+    faces
+}
+
+/// Primvar lines for one object's named attributes at the given
+/// indent, against evaluated vertex/face counts.
+fn ix3_usda_primvars(s: Scene, object: u64, vertices: u64, faces: u64, indent: str) -> str {
+    let out = ""
+    let attributes = s.object_attributes(object) ?? return out
+    let used: Vec<str> = ["st"]
+    for i in 0..attributes.scalars.len() {
+        let attr = attributes.scalars[i].clone()
+        if attr.values.len() != ix3_usda_domain_size(attr.domain, vertices, faces) { continue }
+        let primvar = ix3_usda_primvar_name(attr.name.clone(), used.clone())
+        used.push(primvar.clone())
+        out.push("${indent}custom string blood:attr_${primvar} = ${Json.Text(attr.name.clone()).encode()}\n")
+        out.push("${indent}custom token blood:attr_kind_${primvar} = \"scalar\"\n")
+        let values = ""
+        let mask = ""
+        let any_missing = false
+        for k in 0..attr.values.len() {
+            if k > 0 { values.push(", "); mask.push(", ") }
+            if attr.values[k] is .Some(v) {
+                values.push(io_num(v))
+                mask.push("true")
+            } else {
+                values.push("0")
+                mask.push("false")
+                any_missing = true
+            }
+        }
+        out.push("${indent}float[] primvars:${primvar} = [${values}] (\n${indent}    interpolation = \"${ix3_usda_interpolation(attr.domain)}\"\n${indent})\n")
+        if any_missing {
+            out.push("${indent}custom bool[] blood:authored_${primvar} = [${mask}]\n")
+        }
+    }
+    for i in 0..attributes.colors.len() {
+        let attr = attributes.colors[i].clone()
+        if attr.values.len() != ix3_usda_domain_size(attr.domain, vertices, faces) { continue }
+        let primvar = ix3_usda_primvar_name(attr.name.clone(), used.clone())
+        used.push(primvar.clone())
+        out.push("${indent}custom string blood:attr_${primvar} = ${Json.Text(attr.name.clone()).encode()}\n")
+        out.push("${indent}custom token blood:attr_kind_${primvar} = \"color\"\n")
+        let values = ""
+        let mask = ""
+        let any_missing = false
+        for k in 0..attr.values.len() {
+            if k > 0 { values.push(", "); mask.push(", ") }
+            if attr.values[k] is .Some(v) {
+                values.push("(${io_num(v.x)}, ${io_num(v.y)}, ${io_num(v.z)})")
+                mask.push("true")
+            } else {
+                values.push("(0, 0, 0)")
+                mask.push("false")
+                any_missing = true
+            }
+        }
+        out.push("${indent}color3f[] primvars:${primvar} = [${values}] (\n${indent}    interpolation = \"${ix3_usda_interpolation(attr.domain)}\"\n${indent})\n")
+        if any_missing {
+            out.push("${indent}custom bool[] blood:authored_${primvar} = [${mask}]\n")
+        }
+    }
+    out
+}
+
+// --- USDA camera prims ---------------------------------------------------------
+// Static camera fields beyond the slice-1 focal/aperture/clipping:
+// fStop and focusDistance are standard UsdGeomCamera attributes;
+// target/up/iso/shift ride in blood: custom attributes so the
+// authored camera round-trips exactly (the transform alone loses
+// target distance and up).
+
+fn ix3_usda_camera_static(camera: PhysicalCamera, indent: str) -> str {
+    let out = ""
+    out.push("${indent}float focalLength = ${io_num(camera.focal_mm / 10.0)}\n")
+    out.push("${indent}float horizontalAperture = ${io_num(camera.sensor_width_mm / 10.0)}\n")
+    out.push("${indent}float verticalAperture = ${io_num(camera.sensor_height_mm / 10.0)}\n")
+    out.push("${indent}float2 clippingRange = (${io_num(camera.near)}, ${io_num(camera.far)})\n")
+    out.push("${indent}float fStop = ${io_num(camera.aperture_fstop)}\n")
+    out.push("${indent}float focusDistance = ${io_num(camera.focus_distance_m)}\n")
+    out.push("${indent}custom float blood:iso = ${io_num(camera.iso)}\n")
+    out.push("${indent}custom float blood:shiftX = ${io_num(camera.shift_x_mm)}\n")
+    out.push("${indent}custom float blood:shiftY = ${io_num(camera.shift_y_mm)}\n")
+    out.push("${indent}custom float3 blood:target = (${io_num(camera.target.x)}, ${io_num(camera.target.y)}, ${io_num(camera.target.z)})\n")
+    out.push("${indent}custom float3 blood:up = (${io_num(camera.up.x)}, ${io_num(camera.up.y)}, ${io_num(camera.up.z)})\n")
+    out
+}
