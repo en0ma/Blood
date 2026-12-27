@@ -162,6 +162,7 @@ pub struct ParticleCounters {
     pub last_dropped: u64
     pub last_contacts: u64
     pub neighbor_pairs: u64
+    pub neighbor_collisions: u64
     pub next_id: u64
     pub burst_cursor: u64
 }
@@ -207,6 +208,13 @@ pub fn ParticleSystem.cache_frames(s: ParticleSystem) -> u64 { s.cache.len() }
 pub fn ParticleSystem.force_count(s: ParticleSystem) -> u64 { s.forces.len() }
 pub fn ParticleSystem.mesh_collider_count(s: ParticleSystem) -> u64 { s.mesh_colliders.len() }
 pub fn ParticleSystem.trail_length(s: ParticleSystem) -> u64 { s.trail_length }
+pub fn ParticleSystem.neighbor_radius(s: ParticleSystem) -> f64 { s.neighbor_radius }
+pub fn ParticleSystem.neighbor_strength(s: ParticleSystem) -> f64 { s.neighbor_strength }
+pub fn ParticleSystem.neighbor_cohesion(s: ParticleSystem) -> f64 { s.neighbor_cohesion }
+pub fn ParticleSystem.neighbor_alignment(s: ParticleSystem) -> f64 { s.neighbor_alignment }
+pub fn ParticleSystem.neighbor_viscosity(s: ParticleSystem) -> f64 { s.neighbor_viscosity }
+pub fn ParticleSystem.neighbor_collision(s: ParticleSystem) -> f64 { s.neighbor_collision }
+pub fn ParticleSystem.neighbor_restitution(s: ParticleSystem) -> f64 { s.neighbor_restitution }
 
 pub fn ParticleSystem.counters(s: ParticleSystem) -> ParticleCounters {
     ParticleCounters {
@@ -222,6 +230,7 @@ pub fn ParticleSystem.counters(s: ParticleSystem) -> ParticleCounters {
         last_dropped: s.last_dropped
         last_contacts: s.last_contacts
         neighbor_pairs: s.neighbor_pairs
+        neighbor_collisions: s.neighbor_collisions
         next_id: s.next_id
         burst_cursor: s.burst_cursor
     }
@@ -265,6 +274,37 @@ pub fn ParticleSystem.set_neighbors(mut s: ParticleSystem, radius: f64, strength
     s.neighbor_radius = radius
     s.neighbor_strength = strength
     s.neighbor_max = max_neighbors
+    pt_invalidate_cache(mut s)
+    true
+}
+
+/// Slice-3 neighbor interactions beyond repulsion, all pair
+/// antisymmetric (momentum conserving) over the same spatial hash,
+/// stable pair order and per-particle budget as separation:
+/// - cohesion: attraction accel cohesion * (d/radius) toward the
+///   neighbor (zero at contact, so separation can still win);
+/// - alignment: accel alignment * (1-d/radius) * (vj-vi), flocking
+///   velocity matching (alignment is a 1/s rate);
+/// - viscosity: accel viscosity * (1-d/radius) * (vj-vi) applied
+///   as pair exchange (same form, intended as fluid damping; the
+///   two rates simply add);
+/// - collision: positional de-overlap when d < ri+rj, each side
+///   moved collision/2 of the overlap (stiffness 0..1), plus a
+///   normal restitution impulse (0..1) when approaching. Collision
+///   needs neighbor_radius > 0 to find pairs; pairs beyond the
+///   radius are not considered even if radii overlap.
+/// All zero (default) reproduces slice-1/2 repulsion exactly.
+pub fn ParticleSystem.set_neighbor_interactions(mut s: ParticleSystem, cohesion: f64, alignment: f64, viscosity: f64, collision: f64, restitution: f64) -> bool {
+    if !(cohesion >= 0.0 && cohesion.is_finite()) { return false }
+    if !(alignment >= 0.0 && alignment.is_finite()) { return false }
+    if !(viscosity >= 0.0 && viscosity.is_finite()) { return false }
+    if !(collision >= 0.0 && collision <= 1.0) { return false }
+    if !(restitution >= 0.0 && restitution <= 1.0) { return false }
+    s.neighbor_cohesion = cohesion
+    s.neighbor_alignment = alignment
+    s.neighbor_viscosity = viscosity
+    s.neighbor_collision = collision
+    s.neighbor_restitution = restitution
     pt_invalidate_cache(mut s)
     true
 }
@@ -553,11 +593,20 @@ fn pt_cell_hash(cx: i64, cy: i64, cz: i64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn pt_neighbor_accels(mut s: ParticleSystem) -> Vec<Vec3> {
+fn pt_neighbor_accels(mut s: ParticleSystem) -> (Vec<Vec3>, Vec<Vec3>, Vec<Vec3>) {
     let accels: Vec<Vec3> = []
-    for _ in 0..s.particles.len() { accels.push(ss_zero()) }
-    if s.neighbor_radius <= 0.0 || s.neighbor_strength == 0.0 || s.particles.len() < 2 {
-        return accels
+    let corrections: Vec<Vec3> = []
+    let impulses: Vec<Vec3> = []
+    for _ in 0..s.particles.len() {
+        accels.push(ss_zero())
+        corrections.push(ss_zero())
+        impulses.push(ss_zero())
+    }
+    let any = s.neighbor_strength != 0.0 || s.neighbor_cohesion > 0.0
+        || s.neighbor_alignment > 0.0 || s.neighbor_viscosity > 0.0
+        || s.neighbor_collision > 0.0
+    if s.neighbor_radius <= 0.0 || !any || s.particles.len() < 2 {
+        return (accels, corrections, impulses)
     }
     let cell = s.neighbor_radius
     // Sort (cell hash, particle index) pairs; bucket ranges are
@@ -634,16 +683,45 @@ fn pt_neighbor_accels(mut s: ParticleSystem) -> Vec<Vec3> {
             } else {
                 delta.scale(1.0 / distance)
             }
-            let magnitude = s.neighbor_strength * (1.0 - distance / s.neighbor_radius)
+            let falloff = 1.0 - distance / s.neighbor_radius
+            // Separation (slice 1) minus cohesion attraction.
+            let magnitude = s.neighbor_strength * falloff
+                - s.neighbor_cohesion * (distance / s.neighbor_radius)
             accels[i] = accels[i].add(dir.scale(magnitude))
             accels[j] = accels[j].sub(dir.scale(magnitude))
+            // Alignment + viscosity: relative-velocity exchange.
+            let rate = (s.neighbor_alignment + s.neighbor_viscosity) * falloff
+            if rate > 0.0 {
+                let exchange = s.particles[j].velocity.sub(s.particles[i].velocity).scale(rate)
+                accels[i] = accels[i].add(exchange)
+                accels[j] = accels[j].sub(exchange)
+            }
+            // Pair collision: de-overlap + restitution impulse.
+            if s.neighbor_collision > 0.0 {
+                let contact = s.particles[i].radius + s.particles[j].radius
+                if distance < contact {
+                    let overlap = contact - distance
+                    let push = dir.scale(overlap * 0.5 * s.neighbor_collision)
+                    corrections[i] = corrections[i].add(push)
+                    corrections[j] = corrections[j].sub(push)
+                    let relative = s.particles[i].velocity.sub(s.particles[j].velocity).dot(dir)
+                    if relative < 0.0 {
+                        // Equal masses: each side takes half the
+                        // normal velocity change for restitution e.
+                        let impulse = dir.scale(-relative * 0.5 * (1.0 + s.neighbor_restitution))
+                        impulses[i] = impulses[i].add(impulse)
+                        impulses[j] = impulses[j].sub(impulse)
+                    }
+                    s.neighbor_collisions += 1
+                }
+            }
             applied[i] += 1
             applied[j] += 1
             pairs += 1
         }
     }
     s.neighbor_pairs += pairs
-    accels
+    (accels, corrections, impulses)
 }
 
 // -------------------------------------------------------------- collision
@@ -820,16 +898,23 @@ fn pt_step(mut s: ParticleSystem) -> bool {
     for sub in 0..s.substeps {
         let time = (s.ticks.to_f64() + sub.to_f64() / s.substeps.to_f64()) * s.dt
         let neighbor = pt_neighbor_accels(mut s)
+        let neighbor_accels = neighbor.0
+        let neighbor_corrections = neighbor.1
+        let neighbor_impulses = neighbor.2
         let prevs: Vec<Vec3> = []
         for i in 0..s.particles.len() { prevs.push(s.particles[i].position) }
         for i in 0..s.particles.len() {
             let p = s.particles[i]
-            let accel = s.gravity.add(s.wind.sub(p.velocity).scale(s.drag)).add(neighbor[i])
+            let accel = s.gravity.add(s.wind.sub(p.velocity).scale(s.drag)).add(neighbor_accels[i])
             for f in 0..s.forces.len() {
                 accel = accel.add(pt_force_accel(s, s.forces[f], p, time))
             }
             s.particles[i].velocity = p.velocity.add(accel.scale(h))
             s.particles[i].position = p.position.add(s.particles[i].velocity.scale(h))
+        }
+        for i in 0..s.particles.len() {
+            s.particles[i].position = s.particles[i].position.add(neighbor_corrections[i])
+            s.particles[i].velocity = s.particles[i].velocity.add(neighbor_impulses[i])
         }
         for i in 0..s.particles.len() {
             for k in 0..s.colliders.len() {
@@ -963,6 +1048,7 @@ pub fn ParticleSystem.reset(mut s: ParticleSystem) {
     s.last_requested = 0
     s.last_dropped = 0
     s.neighbor_pairs = 0
+    s.neighbor_collisions = 0
     s.ticks = 0
 }
 

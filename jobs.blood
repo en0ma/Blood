@@ -114,6 +114,11 @@ struct JobState {
     priv gi_volume_steps: u64
     priv gi_guided_bounces: u64
     priv gi_motion: Vec<MotionVector>
+    // M21 slice 3 per-particle AOV row accumulators.
+    priv particle_system_ids: Vec<i64>
+    priv particle_ids: Vec<i64>
+    priv particle_coverage: Vec<f64>
+    priv particle_identity_alpha: Vec<f64>
     priv gi_temporal_samples: u64
     priv gi_frame_manifests: Vec<GiFrameManifest>
     priv frame_manifests: Vec<FrameManifest>
@@ -262,13 +267,9 @@ fn job_plan(method: str, params: Json, pinned: Scene) -> (u64, u64, Option<Proto
             if request.gi_temporal_denoise {
                 return (0, 0, .Some(invalid_params("gi_temporal_denoise needs a render.sequence job; single frames have no history")))
             }
-            if request.particles.len() > 0 {
-                // Particle evaluation/compositing has no row-chunk
-                // path; reject rather than silently omitting them.
-                // Temporal particle work chunks by frames as a
-                // render.sequence job.
-                return (0, 0, .Some(invalid_params("particles render.image/observe.buffers jobs are not chunked; run one-shot or as a render.sequence job")))
-            }
+            // Particles chunk by rows (M21 slice 3): still jobs
+            // composite the row band, temporal GI jobs evaluate
+            // particles per subframe in the band.
             if resolve_gi(request.clone()) is .Some(gi) {
                 // GI jobs chunk by rows (physical camera, portals,
                 // volumetrics and guiding included; denoise at
@@ -279,9 +280,6 @@ fn job_plan(method: str, params: Json, pinned: Scene) -> (u64, u64, Option<Proto
                 if request.aperture_samples is .Some(value) { aperture = value }
                 let temporal_multiplier: u64 = 1
                 if render_request_temporal(request.clone()) || render_request_wants_motion(params.clone()) {
-                    if request.particles.len() > 0 {
-                        return (0, 0, .Some(invalid_params("particles with temporal GI are not supported yet; use temporal render without GI or still GI with particles")))
-                    }
                     let default_shutter = 0.0
                     if request.physical is .Some(physical) {
                         default_shutter = physical.shutter_seconds()
@@ -514,6 +512,10 @@ fn job_submit(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64>
         gi_volume_steps: 0
         gi_guided_bounces: 0
         gi_motion: []
+        particle_system_ids: []
+        particle_ids: []
+        particle_coverage: []
+        particle_identity_alpha: []
         gi_temporal_samples: 1
         gi_frame_manifests: []
         frame_manifests: []
@@ -542,6 +544,10 @@ fn job_append_gi(mut job: JobState, chunk: GiImage) {
         job.gi_volume.push(chunk.volume[i])
         job.gi_variance.push(chunk.variance[i])
         job.gi_sample_counts.push(chunk.sample_counts[i])
+        job.particle_system_ids.push(if i < chunk.image.particle_system_ids.len() { chunk.image.particle_system_ids[i] } else { -1 })
+        job.particle_ids.push(if i < chunk.image.particle_ids.len() { chunk.image.particle_ids[i] } else { -1 })
+        job.particle_coverage.push(if i < chunk.image.particle_coverage.len() { chunk.image.particle_coverage[i] } else { 0.0 })
+        job.particle_identity_alpha.push(if i < chunk.image.particle_identity_alpha.len() { chunk.image.particle_identity_alpha[i] } else { 0.0 })
     }
     for i in 0..chunk.crypto_object_ids.len() {
         job.gi_crypto_object_ids.push(chunk.crypto_object_ids[i])
@@ -578,6 +584,10 @@ fn job_clear_gi(mut job: JobState) {
     job.gi_secondary_material_ids = []
     job.gi_secondary_material_coverage = []
     job.gi_motion = []
+    job.particle_system_ids = []
+    job.particle_ids = []
+    job.particle_coverage = []
+    job.particle_identity_alpha = []
 }
 
 // Execute one chunk. Returns an error only for job-level failures that
@@ -623,13 +633,32 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
                         aperture = resolved.aperture_samples
                         if temporal_physical_camera(request.clone()) is .Some(physical) {
                             let staged = job.pinned.clone()
-                            if staged.render_temporal_gi_rows_systems(request.time, physical, .None, request.lights.clone(), request.settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), y0, y1, request.camera_id) is .Some(frame) {
+                            if staged.render_temporal_gi_rows_particles(request.time, physical, .None, request.lights.clone(), request.settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), y0, y1, request.camera_id, request.particles.clone()) is .Some(frame) {
                                 chunk = .Some(frame.gi)
                                 motion_rows = frame.motion
                                 temporal_samples = frame.temporal_samples
                                 shutter_open = frame.shutter_open
                                 shutter_close = frame.shutter_close
                                 subframe_times = frame.subframe_times
+                            }
+                        }
+                    }
+                } else if request.particles.len() > 0 {
+                    let staged = job.pinned.clone()
+                    if evaluate_render_particles(mut staged, request.clone()) {
+                        let rows = if request.physical is .Some(physical) {
+                            staged.render_image_gi_physical_rows(physical, aperture, request.lights.clone(), request.settings, gi, request.gi_portals.clone(), y0, y1)
+                        } else {
+                            staged.render_image_gi_portals_rows(request.camera, request.lights.clone(), request.settings, gi, request.gi_portals.clone(), y0, y1)
+                        }
+                        if rows is .Some(gi_rows) {
+                            if staged.composite_particles_rows(move gi_rows.image.clone(), request.camera, request.particles.clone(), 1.0, y0, request.settings.height, true) is .Some(comp) {
+                                for i in 0..comp.pixels.len() {
+                                    let delta = comp.pixels[i].rgb.sub(gi_rows.image.pixels[i].rgb)
+                                    gi_rows.diffuse[i] = gi_rows.diffuse[i].add(delta)
+                                }
+                                gi_rows.image = comp
+                                chunk = .Some(gi_rows)
                             }
                         }
                     }
@@ -660,6 +689,10 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
                                 pixels: session.jobs[at].pixels.clone()
                                 coverage: session.jobs[at].coverage.clone()
                                 display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+                                particle_system_ids: session.jobs[at].particle_system_ids.clone()
+                                particle_ids: session.jobs[at].particle_ids.clone()
+                                particle_coverage: session.jobs[at].particle_coverage.clone()
+                                particle_identity_alpha: session.jobs[at].particle_identity_alpha.clone()
                             }
                             diffuse: session.jobs[at].gi_diffuse.clone()
                             specular: session.jobs[at].gi_specular.clone()
@@ -714,7 +747,23 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
                 job_fail(mut session, at, rejected("GI render chunk rejected (invalid evaluated scene or settings)"))
                 return
             }
-            let chunk: Option<RenderImage> = if request.physical is .Some(physical) {
+            let chunk: Option<RenderImage> = if request.particles.len() > 0 {
+                let staged = job.pinned.clone()
+                if evaluate_render_particles(mut staged, request.clone()) {
+                    let rows = if request.physical is .Some(physical) {
+                        staged.render_physical_camera_rows(physical, request.lights.clone(), request.settings, y0, y1)
+                    } else {
+                        staged.render_image_rows(request.camera, request.lights.clone(), request.settings, y0, y1)
+                    }
+                    if rows is .Some(band) {
+                        staged.composite_particles_rows(move band, request.camera, request.particles.clone(), 1.0, y0, request.settings.height, true)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else if request.physical is .Some(physical) {
                 job.staged.render_physical_camera_rows(physical, request.lights.clone(), request.settings, y0, y1)
             } else {
                 job.staged.render_image_rows(request.camera, request.lights.clone(), request.settings, y0, y1)
@@ -723,6 +772,10 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
                 for i in 0..rows.pixels.len() {
                     session.jobs[at].pixels.push(rows.pixels[i])
                     session.jobs[at].coverage.push(rows.coverage[i])
+                    session.jobs[at].particle_system_ids.push(if i < rows.particle_system_ids.len() { rows.particle_system_ids[i] } else { -1 })
+                    session.jobs[at].particle_ids.push(if i < rows.particle_ids.len() { rows.particle_ids[i] } else { -1 })
+                    session.jobs[at].particle_coverage.push(if i < rows.particle_coverage.len() { rows.particle_coverage[i] } else { 0.0 })
+                    session.jobs[at].particle_identity_alpha.push(if i < rows.particle_identity_alpha.len() { rows.particle_identity_alpha[i] } else { 0.0 })
                 }
                 session.jobs[at].units_done = y1
                 session.jobs[at].chunks += 1
@@ -737,6 +790,10 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
                         pixels: session.jobs[at].pixels.clone()
                         coverage: session.jobs[at].coverage.clone()
                         display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+                        particle_system_ids: session.jobs[at].particle_system_ids.clone()
+                        particle_ids: session.jobs[at].particle_ids.clone()
+                        particle_coverage: session.jobs[at].particle_coverage.clone()
+                        particle_identity_alpha: session.jobs[at].particle_identity_alpha.clone()
                     }
                     let encoded = render_result_json(job.staged, image, request.camera, job.params.clone(), job.method == "observe.buffers", .None, .None, .None)
                     if encoded.clone().1 is .Some(e) { job_fail(mut session, at, e); return }
@@ -744,6 +801,10 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
                     session.jobs[at].state = "completed"
                     session.jobs[at].pixels = []
                     session.jobs[at].coverage = []
+                    session.jobs[at].particle_system_ids = []
+                    session.jobs[at].particle_ids = []
+                    session.jobs[at].particle_coverage = []
+                    session.jobs[at].particle_identity_alpha = []
                 }
                 return
             }
@@ -768,7 +829,7 @@ fn job_advance_chunk(mut session: ProtocolSession, at: u64) {
                 // chunked == one-shot manifest exactly.
                 let temporal = sequence_temporal(request.clone())
                 let physical = temporal_physical_camera(render.clone())
-                if staged.render_sequence_gi_range_systems(request.spec, job.units_done, take, render.camera, physical, render.lights.clone(), render.settings, temporal, gi, render.gi_portals.clone(), request.animation, request.cloners.clone(), gi_temporal_denoise_settings(render.clone()), gi_denoise_settings(render.clone()), render.camera_id, request.physics.clone(), request.garments.clone()) is .Some(entries) {
+                if staged.render_sequence_gi_range_particles(request.spec, job.units_done, take, render.camera, physical, render.lights.clone(), render.settings, temporal, gi, render.gi_portals.clone(), request.animation, request.cloners.clone(), gi_temporal_denoise_settings(render.clone()), gi_denoise_settings(render.clone()), render.camera_id, request.physics.clone(), request.garments.clone(), request.particles.clone()) is .Some(entries) {
                     session.jobs[at].staged = staged
                     for i in 0..entries.len() {
                         session.jobs[at].gi_frame_manifests.push(entries[i].clone())
