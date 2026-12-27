@@ -7,8 +7,10 @@ rendering and observation.
 
 > **Pre-alpha.** Use `protocol.discover` to inspect the running build.
 > Agents can author geometry, materials and animation, render previews
-> and inspect observations. Scene JSON exports evaluated content and
-> cannot restore a fully editable project. See the
+> and inspect observations. Scene JSON is a baked export snapshot of
+> evaluated content for delivery and inspection, not the save format:
+> editable projects save and reopen as authored `blood-project/1`
+> documents. See the
 > [production review](docs/production-review.md) for proposed release gates.
 
 ## What exists today
