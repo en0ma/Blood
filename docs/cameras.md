@@ -6,7 +6,11 @@ Slice 2 adds aperture-blade bokeh with cat-eye clipping, lateral
 and axial chromatic aberration, focus breathing, image-space lens
 flare, rational distortion terms plus least-squares calibration
 from correspondences, rolling-shutter row timing/rendering, and
-dedicated stereo / equirect-360 render outputs. Issue #160 stays
+dedicated stereo / equirect-360 render outputs. Slice 3 combines
+those outputs with GI and temporal rendering, evaluates scene
+motion during rolling-shutter readout, and includes lens flare in
+row-chunked jobs and observation streams identical to one-shot.
+Issue #160 stays
 open; no acceptance checkbox closes on this slice alone
 (independent visual review and dedicated-hardware budgets remain).
 Camera assets persist in authored `blood-project/1` documents
@@ -117,21 +121,50 @@ Dedicated outputs (`camera2.blood`): `Scene.render_stereo`
 `Scene.render_equirect` and `render_equirect_stereo` (top-bottom
 VR pair), and `Scene.render_rolling_shutter` (pose/optics
 interpolated top-to-bottom row over the readout; start == end
-equals the global-shutter render). Protocol: `camera_output`
+equals the global-shutter render, flare included).
+
+Slice 3 (`camera3.blood`) composes every dedicated output with
+GI, temporal and temporal-GI rendering: `render_stereo_gi`,
+`render_image_gi_equirect`, `render_equirect_stereo_gi`,
+`render_equirect_temporal`, `render_stereo_temporal`,
+`render_equirect_stereo_temporal` and their temporal-GI
+counterparts preserve the GI component partition (flare folds
+into emission) and lay motion vectors out in the output frame
+(equirect longitude wraps). Equirect aperture samples act as
+extra spatial samples (spherical capture has no lens); stereo
+temporal keeps the eye pair fixed across subframes while the
+base camera animates at the center time. Rolling shutter with
+scene motion (`render_rolling_shutter_animated` plus GI /
+temporal / temporal-GI variants) evaluates animation, cloners
+and particles at each row's capture time through the
+interpolated camera; readout 0 with start == end equals the
+still at the start time.
+
+Protocol: `camera_output`
 (`stereo_sbs|stereo_tb|anaglyph|equirect|equirect_stereo|
 rolling_shutter`) plus `stereo_baseline_m`,
 `stereo_convergence_m` and `rolling_camera_end` on
-`render.image`/`observe.buffers`, still path only — combinations
-with GI/temporal/volumes/particles and row-chunked jobs/streams
-reject explicitly rather than silently dropping the output.
+`render.image`/`observe.buffers` combines with GI, temporal and
+temporal GI. Still renders evaluate animation/cloners/particles
+at the request time; rolling shutter evaluates them per row
+across the readout (top row at the request time). Volumes
+without GI and particles in equirect layouts reject explicitly.
+Row-chunked jobs include lens flare identical to one-shot
+(per eye for stereo layouts); still camera_output/flare
+observation streams slice the finished frame identically, while
+camera_output streams combined with temporal/GI/volumes/
+particles stay one-shot. Temporal non-GI jobs remain
+unchunked, matching mono.
 
 ## Limitations
 
 - Thin-lens model: bokeh shape is the aperture polygon with cat-eye
   clipping (no apodization/soap-bubble rim weighting); axial CA is
   a per-channel focus shift, lateral CA a radial channel scale.
-- Flare is an image-space model over full frames; row-chunked
-  job/stream renders omit it. No spectral ghost tracing.
+- Flare is an image-space model over full frames (jobs/streams
+  assemble then flare, per eye for stereo; anaglyph jobs/streams
+  flare the mixed frame, so ghost placement differs from
+  one-shot). No spectral ghost tracing.
 - Calibration fits distortion coefficients from correspondences
   with authored pose/gate; it does not solve pose, focal length or
   principal point from images, and rational k4/k5/k6 are authored
@@ -139,9 +172,12 @@ reject explicitly rather than silently dropping the output.
 - Shutter angle/fps drive M16 temporal sampling
   (`render_depth.blood`): motion blur over the shutter interval and
   aperture depth of field on sequence frames, with a motion-vector
-  AOV. Rolling shutter interpolates camera pose/optics per row;
-  scene animation during readout is the temporal path's job.
-- Stereo/360 outputs are still-path renders (no GI/temporal
-  combination yet); equirect ignores vignette/distortion by design.
+  AOV. Rolling shutter interpolates camera pose/optics per row
+  and evaluates scene motion per row; it is not yet in
+  `render.sequence`.
+- Particles do not composite in equirect layouts; stereo
+  temporal eye pairs are fixed across subframes; equirect
+  temporal-GI job bands extract from a deterministic full frame
+  per chunk. Equirect ignores vignette/distortion by design.
 - Camera takes are not serialized by interchange formats yet (M27;
   authored project documents do carry them).
