@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 217)
+        self.assertEqual(data["evidence"]["operation_count"], 220)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 217)
+        self.assertEqual(out[3]["result"]["operation_count"], 220)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2042,6 +2042,61 @@ class ReferenceMatchM32(unittest.TestCase):
         self.assertTrue(reframe["locked_geometry_preserved"])
         self.assertLess(reframe["max_anchor_residual"], 0.01)
         self.assertIn("error", out[2])
+        self.assertEqual(out[3]["result"]["operation_count"], 220)
+        self.assertTrue(out[3]["result"]["conforming"])
+
+
+class Painterly(unittest.TestCase):
+    """M34 painterly (#201): style inspect/apply + value report."""
+
+    def test_style_apply_and_value_report_ops(self):
+        camera = {"eye": [0, 0, 5], "target": [0, 0, 0],
+                  "focal_mm": 50, "aperture_fstop": 8,
+                  "focus_distance_m": 5}
+        warm = {"name": "warm", "version": 1, "encoding": "linear",
+                "palette": [{"name": "clay", "color": [0.55, 0.32, 0.2],
+                             "role": "midtone"}],
+                "diffuse_ramp": [{"at": 0, "color": [0.2, 0.12, 0.14]},
+                                 {"at": 1, "color": [0.95, 0.82, 0.6]}],
+                "ramp_strength": 0.85, "value_bands": 5,
+                "line": {"width": 2, "silhouette": 0.9, "crease": 0.7},
+                "hatch": {"space": "object", "strength": 0.4,
+                          "threshold": 0.4},
+                "layers": [{"name": "air", "kind": "atmosphere",
+                            "color": [0.75, 0.62, 0.45], "amount": 0.04}]}
+        lines = [
+            {"jsonrpc": "2.0", "id": 1, "method": "object.create_box",
+             "params": {"expected_revision": 0, "size": [1, 1, 1]}},
+            {"jsonrpc": "2.0", "id": 2, "method": "style.inspect",
+             "params": {"style": warm}},
+            {"jsonrpc": "2.0", "id": 3, "method": "style.apply",
+             "params": {"style": warm, "width": 48, "height": 36,
+                        "physical_camera": camera}},
+            {"jsonrpc": "2.0", "id": 4, "method": "value.report",
+             "params": {"style": warm, "subjects": [0], "width": 48,
+                        "height": 36, "physical_camera": camera}},
+            {"jsonrpc": "2.0", "id": 5,
+             "method": "protocol.conformance", "params": {}},
+        ]
+        proc = run_engine(["serve"], "\n".join(
+            json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(out[1]["result"]["format"],
+                         "blood-style-inspect/1")
+        applied = out[2]["result"]
+        self.assertEqual(applied["format"], "blood-style-apply/1")
+        self.assertEqual(len(applied["color"]), 48 * 36)
+        self.assertEqual(len(applied["line"]), 48 * 36)
+        self.assertEqual(len(applied["value"]), 48 * 36)
+        self.assertGreater(applied["line_pixels"], 0)
+        report = out[3]["result"]
+        self.assertEqual(report["format"], "blood-value-report/1")
+        self.assertEqual(len(report["histogram"]), 16)
+        self.assertEqual(len(report["depth_layers"]), 4)
+        self.assertEqual(len(report["palette_coverage"]), 1)
+        self.assertEqual(out[4]["result"]["operation_count"], 220)
+        self.assertTrue(out[4]["result"]["conforming"])
 
 
 class SketchGuides(unittest.TestCase):
@@ -2103,7 +2158,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 217)
+        self.assertEqual(out[4]["result"]["operation_count"], 220)
 
 
 class McpAdapter(unittest.TestCase):
