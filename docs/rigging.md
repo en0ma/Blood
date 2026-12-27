@@ -28,11 +28,10 @@ tests: `rig_tests.blood`, `character_depth_tests.blood`, `character2_tests.blood
   Disconnected components fall back to Euclidean distance per joint.
 - Skinning modes: linear blend (0) and dual quaternion (1). Dual
   quaternion preserves cross-section radius under twist where linear
-  blend collapses it (candy-wrapper). Non-uniform scale (M24): a
-  weight-blended per-axis scale from skin-matrix basis lengths is
-  applied in bind space before the rigid blend — exact for a single
-  influence with orthogonal skin-matrix columns (the usual TRS case),
-  a smooth approximation under shear.
+  blend collapses it (candy-wrapper). Scale and shear (M24 slice 3):
+  each skin matrix's polar stretch is weight-blended and applied in
+  bind space before the rigid blend — exact for a single influence
+  for any invertible skin matrix (see slice 3 below).
 - Poses capture/apply/blend (`Pose`, `pose_blend` with slerp) and
   roundtrip exactly. Joint limits clamp the twist component about a
   joint-local axis while preserving swing.
@@ -137,6 +136,50 @@ skin mode), `rig.pose`, `rig.ik` (reports `error` and `reached`),
   as a target. Muscles, pose volumes and object targets persist in
   `blood-project/1`, emitted only when present.
 
+## Character depth slice 3 (M24, #167)
+
+- **Facial landmark solver** (`rig.facial_solve`): least-squares
+  blend-shape weights matching authored landmark targets in bind
+  space (`landmarks: [[vertex, x, y, z, weight?], ...]`, up to 4096
+  landmarks / 128 shapes). Ridge regularization (`ridge`, default
+  1e-6) keeps unobservable shapes (driver factor 0 at the current
+  pose) at weight 0; the authored [-4, 4] weight bounds are enforced
+  by an active-set loop. Weights install as one atomic
+  revision-guarded edit; the result reports `weights`,
+  `residual_rms` and `max_residual` in bind-space meters. Muscle /
+  pose-volume deltas and skinning apply after shaping and are not
+  part of the landmark fit.
+- **BVH key reduction**: `rig.bvh_import` with
+  `rotation_tolerance` / `translation_tolerance` reduces each
+  component series with Douglas-Peucker (endpoints kept, measured
+  interpolation error at original frames never exceeds the
+  tolerance) and reports `keys_before`, `keys_after`,
+  `max_rotation_error` and `max_translation_error`. Without
+  tolerances the import is unchanged (one key per frame).
+- **Iterative conflicting-lock solving** (`rig.solve_constraints`):
+  the first pass is exactly the slice-1 stack solve, so
+  non-conflicting stacks (including intentional partial-weight
+  residuals) are unchanged. When enabled constraints conflict
+  (same or ancestor-related joints, or one targeting a joint the
+  other constrains) and the true final residual exceeds
+  `tolerance`, further passes alternate direction with relaxed
+  weights (0.5 while the residual improves, then diminishing
+  harmonically once it plateaus), converging to a compromise — two
+  point locks on one joint settle at their midpoint instead of
+  last-wins. Reports true final `residual`, `passes` and
+  `converged`. Every rig commit path (pose/IK edits, constraint
+  add/apply, animation evaluation) solves iteratively, so locks
+  hold as compromises through animation. `rig_constraint_residual`
+  measures a constraint's true final residual (meters / radians).
+- **Shear-exact dual-quaternion skinning**: each skin matrix is
+  split by polar decomposition `M = R * S` (scaled Schulz
+  iteration); the rigid dual-quaternion blend uses `R` and the
+  weight-blended symmetric stretch `S` (non-uniform scale and
+  shear) applies in bind space first. Single-influence DQS now
+  equals linear blend exactly for any invertible skin matrix.
+  Singular or reflection bases fall back to diagonal basis-length
+  scale.
+
 ## Limitations
 
 - Bind vertices are captured at `add_rig`; topology edits need an
@@ -147,10 +190,17 @@ skin mode), `rig.pose`, `rig.ik` (reports `error` and `reached`),
   approximations: no volume preservation, no collision between
   muscles, RBF interpolation is normalized (Shepard), not a solved
   linear system, and samples are authored per-vertex deltas.
-- No pole-vector scene objects. Constraint order is stack order; no
-  iterative multi-pass solving for conflicting locks (residual shows it).
-- BVH import is one clip per animation asset with linear keys (no
-  key reduction, no FBX/mocap streaming); contact detection is
-  threshold-based on one joint track. No facial landmark solver.
-  Template proportions are starting points, not anatomical data.
-- Dual-quaternion scale handling is approximate under shear (see above).
+- No pole-vector scene objects. Conflicting locks converge to a
+  compromise iteratively, but the solver is relaxed Gauss-Seidel,
+  not a global optimum: deep chains may need many passes, and the
+  compromise is approached asymptotically (residual reports the
+  true final error).
+- BVH import is one clip per animation asset with linear keys (key
+  reduction bounds component error at original frames; no
+  FBX/mocap streaming); contact detection is threshold-based on one
+  joint track. The facial solver fits bind-space landmarks only —
+  no posed-space or image-space landmark tracking. Template
+  proportions are starting points, not anatomical data.
+- Dual-quaternion stretch blending is exact for a single influence;
+  multi-influence shear blends the stretch matrices linearly, which
+  is smooth but not volume-preserving.

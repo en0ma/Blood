@@ -766,6 +766,85 @@ class Character2(unittest.TestCase):
         self.assertEqual(len(out[5]["result"]["intervals"]), 1)
         self.assertEqual(out[7]["result"]["muscles"], 1)
 
+    def test_character3_facial_constraints_reduced_bvh(self):
+        # M24 slice 3 (#167): facial landmark solve, iterative
+        # conflicting locks, BVH key reduction over serve.
+        bvh = (
+            "HIERARCHY\nROOT Hips\n{\n OFFSET 0 100 0\n"
+            " CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n"
+            " JOINT Spine\n {\n  OFFSET 0 10 0\n"
+            "  CHANNELS 3 Zrotation Xrotation Yrotation\n"
+            "  JOINT Head\n  {\n   OFFSET 0 10 0\n"
+            "   CHANNELS 3 Zrotation Xrotation Yrotation\n"
+            "   End Site\n   {\n    OFFSET 0 10 0\n   }\n  }\n }\n}\n"
+            "MOTION\nFrames: 5\nFrame Time: 0.25\n"
+            "0 100 0 0 0 0 0 0 0 0 0 0\n"
+            "0 100 0 5 0 0 10 0 0 0 0 0\n"
+            "0 100 0 10 0 0 20 0 0 5 0 0\n"
+            "0 100 0 15 0 0 30 0 0 10 0 0\n"
+            "0 100 0 20 0 0 40 0 0 15 0 0\n")
+        proc = subprocess.Popen([ENGINE, "serve"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        revision = 0
+        def call(method, params, mutating=True):
+            nonlocal revision
+            params = dict(params)
+            if mutating:
+                params["expected_revision"] = revision
+            proc.stdin.write(json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": method,
+                 "params": params}) + "\n")
+            proc.stdin.flush()
+            out = json.loads(proc.stdout.readline())
+            self.assertIn("result", out, out)
+            if mutating:
+                revision = out["result"]["revision"]
+            return out["result"]
+        try:
+            call("object.create_box", {"size": [0.5, 2, 0.5],
+                                       "origin": [0, 1, 0]})
+            call("rig.template", {"object": 0, "template": "biped",
+                                  "height": 2.0})
+            call("rig.blend_shape", {"rig": 0,
+                                     "deltas": [[0, 0, 0, 0.5]]})
+            first = call("rig.facial_solve", {
+                "rig": 0, "landmarks": [[0, 0, 0, 0.25]]})
+            self.assertEqual(len(first["weights"]), 1)
+            # Shifting the landmark +0.25 in z (delta is 0.5 in z)
+            # raises the solved weight by ~0.5 regardless of bind.
+            second = call("rig.facial_solve", {
+                "rig": 0, "landmarks": [[0, 0, 0, 0.5]]})
+            self.assertAlmostEqual(
+                second["weights"][0] - first["weights"][0], 0.5,
+                places=3)
+            # Two opposing point locks compromise instead of last-wins.
+            call("rig.constraint", {"rig": 0, "kind": "point",
+                                    "joint": 2,
+                                    "target_position": [0, 2.4, 0]})
+            added = call("rig.constraint", {
+                "rig": 0, "kind": "point", "joint": 2,
+                "target_position": [0, 1.6, 0]})
+            self.assertAlmostEqual(added["residual"], 0.4, places=3)
+            solved = call("rig.solve_constraints", {"rig": 0})
+            self.assertGreater(solved["passes"], 1)
+            self.assertAlmostEqual(solved["residual"], 0.4, places=3)
+            self.assertFalse(solved["converged"])
+            # Reduced BVH import reports keys and measured errors.
+            reduced = call("rig.bvh_import", {
+                "rig": 0, "text": bvh, "scale": 0.01,
+                "joint_map": [0, 1, 3, 17],
+                "rotation_tolerance": 0.001,
+                "translation_tolerance": 0.001})
+            self.assertEqual(reduced["keys_before"], 90)
+            self.assertLess(reduced["keys_after"],
+                            reduced["keys_before"])
+            self.assertLessEqual(reduced["max_rotation_error"], 0.001)
+            self.assertLessEqual(reduced["max_translation_error"],
+                                 0.001)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=60)
+
     def test_interchange_slice2_package_thumbnail_cache(self):
         # M27 slice 2 (#170): package export/re-import across
         # processes, thumbnail render, cache asset registration,
@@ -1149,7 +1228,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 196)
+        self.assertEqual(data["evidence"]["operation_count"], 198)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
