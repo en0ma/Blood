@@ -315,6 +315,20 @@ protocol version 0.2:
   select; the live scene is never mutated. Automatic landmark
   detection from a reference image remains a later slice --
   correspondences are agent-supplied.
+- **Reference matching (#197, M32)**: `camera.match` registers a
+  reference (original dimensions, crop, orientation, principal
+  point), normalizes display landmarks into the uncropped frame,
+  and returns ranked hypotheses (primary/focal-locked/
+  position-locked) with residual overlay, unresolved DOF and
+  assumptions; supplied line families recover vanishing points
+  with rejected lines, orthogonal families give focal evidence,
+  and known dimensions check scale (unknown scale is reported,
+  never claimed). `camera.refine` iterates solve/drop-outliers/
+  resolve for bounded rounds with perturbation sensitivity and an
+  optional constrained reframe to a new aspect preserving locked
+  eye/target/up/focal via sensor height and film shift. Both are
+  read-only candidates for branch preview + candidate select; see
+  `docs/reference-matching.md`.
 - **Temporal/GI/volume streaming**: observation streams now chunk
   temporal (motion vectors included), GI (component AOVs
   diffuse/specular/emission/indirect/volume/variance), in-path

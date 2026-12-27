@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 211)
+        self.assertEqual(data["evidence"]["operation_count"], 213)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,8 +1978,70 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 211)
+        self.assertEqual(out[3]["result"]["operation_count"], 213)
         self.assertTrue(out[3]["result"]["conforming"])
+
+
+class ReferenceMatchM32(unittest.TestCase):
+    """M32 (#197): reference registration, ranked match hypotheses,
+    iterative refinement and constrained reframe over the protocol."""
+
+    def test_match_and_refine_ops(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        focal_px = 50.0 / 36.0 * 1920.0
+        landmarks = []
+        for ix in range(4):
+            for iy in range(3):
+                for iz in range(2):
+                    x, y, z = -1.5 + ix, -1.0 + iy, -0.5 + iz
+                    depth = 6.0 - z
+                    landmarks.append({
+                        "point": [x, y, z],
+                        "pixel": [960.0 + focal_px * x / depth,
+                                  540.0 - focal_px * y / depth]})
+        initial = {"eye": [0.4, 0.3, 6.5], "target": [0.1, 0, 0],
+                   "up": [0, 1, 0], "focal_mm": 40,
+                   "sensor_width_mm": 36, "sensor_height_mm": 20.25}
+        lines = [
+            call(1, "camera.match", {
+                "reference": {"handle": "ref", "width": 1920,
+                              "height": 1080},
+                "correspondences": landmarks, "camera": initial,
+                "known_dimensions": [
+                    {"from": [-1.5, -1, -0.5], "to": [1.5, -1, -0.5],
+                     "length_m": 3}]}),
+            call(2, "camera.refine", {
+                "correspondences": landmarks, "camera": initial,
+                "reframe": {"width": 1080, "height": 1920,
+                            "anchors": [{"point": [0, 0, 0],
+                                         "target": [0.5, 0.4]}]}}),
+            call(3, "camera.match", {"correspondences": landmarks[:3]}),
+            call(4, "server.shutdown"),
+        ]
+        proc = run_engine(
+            ["serve"],
+            "\n".join(json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        match = out[0]["result"]
+        self.assertEqual(match["format"], "blood-camera-match/1")
+        self.assertEqual(match["scale_status"], "known_dimensions")
+        self.assertEqual(len(match["hypotheses"]), 3)
+        best = match["hypotheses"][0]
+        self.assertLess(best["holdout_rms_px"], 1.0)
+        self.assertAlmostEqual(best["eye"][2], 6.0, delta=0.1)
+        self.assertAlmostEqual(best["focal_mm"], 50.0, delta=1.0)
+        self.assertEqual(len(match["overlay"]), len(landmarks))
+        refine = out[1]["result"]
+        self.assertEqual(refine["format"], "blood-camera-refine/1")
+        self.assertLess(refine["rms_px"], 1.0)
+        self.assertIn("sensitivity", refine)
+        reframe = refine["reframe"]
+        self.assertTrue(reframe["locked_geometry_preserved"])
+        self.assertLess(reframe["max_anchor_residual"], 0.01)
+        self.assertIn("error", out[2])
 
 
 class McpAdapter(unittest.TestCase):
