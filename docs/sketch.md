@@ -82,3 +82,4 @@ cannot produce, flagged via `cheat_preserved`.
   concave profiles should be checked with `inspect.defects`.
 - Independent visual review and dedicated-hardware timing remain
   open acceptance items; no #200 checkbox closes on this slice.
+
