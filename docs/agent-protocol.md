@@ -176,8 +176,9 @@ protocol version 0.2:
   the final manifest chunk carries data-chunk count, digest over
   chunk checksums, and cost; acking it completes the stream.
   Reassembled chunks equal the one-shot observation/manifest
-  exactly. Temporal/GI/volume streams reject explicitly (use jobs /
-  one-shot). Generation change makes a stream stale: `next` fails
+  exactly. (Slice 3 extends streams to temporal/GI/volume/particle
+  observations and temporal/GI sequences; see below.) Generation
+  change makes a stream stale: `next` fails
   closed (-32011), cancel/list still work. Max 16 open streams.
 - **Cost reporting**: `session.cost` aggregates deterministic
   counters (operations, mutations, idempotent replays, jobs
@@ -272,6 +273,59 @@ protocol version 0.2:
   (discover, journal load, restored stream window) and emits an
   `agent-workflow/1` JSON evidence report.
 
+### M28 slice 3 (agent_workflow3.blood, #171/#196/#197)
+
+- **Multi-user HTTP + TLS**: named users with bearer tokens, roles
+  (reader = read operations only, editor = + mutations, admin =
+  + journal snapshot/restore and scene delete) and per-user
+  project scopes. The authorization decision is native and pure
+  (`http_authorize_user`/`http_role_allows` in
+  `agent_workflow3.blood`); the socket adapter mirrors it, taking
+  each operation's mutates flag from `protocol.discover` so there
+  is no divergent table, and records a bounded audit trail (user,
+  role, method, status; never tokens). Operators configure users
+  with `--users-file`/`$BLOOD_HTTP_USERS_FILE`: a JSON list of
+  `{name, role, projects, token_env}` -- tokens resolve from the
+  environment, a raw token in the file rejects. Single-token mode
+  remains one implicit admin. `--tls-cert`/`--tls-key` terminate
+  TLS 1.2+ in the adapter (stdlib `ssl`); binding beyond loopback
+  without TLS refuses to start unless `--allow-plain-nonloopback`
+  is explicit. Sessions are still one engine process per server;
+  per-user session isolation is a later slice.
+- **Composition continuity (#196)**: `composition.continuity`
+  measures an ordered shot list (1..64 shots, each with its own
+  camera/time/animation) on matched observation evidence:
+  per-subject visible/isolated coverage, centroid, margins and
+  headroom, hierarchy cues reported individually (coverage share,
+  luminance contrast, mean depth), negative-space clearance and
+  centre from a mask distance transform, and silhouette overlap.
+  Transitions report centroid drift, screen direction, coverage
+  ratio and headroom change per subject, with violations against
+  agent thresholds; declared cuts (`cut_before`) reset continuity
+  checks, and hidden subjects are flagged uncertain rather than
+  passed. Measurement only -- no beauty score, nothing moves.
+- **Camera pose solving (#197)**: `camera.pose_solve` recovers
+  pose (and optionally focal length) from 6..512 supplied 2D-3D
+  correspondences by robust Levenberg-Marquardt: Huber weighting,
+  MAD outlier rejection with refit, deterministic holdout RMS
+  (every 5th point), locked position/focal support, and explicit
+  planar-ambiguity warnings / collinear rejection from the point
+  covariance spectrum. It returns residuals, inliers/outliers and
+  a `physical_camera` object for branch preview + candidate
+  select; the live scene is never mutated. Automatic landmark
+  detection from a reference image remains a later slice --
+  correspondences are agent-supplied.
+- **Temporal/GI/volume streaming**: observation streams now chunk
+  temporal (motion vectors included), GI (component AOVs
+  diffuse/specular/emission/indirect/volume/variance), in-path
+  volumetric, still volume-composited and particle observations by
+  rows, and sequence streams chunk temporal and GI frame
+  manifests -- all reassembling to the one-shot result exactly
+  (GI/temporal-GI by true row bands; temporal stills and still
+  volume compositing recompute the frame per chunk and slice the
+  band, at recompute cost). Denoised streams (assembled-frame
+  filter) and `camera_output` streams still reject explicitly.
+
 ### M28 limitations
 
 - Journal restore replays render/sequence checkpoints by recomputing
@@ -279,13 +333,16 @@ protocol version 0.2:
   Stepped-job progress rides in the staged authored document, so
   jobs whose staged scene is unpersistable (physics/cloth) block
   snapshot explicitly.
-- Temporal/GI/volume streaming and per-vertex velocity remain later
-  slices. HTTP is single-session, plain-HTTP, token-only (no TLS or
-  user accounts); rate limiting is per peer address, so shared-NAT
-  clients share a bucket.
-- Candidate compare measures center-ray subject masks at bounded
-  resolution; it does not solve camera pose from references (#197)
-  or track composition continuity across shots (#196).
+- Denoised/camera-output streaming and per-vertex velocity remain
+  later slices; temporal-still and still-volume stream chunks
+  recompute the frame per chunk. HTTP serves one engine session
+  per process (users share it, role-gated); rate limiting is per
+  peer address, so shared-NAT clients share a bucket. TLS
+  certificates are operator-supplied; no ACME/rotation automation.
+- Composition/pose measurement uses center-ray subject masks at
+  bounded resolution and agent-supplied correspondences; automatic
+  reference-image landmark detection, leading-line estimation and
+  independent visual review remain open for #196/#197.
 - Plugin records are data-only: no plugin code execution, signing,
   or marketplace. Cost is deterministic work counters, not
   wall-clock or billing.
