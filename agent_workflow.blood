@@ -775,15 +775,29 @@ fn stream_open(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64
         let decoded = decode_render_request(pinned, inner.clone())
         if decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
         if decoded.0 is .Some(request) {
-            if render_request_temporal(request.clone()) || render_request_gi(request.clone()) || request.volumes || request.particles.len() > 0 || request.camera_output != 0 {
-                return (.None, .Some(invalid_params("temporal/GI/volume/particle/camera_output observation streams are not chunked; run observe.buffers one-shot")))
+            // Slice 3 (#171): temporal, GI (incl. in-path
+            // volumetrics), still volume compositing and particle
+            // observation streams chunk by rows like jobs do.
+            // Denoising needs the assembled frame and camera_output
+            // is a whole-frame transform, so both stay one-shot.
+            if request.camera_output != 0 {
+                return (.None, .Some(invalid_params("camera_output observation streams are not chunked; run observe.buffers one-shot")))
+            }
+            if request.gi_denoise || request.gi_temporal_denoise {
+                return (.None, .Some(invalid_params("denoised observation streams need the assembled frame; run observe.buffers one-shot or a render job")))
+            }
+            if request.volumes && request.physical.is_some() && resolve_gi(request.clone()).is_none() {
+                return (.None, .Some(invalid_params("volumes compositing is not supported with physical_camera/camera_id yet (use GI volumetrics)")))
+            }
+            if request.volumes && render_request_temporal(request.clone()) && resolve_gi(request.clone()).is_none() {
+                return (.None, .Some(invalid_params("temporal volume streams need GI volumetrics (gi_bounces/gi_samples); still volume compositing has no shutter")))
             }
             if inner.clone().field("buffers") is .Some(v) {
                 if v.as_array() is .Some(items) {
                     for item in move items {
                         if item.as_text() is .Some(name) {
-                            if name != "object_ids" && name != "depths" && name != "rgb" && name != "coverage" {
-                                return (.None, .Some(invalid_params("stream buffers must be a subset of object_ids|depths|rgb|coverage")))
+                            if name != "object_ids" && name != "depths" && name != "rgb" && name != "coverage" && name != "diffuse" && name != "specular" && name != "emission" && name != "indirect" && name != "volume" && name != "variance" && name != "motion_vectors" && name != "particle_ids" && name != "particle_system_ids" && name != "particle_coverage" {
+                                return (.None, .Some(invalid_params("stream buffers must be a subset of object_ids|depths|rgb|coverage|diffuse|specular|emission|indirect|volume|variance|motion_vectors|particle_ids|particle_system_ids|particle_coverage")))
                             }
                         } else { return (.None, .Some(invalid_params("buffers must be an array of strings"))) }
                     }
@@ -795,9 +809,7 @@ fn stream_open(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64
         let decoded = decode_sequence_request(pinned, inner.clone())
         if decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
         if decoded.0 is .Some(request) {
-            if sequence_temporal(request.clone()).is_some() {
-                return (.None, .Some(invalid_params("temporal sequence streams are not chunked; use a render.sequence job")))
-            }
+            // Temporal/GI sequence streams chunk by frames (slice 3).
             units_total = request.spec.frame_count
         } else { return (.None, .Some(rejected("sequence request rejected"))) }
     }
@@ -852,6 +864,185 @@ fn stream_open(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64
     (.Some(stream_handle_json(session, stream)), .None)
 }
 
+// Slice 3 (#171): row-band production for temporal/GI/volume/
+// particle observation streams. GI and temporal-GI chunk by true
+// row bands (identical to one-shot, as jobs prove); temporal
+// stills and still volume compositing have no row-band renderer
+// yet, so the full frame is recomputed deterministically per
+// chunk and the band sliced out -- chunks still reassemble to the
+// one-shot observation exactly, at recompute cost.
+fn stream_slice_image(image: RenderImage, width: u64,
+                      y0: u64, y1: u64) -> RenderImage {
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    let system_ids: Vec<i64> = []
+    let particle_ids: Vec<i64> = []
+    let particle_coverage: Vec<f64> = []
+    let particle_alpha: Vec<f64> = []
+    for y in y0..y1 {
+        for x in 0..width {
+            let at = y * width + x
+            if at < image.pixels.len() { pixels.push(image.pixels[at]) }
+            if at < image.coverage.len() { coverage.push(image.coverage[at]) }
+            system_ids.push(if at < image.particle_system_ids.len() {
+                image.particle_system_ids[at]
+            } else { -1 })
+            particle_ids.push(if at < image.particle_ids.len() {
+                image.particle_ids[at]
+            } else { -1 })
+            particle_coverage.push(if at < image.particle_coverage.len() {
+                image.particle_coverage[at]
+            } else { 0.0 })
+            particle_alpha.push(if at < image.particle_identity_alpha.len() {
+                image.particle_identity_alpha[at]
+            } else { 0.0 })
+        }
+    }
+    RenderImage {
+        revision: image.revision
+        width: width
+        height: y1 - y0
+        samples: image.samples
+        seed: image.seed
+        pixels: pixels
+        coverage: coverage
+        display: image.display
+        particle_system_ids: system_ids
+        particle_ids: particle_ids
+        particle_coverage: particle_coverage
+        particle_identity_alpha: particle_alpha
+    }
+}
+
+fn stream_observe_band(pinned: Scene, params: Json, request: RenderRequest,
+                       y0: u64, y1: u64) -> Option<(RenderImage, Option<GiImage>, Vec<MotionVector>)> {
+    let aperture: u64 = 1
+    if request.aperture_samples is .Some(value) { aperture = value }
+    let temporal = render_request_temporal(request.clone()) ||
+        render_request_wants_motion(params.clone())
+    if resolve_gi(request.clone()) is .Some(gi) {
+        if temporal {
+            let default_shutter = 0.0
+            if request.physical is .Some(physical) {
+                default_shutter = physical.shutter_seconds()
+            } else if request.temporal_samples is .Some(count) {
+                if count > 1 { default_shutter = 1.0 / 48.0 }
+            }
+            let spec = resolve_temporal(request.clone(), default_shutter)
+            if spec.is_none() {
+                let shutter = if default_shutter > 0.0 {
+                    default_shutter
+                } else { 1.0 / 48.0 }
+                spec = .Some(TemporalSpec.new(
+                    shutter, 8, aperture, request.settings.seed))
+            }
+            if spec is .Some(resolved) {
+                if temporal_physical_camera(request.clone()) is .Some(physical) {
+                    let staged = pinned.clone()
+                    if staged.render_temporal_gi_rows_particles(request.time, physical, .None, request.lights.clone(), request.settings, resolved, gi, request.gi_portals.clone(), request.animation, request.cloners.clone(), y0, y1, request.camera_id, request.particles.clone()) is .Some(frame) {
+                        return .Some((frame.gi.image.clone(), .Some(frame.gi), frame.motion))
+                    }
+                }
+            }
+            return .None
+        }
+        let staged = pinned.clone()
+        if request.particles.len() > 0 {
+            if !evaluate_render_particles(mut staged, request.clone()) {
+                return .None
+            }
+        }
+        let rows = if request.physical is .Some(physical) {
+            staged.render_image_gi_physical_rows(physical, aperture, request.lights.clone(), request.settings, gi, request.gi_portals.clone(), y0, y1)
+        } else {
+            staged.render_image_gi_portals_rows(request.camera, request.lights.clone(), request.settings, gi, request.gi_portals.clone(), y0, y1)
+        }
+        if rows is .Some(gi_rows) {
+            if request.particles.len() > 0 {
+                if staged.composite_particles_rows(move gi_rows.image.clone(), request.camera, request.particles.clone(), 1.0, y0, request.settings.height, true) is .Some(comp) {
+                    for i in 0..comp.pixels.len() {
+                        let delta = comp.pixels[i].rgb.sub(gi_rows.image.pixels[i].rgb)
+                        gi_rows.diffuse[i] = gi_rows.diffuse[i].add(delta)
+                    }
+                    gi_rows.image = comp
+                } else { return .None }
+            }
+            return .Some((gi_rows.image.clone(), .Some(gi_rows), []))
+        }
+        return .None
+    }
+    if temporal {
+        let default_shutter = 0.0
+        if request.physical is .Some(physical) {
+            default_shutter = physical.shutter_seconds()
+        } else if request.temporal_samples is .Some(count) {
+            if count > 1 { default_shutter = 1.0 / 48.0 }
+        }
+        let spec = resolve_temporal(request.clone(), default_shutter)
+        if spec.is_none() {
+            let shutter = if default_shutter > 0.0 {
+                default_shutter
+            } else { 1.0 / 48.0 }
+            spec = .Some(TemporalSpec.new(
+                shutter, 8, 1, request.settings.seed))
+        }
+        if spec is .Some(resolved) {
+            if temporal_physical_camera(request.clone()) is .Some(physical) {
+                let staged = pinned.clone()
+                if staged.render_temporal_frame_systems(request.time, physical, .None, request.lights.clone(), request.settings, resolved, request.animation, request.cloners.clone(), request.particles.clone(), request.camera_id) is .Some(frame) {
+                    let motion: Vec<MotionVector> = []
+                    for y in y0..y1 {
+                        for x in 0..request.settings.width {
+                            let at = y * request.settings.width + x
+                            if at < frame.motion.len() {
+                                motion.push(frame.motion[at])
+                            }
+                        }
+                    }
+                    return .Some((
+                        stream_slice_image(frame.image, request.settings.width, y0, y1),
+                        .None, motion))
+                }
+            }
+        }
+        return .None
+    }
+    let staged = pinned.clone()
+    if request.particles.len() > 0 {
+        if !evaluate_render_particles(mut staged, request.clone()) {
+            return .None
+        }
+    }
+    if request.volumes {
+        if staged.render_image_volumes(request.camera, request.lights.clone(), request.settings) is .Some(image) {
+            let band = stream_slice_image(image, request.settings.width, y0, y1)
+            if request.particles.len() > 0 {
+                if staged.composite_particles_rows(move band, request.camera, request.particles.clone(), 1.0, y0, request.settings.height, true) is .Some(comp) {
+                    return .Some((comp, .None, []))
+                }
+                return .None
+            }
+            return .Some((band, .None, []))
+        }
+        return .None
+    }
+    let rows = if request.physical is .Some(physical) {
+        staged.render_physical_camera_rows(physical, request.lights.clone(), request.settings, y0, y1)
+    } else {
+        staged.render_image_rows(request.camera, request.lights.clone(), request.settings, y0, y1)
+    }
+    if rows is .Some(band) {
+        if request.particles.len() > 0 {
+            if staged.composite_particles_rows(move band, request.camera, request.particles.clone(), 1.0, y0, request.settings.height, true) is .Some(comp) {
+                return .Some((comp, .None, []))
+            }
+            return .None
+        }
+        return .Some((band, .None, []))
+    }
+    .None
+}
+
 // Produce one chunk (data or manifest) and buffer it unacked.
 fn stream_produce_chunk(mut session: ProtocolSession, at: u64) -> Option<Json> {
     let stream = session.streams[at].clone()
@@ -895,12 +1086,11 @@ fn stream_produce_chunk(mut session: ProtocolSession, at: u64) -> Option<Json> {
         if decoded.0 is .Some(request) {
             let y0 = stream.units_done
             let y1 = y0 + take
-            let rows: Option<RenderImage> = if request.physical is .Some(physical) {
-                stream.pinned.render_physical_camera_rows(physical, request.lights.clone(), request.settings, y0, y1)
-            } else {
-                stream.pinned.render_image_rows(request.camera, request.lights.clone(), request.settings, y0, y1)
-            }
-            if rows is .Some(image) {
+            if stream_observe_band(stream.pinned, stream.params.clone(),
+                                   request.clone(), y0, y1) is .Some(band) {
+                let image = band.0
+                let gi_image = band.1
+                let motion = band.2
                 let wanted: Vec<str> = ["object_ids", "depths", "rgb", "coverage"]
                 if stream.params.clone().field("buffers") is .Some(v) {
                     if v.as_array() is .Some(items) {
@@ -932,6 +1122,65 @@ fn stream_produce_chunk(mut session: ProtocolSession, at: u64) -> Option<Json> {
                         let values: Vec<Json> = []
                         for i in 0..image.coverage.len() { values.push(Json.Number(image.coverage[i])) }
                         buffers.push(JsonField { key: "coverage_buffer", value: Json.Array(values) })
+                    } else if name == "motion_vectors" {
+                        let values: Vec<Json> = []
+                        let valid: Vec<Json> = []
+                        for i in 0..image.pixels.len() {
+                            if i < motion.len() {
+                                values.push(Json.Array([
+                                    Json.Number(motion[i].dx)
+                                    Json.Number(motion[i].dy)
+                                ]))
+                                valid.push(Json.Bool(motion[i].valid))
+                            } else {
+                                values.push(Json.Array([
+                                    Json.Number(0.0), Json.Number(0.0)
+                                ]))
+                                valid.push(Json.Bool(false))
+                            }
+                        }
+                        buffers.push(JsonField { key: "motion_vectors", value: Json.Array(values) })
+                        buffers.push(JsonField { key: "motion_valid", value: Json.Array(valid) })
+                    } else if name == "particle_ids" || name == "particle_system_ids" {
+                        let values: Vec<Json> = []
+                        for i in 0..image.pixels.len() {
+                            let id: i64 = -1
+                            if name == "particle_ids" {
+                                if i < image.particle_ids.len() { id = image.particle_ids[i] }
+                            } else if i < image.particle_system_ids.len() {
+                                id = image.particle_system_ids[i]
+                            }
+                            values.push(Json.Number(id.to_f64()))
+                        }
+                        buffers.push(JsonField { key: name.clone(), value: Json.Array(values) })
+                    } else if name == "particle_coverage" {
+                        let values: Vec<Json> = []
+                        for i in 0..image.pixels.len() {
+                            values.push(Json.Number(
+                                if i < image.particle_coverage.len() {
+                                    image.particle_coverage[i]
+                                } else { 0.0 }))
+                        }
+                        buffers.push(JsonField { key: "particle_coverage", value: Json.Array(values) })
+                    } else if gi_image is .Some(gi) {
+                        // GI component AOVs (diffuse/specular/
+                        // emission/indirect/volume/variance).
+                        let values: Vec<Json> = []
+                        for i in 0..image.pixels.len() {
+                            if name == "variance" {
+                                values.push(Json.Number(
+                                    if i < gi.variance.len() { gi.variance[i] } else { 0.0 }))
+                            } else {
+                                let component = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                                if name == "diffuse" && i < gi.diffuse.len() { component = gi.diffuse[i] }
+                                if name == "specular" && i < gi.specular.len() { component = gi.specular[i] }
+                                if name == "emission" && i < gi.emission.len() { component = gi.emission[i] }
+                                if name == "indirect" && i < gi.indirect.len() { component = gi.indirect[i] }
+                                if name == "volume" && i < gi.volume.len() { component = gi.volume[i] }
+                                values.push(json_vec3(component))
+                            }
+                        }
+                        buffers.push(JsonField { key: name.clone(), value: Json.Array(values) })
                     }
                 }
                 payload = .Some(Json.Object([
@@ -950,10 +1199,38 @@ fn stream_produce_chunk(mut session: ProtocolSession, at: u64) -> Option<Json> {
         if decoded.0 is .Some(request) {
             let pinned = session.streams[at].pinned.clone()
             let render = request.render
-            if pinned.render_sequence_range_systems(request.spec, stream.units_done, take, render.camera, render.camera_id, render.lights.clone(), render.settings, request.animation, request.cloners.clone(), request.particles.clone(), request.smoke.clone(), request.liquid.clone(), render.volumes, request.physics.clone(), request.garments.clone()) is .Some(entries) {
-                session.streams[at].pinned = pinned
-                let frames: Vec<Json> = []
+            let frames: Vec<Json> = []
+            let produced = false
+            if resolve_gi(render.clone()) is .Some(gi) {
+                let temporal = sequence_temporal(request.clone())
+                let physical = temporal_physical_camera(render.clone())
+                if pinned.render_sequence_gi_range_particles(request.spec, stream.units_done, take, render.camera, physical, render.lights.clone(), render.settings, temporal, gi, render.gi_portals.clone(), request.animation, request.cloners.clone(), gi_temporal_denoise_settings(render.clone()), gi_denoise_settings(render.clone()), render.camera_id, request.physics.clone(), request.garments.clone(), request.particles.clone()) is .Some(entries) {
+                    let result = gi_sequence_result_json(stream.base_revision, request.clone(), entries, 0, 0)
+                    if result.clone().field("frames") is .Some(value) {
+                        if value.as_array() is .Some(items) {
+                            for item in move items { frames.push(item) }
+                            produced = true
+                        }
+                    }
+                }
+            } else if sequence_temporal(request.clone()) is .Some(temporal) {
+                if temporal_physical_camera(render.clone()) is .Some(physical) {
+                    if pinned.render_sequence_temporal_range_systems(request.spec, stream.units_done, take, physical, .None, render.lights.clone(), render.settings, temporal, request.animation, request.cloners.clone(), request.particles.clone(), render.camera_id, request.physics.clone(), request.garments.clone()) is .Some(entries) {
+                        let result = temporal_sequence_result_json(stream.base_revision, request.clone(), entries, 0, 0)
+                        if result.clone().field("frames") is .Some(value) {
+                            if value.as_array() is .Some(items) {
+                                for item in move items { frames.push(item) }
+                                produced = true
+                            }
+                        }
+                    }
+                }
+            } else if pinned.render_sequence_range_systems(request.spec, stream.units_done, take, render.camera, render.camera_id, render.lights.clone(), render.settings, request.animation, request.cloners.clone(), request.particles.clone(), request.smoke.clone(), request.liquid.clone(), render.volumes, request.physics.clone(), request.garments.clone()) is .Some(entries) {
                 for i in 0..entries.len() { frames.push(sequence_entry_json(entries[i])) }
+                produced = true
+            }
+            if produced {
+                session.streams[at].pinned = pinned
                 payload = .Some(Json.Object([
                     JsonField { key: "seq", value: json_number(stream.seq_next) }
                     JsonField { key: "kind", value: Json.Text("frames") }

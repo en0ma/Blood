@@ -1295,7 +1295,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 198)
+        self.assertEqual(data["evidence"]["operation_count"], 200)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1397,6 +1397,166 @@ class AgentWorkflow2(unittest.TestCase):
             server2.shutdown()
             server2.server_close()
 
+
+class AgentWorkflow3(unittest.TestCase):
+    """M28 slice 3 (#171/#196/#197): users/TLS, continuity, pose, streams."""
+
+    def test_http_users_roles_scopes_and_users_file(self):
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import blood_http
+
+        class FakeEngine:
+            def call(self, method, params=None):
+                if method == "protocol.discover":
+                    return {"jsonrpc": "2.0", "id": 1, "result": {
+                        "total": 3, "operations": [
+                            {"name": "scene.describe", "mutates": False},
+                            {"name": "object.create_box", "mutates": True},
+                            {"name": "session.restore", "mutates": True},
+                        ]}}
+                return {"jsonrpc": "2.0", "id": 1,
+                        "result": {"method": method}}
+
+            def close(self):
+                pass
+
+        users = [
+            {"name": "reader-a", "token": "reader-token-00000001",
+             "role": "reader", "projects": ["blood-project-aw3"]},
+            {"name": "editor-b", "token": "editor-token-00000002",
+             "role": "editor", "projects": []},
+        ]
+        app = blood_http.BloodHttp("", "blood-project-aw3",
+                                  engine=FakeEngine(), users=users)
+        reader = {"authorization": "Bearer reader-token-00000001",
+                  "x-blood-project": "blood-project-aw3"}
+        editor = {"authorization": "Bearer editor-token-00000002",
+                  "x-blood-project": "blood-project-aw3"}
+        body = lambda m: json.dumps(
+            {"jsonrpc": "2.0", "id": 7, "method": m}).encode()
+        status, _ = app.handle("POST", "/rpc", reader,
+                               body("scene.describe"))
+        self.assertEqual(status, 200)
+        status, payload = app.handle("POST", "/rpc", reader,
+                                     body("object.create_box"))
+        self.assertEqual(status, 403)
+        self.assertIn("reader", payload["error"])
+        status, _ = app.handle("POST", "/rpc", editor,
+                               body("object.create_box"))
+        self.assertEqual(status, 200)
+        status, _ = app.handle("POST", "/rpc", editor,
+                               body("session.restore"))
+        self.assertEqual(status, 403)  # admin only
+        status, _ = app.handle("POST", "/rpc", editor,
+                               body("no.such_operation"))
+        self.assertEqual(status, 403)  # unknown fails closed
+        self.assertTrue(app.audit)
+        self.assertNotIn("token", json.dumps(app.audit))
+        # Users file: tokens from env, raw token in file rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "users.json")
+            with open(path, "w") as handle:
+                json.dump([{"name": "reader-a", "role": "reader",
+                            "projects": [],
+                            "token_env": "AW3_READER_TOKEN"}], handle)
+            loaded = blood_http.load_users_file(
+                path, {"AW3_READER_TOKEN": "reader-token-00000001"})
+            self.assertEqual(loaded[0]["name"], "reader-a")
+            with open(path, "w") as handle:
+                json.dump([{"name": "x", "role": "admin",
+                            "token": "raw-token-0000000000"}], handle)
+            with self.assertRaises(ValueError):
+                blood_http.load_users_file(path, {})
+
+    def test_http_tls_round_trip(self):
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import http.client
+        import ssl
+        import threading
+        from http.server import ThreadingHTTPServer
+        import blood_http
+        if subprocess.run(["openssl", "version"],
+                          capture_output=True).returncode != 0:
+            self.skipTest("openssl unavailable for self-signed cert")
+
+        class FakeEngine:
+            def call(self, method, params=None):
+                return {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cert = os.path.join(tmp, "cert.pem")
+            key = os.path.join(tmp, "key.pem")
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                 "-keyout", key, "-out", cert, "-days", "1", "-nodes",
+                 "-subj", "/CN=localhost"],
+                capture_output=True, check=True, timeout=60)
+            app = blood_http.BloodHttp("secret-token-00000000",
+                                       engine=FakeEngine())
+            server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                         blood_http.make_handler(app))
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(cert, key)
+            server.socket = context.wrap_socket(server.socket,
+                                                server_side=True)
+            thread = threading.Thread(target=server.serve_forever,
+                                      daemon=True)
+            thread.start()
+            try:
+                client_context = ssl._create_unverified_context()
+                conn = http.client.HTTPSConnection(
+                    "127.0.0.1", server.server_address[1], timeout=5,
+                    context=client_context)
+                conn.request("GET", "/health", headers={
+                    "authorization": "Bearer secret-token-00000000"})
+                response = conn.getresponse()
+                payload = json.loads(response.read())
+                conn.close()
+                self.assertEqual(response.status, 200)
+                self.assertTrue(payload["ok"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_continuity_pose_and_gi_stream_ops(self):
+        lines = [
+            {"jsonrpc": "2.0", "id": 1, "method": "object.create_box",
+             "params": {"expected_revision": 0, "size": [1, 1, 1]}},
+            {"jsonrpc": "2.0", "id": 2, "method": "composition.continuity",
+             "params": {"subjects": [0], "width": 32, "height": 24,
+                        "shots": [
+                            {"label": "a", "physical_camera": {
+                                "eye": [0, 0, 4], "target": [0, 0, 0],
+                                "focal_mm": 50, "aperture_fstop": 8,
+                                "focus_distance_m": 4}},
+                            {"label": "b", "cut_before": True,
+                             "physical_camera": {
+                                 "eye": [2, 1, 6], "target": [0, 0, 0],
+                                 "focal_mm": 35, "aperture_fstop": 8,
+                                 "focus_distance_m": 7}}]}},
+            {"jsonrpc": "2.0", "id": 3, "method": "stream.open",
+             "params": {"kind": "observe",
+                        "params": {"width": 16, "height": 8,
+                                   "gi_samples": 2,
+                                   "buffers": ["rgb", "diffuse"]},
+                        "chunk_units": 4, "window": 2}},
+            {"jsonrpc": "2.0", "id": 4, "method": "stream.next",
+             "params": {"stream": 1, "count": 2}},
+        ]
+        proc = run_engine(["serve"], "\n".join(
+            json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(out[1]["result"]["format"],
+                         "blood-composition-continuity/1")
+        self.assertEqual(len(out[1]["result"]["shots"]), 2)
+        chunks = out[3]["result"]["chunks"]
+        self.assertTrue(chunks)
+        self.assertIn("diffuse", chunks[0]["buffers"])
 
 class TextSlice2(unittest.TestCase):
     """M18 slice 2 (#161): CFF/collection/variable protocol + tool."""

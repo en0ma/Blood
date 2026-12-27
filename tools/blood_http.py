@@ -34,6 +34,7 @@ import hmac
 import json
 import math
 import os
+import ssl
 import sys
 import threading
 import time
@@ -111,32 +112,147 @@ class RateLimiter:
             return False, max(1, math.ceil((cost - tokens) / self.refill))
 
 
-class BloodHttp:
-    def __init__(self, token, project_id="", engine=None,
-                 rate_capacity=DEFAULT_RATE_CAPACITY,
-                 rate_refill=DEFAULT_RATE_REFILL):
+ROLES = ("reader", "editor", "admin")
+ADMIN_METHODS = ("session.snapshot", "session.restore", "scene.delete")
+
+
+def validate_users(users):
+    """Mirror http_users_valid in agent_workflow3.blood."""
+    if not isinstance(users, list) or not 1 <= len(users) <= 64:
+        raise ValueError("users must be a list of 1..64 entries")
+    names, tokens = set(), set()
+    for user in users:
+        if not isinstance(user, dict):
+            raise ValueError("each user must be an object")
+        name = user.get("name", "")
+        token = user.get("token", "")
+        role = user.get("role", "")
+        projects = user.get("projects", [])
+        if not name or len(name) > 64 or any(
+                not (c.isalnum() or c in "_-.") for c in name):
+            raise ValueError(f"invalid user name: {name!r}")
+        if not isinstance(token, str) or not 16 <= len(token) <= 512 \
+                or any(ord(c) <= 32 or ord(c) == 127 for c in token):
+            raise ValueError(f"user {name}: token must be 16..512 chars")
+        if role not in ROLES:
+            raise ValueError(f"user {name}: role must be reader|editor|admin")
+        if not isinstance(projects, list) or len(projects) > 64 or any(
+                not isinstance(p, str) or not p or len(p) > 128
+                for p in projects):
+            raise ValueError(f"user {name}: invalid projects scope")
+        if name in names or token in tokens:
+            raise ValueError("user names and tokens must be unique")
+        names.add(name)
+        tokens.add(token)
+    return users
+
+
+def load_users_file(path, environ=None):
+    """Load users JSON; tokens resolve from token_env, never the file."""
+    environ = os.environ if environ is None else environ
+    with open(path, "r", encoding="utf-8") as handle:
+        raw = json.load(handle)
+    if not isinstance(raw, list):
+        raise ValueError("users file must contain a JSON list")
+    users = []
+    for entry in raw:
+        if not isinstance(entry, dict) or "token" in entry:
+            raise ValueError(
+                "users file entries use token_env, never a raw token")
+        env_name = entry.get("token_env", "")
+        token = environ.get(env_name, "") if env_name else ""
         if not token:
-            raise SystemExit(
-                "BLOOD_HTTP_TOKEN is required: HTTP transport never "
-                "serves unauthenticated")
-        self.token = token
+            raise ValueError(
+                f"user {entry.get('name')}: ${env_name} is not set")
+        users.append({"name": entry.get("name", ""), "token": token,
+                      "role": entry.get("role", ""),
+                      "projects": entry.get("projects", [])})
+    return validate_users(users)
+
+
+def role_allows(role, method, mutates):
+    """Mirror http_role_allows; mutates=None (unknown op) fails closed."""
+    if mutates is None:
+        return False
+    if method in ADMIN_METHODS:
+        return role == "admin"
+    if mutates:
+        return role in ("editor", "admin")
+    return role in ROLES
+
+
+
+class BloodHttp:
+    def __init__(self, token="", project_id="", engine=None,
+                 rate_capacity=DEFAULT_RATE_CAPACITY,
+                 rate_refill=DEFAULT_RATE_REFILL, users=None):
+        if users is None:
+            if not token:
+                raise SystemExit(
+                    "BLOOD_HTTP_TOKEN or a users file is required: "
+                    "HTTP transport never serves unauthenticated")
+            # Single-token mode: one implicit admin. Short legacy
+            # tokens stay accepted here; multi-user tokens are
+            # length-checked by validate_users.
+            users = [{"name": "default", "token": token,
+                      "role": "admin", "projects": []}]
+        else:
+            users = validate_users(users)
+        self.users = users
+        self.token = users[0]["token"] if len(users) == 1 else ""
         self.project_id = project_id or ""
         self.engine = engine or Engine()
         self.lock = threading.Lock()
         self.limiter = RateLimiter(rate_capacity, rate_refill)
+        self._mutates = None  # method -> bool, from protocol.discover
+        self.audit = []  # bounded {user, role, method, status}; no tokens
 
     def authorize(self, headers):
-        """Mirror http_authorize: 200 ok, 401 token, 403 project."""
+        """Mirror http_authorize_user: (status, user, role).
+
+        200 ok, 401 missing/unknown token, 403 project scope.
+        Every configured token is compared so timing does not
+        reveal which user matched.
+        """
         presented = ""
         auth = headers.get("authorization", "")
         if auth.startswith("Bearer "):
             presented = auth[7:].strip()
-        if not hmac.compare_digest(presented, self.token):
-            return 401
+        matched = None
+        for user in self.users:
+            if hmac.compare_digest(presented, user["token"]):
+                matched = user
+        if matched is None:
+            return 401, "", ""
         if self.project_id:
             if headers.get("x-blood-project", "") != self.project_id:
-                return 403
-        return 200
+                return 403, matched["name"], matched["role"]
+            projects = matched.get("projects", [])
+            if projects and self.project_id not in projects:
+                return 403, matched["name"], matched["role"]
+        return 200, matched["name"], matched["role"]
+
+    def method_mutates(self, method):
+        """Mutates flag from the engine registry (discover, paged)."""
+        with self.lock:
+            if self._mutates is None:
+                table = {}
+                offset = 0
+                while True:
+                    page = self.engine.call(
+                        "protocol.discover",
+                        {"offset": offset, "limit": 100})
+                    result = page.get("result", {})
+                    operations = result.get("operations", [])
+                    for operation in operations:
+                        table[operation["name"]] = bool(
+                            operation.get("mutates"))
+                    offset += len(operations)
+                    if not operations or offset >= result.get(
+                            "total", offset):
+                        break
+                self._mutates = table
+            return self._mutates.get(method)
 
     def handle(self, method, path, headers, body, client="local",
                now=None):
@@ -152,7 +268,7 @@ class BloodHttp:
                          "retry_after_seconds": retry}
         if len(path) > MAX_PATH or "\\" in path or "#" in path:
             return 414, {"error": "uri too long or malformed"}
-        status = self.authorize(headers)
+        status, user_name, role = self.authorize(headers)
         if status != 200:
             return status, {"error": "unauthorized" if status == 401
                             else "forbidden: project scope mismatch"}
@@ -183,12 +299,25 @@ class BloodHttp:
                          "error": {"code": -32600,
                                    "message": "request must be one "
                                               "JSON-RPC object"}}
+        if not role_allows(role, request["method"],
+                           self.method_mutates(request["method"])):
+            self._record_audit(user_name, role, request["method"], 403)
+            return 403, {"error": "forbidden: role "
+                                  f"{role} may not call "
+                                  f"{request['method']}"}
         with self.lock:
             response = self.engine.call(request["method"],
                                         request.get("params"))
         # Preserve the caller's id; engine ids are internal.
         response["id"] = request.get("id")
+        self._record_audit(user_name, role, request["method"], 200)
         return 200, response
+
+    def _record_audit(self, user, role, method, status):
+        self.audit.append({"user": user, "role": role,
+                           "method": method, "status": status})
+        if len(self.audit) > 1024:
+            del self.audit[:len(self.audit) - 1024]
 
 
 def make_handler(app):
@@ -280,14 +409,37 @@ def main(argv=None):
                         default=float(os.environ.get(
                             "BLOOD_HTTP_RATE_REFILL",
                             DEFAULT_RATE_REFILL)))
+    parser.add_argument("--users-file",
+                        default=os.environ.get("BLOOD_HTTP_USERS_FILE", ""))
+    parser.add_argument("--tls-cert",
+                        default=os.environ.get("BLOOD_HTTP_TLS_CERT", ""))
+    parser.add_argument("--tls-key",
+                        default=os.environ.get("BLOOD_HTTP_TLS_KEY", ""))
+    parser.add_argument("--allow-plain-nonloopback", action="store_true")
     args = parser.parse_args(argv)
+    if bool(args.tls_cert) != bool(args.tls_key):
+        parser.error("--tls-cert and --tls-key must be given together")
+    loopback = args.host in ("127.0.0.1", "::1", "localhost")
+    if not loopback and not args.tls_cert \
+            and not args.allow_plain_nonloopback:
+        parser.error(
+            "binding beyond loopback without TLS refuses to start; "
+            "pass --tls-cert/--tls-key or --allow-plain-nonloopback")
+    users = load_users_file(args.users_file) if args.users_file else None
     app = BloodHttp(os.environ.get("BLOOD_HTTP_TOKEN", ""), args.project,
                     rate_capacity=args.rate_capacity,
-                    rate_refill=args.rate_refill)
+                    rate_refill=args.rate_refill, users=users)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(app))
     server.daemon_threads = True
-    print(f"blood http on {args.host}:{args.port} "
-          f"(project scope: {args.project or 'any'}, rate "
+    if args.tls_cert:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(args.tls_cert, args.tls_key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    print(f"blood {'https' if args.tls_cert else 'http'} on "
+          f"{args.host}:{args.port} "
+          f"(project scope: {args.project or 'any'}, "
+          f"users: {len(app.users)}, rate "
           f"{args.rate_capacity:g} burst / {args.rate_refill:g} per s)",
           file=sys.stderr)
     try:

@@ -1,0 +1,1248 @@
+namespace spatial
+
+// M28 agent workflow slice 3 (#171, with #196/#197 depth):
+//
+// - Multi-user HTTP authorization primitives: named users with
+//   bearer tokens, roles (reader|editor|admin) and project scopes.
+//   The decision is pure/native (http_authorize_user) so the socket
+//   adapter in tools/blood_http.py mirrors it exactly; TLS itself
+//   terminates in that adapter (stdlib ssl, operator-supplied
+//   certificate) because Blood std has no socket/TLS yet.
+// - composition.continuity (#196): measured subject framing across
+//   an ordered shot/frame list on matched observation evidence --
+//   visible/isolated coverage, centroid, headroom/lead room,
+//   negative-space clearance (mask distance transform), visual
+//   hierarchy cues (coverage share, luminance contrast, depth),
+//   silhouette overlap, and per-transition continuity deltas with
+//   threshold violations. Declared cuts reset continuity checks.
+//   Measurement only: no beauty score, nothing moves automatically.
+// - camera.pose_solve (#197): robust Levenberg-Marquardt recovery of
+//   camera pose (and optionally focal length) from supplied 2D-3D
+//   correspondences, with Huber weighting, outlier rejection,
+//   deterministic holdout residuals, planarity/collinearity
+//   ambiguity reporting and locked-parameter support. Returns a
+//   physical_camera object the agent can preview on a branch and
+//   commit through the candidate workflow; the live scene is never
+//   mutated by solving.
+//
+// Temporal/GI/volume observation streaming lives in
+// agent_workflow.blood beside the stream state machine it extends.
+
+pub fn agent_workflow3_version() -> str { "m28-slice3/1" }
+pub fn http_max_users() -> u64 { 64 }
+pub fn composition_max_shots() -> u64 { 64 }
+pub fn pose_solve_max_points() -> u64 { 512 }
+
+// --- Multi-user HTTP authorization -----------------------------------------
+
+pub struct HttpUser {
+    pub name: str
+    pub token: str
+    // reader: read operations only; editor: reads + mutations;
+    // admin: editor + session/journal administration.
+    pub role: str
+    // Project IDs this user may access; empty means any project.
+    pub projects: Vec<str>
+}
+
+pub fn http_user_valid(user: HttpUser) -> bool {
+    if user.name.len() == 0 || user.name.len() > 64 { return false }
+    for i in 0..user.name.len() {
+        let b = user.name.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) ||
+            (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+        if !ok { return false }
+    }
+    if user.token.len() < 16 || user.token.len() > 512 { return false }
+    for i in 0..user.token.len() {
+        let b = user.token.byte(i)
+        if b <= 32 || b == 127 { return false }
+    }
+    if user.role != "reader" && user.role != "editor" &&
+        user.role != "admin" { return false }
+    if user.projects.len() > 64 { return false }
+    for project in user.projects {
+        if project.len() == 0 || project.len() > 128 { return false }
+    }
+    true
+}
+
+pub fn http_users_valid(users: Vec<HttpUser>) -> bool {
+    if users.len() == 0 || users.len() > http_max_users() { return false }
+    for i in 0..users.len() {
+        if !http_user_valid(users[i].clone()) { return false }
+        for j in i + 1..users.len() {
+            if users[i].name == users[j].name { return false }
+            if users[i].token == users[j].token { return false }
+        }
+    }
+    true
+}
+
+// Role gate for one operation. Session administration (journal
+// snapshot/restore, scene delete) needs admin; mutations need
+// editor; reads need any authenticated role. Unknown operations
+// fail closed for every role.
+pub fn http_role_allows(role: str, method: str) -> bool {
+    if operation_mutates(method.clone()) is .Some(mutates) {
+        if method == "session.snapshot" || method == "session.restore" ||
+            method == "scene.delete" {
+            return role == "admin"
+        }
+        if mutates { return role == "editor" || role == "admin" }
+        return role == "reader" || role == "editor" || role == "admin"
+    }
+    false
+}
+
+// Authorize one request against the user table. Returns
+// (status, user_name, role): 200 authorized, 401 missing/unknown
+// token, 403 authenticated but project scope or role forbids it.
+// Every configured token is compared (no early exit on a match
+// position) so timing does not reveal which user matched. When
+// project_id is non-empty the request must carry a matching
+// x-blood-project header and the user must be scoped to it (or
+// unscoped). An empty/invalid user table never authorizes.
+pub fn http_authorize_user(request: HttpRequest, users: Vec<HttpUser>,
+                           project_id: str, method: str) -> (u64, str, str) {
+    if !http_users_valid(users.clone()) { return (401, "", "") }
+    let presented = ""
+    if http_header(request.clone(), "authorization") is .Some(value) {
+        if value.starts_with("Bearer ") {
+            presented = value[7..value.len()].trim()
+        }
+    }
+    let matched: Option<HttpUser> = .None
+    for user in users {
+        if token_equal(presented.clone(), user.token.clone()) {
+            matched = .Some(user.clone())
+        }
+    }
+    let user = matched ?? return (401, "", "")
+    if project_id.len() > 0 {
+        let scoped_ok = false
+        if http_header(request.clone(), "x-blood-project") is .Some(scoped) {
+            scoped_ok = scoped == project_id
+        }
+        if !scoped_ok { return (403, user.name.clone(), user.role.clone()) }
+        if user.projects.len() > 0 {
+            let member = false
+            for project in user.projects {
+                if project == project_id { member = true }
+            }
+            if !member { return (403, user.name.clone(), user.role.clone()) }
+        }
+    }
+    if method.len() > 0 && !http_role_allows(user.role.clone(), method) {
+        return (403, user.name.clone(), user.role.clone())
+    }
+    (200, user.name.clone(), user.role.clone())
+}
+
+// --- Shared small helpers ----------------------------------------------------
+
+fn aw3_number(params: Json, key: str, fallback: f64,
+              low: f64, high: f64) -> (f64, Option<ProtocolError>) {
+    candidate_number(params, key, fallback, low, high)
+}
+
+fn aw3_vec3_json(v: Vec3) -> Json { json_vec3(v) }
+
+// --- Composition continuity (#196) -------------------------------------------
+// Negative-space clearance: two-pass chamfer distance transform over
+// the subject mask; the largest inscribed empty radius (normalized
+// by frame height) and its centre locate usable negative space.
+fn aw3_negative_space(ids: Vec<i64>, subjects: Vec<u64>,
+                      width: u64, height: u64) -> Json {
+    let total = width * height
+    let dist: Vec<f64> = []
+    let occupied: u64 = 0
+    for i in 0..total {
+        let hit = false
+        if i < ids.len() && ids[i] >= 0 {
+            for subject in subjects {
+                if ids[i] == subject.to_f64().to_i64() { hit = true }
+            }
+        }
+        if hit { occupied += 1; dist.push(0.0) } else { dist.push(1.0e9) }
+    }
+    // Forward/backward chamfer passes (weights 1, sqrt(2)).
+    let diag = 1.4142135623730951
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * width + x
+            if x > 0 && dist[at - 1] + 1.0 < dist[at] { dist[at] = dist[at - 1] + 1.0 }
+            if y > 0 {
+                if dist[at - width] + 1.0 < dist[at] { dist[at] = dist[at - width] + 1.0 }
+                if x > 0 && dist[at - width - 1] + diag < dist[at] {
+                    dist[at] = dist[at - width - 1] + diag
+                }
+                if x + 1 < width && dist[at - width + 1] + diag < dist[at] {
+                    dist[at] = dist[at - width + 1] + diag
+                }
+            }
+        }
+    }
+    let y = height
+    while y > 0 {
+        y -= 1
+        let x = width
+        while x > 0 {
+            x -= 1
+            let at = y * width + x
+            if x + 1 < width && dist[at + 1] + 1.0 < dist[at] {
+                dist[at] = dist[at + 1] + 1.0
+            }
+            if y + 1 < height {
+                if dist[at + width] + 1.0 < dist[at] { dist[at] = dist[at + width] + 1.0 }
+                if x + 1 < width && dist[at + width + 1] + diag < dist[at] {
+                    dist[at] = dist[at + width + 1] + diag
+                }
+                if x > 0 && dist[at + width - 1] + diag < dist[at] {
+                    dist[at] = dist[at + width - 1] + diag
+                }
+            }
+        }
+    }
+    let best: f64 = 0.0
+    let best_at: u64 = 0
+    for i in 0..total {
+        // Frame edges bound negative space too.
+        let x = i % width
+        let yy = i / width
+        let edge = x.to_f64().min(yy.to_f64())
+            .min((width - 1 - x).to_f64()).min((height - 1 - yy).to_f64()) + 1.0
+        let clearance = dist[i].min(edge)
+        if clearance > best { best = clearance; best_at = i }
+    }
+    Json.Object([
+        JsonField { key: "subject_coverage", value: Json.Number(
+            occupied.to_f64() / total.to_f64()) }
+        JsonField { key: "empty_fraction", value: Json.Number(
+            1.0 - occupied.to_f64() / total.to_f64()) }
+        JsonField { key: "clearance", value: Json.Number(
+            best / height.to_f64()) }
+        JsonField { key: "centre", value: Json.Array([
+            Json.Number(((best_at % width).to_f64() + 0.5) / width.to_f64())
+            Json.Number(((best_at / width).to_f64() + 0.5) / height.to_f64())
+        ]) }
+    ])
+}
+
+fn aw3_rgb_array(result: Json) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    if result.clone().field("rgb") is .Some(value) {
+        if value.as_array() is .Some(items) {
+            for item in move items {
+                if decode_vec3(item) is .Some(rgb) { out.push(rgb) }
+                else { out.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 }) }
+            }
+        }
+    }
+    out
+}
+
+fn aw3_depth_array(result: Json) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if result.clone().field("depths") is .Some(value) {
+        if value.as_array() is .Some(items) {
+            for item in move items {
+                if item.as_f64() is .Some(depth) { out.push(depth) }
+                else { out.push(0.0) }
+            }
+        }
+    }
+    out
+}
+
+fn aw3_luminance(rgb: Vec3) -> f64 {
+    0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
+}
+
+// Per-subject hierarchy cues: coverage share among subjects, mean
+// luminance vs frame mean (contrast), mean depth (occlusion order
+// cue). Reported individually; never collapsed into a beauty score.
+fn aw3_hierarchy(ids: Vec<i64>, rgb: Vec<Vec3>, depths: Vec<f64>,
+                 subjects: Vec<u64>) -> Vec<Json> {
+    let frame_lum: f64 = 0.0
+    for pixel in rgb { frame_lum += aw3_luminance(pixel) }
+    if rgb.len() > 0 { frame_lum /= rgb.len().to_f64() }
+    let counts: Vec<u64> = []
+    for subject in subjects {
+        let count: u64 = 0
+        for id in ids {
+            if id == subject.to_f64().to_i64() { count += 1 }
+        }
+        counts.push(count)
+    }
+    let total_subject: u64 = 0
+    for count in counts { total_subject += count }
+    let reports: Vec<Json> = []
+    for s in 0..subjects.len() {
+        let lum_sum: f64 = 0.0
+        let depth_sum: f64 = 0.0
+        let depth_count: u64 = 0
+        for i in 0..ids.len() {
+            if ids[i] == subjects[s].to_f64().to_i64() {
+                if i < rgb.len() { lum_sum += aw3_luminance(rgb[i]) }
+                if i < depths.len() && depths[i] > 0.0 {
+                    depth_sum += depths[i]
+                    depth_count += 1
+                }
+            }
+        }
+        let mean_lum = Json.Null
+        let contrast = Json.Null
+        let mean_depth = Json.Null
+        if counts[s] > 0 {
+            mean_lum = Json.Number(lum_sum / counts[s].to_f64())
+            contrast = Json.Number(
+                (lum_sum / counts[s].to_f64() - frame_lum).abs())
+        }
+        if depth_count > 0 {
+            mean_depth = Json.Number(depth_sum / depth_count.to_f64())
+        }
+        let share = Json.Null
+        if total_subject > 0 {
+            share = Json.Number(counts[s].to_f64() / total_subject.to_f64())
+        }
+        reports.push(Json.Object([
+            JsonField { key: "object", value: json_number(subjects[s]) }
+            JsonField { key: "coverage_share", value: share }
+            JsonField { key: "mean_luminance", value: mean_lum }
+            JsonField { key: "luminance_contrast", value: contrast }
+            JsonField { key: "mean_depth_m", value: mean_depth }
+        ]))
+    }
+    reports
+}
+
+struct Aw3ShotMeasure {
+    priv label: str
+    priv cut_before: bool
+    priv centroids: Vec<Option<(f64, f64)>>
+    priv coverages: Vec<f64>
+    priv headrooms: Vec<Option<f64>>
+    priv visible_fractions: Vec<Option<f64>>
+    priv report: Json
+}
+
+fn execute_composition_continuity(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "subjects", "shots", "width", "height",
+        "seed", "thresholds"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let decoded_subjects = candidate_subjects(params.clone())
+    if decoded_subjects.1 is .Some(e) { return (.None, .Some(e)) }
+    let subjects = decoded_subjects.0
+    for subject in subjects {
+        if !s.object_exists(subject) {
+            return (.None, .Some(invalid_params(
+                "subject ${subject} does not exist")))
+        }
+    }
+    let width: u64 = 64
+    let height: u64 = 48
+    let seed: u64 = 0
+    if params.clone().field("width") is .Some(value) {
+        if value.as_u64() is .Some(n) { width = n } else {
+            return (.None, .Some(invalid_params("width must be an integer 8..256")))
+        }
+    }
+    if params.clone().field("height") is .Some(value) {
+        if value.as_u64() is .Some(n) { height = n } else {
+            return (.None, .Some(invalid_params("height must be an integer 8..256")))
+        }
+    }
+    if params.clone().field("seed") is .Some(value) {
+        if value.as_u64() is .Some(n) { seed = n } else {
+            return (.None, .Some(invalid_params("seed must be a non-negative integer")))
+        }
+    }
+    if width < 8 || width > 256 || height < 8 || height > 256 {
+        return (.None, .Some(invalid_params("width/height must be 8..256")))
+    }
+    let raw_shots = params.clone().field("shots") ?? return (.None, .Some(invalid_params("shots is required")))
+    let shot_items = raw_shots.as_array() ?? return (.None, .Some(invalid_params("shots must be an array")))
+    if shot_items.len() == 0 || shot_items.len() > composition_max_shots() {
+        return (.None, .Some(invalid_params("shots must name 1..64 shots")))
+    }
+    if width * height * shot_items.len() * (subjects.len() + 1) >
+        camera_candidate_max_pixels() * 4 {
+        return (.None, .Some(invalid_params(
+            "continuity measurement exceeds the pixel budget; shrink the frame, subjects or shot list")))
+    }
+    let max_drift: f64 = 0.25
+    let max_ratio: f64 = 2.0
+    let max_headroom: f64 = 0.25
+    let min_visible: f64 = 0.0
+    if params.clone().field("thresholds") is .Some(thresholds) {
+        match thresholds.clone() {
+            .Object(_) => {}
+            _ => { return (.None, .Some(invalid_params("thresholds must be an object"))) }
+        }
+        if check_known_fields(thresholds.clone(), [
+            "max_centroid_drift", "max_coverage_ratio",
+            "max_headroom_change", "min_visible_fraction"
+        ]) is .Some(e) { return (.None, .Some(e)) }
+        let decoded = aw3_number(thresholds.clone(), "max_centroid_drift", 0.25, 0.0, 2.0)
+        if decoded.1 is .Some(e) { return (.None, .Some(e)) }
+        max_drift = decoded.0
+        decoded = aw3_number(thresholds.clone(), "max_coverage_ratio", 2.0, 1.0, 1000.0)
+        if decoded.1 is .Some(e) { return (.None, .Some(e)) }
+        max_ratio = decoded.0
+        decoded = aw3_number(thresholds.clone(), "max_headroom_change", 0.25, 0.0, 1.0)
+        if decoded.1 is .Some(e) { return (.None, .Some(e)) }
+        max_headroom = decoded.0
+        decoded = aw3_number(thresholds.clone(), "min_visible_fraction", 0.0, 0.0, 1.0)
+        if decoded.1 is .Some(e) { return (.None, .Some(e)) }
+        min_visible = decoded.0
+    }
+
+    let measures: Vec<Aw3ShotMeasure> = []
+    let labels_seen: Vec<str> = []
+    for index in 0..shot_items.len() {
+        let raw = shot_items[index].clone()
+        match raw.clone() {
+            .Object(_) => {}
+            _ => { return (.None, .Some(invalid_params(
+                "each shot must be an object {label?, time?, cut_before?, camera_id?|physical_camera?, animation?, cloners?}"))) }
+        }
+        if check_known_fields(raw.clone(), [
+            "label", "time", "cut_before", "camera_id",
+            "physical_camera", "animation", "cloners"
+        ]) is .Some(e) { return (.None, .Some(e)) }
+        let label = "shot-${index}"
+        if raw.clone().field("label") is .Some(value) {
+            if value.as_text() is .Some(name) {
+                if !valid_session_name(name.clone()) {
+                    return (.None, .Some(invalid_params(
+                        "shot label must be 1-64 chars of [A-Za-z0-9_.-]")))
+                }
+                label = name
+            } else {
+                return (.None, .Some(invalid_params("shot label must be a string")))
+            }
+        }
+        for seen in labels_seen {
+            if seen == label {
+                return (.None, .Some(invalid_params("duplicate shot label: ${label}")))
+            }
+        }
+        labels_seen.push(label.clone())
+        let cut_before = false
+        if raw.clone().field("cut_before") is .Some(value) {
+            if value.as_bool() is .Some(flag) { cut_before = flag } else {
+                return (.None, .Some(invalid_params("cut_before must be a boolean")))
+            }
+        }
+        if raw.has_field("camera_id") && raw.has_field("physical_camera") {
+            return (.None, .Some(invalid_params(
+                "camera_id and physical_camera are mutually exclusive per shot")))
+        }
+        let fields: Vec<JsonField> = [
+            JsonField { key: "width", value: json_number(width) }
+            JsonField { key: "height", value: json_number(height) }
+            JsonField { key: "samples", value: json_number(1) }
+            JsonField { key: "seed", value: json_number(seed) }
+            JsonField { key: "buffers", value: Json.Array([
+                Json.Text("object_ids"), Json.Text("rgb"),
+                Json.Text("depths"), Json.Text("coverage")
+            ]) }
+        ]
+        for key in ["camera_id", "physical_camera", "time",
+                    "animation", "cloners"] {
+            if raw.clone().field(key) is .Some(value) {
+                fields.push(JsonField { key: key.clone(), value: value })
+            }
+        }
+        let staged = s.clone()
+        let observed = operation_execute(mut staged, "observe.buffers",
+            Json.Object(fields.clone()))
+        if observed.1 is .Some(e) { return (.None, .Some(e)) }
+        let result = observed.0 ?? return (.None, .Some(rejected(
+            "shot ${label} observation produced no result")))
+        let ids = candidate_id_array(result.clone())
+        if ids.len() != width * height {
+            return (.None, .Some(rejected("shot ${label} observation size mismatch")))
+        }
+        let rgb = aw3_rgb_array(result.clone())
+        let depths = aw3_depth_array(result.clone())
+        let isolated_masks: Vec<Vec<i64>> = []
+        let subject_reports: Vec<Json> = []
+        let centroids: Vec<Option<(f64, f64)>> = []
+        let coverages: Vec<f64> = []
+        let headrooms: Vec<Option<f64>> = []
+        let fractions: Vec<Option<f64>> = []
+        for subject in subjects {
+            let isolated_scene = s.clone()
+            let keep: Vec<u64> = [subject]
+            let cursor = s.parent(subject)
+            while cursor is .Some(parent) {
+                keep.push(parent)
+                cursor = s.parent(parent)
+            }
+            for id in 0..isolated_scene.object_count() {
+                let kept = false
+                for wanted in keep {
+                    if wanted == id { kept = true }
+                }
+                if !kept { isolated_scene.objects[id].visible = false }
+            }
+            let isolated_observed = operation_execute(
+                mut isolated_scene, "observe.buffers", Json.Object(fields.clone()))
+            if isolated_observed.1 is .Some(e) { return (.None, .Some(e)) }
+            let isolated_result = isolated_observed.0 ?? return (.None, .Some(rejected(
+                    "shot ${label} isolated observation produced no result")))
+            let isolated_ids = candidate_id_array(isolated_result)
+            isolated_masks.push(isolated_ids.clone())
+            let metrics = candidate_subject_metrics(
+                ids, isolated_ids, subject, width, height)
+            subject_reports.push(metrics.clone())
+            let centroid: Option<(f64, f64)> = .None
+            if metrics.clone().field("centroid") is .Some(value) {
+                if value.as_array() is .Some(pair) {
+                    if pair.len() == 2 {
+                        if pair[0].clone().as_f64() is .Some(cx) {
+                            if pair[1].clone().as_f64() is .Some(cy) {
+                                centroid = .Some((cx, cy))
+                            }
+                        }
+                    }
+                }
+            }
+            centroids.push(centroid)
+            let coverage: f64 = 0.0
+            if metrics.clone().field("coverage") is .Some(value) {
+                if value.as_f64() is .Some(n) { coverage = n }
+            }
+            coverages.push(coverage)
+            let headroom: Option<f64> = .None
+            if metrics.clone().field("margins") is .Some(value) {
+                if value.clone().field("top") is .Some(top) {
+                    if top.as_f64() is .Some(n) { headroom = .Some(n) }
+                }
+            }
+            headrooms.push(headroom)
+            let fraction: Option<f64> = .None
+            if metrics.clone().field("visible_fraction") is .Some(value) {
+                if value.as_f64() is .Some(n) { fraction = .Some(n) }
+            }
+            fractions.push(fraction)
+        }
+        let time_value = Json.Null
+        if raw.clone().field("time") is .Some(value) { time_value = value }
+        let report = Json.Object([
+            JsonField { key: "label", value: Json.Text(label.clone()) }
+            JsonField { key: "index", value: json_number(index) }
+            JsonField { key: "time", value: time_value }
+            JsonField { key: "cut_before", value: Json.Bool(cut_before) }
+            JsonField { key: "observation_digest", value: Json.Text(
+                project_digest((result.clone().field("object_ids") ?? Json.Null).encode())) }
+            JsonField { key: "subjects", value: Json.Array(subject_reports) }
+            JsonField { key: "hierarchy", value: Json.Array(
+                aw3_hierarchy(ids, rgb, depths, subjects)) }
+            JsonField { key: "negative_space", value:
+                aw3_negative_space(ids, subjects, width, height) }
+            JsonField { key: "silhouette_overlap", value: Json.Number(
+                candidate_overlap(isolated_masks, subjects)) }
+        ])
+        measures.push(Aw3ShotMeasure {
+            label: label, cut_before: cut_before, centroids: centroids,
+            coverages: coverages, headrooms: headrooms,
+            visible_fractions: fractions, report: report
+        })
+    }
+
+    // Transitions: continuity deltas between consecutive shots,
+    // reset at declared cuts. Violations name the subject and the
+    // measured value; uncertain (hidden) subjects are flagged, not
+    // silently passed.
+    let transitions: Vec<Json> = []
+    let violation_count: u64 = 0
+    for index in 1..measures.len() {
+        let before = measures[index - 1].clone()
+        let after = measures[index].clone()
+        let deltas: Vec<Json> = []
+        let violations: Vec<Json> = []
+        if !after.cut_before {
+            for s in 0..subjects.len() {
+                let drift = Json.Null
+                let direction = Json.Null
+                if before.centroids[s] is .Some(a) {
+                    if after.centroids[s] is .Some(b) {
+                        let dx = b.0 - a.0
+                        let dy = b.1 - a.1
+                        let measured = (dx * dx + dy * dy).sqrt()
+                        drift = Json.Number(measured)
+                        if dx.abs() > 0.001 {
+                            direction = Json.Text(
+                                if dx > 0.0 { "right" } else { "left" })
+                        } else { direction = Json.Text("static") }
+                        if measured > max_drift {
+                            violations.push(Json.Object([
+                                JsonField { key: "kind", value: Json.Text("centroid_drift") }
+                                JsonField { key: "object", value: json_number(subjects[s]) }
+                                JsonField { key: "measured", value: Json.Number(measured) }
+                                JsonField { key: "threshold", value: Json.Number(max_drift) }
+                            ]))
+                        }
+                    }
+                }
+                let ratio = Json.Null
+                if before.coverages[s] > 0.0 && after.coverages[s] > 0.0 {
+                    let measured = after.coverages[s] / before.coverages[s]
+                    let folded = if measured >= 1.0 { measured } else { 1.0 / measured }
+                    ratio = Json.Number(folded)
+                    if folded > max_ratio {
+                        violations.push(Json.Object([
+                            JsonField { key: "kind", value: Json.Text("coverage_ratio") }
+                            JsonField { key: "object", value: json_number(subjects[s]) }
+                            JsonField { key: "measured", value: Json.Number(folded) }
+                            JsonField { key: "threshold", value: Json.Number(max_ratio) }
+                        ]))
+                    }
+                }
+                let headroom_change = Json.Null
+                if before.headrooms[s] is .Some(a) {
+                    if after.headrooms[s] is .Some(b) {
+                        let measured = (b - a).abs()
+                        headroom_change = Json.Number(measured)
+                        if measured > max_headroom {
+                            violations.push(Json.Object([
+                                JsonField { key: "kind", value: Json.Text("headroom_change") }
+                                JsonField { key: "object", value: json_number(subjects[s]) }
+                                JsonField { key: "measured", value: Json.Number(measured) }
+                                JsonField { key: "threshold", value: Json.Number(max_headroom) }
+                            ]))
+                        }
+                    }
+                }
+                let uncertain = before.centroids[s].is_none() ||
+                    after.centroids[s].is_none()
+                if after.visible_fractions[s] is .Some(fraction) {
+                    if fraction < min_visible {
+                        violations.push(Json.Object([
+                            JsonField { key: "kind", value: Json.Text("visible_fraction") }
+                            JsonField { key: "object", value: json_number(subjects[s]) }
+                            JsonField { key: "measured", value: Json.Number(fraction) }
+                            JsonField { key: "threshold", value: Json.Number(min_visible) }
+                        ]))
+                    }
+                }
+                deltas.push(Json.Object([
+                    JsonField { key: "object", value: json_number(subjects[s]) }
+                    JsonField { key: "centroid_drift", value: drift }
+                    JsonField { key: "screen_direction", value: direction }
+                    JsonField { key: "coverage_ratio", value: ratio }
+                    JsonField { key: "headroom_change", value: headroom_change }
+                    JsonField { key: "uncertain", value: Json.Bool(uncertain) }
+                ]))
+            }
+        }
+        violation_count += violations.len()
+        transitions.push(Json.Object([
+            JsonField { key: "from", value: Json.Text(before.label.clone()) }
+            JsonField { key: "to", value: Json.Text(after.label.clone()) }
+            JsonField { key: "cut", value: Json.Bool(after.cut_before) }
+            JsonField { key: "subjects", value: Json.Array(deltas) }
+            JsonField { key: "violations", value: Json.Array(violations) }
+        ]))
+    }
+    let shot_reports: Vec<Json> = []
+    for measure in measures { shot_reports.push(measure.report.clone()) }
+    let subject_json: Vec<Json> = []
+    for subject in subjects { subject_json.push(json_number(subject)) }
+    (.Some(result_with_revision(s, [
+        JsonField { key: "format", value: Json.Text("blood-composition-continuity/1") }
+        JsonField { key: "width", value: json_number(width) }
+        JsonField { key: "height", value: json_number(height) }
+        JsonField { key: "subjects", value: Json.Array(subject_json) }
+        JsonField { key: "shots", value: Json.Array(shot_reports) }
+        JsonField { key: "transitions", value: Json.Array(transitions) }
+        JsonField { key: "violation_count", value: json_number(violation_count) }
+        JsonField { key: "meaning", value: Json.Text(
+            "measured framing and continuity evidence against agent thresholds; not a beauty score, and nothing was moved") }
+    ])), .None)
+}
+
+// --- Camera pose solving (#197) ----------------------------------------------
+
+struct Aw3Correspondence {
+    priv point: Vec3
+    priv u: f64
+    priv v: f64
+}
+
+// Rotation columns (right, up, back) as three Vec3.
+fn aw3_rotate(axis_angle: Vec3, v: Vec3) -> Vec3 {
+    let theta = axis_angle.dot(axis_angle).sqrt()
+    if theta < 1.0e-12 {
+        return v.add(axis_angle.cross(v))
+    }
+    let axis = axis_angle.scale(1.0 / theta)
+    v.scale(theta.cos())
+        .add(axis.cross(v).scale(theta.sin()))
+        .add(axis.scale(axis.dot(v) * (1.0 - theta.cos())))
+}
+
+fn aw3_project(point: Vec3, centre: Vec3, right: Vec3, up: Vec3,
+               back: Vec3, focal_px: f64, cx: f64, cy: f64) -> Option<(f64, f64, f64)> {
+    let rel = point.sub(centre)
+    let x = rel.dot(right)
+    let y = rel.dot(up)
+    let depth = 0.0 - rel.dot(back)
+    if depth <= 1.0e-9 || !depth.is_finite() { return .None }
+    .Some((cx + focal_px * x / depth, cy - focal_px * y / depth, depth))
+}
+
+// Solve a small dense linear system by Gaussian elimination with
+// partial pivoting. Returns .None when singular.
+fn aw3_solve_linear(matrix: Vec<Vec<f64>>, rhs: Vec<f64>) -> Option<Vec<f64>> {
+    let n = rhs.len()
+    let a: Vec<Vec<f64>> = []
+    for i in 0..n {
+        let row: Vec<f64> = []
+        for j in 0..n { row.push(matrix[i][j]) }
+        row.push(rhs[i])
+        a.push(row)
+    }
+    for col in 0..n {
+        let pivot = col
+        let best = a[col][col].abs()
+        for row in col + 1..n {
+            if a[row][col].abs() > best { best = a[row][col].abs(); pivot = row }
+        }
+        if best < 1.0e-14 { return .None }
+        if pivot != col {
+            let held = a[col].clone()
+            a[col] = a[pivot].clone()
+            a[pivot] = held
+        }
+        for row in col + 1..n {
+            let factor = a[row][col] / a[col][col]
+            for j in col..n + 1 {
+                a[row][j] = a[row][j] - factor * a[col][j]
+            }
+        }
+    }
+    let x: Vec<f64> = []
+    for i in 0..n { x.push(0.0) }
+    let row = n
+    while row > 0 {
+        row -= 1
+        let sum = a[row][n]
+        for j in row + 1..n { sum -= a[row][j] * x[j] }
+        x[row] = sum / a[row][row]
+    }
+    .Some(x)
+}
+
+// Eigenvalues of a symmetric 3x3 by cyclic Jacobi rotations.
+fn aw3_symmetric_eigenvalues(m00: f64, m01: f64, m02: f64,
+                             m11: f64, m12: f64, m22: f64) -> Vec<f64> {
+    let a: Vec<Vec<f64>> = [
+        [m00, m01, m02], [m01, m11, m12], [m02, m12, m22]
+    ]
+    for sweep in 0..32 {
+        let off = a[0][1].abs() + a[0][2].abs() + a[1][2].abs()
+        if off < 1.0e-18 { break }
+        let pair_p: Vec<u64> = [0, 0, 1]
+        let pair_q: Vec<u64> = [1, 2, 2]
+        for pair_index in 0..3 {
+            let p = pair_p[pair_index]
+            let q = pair_q[pair_index]
+            if a[p][q].abs() < 1.0e-18 { continue }
+            let theta = 0.5 * (2.0 * a[p][q]).atan2(a[p][p] - a[q][q])
+            let c = theta.cos()
+            let s = theta.sin()
+            for k in 0..3 {
+                let akp = a[k][p]
+                let akq = a[k][q]
+                a[k][p] = c * akp - s * akq
+                a[k][q] = s * akp + c * akq
+            }
+            for k in 0..3 {
+                let apk = a[p][k]
+                let aqk = a[q][k]
+                a[p][k] = c * apk - s * aqk
+                a[q][k] = s * apk + c * aqk
+            }
+        }
+    }
+    let values: Vec<f64> = [a[0][0], a[1][1], a[2][2]]
+    for i in 0..3 {
+        for j in i + 1..3 {
+            if values[j] > values[i] {
+                let held = values[i]
+                values[i] = values[j]
+                values[j] = held
+            }
+        }
+    }
+    values
+}
+
+struct Aw3PoseState {
+    priv centre: Vec3
+    priv right: Vec3
+    priv up: Vec3
+    priv back: Vec3
+    priv focal_px: f64
+}
+
+fn aw3_pose_cost(state: Aw3PoseState, points: Vec<Aw3Correspondence>,
+                 active: Vec<bool>, cx: f64, cy: f64, huber_px: f64) -> f64 {
+    let cost: f64 = 0.0
+    for i in 0..points.len() {
+        if !active[i] { continue }
+        if aw3_project(points[i].point, state.centre, state.right,
+                       state.up, state.back, state.focal_px, cx, cy) is .Some(p) {
+            let du = p.0 - points[i].u
+            let dv = p.1 - points[i].v
+            let r = (du * du + dv * dv).sqrt()
+            if r <= huber_px { cost += 0.5 * r * r }
+            else { cost += huber_px * (r - 0.5 * huber_px) }
+        } else {
+            cost += 1.0e12
+        }
+    }
+    cost
+}
+
+fn aw3_pose_step(state: Aw3PoseState, delta: Vec<f64>,
+                 solve_focal: bool, lock_position: bool) -> Aw3PoseState {
+    let rotation = Vec3 { x: delta[0], y: delta[1], z: delta[2] }
+    let right = aw3_rotate(rotation, state.right)
+    let up = aw3_rotate(rotation, state.up)
+    let back = aw3_rotate(rotation, state.back)
+    let centre = state.centre
+    if !lock_position {
+        centre = centre.add(Vec3 { x: delta[3], y: delta[4], z: delta[5] })
+    }
+    let focal = state.focal_px
+    if solve_focal {
+        let at = if lock_position { 3 } else { 6 }
+        focal = focal * delta[at].exp()
+    }
+    Aw3PoseState {
+        centre: centre, right: right, up: up, back: back, focal_px: focal
+    }
+}
+
+fn aw3_pose_residuals(state: Aw3PoseState, points: Vec<Aw3Correspondence>,
+                      cx: f64, cy: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for point in points {
+        if aw3_project(point.point, state.centre, state.right, state.up,
+                       state.back, state.focal_px, cx, cy) is .Some(p) {
+            let du = p.0 - point.u
+            let dv = p.1 - point.v
+            out.push((du * du + dv * dv).sqrt())
+        } else { out.push(1.0e9) }
+    }
+    out
+}
+
+fn execute_camera_pose_solve(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "correspondences", "width", "height",
+        "camera", "focal_px", "solve_focal", "lock_position",
+        "sensor_width_mm", "huber_px", "holdout"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let width: u64 = 1920
+    let height: u64 = 1080
+    if params.clone().field("width") is .Some(value) {
+        if value.as_u64() is .Some(n) { width = n } else {
+            return (.None, .Some(invalid_params("width must be an integer 16..16384")))
+        }
+    }
+    if params.clone().field("height") is .Some(value) {
+        if value.as_u64() is .Some(n) { height = n } else {
+            return (.None, .Some(invalid_params("height must be an integer 16..16384")))
+        }
+    }
+    if width < 16 || width > 16384 || height < 16 || height > 16384 {
+        return (.None, .Some(invalid_params("width/height must be 16..16384")))
+    }
+    let raw = params.clone().field("correspondences") ?? return (.None, .Some(invalid_params("correspondences is required")))
+    let items = raw.as_array() ?? return (.None, .Some(invalid_params("correspondences must be an array")))
+    if items.len() < 6 || items.len() > pose_solve_max_points() {
+        return (.None, .Some(invalid_params(
+            "correspondences must name 6..512 points; fewer cannot constrain pose")))
+    }
+    let points: Vec<Aw3Correspondence> = []
+    for item in move items {
+        match item.clone() {
+            .Object(_) => {}
+            _ => { return (.None, .Some(invalid_params(
+                "each correspondence must be {point:[x,y,z], pixel:[u,v]}"))) }
+        }
+        if check_known_fields(item.clone(), ["point", "pixel"]) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        let point_value = item.clone().field("point") ?? return (.None, .Some(invalid_params("correspondence point is required")))
+        let point = decode_vec3(point_value) ?? return (.None, .Some(invalid_params("correspondence point must be a vec3")))
+        let pixel_value = item.clone().field("pixel") ?? return (.None, .Some(invalid_params("correspondence pixel is required")))
+        let pixel = decode_vec2(pixel_value) ?? return (.None, .Some(invalid_params("correspondence pixel must be [u,v]")))
+        points.push(Aw3Correspondence { point: point, u: pixel.0, v: pixel.1 })
+    }
+    // Initial camera: authored camera object, else a default view of
+    // the point centroid (the agent should supply a rough camera for
+    // reliable convergence; the report says when it did not).
+    let centroid = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for point in points { centroid = centroid.add(point.point) }
+    centroid = centroid.scale(1.0 / points.len().to_f64())
+    let spread: f64 = 0.0
+    for point in points {
+        let d = point.point.sub(centroid)
+        spread = spread.max(d.dot(d).sqrt())
+    }
+    if spread <= 1.0e-9 {
+        return (.None, .Some(rejected(
+            "correspondence points are coincident; pose is unobservable")))
+    }
+    let sensor_width: f64 = 36.0
+    let decoded_sensor = aw3_number(params.clone(), "sensor_width_mm", 36.0, 1.0, 200.0)
+    if decoded_sensor.1 is .Some(e) { return (.None, .Some(e)) }
+    sensor_width = decoded_sensor.0
+    let initial = PhysicalCamera.default(
+        centroid.add(Vec3 { x: 0.0, y: spread, z: spread * 4.0 }),
+        centroid, Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let supplied_camera = false
+    if params.has_field("camera") {
+        if camera_param(params.clone()) is .Some(camera) {
+            initial = camera
+            supplied_camera = true
+            if !params.has_field("sensor_width_mm") {
+                sensor_width = camera.sensor_width_mm
+            }
+        } else {
+            return (.None, .Some(invalid_params(
+                "camera is invalid (see camera.describe fields)")))
+        }
+    }
+    let pose = initial.pose() ?? return (.None, .Some(rejected(
+        "initial camera pose is degenerate")))
+    let focal_px = initial.effective_focal_mm() / sensor_width * width.to_f64()
+    if params.clone().field("focal_px") is .Some(value) {
+        if finite_number(value) is .Some(n) {
+            if n < 10.0 || n > 100000.0 {
+                return (.None, .Some(invalid_params("focal_px must be 10..100000")))
+            }
+            focal_px = n
+        } else {
+            return (.None, .Some(invalid_params("focal_px must be a finite number")))
+        }
+    }
+    let solve_focal = !supplied_camera
+    if params.clone().field("solve_focal") is .Some(value) {
+        if value.as_bool() is .Some(flag) { solve_focal = flag } else {
+            return (.None, .Some(invalid_params("solve_focal must be a boolean")))
+        }
+    }
+    let lock_position = false
+    if params.clone().field("lock_position") is .Some(value) {
+        if value.as_bool() is .Some(flag) { lock_position = flag } else {
+            return (.None, .Some(invalid_params("lock_position must be a boolean")))
+        }
+    }
+    let huber = aw3_number(params.clone(), "huber_px", 4.0, 0.1, 1000.0)
+    if huber.1 is .Some(e) { return (.None, .Some(e)) }
+    let huber_px = huber.0
+    let holdout = true
+    if params.clone().field("holdout") is .Some(value) {
+        if value.as_bool() is .Some(flag) { holdout = flag } else {
+            return (.None, .Some(invalid_params("holdout must be a boolean")))
+        }
+    }
+    // Degeneracy: covariance spectrum of the 3D points.
+    let cxx: f64 = 0.0
+    let cxy: f64 = 0.0
+    let cxz: f64 = 0.0
+    let cyy: f64 = 0.0
+    let cyz: f64 = 0.0
+    let czz: f64 = 0.0
+    for point in points {
+        let d = point.point.sub(centroid)
+        cxx += d.x * d.x; cxy += d.x * d.y; cxz += d.x * d.z
+        cyy += d.y * d.y; cyz += d.y * d.z; czz += d.z * d.z
+    }
+    let eigenvalues = aw3_symmetric_eigenvalues(cxx, cxy, cxz, cyy, cyz, czz)
+    let warnings: Vec<Json> = []
+    if !supplied_camera {
+        warnings.push(Json.Text(
+            "no initial camera supplied; solved from a default view of the point centroid, convergence is not guaranteed"))
+    }
+    if eigenvalues[0] <= 0.0 || eigenvalues[1] <= eigenvalues[0] * 1.0e-8 {
+        return (.None, .Some(rejected(
+            "correspondence points are collinear; camera pose is unobservable")))
+    }
+    let planar = eigenvalues[2] <= eigenvalues[0] * 1.0e-6
+    if planar {
+        warnings.push(Json.Text(
+            "points are coplanar: pose has a planar ambiguity (two solutions); verify with off-plane landmarks or a locked parameter"))
+    }
+    if solve_focal && planar {
+        warnings.push(Json.Text(
+            "focal length solved from planar points is weakly constrained"))
+    }
+    let cx = width.to_f64() / 2.0
+    let cy = height.to_f64() / 2.0
+    let active: Vec<bool> = []
+    let held_out: Vec<bool> = []
+    for i in 0..points.len() {
+        let held = holdout && points.len() >= 10 && i % 5 == 4
+        held_out.push(held)
+        active.push(!held)
+    }
+    let state = Aw3PoseState {
+        centre: initial.eye, right: pose.x, up: pose.y, back: pose.z,
+        focal_px: focal_px
+    }
+    let param_count: u64 = 3
+    if !lock_position { param_count += 3 }
+    if solve_focal { param_count += 1 }
+    let iterations: u64 = 0
+    // Two robust rounds: fit, reject gross outliers by MAD, refit.
+    for round in 0..2 {
+        let lambda: f64 = 1.0e-3
+        let cost = aw3_pose_cost(state, points, active, cx, cy, huber_px)
+        for iteration in 0..60 {
+            iterations += 1
+            // Numeric Jacobian of weighted residuals.
+            let base_residuals: Vec<(f64, f64, f64)> = []
+            for i in 0..points.len() {
+                if active[i] {
+                    if aw3_project(points[i].point, state.centre, state.right,
+                                   state.up, state.back, state.focal_px,
+                                   cx, cy) is .Some(p) {
+                        let du = p.0 - points[i].u
+                        let dv = p.1 - points[i].v
+                        let r = (du * du + dv * dv).sqrt()
+                        let weight = if r <= huber_px || r < 1.0e-12 {
+                            1.0
+                        } else { (huber_px / r).sqrt() }
+                        base_residuals.push((du * weight, dv * weight, weight))
+                        continue
+                    }
+                }
+                base_residuals.push((0.0, 0.0, 0.0))
+            }
+            let normal: Vec<Vec<f64>> = []
+            for i in 0..param_count {
+                let row: Vec<f64> = []
+                for j in 0..param_count { row.push(0.0) }
+                normal.push(row)
+            }
+            let gradient: Vec<f64> = []
+            for i in 0..param_count { gradient.push(0.0) }
+            let eps: Vec<f64> = []
+            for i in 0..param_count {
+                eps.push(if i < 3 { 1.0e-6 } else if solve_focal && i == param_count - 1 {
+                    1.0e-6
+                } else { 1.0e-6 * spread.max(1.0) })
+            }
+            let jacobian: Vec<Vec<(f64, f64)>> = []
+            for k in 0..param_count {
+                let delta: Vec<f64> = []
+                for i in 0..param_count {
+                    delta.push(if i == k { eps[k] } else { 0.0 })
+                }
+                let stepped = aw3_pose_step(state, delta, solve_focal, lock_position)
+                let column: Vec<(f64, f64)> = []
+                for i in 0..points.len() {
+                    if active[i] && base_residuals[i].2 > 0.0 {
+                        if aw3_project(points[i].point, stepped.centre,
+                                       stepped.right, stepped.up, stepped.back,
+                                       stepped.focal_px, cx, cy) is .Some(p) {
+                            column.push((
+                                ((p.0 - points[i].u) * base_residuals[i].2 -
+                                    base_residuals[i].0) / eps[k],
+                                ((p.1 - points[i].v) * base_residuals[i].2 -
+                                    base_residuals[i].1) / eps[k]))
+                            continue
+                        }
+                    }
+                    column.push((0.0, 0.0))
+                }
+                jacobian.push(column)
+            }
+            for a in 0..param_count {
+                for b in 0..param_count {
+                    let sum: f64 = 0.0
+                    for i in 0..points.len() {
+                        sum += jacobian[a][i].0 * jacobian[b][i].0 +
+                            jacobian[a][i].1 * jacobian[b][i].1
+                    }
+                    normal[a][b] = sum
+                }
+                let g: f64 = 0.0
+                for i in 0..points.len() {
+                    g += jacobian[a][i].0 * base_residuals[i].0 +
+                        jacobian[a][i].1 * base_residuals[i].1
+                }
+                gradient[a] = g
+            }
+            let accepted = false
+            for attempt in 0..12 {
+                let damped: Vec<Vec<f64>> = []
+                for a in 0..param_count {
+                    let row: Vec<f64> = []
+                    for b in 0..param_count {
+                        row.push(normal[a][b] + if a == b {
+                            lambda * normal[a][a].max(1.0e-12)
+                        } else { 0.0 })
+                    }
+                    damped.push(row)
+                }
+                let rhs: Vec<f64> = []
+                for a in 0..param_count { rhs.push(0.0 - gradient[a]) }
+                if aw3_solve_linear(damped, rhs) is .Some(delta) {
+                    let candidate = aw3_pose_step(
+                        state, delta, solve_focal, lock_position)
+                    let candidate_cost = aw3_pose_cost(
+                        candidate, points, active, cx, cy, huber_px)
+                    if candidate_cost.is_finite() && candidate_cost < cost {
+                        let improvement = cost - candidate_cost
+                        state = candidate
+                        cost = candidate_cost
+                        lambda = (lambda * 0.3).max(1.0e-12)
+                        accepted = true
+                        if improvement < 1.0e-12 { break }
+                        break
+                    }
+                }
+                lambda *= 10.0
+                if lambda > 1.0e12 { break }
+            }
+            if !accepted { break }
+            if cost < 1.0e-18 { break }
+        }
+        if round == 0 {
+            // Outlier rejection by median absolute deviation.
+            let residuals = aw3_pose_residuals(state, points, cx, cy)
+            let sorted: Vec<f64> = []
+            for i in 0..points.len() {
+                if active[i] { sorted.push(residuals[i]) }
+            }
+            for i in 0..sorted.len() {
+                for j in i + 1..sorted.len() {
+                    if sorted[j] < sorted[i] {
+                        let held = sorted[i]
+                        sorted[i] = sorted[j]
+                        sorted[j] = held
+                    }
+                }
+            }
+            if sorted.len() == 0 { break }
+            let median = sorted[sorted.len() / 2]
+            let deviations: Vec<f64> = []
+            for value in sorted { deviations.push((value - median).abs()) }
+            for i in 0..deviations.len() {
+                for j in i + 1..deviations.len() {
+                    if deviations[j] < deviations[i] {
+                        let held = deviations[i]
+                        deviations[i] = deviations[j]
+                        deviations[j] = held
+                    }
+                }
+            }
+            let mad = deviations[deviations.len() / 2]
+            let threshold = (median + 6.0 * 1.4826 * mad).max(3.0)
+            let kept: u64 = 0
+            for i in 0..points.len() {
+                if active[i] && residuals[i] <= threshold { kept += 1 }
+            }
+            if kept < 6 || kept * 2 < sorted.len() { break }
+            let changed = false
+            for i in 0..points.len() {
+                if active[i] && residuals[i] > threshold {
+                    active[i] = false
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
+    }
+    let residuals = aw3_pose_residuals(state, points, cx, cy)
+    let inlier_count: u64 = 0
+    let sum_sq: f64 = 0.0
+    let max_residual: f64 = 0.0
+    let outliers: Vec<Json> = []
+    let residual_json: Vec<Json> = []
+    for i in 0..points.len() {
+        residual_json.push(Json.Number(residuals[i].min(1.0e9)))
+        if active[i] {
+            inlier_count += 1
+            sum_sq += residuals[i] * residuals[i]
+            max_residual = max_residual.max(residuals[i])
+        } else if !held_out[i] {
+            outliers.push(json_number(i))
+        }
+    }
+    if inlier_count < 6 {
+        return (.None, .Some(rejected(
+            "pose solve kept fewer than 6 inliers; correspondences are inconsistent")))
+    }
+    let rms = (sum_sq / inlier_count.to_f64()).sqrt()
+    let holdout_rms = Json.Null
+    let holdout_count: u64 = 0
+    let holdout_sum: f64 = 0.0
+    for i in 0..points.len() {
+        if held_out[i] {
+            holdout_count += 1
+            holdout_sum += residuals[i] * residuals[i]
+        }
+    }
+    if holdout_count > 0 {
+        holdout_rms = Json.Number((holdout_sum / holdout_count.to_f64()).sqrt())
+    }
+    if rms > width.to_f64() {
+        warnings.push(Json.Text(
+            "fit RMS exceeds the frame width; the initial camera is probably too far from the solution"))
+    }
+    let forward = state.back.scale(-1.0)
+    let focus = centroid.sub(state.centre).dot(forward).max(0.1)
+    let target = state.centre.add(forward.scale(focus))
+    let focal_mm = state.focal_px / width.to_f64() * sensor_width
+    let sensor_height = sensor_width * height.to_f64() / width.to_f64()
+    (.Some(result_with_revision(s, [
+        JsonField { key: "format", value: Json.Text("blood-camera-pose-solve/1") }
+        JsonField { key: "eye", value: aw3_vec3_json(state.centre) }
+        JsonField { key: "target", value: aw3_vec3_json(target) }
+        JsonField { key: "up", value: aw3_vec3_json(state.up) }
+        JsonField { key: "right", value: aw3_vec3_json(state.right) }
+        JsonField { key: "forward", value: aw3_vec3_json(forward) }
+        JsonField { key: "focal_px", value: Json.Number(state.focal_px) }
+        JsonField { key: "focal_mm", value: Json.Number(focal_mm) }
+        JsonField { key: "sensor_width_mm", value: Json.Number(sensor_width) }
+        JsonField { key: "rms_px", value: Json.Number(rms) }
+        JsonField { key: "max_residual_px", value: Json.Number(max_residual) }
+        JsonField { key: "holdout_rms_px", value: holdout_rms }
+        JsonField { key: "holdout_points", value: json_number(holdout_count) }
+        JsonField { key: "inliers", value: json_number(inlier_count) }
+        JsonField { key: "outliers", value: Json.Array(outliers) }
+        JsonField { key: "residuals_px", value: Json.Array(residual_json) }
+        JsonField { key: "iterations", value: json_number(iterations) }
+        JsonField { key: "planar", value: Json.Bool(planar) }
+        JsonField { key: "warnings", value: Json.Array(warnings) }
+        JsonField { key: "physical_camera", value: Json.Object([
+            JsonField { key: "eye", value: aw3_vec3_json(state.centre) }
+            JsonField { key: "target", value: aw3_vec3_json(target) }
+            JsonField { key: "up", value: aw3_vec3_json(state.up) }
+            JsonField { key: "focal_mm", value: Json.Number(focal_mm) }
+            JsonField { key: "sensor_width_mm", value: Json.Number(sensor_width) }
+            JsonField { key: "sensor_height_mm", value: Json.Number(sensor_height) }
+            JsonField { key: "focus_distance_m", value: Json.Number(focus) }
+        ]) }
+        JsonField { key: "meaning", value: Json.Text(
+            "solved from supplied correspondences only; preview on a branch and commit via camera.candidate_select, live scene untouched") }
+    ])), .None)
+}
