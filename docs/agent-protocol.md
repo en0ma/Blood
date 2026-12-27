@@ -399,6 +399,20 @@ protocol version 0.2:
   a heightfield with mask-based foam/tint, the asset is a pinned
   descriptor rather than a persisted authored asset, and playback
   review plus dedicated-hardware timing remain open for #202.
+### M34 painterly (painterly.blood, #201)
+
+- **Style assets**: `style.inspect` validates a versioned style
+  (palette roles, diffuse/specular ramps, shadow hue, rim, painted
+  normals, breakup, line rules, hatch space, stable-ID overrides,
+  ordered compositing layers, isolated display transform);
+  `style.apply` returns separate linear color/line/value/
+  atmosphere/alpha/display passes with digests, premultiplied
+  alpha and unchanged object IDs; `value.report` measures
+  histogram, palette coverage, subject contrast and per-depth-layer
+  clipping. Cyclic layers, stale masks and non-linear encodings
+  reject; cuts/disocclusion/style changes invalidate history.
+  See `docs/painterly.md`. Independent visual review of the
+  warm/nocturne briefs remains open for #201.
 
 ### M37 procedural environments and world building (world.blood, #276)
 
@@ -473,6 +487,29 @@ protocol version 0.2:
   approximation, no motion-vector history warp; independent
   package review and dedicated-hardware timing remain open.
 
+### M41 creative intent (intent.blood, #281)
+
+- **Bind/inspect/query/edit/diff**: `intent.bind` validates a
+  versioned brief asset (`blood-intent/1`: goal/mood/palette/
+  reference digests separate from executable constraints,
+  project/sequence/shot/entity scopes, decisions with author/
+  rationale/priority/permitted deviation/locked protection,
+  semantic roles on stable IDs, typed relationships), rejecting
+  dangling required references atomically and reporting optional
+  unresolved ones. `intent.inspect` resolves inheritance
+  deterministically (deepest scope wins; locked inherited
+  decisions hold against local preferences without an explicit
+  scoped override, conflict reported with both IDs) and returns
+  compact priority context plus decision history. `scene.query`
+  indexes by role/scope/relationship. `intent.edit` previews
+  guarded edits (rename preserves links, delete surfaces orphans,
+  locked changes and over-permitted deviations need explicit
+  approval, stale revisions reject, conflicts return before any
+  commit). `intent.diff` names protected changes for previews.
+  See docs/creative-intent.md.
+- Limits: descriptor asset not yet persisted inside
+  `blood-project/1`, indexes rebuild per call, independent review
+  and dedicated-hardware timing remain open for #281.
 ### M40 visual quality and benchmarking (quality.blood, #279)
 
 - **Bind/compare/inspect**: `quality.bind` versions a fixture
