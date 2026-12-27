@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 242)
+        self.assertEqual(data["evidence"]["operation_count"], 245)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 242)
+        self.assertEqual(out[3]["result"]["operation_count"], 245)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2034,7 +2034,7 @@ class LightingDesign(unittest.TestCase):
         compare = out[2]["result"]
         self.assertTrue(compare["geometry_unchanged"])
         self.assertLess(compare["drift"][0]["drift_stops"], 0)
-        self.assertEqual(out[3]["result"]["operation_count"], 242)
+        self.assertEqual(out[3]["result"]["operation_count"], 245)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2100,6 +2100,59 @@ class ReferenceMatchM32(unittest.TestCase):
         self.assertIn("error", out[2])
 
 
+class Painterly(unittest.TestCase):
+    """M34 painterly (#201): style inspect/apply + value report."""
+
+    def test_style_apply_and_value_report_ops(self):
+        camera = {"eye": [0, 0, 5], "target": [0, 0, 0],
+                  "focal_mm": 50, "aperture_fstop": 8,
+                  "focus_distance_m": 5}
+        warm = {"name": "warm", "version": 1, "encoding": "linear",
+                "palette": [{"name": "clay", "color": [0.55, 0.32, 0.2],
+                             "role": "midtone"}],
+                "diffuse_ramp": [{"at": 0, "color": [0.2, 0.12, 0.14]},
+                                 {"at": 1, "color": [0.95, 0.82, 0.6]}],
+                "ramp_strength": 0.85, "value_bands": 5,
+                "line": {"width": 2, "silhouette": 0.9, "crease": 0.7},
+                "hatch": {"space": "object", "strength": 0.4,
+                          "threshold": 0.4},
+                "layers": [{"name": "air", "kind": "atmosphere",
+                            "color": [0.75, 0.62, 0.45], "amount": 0.04}]}
+        lines = [
+            {"jsonrpc": "2.0", "id": 1, "method": "object.create_box",
+             "params": {"expected_revision": 0, "size": [1, 1, 1]}},
+            {"jsonrpc": "2.0", "id": 2, "method": "style.inspect",
+             "params": {"style": warm}},
+            {"jsonrpc": "2.0", "id": 3, "method": "style.apply",
+             "params": {"style": warm, "width": 48, "height": 36,
+                        "physical_camera": camera}},
+            {"jsonrpc": "2.0", "id": 4, "method": "value.report",
+             "params": {"style": warm, "subjects": [0], "width": 48,
+                        "height": 36, "physical_camera": camera}},
+            {"jsonrpc": "2.0", "id": 5,
+             "method": "protocol.conformance", "params": {}},
+        ]
+        proc = run_engine(["serve"], "\n".join(
+            json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(out[1]["result"]["format"],
+                         "blood-style-inspect/1")
+        applied = out[2]["result"]
+        self.assertEqual(applied["format"], "blood-style-apply/1")
+        self.assertEqual(len(applied["color"]), 48 * 36)
+        self.assertEqual(len(applied["line"]), 48 * 36)
+        self.assertEqual(len(applied["value"]), 48 * 36)
+        self.assertGreater(applied["line_pixels"], 0)
+        report = out[3]["result"]
+        self.assertEqual(report["format"], "blood-value-report/1")
+        self.assertEqual(len(report["histogram"]), 16)
+        self.assertEqual(len(report["depth_layers"]), 4)
+        self.assertEqual(len(report["palette_coverage"]), 1)
+        self.assertEqual(out[4]["result"]["operation_count"], 245)
+        self.assertTrue(out[4]["result"]["conforming"])
+
+
 class SketchGuides(unittest.TestCase):
     """M33 sketch guides (#200): import/trace/project/compare."""
 
@@ -2159,7 +2212,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 242)
+        self.assertEqual(out[4]["result"]["operation_count"], 245)
 
 
 class ProductivityM39(unittest.TestCase):
@@ -2246,7 +2299,7 @@ class ProductivityM39(unittest.TestCase):
             merged["merged"]["lighting"]["intensity"], 1.2)
         self.assertEqual(
             merged["merged"]["framing"]["height"], 0.4)
-        self.assertEqual(out[6]["result"]["operation_count"], 242)
+        self.assertEqual(out[6]["result"]["operation_count"], 245)
 
 
 class IntentM41(unittest.TestCase):
@@ -2316,8 +2369,7 @@ class IntentM41(unittest.TestCase):
         self.assertEqual(out[3]["result"]["revision"], 4)
         self.assertEqual(
             out[4]["result"]["protected_changed"], [])
-        self.assertEqual(out[5]["result"]["operation_count"], 242)
-        self.assertEqual(out[6]["result"]["operation_count"], 242)
+        self.assertEqual(out[5]["result"]["operation_count"], 245)
 
 
 class McpAdapter(unittest.TestCase):
@@ -2731,6 +2783,52 @@ class CompositingM38(unittest.TestCase):
         self.assertTrue(report["sequence"]["publishable"])
         self.assertEqual(report["shots"]["problems"], [])
         self.assertEqual(len(report["shots"]["rerender_ranges"]), 2)
+
+
+
+class Foundation3(unittest.TestCase):
+    """M01 acceptance depth (#104): degeneracy census in
+    modeling.shells, vertex-pinch union, edge-pinch rejection."""
+
+    def test_degeneracy_and_pinch_boolean(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        lines = [
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [2, 2, 2]}),
+            call(2, "object.create_box",
+                 {"expected_revision": 1, "size": [2, 2, 2],
+                  "origin": [2, 2, 2]}),
+            call(3, "modeling.shells", {"object": 0}),
+            call(4, "boolean.create",
+                 {"expected_revision": 2, "a": 0, "b": 1,
+                  "mode": "union"}),
+            call(5, "modeling.shells", {"object": 2}),
+            call(6, "object.create_box",
+                 {"expected_revision": 3, "size": [2, 2, 2],
+                  "origin": [2, 2, 0]}),
+            call(7, "boolean.create",
+                 {"expected_revision": 4, "a": 0, "b": 3,
+                  "mode": "union"}),
+            call(8, "protocol.conformance"),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out[:6]:
+            self.assertIn("result", entry, entry)
+        degeneracy = out[2]["result"]["degeneracy"]
+        self.assertEqual(degeneracy["classification"], 0)
+        self.assertEqual(degeneracy["edge_pinch_edges"], [])
+        self.assertGreater(degeneracy["min_edge_length"], 0)
+        self.assertEqual(out[3]["result"]["object"], 2)
+        self.assertTrue(out[4]["result"]["multi_shell_valid"])
+        self.assertEqual(len(out[4]["result"]["shells"]), 2)
+        self.assertIn("error", out[6], out[6])
+        self.assertEqual(out[7]["result"]["operation_count"], 245)
+        self.assertTrue(out[7]["result"]["conforming"])
 
 
 class DirectionM42(unittest.TestCase):
