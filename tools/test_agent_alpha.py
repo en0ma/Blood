@@ -3089,6 +3089,22 @@ class MoGraphMultiSource(unittest.TestCase):
                            "source_mode": "weighted",
                            "distribution": "linear", "count": 4}))
         lines.append(call(7, "server.shutdown"))
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        created = out[3]["result"]
+        self.assertEqual(created["sources"], [0, 1, 2])
+        self.assertEqual(created["source_mode"], "cycle")
+        self.assertEqual(created["clones"], 9)
+        inspected = out[4]["result"]
+        self.assertEqual(inspected["sources"], [0, 1, 2])
+        self.assertEqual([c["source"] for c in inspected["sample"]],
+                         [i % 3 for i in range(9)])
+        instances = [c["instance"] for c in inspected["sample"]]
+        self.assertEqual(len(set(instances)), 9)
+        self.assertIn("error", out[5])
+
 
 class DynamicsM08(unittest.TestCase):
     """M08 rigid acceptance depth (#111): warm-start diagnostics,
@@ -3128,19 +3144,6 @@ class DynamicsM08(unittest.TestCase):
                           "\n".join(json.dumps(l) for l in lines) + "\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = [json.loads(l) for l in proc.stdout.splitlines()]
-        created = out[3]["result"]
-        self.assertEqual(created["sources"], [0, 1, 2])
-        self.assertEqual(created["source_mode"], "cycle")
-        self.assertEqual(created["clones"], 9)
-        inspected = out[4]["result"]
-        self.assertEqual(inspected["sources"], [0, 1, 2])
-        self.assertEqual([c["source"] for c in inspected["sample"]],
-                         [i % 3 for i in range(9)])
-        instances = [c["instance"] for c in inspected["sample"]]
-        self.assertEqual(len(set(instances)), 9)
-        self.assertIn("error", out[5])
-
-
         for entry in out:
             self.assertIn("result", entry, entry)
         diag = out[5]["result"]
