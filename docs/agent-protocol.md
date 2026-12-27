@@ -399,6 +399,20 @@ protocol version 0.2:
   a heightfield with mask-based foam/tint, the asset is a pinned
   descriptor rather than a persisted authored asset, and playback
   review plus dedicated-hardware timing remain open for #202.
+### M34 painterly (painterly.blood, #201)
+
+- **Style assets**: `style.inspect` validates a versioned style
+  (palette roles, diffuse/specular ramps, shadow hue, rim, painted
+  normals, breakup, line rules, hatch space, stable-ID overrides,
+  ordered compositing layers, isolated display transform);
+  `style.apply` returns separate linear color/line/value/
+  atmosphere/alpha/display passes with digests, premultiplied
+  alpha and unchanged object IDs; `value.report` measures
+  histogram, palette coverage, subject contrast and per-depth-layer
+  clipping. Cyclic layers, stale masks and non-linear encodings
+  reject; cuts/disocclusion/style changes invalidate history.
+  See `docs/painterly.md`. Independent visual review of the
+  warm/nocturne briefs remains open for #201.
 
 ### M37 procedural environments and world building (world.blood, #276)
 
