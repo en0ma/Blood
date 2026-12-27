@@ -1,0 +1,1362 @@
+namespace spatial
+
+// M17 cameras slice 3 (issue #160): dedicated stereo / equirect
+// outputs combined with GI and temporal (motion blur / DoF)
+// rendering, rolling shutter with scene motion during readout,
+// and lens flare composed over finished frames in every path
+// (one-shot, row-chunked jobs at assembly, observation streams).
+// Slice-1/2 renders without these combinations are unchanged;
+// flare_strength 0 remains the identity everywhere.
+
+pub fn camera3_slice() -> u64 { 3 }
+
+// --- Shared evaluation -------------------------------------------------------
+
+/// Evaluate animation/cloners/particles absolutely at `time` on a
+/// staged scene value (the temporal-frame contract).
+fn cam3_evaluate(mut s: Scene, time: f64, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>) -> bool {
+    if !time.is_finite() { return false }
+    if animation is .Some(id) {
+        if id >= s.animation_count() { return false }
+        if !s.evaluate_animation(s.revision(), id, time) { return false }
+    }
+    for i in 0..cloners.len() {
+        if cloners[i] >= s.cloner_count() { return false }
+        for j in 0..i {
+            if cloners[j] == cloners[i] { return false }
+        }
+        if !s.evaluate_cloner(s.revision(), cloners[i], time) { return false }
+    }
+    for i in 0..particles.len() {
+        if particles[i] >= s.particle_system_count() { return false }
+        for j in 0..i {
+            if particles[j] == particles[i] { return false }
+        }
+        if !s.particle_evaluate_to(s.revision(), particles[i], time) { return false }
+    }
+    true
+}
+
+/// Camera for a time: the evaluated stored asset when camera_id
+/// names one (animation channels reach the pixels), else the
+/// authored snapshot.
+fn cam3_camera_at(s: Scene, camera: PhysicalCamera, camera_id: Option<u64>) -> Option<PhysicalCamera> {
+    if camera_id is .Some(id) {
+        return s.scene_camera(id)
+    }
+    if camera.valid() { .Some(camera) } else { .None }
+}
+
+fn cam3_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+// --- Composition -------------------------------------------------------------
+
+/// Output dimensions for a dedicated camera output code
+/// (0 mono, 1 stereo_sbs, 2 stereo_tb, 3 anaglyph, 4 equirect,
+/// 5 equirect_stereo, 6 rolling_shutter) at per-eye settings.
+pub fn camera_output_dimensions(output: u64, width: u64, height: u64) -> (u64, u64) {
+    if output == 1 { return (width * 2, height) }
+    if output == 2 || output == 5 { return (width, height * 2) }
+    (width, height)
+}
+
+fn cam3_image_vertical(top: RenderImage, bottom: RenderImage) -> Option<RenderImage> {
+    if top.width != bottom.width { return .None }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    for i in 0..top.pixels.len() {
+        pixels.push(top.pixels[i])
+        coverage.push(top.coverage[i])
+    }
+    for i in 0..bottom.pixels.len() {
+        pixels.push(bottom.pixels[i])
+        coverage.push(bottom.coverage[i])
+    }
+    .Some(RenderImage {
+        revision: top.revision, width: top.width, height: top.height + bottom.height
+        samples: top.samples, seed: top.seed, pixels: pixels
+        coverage: coverage, display: top.display
+        particle_system_ids: []
+        particle_ids: []
+        particle_coverage: []
+        particle_identity_alpha: []
+    })
+}
+
+fn cam3_vec3_vertical(top: Vec<Vec3>, bottom: Vec<Vec3>) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    for i in 0..top.len() { out.push(top[i]) }
+    for i in 0..bottom.len() { out.push(bottom[i]) }
+    out
+}
+
+fn cam3_f64_vertical(top: Vec<f64>, bottom: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..top.len() { out.push(top[i]) }
+    for i in 0..bottom.len() { out.push(bottom[i]) }
+    out
+}
+
+fn cam3_u64_vertical(top: Vec<u64>, bottom: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..top.len() { out.push(top[i]) }
+    for i in 0..bottom.len() { out.push(bottom[i]) }
+    out
+}
+
+fn cam3_i64_vertical(top: Vec<i64>, bottom: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..top.len() { out.push(top[i]) }
+    for i in 0..bottom.len() { out.push(bottom[i]) }
+    out
+}
+
+/// Stack two GI images vertically (heights may differ: row bands
+/// and top-bottom stereo share this). Scalar totals add; the
+/// emissive-triangle census is a scene property, kept from top.
+pub fn compose_gi_vertical(top: GiImage, bottom: GiImage) -> Option<GiImage> {
+    if top.image.width != bottom.image.width { return .None }
+    if top.crypto_rank != bottom.crypto_rank { return .None }
+    if cam3_image_vertical(top.image.clone(), bottom.image.clone()) is .Some(image) {
+        let out = top.clone()
+        out.image = image
+        out.diffuse = cam3_vec3_vertical(top.diffuse, bottom.diffuse)
+        out.specular = cam3_vec3_vertical(top.specular, bottom.specular)
+        out.emission = cam3_vec3_vertical(top.emission, bottom.emission)
+        out.indirect = cam3_vec3_vertical(top.indirect, bottom.indirect)
+        out.volume = cam3_vec3_vertical(top.volume, bottom.volume)
+        out.variance = cam3_f64_vertical(top.variance, bottom.variance)
+        out.sample_counts = cam3_u64_vertical(top.sample_counts, bottom.sample_counts)
+        out.crypto_object_ids = cam3_i64_vertical(top.crypto_object_ids, bottom.crypto_object_ids)
+        out.crypto_object_coverage = cam3_f64_vertical(top.crypto_object_coverage, bottom.crypto_object_coverage)
+        out.crypto_material_ids = cam3_i64_vertical(top.crypto_material_ids, bottom.crypto_material_ids)
+        out.crypto_material_coverage = cam3_f64_vertical(top.crypto_material_coverage, bottom.crypto_material_coverage)
+        out.crypto_secondary_object_ids = cam3_i64_vertical(top.crypto_secondary_object_ids, bottom.crypto_secondary_object_ids)
+        out.crypto_secondary_object_coverage = cam3_f64_vertical(top.crypto_secondary_object_coverage, bottom.crypto_secondary_object_coverage)
+        out.crypto_secondary_material_ids = cam3_i64_vertical(top.crypto_secondary_material_ids, bottom.crypto_secondary_material_ids)
+        out.crypto_secondary_material_coverage = cam3_f64_vertical(top.crypto_secondary_material_coverage, bottom.crypto_secondary_material_coverage)
+        out.rays_traced = top.rays_traced + bottom.rays_traced
+        out.volume_steps = top.volume_steps + bottom.volume_steps
+        out.guided_bounces = top.guided_bounces + bottom.guided_bounces
+        return .Some(out)
+    }
+    .None
+}
+
+fn cam3_gi_side_by_side(left: GiImage, right: GiImage) -> Option<GiImage> {
+    if left.image.width != right.image.width || left.image.height != right.image.height { return .None }
+    if left.crypto_rank != right.crypto_rank { return .None }
+    let width = left.image.width
+    let height = left.image.height
+    let rank = left.crypto_rank
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    let diffuse: Vec<Vec3> = []
+    let specular: Vec<Vec3> = []
+    let emission: Vec<Vec3> = []
+    let indirect: Vec<Vec3> = []
+    let volume: Vec<Vec3> = []
+    let variance: Vec<f64> = []
+    let sample_counts: Vec<u64> = []
+    let crypto_object_ids: Vec<i64> = []
+    let crypto_object_coverage: Vec<f64> = []
+    let crypto_material_ids: Vec<i64> = []
+    let crypto_material_coverage: Vec<f64> = []
+    let secondary_object_ids: Vec<i64> = []
+    let secondary_object_coverage: Vec<f64> = []
+    let secondary_material_ids: Vec<i64> = []
+    let secondary_material_coverage: Vec<f64> = []
+    for y in 0..height {
+        for side in 0..2 {
+            for x in 0..width {
+                let i = y * width + x
+                pixels.push(if side == 0 { left.image.pixels[i] } else { right.image.pixels[i] })
+                coverage.push(if side == 0 { left.image.coverage[i] } else { right.image.coverage[i] })
+                diffuse.push(if side == 0 { left.diffuse[i] } else { right.diffuse[i] })
+                specular.push(if side == 0 { left.specular[i] } else { right.specular[i] })
+                emission.push(if side == 0 { left.emission[i] } else { right.emission[i] })
+                indirect.push(if side == 0 { left.indirect[i] } else { right.indirect[i] })
+                volume.push(if side == 0 { left.volume[i] } else { right.volume[i] })
+                variance.push((if side == 0 { left.variance[i] } else { right.variance[i] }))
+                sample_counts.push((if side == 0 { left.sample_counts[i] } else { right.sample_counts[i] }))
+                for r in 0..rank {
+                    let at = i * rank + r
+                    crypto_object_ids.push((if side == 0 { left.crypto_object_ids[at] } else { right.crypto_object_ids[at] }))
+                    crypto_object_coverage.push((if side == 0 { left.crypto_object_coverage[at] } else { right.crypto_object_coverage[at] }))
+                    crypto_material_ids.push((if side == 0 { left.crypto_material_ids[at] } else { right.crypto_material_ids[at] }))
+                    crypto_material_coverage.push((if side == 0 { left.crypto_material_coverage[at] } else { right.crypto_material_coverage[at] }))
+                    secondary_object_ids.push((if side == 0 { left.crypto_secondary_object_ids[at] } else { right.crypto_secondary_object_ids[at] }))
+                    secondary_object_coverage.push((if side == 0 { left.crypto_secondary_object_coverage[at] } else { right.crypto_secondary_object_coverage[at] }))
+                    secondary_material_ids.push((if side == 0 { left.crypto_secondary_material_ids[at] } else { right.crypto_secondary_material_ids[at] }))
+                    secondary_material_coverage.push((if side == 0 { left.crypto_secondary_material_coverage[at] } else { right.crypto_secondary_material_coverage[at] }))
+                }
+            }
+        }
+    }
+    let out = left.clone()
+    out.image = RenderImage {
+        revision: left.image.revision, width: width * 2, height: height
+        samples: left.image.samples, seed: left.image.seed, pixels: pixels
+        coverage: coverage, display: left.image.display
+        particle_system_ids: []
+        particle_ids: []
+        particle_coverage: []
+        particle_identity_alpha: []
+    }
+    out.diffuse = diffuse
+    out.specular = specular
+    out.emission = emission
+    out.indirect = indirect
+    out.volume = volume
+    out.variance = variance
+    out.sample_counts = sample_counts
+    out.crypto_object_ids = crypto_object_ids
+    out.crypto_object_coverage = crypto_object_coverage
+    out.crypto_material_ids = crypto_material_ids
+    out.crypto_material_coverage = crypto_material_coverage
+    out.crypto_secondary_object_ids = secondary_object_ids
+    out.crypto_secondary_object_coverage = secondary_object_coverage
+    out.crypto_secondary_material_ids = secondary_material_ids
+    out.crypto_secondary_material_coverage = secondary_material_coverage
+    out.rays_traced = left.rays_traced + right.rays_traced
+    out.volume_steps = left.volume_steps + right.volume_steps
+    out.guided_bounces = left.guided_bounces + right.guided_bounces
+    .Some(out)
+}
+
+fn cam3_mix(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x, y: b.y, z: b.z } }
+
+/// Compose a GI stereo pair. layout: 0 side-by-side, 1 top-bottom,
+/// 2 red/cyan anaglyph (components channel-mixed like the beauty,
+/// AOVs and cryptomatte from the left eye; partition preserved).
+pub fn compose_gi_pair(left: GiImage, right: GiImage, layout: u64) -> Option<GiImage> {
+    if layout == 0 { return cam3_gi_side_by_side(left, right) }
+    if layout == 1 { return compose_gi_vertical(left, right) }
+    if layout != 2 { return .None }
+    if left.image.width != right.image.width || left.image.height != right.image.height { return .None }
+    let out = left.clone()
+    let pixels: Vec<Pixel> = []
+    for i in 0..left.image.pixels.len() {
+        let pixel = left.image.pixels[i]
+        pixel.rgb = cam3_mix(left.image.pixels[i].rgb, right.image.pixels[i].rgb)
+        pixels.push(pixel)
+    }
+    out.image.pixels = pixels
+    let diffuse: Vec<Vec3> = []
+    let specular: Vec<Vec3> = []
+    let emission: Vec<Vec3> = []
+    let indirect: Vec<Vec3> = []
+    let volume: Vec<Vec3> = []
+    for i in 0..left.diffuse.len() {
+        diffuse.push(cam3_mix(left.diffuse[i], right.diffuse[i]))
+        specular.push(cam3_mix(left.specular[i], right.specular[i]))
+        emission.push(cam3_mix(left.emission[i], right.emission[i]))
+        indirect.push(cam3_mix(left.indirect[i], right.indirect[i]))
+        volume.push(cam3_mix(left.volume[i], right.volume[i]))
+    }
+    out.diffuse = diffuse
+    out.specular = specular
+    out.emission = emission
+    out.indirect = indirect
+    out.volume = volume
+    out.rays_traced = left.rays_traced + right.rays_traced
+    out.volume_steps = left.volume_steps + right.volume_steps
+    out.guided_bounces = left.guided_bounces + right.guided_bounces
+    .Some(out)
+}
+
+fn cam3_motion_pair(left: Vec<MotionVector>, right: Vec<MotionVector>, width: u64, height: u64, layout: u64) -> Option<Vec<MotionVector>> {
+    if left.len() != width * height || right.len() != width * height { return .None }
+    if layout == 2 { return .Some(left.clone()) }
+    let out: Vec<MotionVector> = []
+    if layout == 0 {
+        for y in 0..height {
+            for x in 0..width { out.push(left[y * width + x]) }
+            for x in 0..width { out.push(right[y * width + x]) }
+        }
+        return .Some(out)
+    }
+    if layout == 1 {
+        for i in 0..left.len() { out.push(left[i]) }
+        for i in 0..right.len() { out.push(right[i]) }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Compose a temporal stereo pair (beauty + motion AOV follow the
+/// same layout; anaglyph motion is the left eye's).
+pub fn compose_temporal_pair(left: TemporalImage, right: TemporalImage, layout: u64) -> Option<TemporalImage> {
+    let width = left.image.width
+    let height = left.image.height
+    if right.image.width != width || right.image.height != height { return .None }
+    let image: Option<RenderImage> = if layout == 0 {
+        compose_side_by_side(left.image.clone(), right.image.clone())
+    } else if layout == 1 {
+        cam3_image_vertical(left.image.clone(), right.image.clone())
+    } else if layout == 2 {
+        let pixels: Vec<Pixel> = []
+        for i in 0..left.image.pixels.len() {
+            let pixel = left.image.pixels[i]
+            pixel.rgb = Vec3 { x: left.image.pixels[i].rgb.x, y: right.image.pixels[i].rgb.y, z: right.image.pixels[i].rgb.z }
+            pixels.push(pixel)
+        }
+        let composed = left.image.clone()
+        composed.pixels = pixels
+        .Some(composed)
+    } else {
+        .None
+    }
+    if image is .Some(composed) {
+        if cam3_motion_pair(left.motion, right.motion, width, height, layout) is .Some(motion) {
+            let out = left.clone()
+            out.image = composed
+            out.motion = motion
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// Compose a temporal-GI stereo pair.
+pub fn compose_temporal_gi_pair(left: TemporalGiImage, right: TemporalGiImage, layout: u64) -> Option<TemporalGiImage> {
+    let width = left.gi.image.width
+    let height = left.gi.image.height
+    if right.gi.image.width != width || right.gi.image.height != height { return .None }
+    if compose_gi_pair(left.gi.clone(), right.gi.clone(), layout) is .Some(gi) {
+        if cam3_motion_pair(left.motion, right.motion, width, height, layout) is .Some(motion) {
+            let out = left.clone()
+            out.gi = gi
+            out.motion = motion
+            out.evaluated_paths = left.evaluated_paths + right.evaluated_paths
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+// --- Flare over finished frames ----------------------------------------------
+
+fn cam3_split_eyes(image: RenderImage, output: u64) -> Option<(RenderImage, RenderImage)> {
+    if output == 1 {
+        if image.width % 2 != 0 { return .None }
+        let half = image.width / 2
+        let left_pixels: Vec<Pixel> = []
+        let right_pixels: Vec<Pixel> = []
+        let left_coverage: Vec<f64> = []
+        let right_coverage: Vec<f64> = []
+        for y in 0..image.height {
+            for x in 0..half {
+                left_pixels.push(image.pixels[y * image.width + x])
+                left_coverage.push(image.coverage[y * image.width + x])
+            }
+            for x in 0..half {
+                right_pixels.push(image.pixels[y * image.width + half + x])
+                right_coverage.push(image.coverage[y * image.width + half + x])
+            }
+        }
+        let left = image.clone()
+        left.width = half
+        left.pixels = left_pixels
+        left.coverage = left_coverage
+        let right = image.clone()
+        right.width = half
+        right.pixels = right_pixels
+        right.coverage = right_coverage
+        return .Some((left, right))
+    }
+    if output == 2 || output == 5 {
+        if image.height % 2 != 0 { return .None }
+        let half = image.height / 2
+        let top = image.clone()
+        top.height = half
+        top.pixels = []
+        top.coverage = []
+        let bottom = image.clone()
+        bottom.height = half
+        bottom.pixels = []
+        bottom.coverage = []
+        for i in 0..half * image.width {
+            top.pixels.push(image.pixels[i])
+            top.coverage.push(image.coverage[i])
+        }
+        for i in half * image.width..image.pixels.len() {
+            bottom.pixels.push(image.pixels[i])
+            bottom.coverage.push(image.coverage[i])
+        }
+        return .Some((top, bottom))
+    }
+    .None
+}
+
+/// Apply lens flare to a finished dedicated-output frame exactly
+/// as the one-shot path does: per eye for stereo layouts (split,
+/// flare, recompose), whole-frame for mono/equirect/rolling.
+/// Anaglyph cannot be split after channel mixing, so it flares
+/// whole-frame (the one-shot anaglyph flares per eye before
+/// mixing; job/stream anaglyph therefore differs from one-shot
+/// only in ghost placement when flare is on — documented).
+pub fn apply_camera_output_flare(move image: RenderImage, output: u64, camera: PhysicalCamera) -> Option<RenderImage> {
+    if camera.flare_strength <= 0.0 { return .Some(image) }
+    if output == 1 || output == 2 || output == 5 {
+        if cam3_split_eyes(image.clone(), output) is .Some(eyes) {
+            if apply_lens_flare(move eyes.0, camera) is .Some(left) {
+                if apply_lens_flare(move eyes.1, camera) is .Some(right) {
+                    if output == 1 { return compose_side_by_side(left, right) }
+                    return cam3_image_vertical(left, right)
+                }
+            }
+            return .None
+        }
+        return .None
+    }
+    apply_lens_flare(move image, camera)
+}
+
+/// Flare a finished GI frame: the flare delta lands in the
+/// emission component so diffuse+specular+emission+volume still
+/// partitions the beauty exactly.
+pub fn apply_flare_to_gi(move gi: GiImage, output: u64, camera: PhysicalCamera) -> Option<GiImage> {
+    if camera.flare_strength <= 0.0 { return .Some(gi) }
+    if apply_camera_output_flare(gi.image.clone(), output, camera) is .Some(flared) {
+        for i in 0..flared.pixels.len() {
+            let delta = flared.pixels[i].rgb.sub(gi.image.pixels[i].rgb)
+            gi.emission[i] = gi.emission[i].add(delta)
+        }
+        gi.image = flared
+        return .Some(gi)
+    }
+    .None
+}
+
+// --- Stereo / 360 GI -----------------------------------------------------------
+
+/// Stereo GI: each eye path-traced through its physical camera
+/// (flare per eye, as the still stereo path), composed by layout.
+pub fn Scene.render_stereo_gi(s: Scene, camera: PhysicalCamera, baseline_m: f64, convergence_m: f64, layout: u64, aperture_samples: u64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>) -> Option<GiImage> {
+    if layout > 2 { return .None }
+    if camera.stereo_pair(baseline_m, convergence_m) is .Some(pair) {
+        if s.render_image_gi_physical(pair.0, aperture_samples, lights, settings, gi, portals) is .Some(left) {
+            if s.render_image_gi_physical(pair.1, aperture_samples, lights, settings, gi, portals) is .Some(right) {
+                return compose_gi_pair(left, right, layout)
+            }
+        }
+    }
+    .None
+}
+
+/// Stereo 360 GI: top-bottom equirect pair, each eye path-traced
+/// with spherical primary rays.
+pub fn Scene.render_equirect_stereo_gi(s: Scene, camera: PhysicalCamera, baseline_m: f64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>) -> Option<GiImage> {
+    if camera.stereo_pair(baseline_m, camera.focus_distance_m) is .Some(pair) {
+        if s.render_image_gi_equirect(pair.0, lights, settings, gi, portals) is .Some(left) {
+            if s.render_image_gi_equirect(pair.1, lights, settings, gi, portals) is .Some(right) {
+                return compose_gi_vertical(left, right)
+            }
+        }
+    }
+    .None
+}
+
+// --- Temporal stereo / 360 -----------------------------------------------------
+
+struct Cam3Hit {
+    valid: bool
+    object: u64
+    face: u64
+    u: f64
+    v: f64
+}
+
+fn cam3_center_hits(s: Scene, camera: PhysicalCamera, settings: RenderSettings, equirect: bool) -> Vec<Cam3Hit> {
+    let tree = s.object_hierarchy()
+    let hits: Vec<Cam3Hit> = []
+    for y in 0..settings.height {
+        for x in 0..settings.width {
+            let hit = Cam3Hit { valid: false, object: 0, face: 0, u: 0.0, v: 0.0 }
+            let ray = if equirect {
+                camera.equirect_ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5)
+            } else {
+                camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5)
+            }
+            if ray is .Some(found_ray) {
+                if s.trace_ray_tree(tree, found_ray, camera.near, camera.far) is .Some(found) {
+                    hit.valid = true
+                    hit.object = found.object
+                    hit.face = found.face
+                    hit.u = found.hit.u
+                    hit.v = found.hit.v
+                }
+            }
+            hits.push(hit)
+        }
+    }
+    hits
+}
+
+fn cam3_tracked_point(s: Scene, hit: Cam3Hit) -> Option<Vec3> {
+    if s.world_triangle(hit.object, hit.face) is .Some(triangle) {
+        let w = 1.0 - hit.u - hit.v
+        return .Some(triangle.a.scale(w).add(triangle.b.scale(hit.u)).add(triangle.c.scale(hit.v)))
+    }
+    .None
+}
+
+fn cam3_project_at(s: Scene, cam: PhysicalCamera, hit: Cam3Hit, equirect: bool, settings: RenderSettings) -> Option<(f64, f64)> {
+    if !hit.valid { return .None }
+    if cam3_tracked_point(s, hit) is .Some(point) {
+        if equirect {
+            return cam.equirect_project(point, settings.width, settings.height)
+        }
+        if cam.project(point, settings.width, settings.height) is .Some(p) {
+            return .Some((p.u, p.v))
+        }
+    }
+    .None
+}
+
+/// Motion AOV for a manual temporal render: tracked center points
+/// projected at shutter open vs close (equirect longitude wraps).
+fn cam3_motion(mut s: Scene, camera: PhysicalCamera, camera_id: Option<u64>, equirect: bool, settings: RenderSettings, temporal: TemporalSpec, center_time: f64, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>, hits: Vec<Cam3Hit>, time_varying: bool) -> Option<Vec<MotionVector>> {
+    let motion: Vec<MotionVector> = []
+    if temporal.shutter_seconds == 0.0 || !time_varying {
+        for i in 0..hits.len() {
+            motion.push(MotionVector { dx: 0.0, dy: 0.0, valid: hits[i].valid })
+        }
+        return .Some(motion)
+    }
+    if !cam3_evaluate(mut s, temporal.shutter_open(center_time), animation, cloners, particles) { return .None }
+    let open_camera = cam3_camera_at(s, camera, camera_id) ?? return .None
+    let open_points: Vec<Option<(f64, f64)>> = []
+    for i in 0..hits.len() {
+        open_points.push(cam3_project_at(s, open_camera, hits[i], equirect, settings))
+    }
+    if !cam3_evaluate(mut s, temporal.shutter_close(center_time), animation, cloners, particles) { return .None }
+    let close_camera = cam3_camera_at(s, camera, camera_id) ?? return .None
+    for i in 0..hits.len() {
+        let vector = MotionVector { dx: 0.0, dy: 0.0, valid: false }
+        if open_points[i] is .Some(open_uv) {
+            if cam3_project_at(s, close_camera, hits[i], equirect, settings) is .Some(close_uv) {
+                vector.dx = close_uv.0 - open_uv.0
+                if equirect {
+                    let w = settings.width.to_f64()
+                    if vector.dx > w / 2.0 { vector.dx -= w }
+                    if vector.dx < -w / 2.0 { vector.dx += w }
+                }
+                vector.dy = close_uv.1 - open_uv.1
+                vector.valid = true
+            }
+        }
+        motion.push(vector)
+    }
+    .Some(motion)
+}
+
+/// Average subframe stills over the center AOVs (rgb/coverage
+/// mean, lit/shadowed summed as in the mono temporal path).
+fn cam3_average_frames(center: RenderImage, frames: Vec<RenderImage>, evaluated_samples: u64) -> Option<RenderImage> {
+    if frames.len() == 0 { return .None }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    for i in 0..center.pixels.len() {
+        let sum = cam3_zero()
+        let cov = 0.0
+        let lit: u64 = 0
+        let shadowed: u64 = 0
+        for f in 0..frames.len() {
+            sum = sum.add(frames[f].pixels[i].rgb)
+            cov += frames[f].coverage[i]
+            lit += frames[f].pixels[i].lit
+            shadowed += frames[f].pixels[i].shadowed
+        }
+        let pixel = center.pixels[i]
+        pixel.rgb = sum.scale(1.0 / frames.len().to_f64())
+        pixel.lit = lit
+        pixel.shadowed = shadowed
+        pixels.push(pixel)
+        coverage.push(cov / frames.len().to_f64())
+    }
+    let out = center.clone()
+    out.pixels = pixels
+    out.coverage = coverage
+    out.samples = evaluated_samples
+    .Some(out)
+}
+
+/// Temporal equirect 360: scene/camera evaluated absolutely per
+/// subframe, spherical stills averaged (flare integrates per
+/// subframe), center AOVs, wrapped-longitude motion AOV.
+pub fn Scene.render_equirect_temporal(mut s: Scene, center_time: f64, camera: PhysicalCamera, camera_id: Option<u64>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>) -> Option<TemporalImage> {
+    if !temporal.valid() || !camera.valid() || !settings.valid() || !center_time.is_finite() { return .None }
+    if settings.width * settings.height * temporal.joint_samples(settings.samples) > 4194304 * 4 { return .None }
+    let time_varying = animation.is_some() || cloners.len() > 0 || particles.len() > 0 || camera_id.is_some()
+    if !cam3_evaluate(mut s, center_time, animation, cloners, particles) { return .None }
+    let center_camera = cam3_camera_at(s, camera, camera_id) ?? return .None
+    let center = s.render_equirect(center_camera, lights, settings) ?? return .None
+    let hits = cam3_center_hits(s, center_camera, settings, true)
+    let effective: u64 = if temporal.shutter_seconds == 0.0 || temporal.temporal_samples == 1 || !time_varying { 1 } else { temporal.temporal_samples }
+    let subframe_times: Vec<f64> = []
+    if effective == 1 {
+        subframe_times.push(center_time)
+    } else {
+        let all = temporal.subframe_times(center_time) ?? return .None
+        for i in 0..all.len() { subframe_times.push(all[i]) }
+    }
+    let evaluated = settings.samples * temporal.aperture_samples * effective
+    let image = center.clone()
+    if effective > 1 || temporal.aperture_samples > 1 {
+        let sub_settings = settings
+        sub_settings.samples = settings.samples * temporal.aperture_samples
+        let frames: Vec<RenderImage> = []
+        for sub in 0..subframe_times.len() {
+            if !cam3_evaluate(mut s, subframe_times[sub], animation, cloners, particles) { return .None }
+            let sub_camera = cam3_camera_at(s, camera, camera_id) ?? return .None
+            // Aperture samples have no lens to spread over in a
+            // spherical capture; they act as extra spatial samples
+            // (documented), keeping the joint budget honest.
+            let frame = s.render_equirect(sub_camera, lights, sub_settings) ?? return .None
+            frames.push(frame)
+        }
+        image = cam3_average_frames(center, frames, evaluated) ?? return .None
+    }
+    let motion = cam3_motion(mut s, camera, camera_id, true, settings, temporal, center_time, animation, cloners, particles, hits, time_varying) ?? return .None
+    .Some(TemporalImage {
+        image: image
+        motion: motion
+        center_time: center_time
+        shutter_open: temporal.shutter_open(center_time)
+        shutter_close: temporal.shutter_close(center_time)
+        temporal_samples: temporal.temporal_samples
+        aperture_samples: temporal.aperture_samples
+        subframe_times: subframe_times
+        evaluated_samples: evaluated
+    })
+}
+
+/// Temporal stereo: each eye is a mono temporal frame from the
+/// evaluated base camera's stereo pair. Camera-asset animation
+/// applies through the base camera at the center; per-subframe
+/// eye cameras derive from the center pair (documented).
+pub fn Scene.render_stereo_temporal(mut s: Scene, center_time: f64, camera: PhysicalCamera, camera_id: Option<u64>, baseline_m: f64, convergence_m: f64, layout: u64, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>) -> Option<TemporalImage> {
+    if layout > 2 { return .None }
+    if !cam3_evaluate(mut s, center_time, animation, cloners, particles) { return .None }
+    let base = cam3_camera_at(s, camera, camera_id) ?? return .None
+    if base.stereo_pair(baseline_m, convergence_m) is .Some(pair) {
+        let left_scene = s.clone()
+        let left = left_scene.render_temporal_frame_systems(center_time, pair.0, .None, lights, settings, temporal, animation, cloners, particles, .None) ?? return .None
+        let right_scene = s.clone()
+        let right = right_scene.render_temporal_frame_systems(center_time, pair.1, .None, lights, settings, temporal, animation, cloners, particles, .None) ?? return .None
+        return compose_temporal_pair(left, right, layout)
+    }
+    .None
+}
+
+/// Temporal stereo 360 (top-bottom equirect pair).
+pub fn Scene.render_equirect_stereo_temporal(mut s: Scene, center_time: f64, camera: PhysicalCamera, camera_id: Option<u64>, baseline_m: f64, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>) -> Option<TemporalImage> {
+    if !cam3_evaluate(mut s, center_time, animation, cloners, particles) { return .None }
+    let base = cam3_camera_at(s, camera, camera_id) ?? return .None
+    if base.stereo_pair(baseline_m, base.focus_distance_m) is .Some(pair) {
+        let left_scene = s.clone()
+        let left = left_scene.render_equirect_temporal(center_time, pair.0, .None, lights, settings, temporal, animation, cloners, particles) ?? return .None
+        let right_scene = s.clone()
+        let right = right_scene.render_equirect_temporal(center_time, pair.1, .None, lights, settings, temporal, animation, cloners, particles) ?? return .None
+        return compose_temporal_pair(left, right, 1)
+    }
+    .None
+}
+
+// --- Temporal GI stereo / 360 --------------------------------------------------
+
+fn cam3_average_gi(center: GiImage, frames: Vec<GiImage>) -> Option<GiImage> {
+    if frames.len() == 0 { return .None }
+    let n = frames.len().to_f64()
+    let out = center.clone()
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    let diffuse: Vec<Vec3> = []
+    let specular: Vec<Vec3> = []
+    let emission: Vec<Vec3> = []
+    let indirect: Vec<Vec3> = []
+    let volume: Vec<Vec3> = []
+    let variance: Vec<f64> = []
+    let sample_counts: Vec<u64> = []
+    for i in 0..center.image.pixels.len() {
+        let rgb = cam3_zero()
+        let cov = 0.0
+        let d = cam3_zero()
+        let sp = cam3_zero()
+        let em = cam3_zero()
+        let ind = cam3_zero()
+        let vol = cam3_zero()
+        let var = 0.0
+        let counts: u64 = 0
+        let lit: u64 = 0
+        let shadowed: u64 = 0
+        for f in 0..frames.len() {
+            rgb = rgb.add(frames[f].image.pixels[i].rgb)
+            cov += frames[f].image.coverage[i]
+            d = d.add(frames[f].diffuse[i])
+            sp = sp.add(frames[f].specular[i])
+            em = em.add(frames[f].emission[i])
+            ind = ind.add(frames[f].indirect[i])
+            vol = vol.add(frames[f].volume[i])
+            var += frames[f].variance[i]
+            counts += frames[f].sample_counts[i]
+            lit += frames[f].image.pixels[i].lit
+            shadowed += frames[f].image.pixels[i].shadowed
+        }
+        let pixel = center.image.pixels[i]
+        pixel.rgb = rgb.scale(1.0 / n)
+        pixel.lit = lit
+        pixel.shadowed = shadowed
+        pixels.push(pixel)
+        coverage.push(cov / n)
+        diffuse.push(d.scale(1.0 / n))
+        specular.push(sp.scale(1.0 / n))
+        emission.push(em.scale(1.0 / n))
+        indirect.push(ind.scale(1.0 / n))
+        volume.push(vol.scale(1.0 / n))
+        // Pooled variance of the subframe means (documented
+        // approximation of the temporal estimator variance).
+        variance.push(var / (n * n))
+        sample_counts.push(counts)
+    }
+    out.image.pixels = pixels
+    out.image.coverage = coverage
+    out.diffuse = diffuse
+    out.specular = specular
+    out.emission = emission
+    out.indirect = indirect
+    out.volume = volume
+    out.variance = variance
+    out.sample_counts = sample_counts
+    out.paths_per_pixel = center.paths_per_pixel * frames.len()
+    let rays: u64 = 0
+    let volume_steps: u64 = 0
+    let guided: u64 = 0
+    for f in 0..frames.len() {
+        rays += frames[f].rays_traced
+        volume_steps += frames[f].volume_steps
+        guided += frames[f].guided_bounces
+    }
+    out.rays_traced = rays
+    out.volume_steps = volume_steps
+    out.guided_bounces = guided
+    .Some(out)
+}
+
+/// Temporal GI equirect 360: subframe spherical GI averaged with
+/// component partition preserved, wrapped motion AOV, flare over
+/// the finished frame (delta in emission).
+pub fn Scene.render_equirect_temporal_gi(mut s: Scene, center_time: f64, camera: PhysicalCamera, camera_id: Option<u64>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>) -> Option<TemporalGiImage> {
+    if !temporal.valid() || !camera.valid() || !settings.valid() || !center_time.is_finite() { return .None }
+    let time_varying = animation.is_some() || cloners.len() > 0 || particles.len() > 0 || camera_id.is_some()
+    if !cam3_evaluate(mut s, center_time, animation, cloners, particles) { return .None }
+    let center_camera = cam3_camera_at(s, camera, camera_id) ?? return .None
+    let center = s.render_image_gi_equirect(center_camera, lights, settings, gi, portals) ?? return .None
+    let hits = cam3_center_hits(s, center_camera, settings, true)
+    let effective: u64 = if temporal.shutter_seconds == 0.0 || temporal.temporal_samples == 1 || !time_varying { 1 } else { temporal.temporal_samples }
+    let subframe_times: Vec<f64> = []
+    if effective == 1 {
+        subframe_times.push(center_time)
+    } else {
+        let all = temporal.subframe_times(center_time) ?? return .None
+        for i in 0..all.len() { subframe_times.push(all[i]) }
+    }
+    let result = center.clone()
+    if effective > 1 {
+        let frames: Vec<GiImage> = []
+        for sub in 0..subframe_times.len() {
+            if !cam3_evaluate(mut s, subframe_times[sub], animation, cloners, particles) { return .None }
+            let sub_camera = cam3_camera_at(s, camera, camera_id) ?? return .None
+            let frame = s.render_image_gi_equirect(sub_camera, lights, settings, gi, portals) ?? return .None
+            frames.push(frame)
+        }
+        result = cam3_average_gi(center, frames) ?? return .None
+    }
+    let motion = cam3_motion(mut s, camera, camera_id, true, settings, temporal, center_time, animation, cloners, particles, hits, time_varying) ?? return .None
+    let flared = apply_flare_to_gi(move result, 4, center_camera) ?? return .None
+    .Some(TemporalGiImage {
+        gi: flared
+        motion: motion
+        center_time: center_time
+        shutter_open: temporal.shutter_open(center_time)
+        shutter_close: temporal.shutter_close(center_time)
+        temporal_samples: temporal.temporal_samples
+        aperture_samples: temporal.aperture_samples
+        subframe_times: subframe_times
+        evaluated_paths: settings.samples * temporal.aperture_samples * gi.path_samples * effective
+    })
+}
+
+/// Temporal GI stereo: each eye a mono temporal GI frame.
+pub fn Scene.render_stereo_temporal_gi(mut s: Scene, center_time: f64, camera: PhysicalCamera, camera_id: Option<u64>, baseline_m: f64, convergence_m: f64, layout: u64, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>) -> Option<TemporalGiImage> {
+    if layout > 2 { return .None }
+    if !cam3_evaluate(mut s, center_time, animation, cloners, particles) { return .None }
+    let base = cam3_camera_at(s, camera, camera_id) ?? return .None
+    if base.stereo_pair(baseline_m, convergence_m) is .Some(pair) {
+        let left_scene = s.clone()
+        let left = left_scene.render_temporal_gi_frame_particles(center_time, pair.0, .None, lights, settings, temporal, gi, portals, animation, cloners, .None, particles) ?? return .None
+        let right_scene = s.clone()
+        let right = right_scene.render_temporal_gi_frame_particles(center_time, pair.1, .None, lights, settings, temporal, gi, portals, animation, cloners, .None, particles) ?? return .None
+        return compose_temporal_gi_pair(left, right, layout)
+    }
+    .None
+}
+
+/// Temporal GI stereo 360 (top-bottom).
+pub fn Scene.render_equirect_stereo_temporal_gi(mut s: Scene, center_time: f64, camera: PhysicalCamera, camera_id: Option<u64>, baseline_m: f64, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>) -> Option<TemporalGiImage> {
+    if !cam3_evaluate(mut s, center_time, animation, cloners, particles) { return .None }
+    let base = cam3_camera_at(s, camera, camera_id) ?? return .None
+    if base.stereo_pair(baseline_m, base.focus_distance_m) is .Some(pair) {
+        let left_scene = s.clone()
+        let left = left_scene.render_equirect_temporal_gi(center_time, pair.0, .None, lights, settings, temporal, gi, portals, animation, cloners, particles) ?? return .None
+        let right_scene = s.clone()
+        let right = right_scene.render_equirect_temporal_gi(center_time, pair.1, .None, lights, settings, temporal, gi, portals, animation, cloners, particles) ?? return .None
+        return compose_temporal_gi_pair(left, right, 1)
+    }
+    .None
+}
+
+// --- Rolling shutter with scene motion -----------------------------------------
+
+fn cam3_row_time(start_time: f64, readout_s: f64, y: u64, height: u64) -> f64 {
+    if height <= 1 { return start_time }
+    start_time + readout_s * y.to_f64() / (height - 1).to_f64()
+}
+
+/// Rolling shutter with scene motion: row y captures the scene
+/// evaluated at start_time + readout * y/(height-1) through the
+/// camera interpolated start->end at the same fraction, so moving
+/// subjects skew/wobble as a CMOS readout captures them (not just
+/// camera pan). readout 0 with start == end equals the still
+/// physical render at start_time, flare included.
+pub fn Scene.render_rolling_shutter_animated(s: Scene, start: PhysicalCamera, end: PhysicalCamera, start_time: f64, readout_s: f64, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
+    if !start.valid() || !end.valid() || !settings.valid() { return .None }
+    if !start_time.is_finite() || !readout_s.is_finite() || readout_s < 0.0 || readout_s > 3600.0 { return .None }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    for y in 0..settings.height {
+        let staged = s.clone()
+        let time = cam3_row_time(start_time, readout_s, y, settings.height)
+        if !cam3_evaluate(mut staged, time, animation, cloners, particles) { return .None }
+        let t = if settings.height <= 1 { 0.0 } else { y.to_f64() / (settings.height - 1).to_f64() }
+        let row_camera = lerp_camera(start, end, t)
+        if !row_camera.valid() { return .None }
+        if staged.render_physical_camera_rows(row_camera, lights, settings, y, y + 1) is .Some(row) {
+            for i in 0..row.pixels.len() {
+                pixels.push(row.pixels[i])
+                coverage.push(row.coverage[i])
+            }
+        } else {
+            return .None
+        }
+    }
+    let image = RenderImage {
+        revision: s.revision(), width: settings.width, height: settings.height
+        samples: settings.samples, seed: settings.seed, pixels: pixels
+        coverage: coverage
+        display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+        particle_system_ids: []
+        particle_ids: []
+        particle_coverage: []
+        particle_identity_alpha: []
+    }
+    if start.flare_strength > 0.0 {
+        return apply_lens_flare(move image, start)
+    }
+    .Some(image)
+}
+
+/// Rolling-shutter GI with scene motion (per-row path tracing at
+/// the row capture time; flare delta in emission).
+pub fn Scene.render_rolling_shutter_gi_animated(s: Scene, start: PhysicalCamera, end: PhysicalCamera, start_time: f64, readout_s: f64, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>, aperture_samples: u64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>) -> Option<GiImage> {
+    if !start.valid() || !end.valid() || !settings.valid() { return .None }
+    if !start_time.is_finite() || !readout_s.is_finite() || readout_s < 0.0 || readout_s > 3600.0 { return .None }
+    let assembled: Option<GiImage> = .None
+    for y in 0..settings.height {
+        let staged = s.clone()
+        let time = cam3_row_time(start_time, readout_s, y, settings.height)
+        if !cam3_evaluate(mut staged, time, animation, cloners, particles) { return .None }
+        let t = if settings.height <= 1 { 0.0 } else { y.to_f64() / (settings.height - 1).to_f64() }
+        let row_camera = lerp_camera(start, end, t)
+        row_camera.flare_strength = 0.0
+        if staged.render_image_gi_physical_rows(row_camera, aperture_samples, lights, settings, gi, portals, y, y + 1) is .Some(band) {
+            if assembled is .Some(acc) {
+                assembled = compose_gi_vertical(acc, band)
+                if assembled.is_none() { return .None }
+            } else {
+                assembled = .Some(band)
+            }
+        } else {
+            return .None
+        }
+    }
+    if assembled is .Some(result) {
+        result.image.revision = s.revision()
+        return apply_flare_to_gi(move result, 6, start)
+    }
+    .None
+}
+
+/// Rolling shutter + temporal exposure: each row is the row of a
+/// temporal frame centered at its capture time (motion blur over
+/// the shutter within the readout), motion AOV from the same row.
+pub fn Scene.render_rolling_shutter_temporal(s: Scene, start: PhysicalCamera, end: PhysicalCamera, center_time: f64, readout_s: f64, temporal: TemporalSpec, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<TemporalImage> {
+    if !start.valid() || !end.valid() || !settings.valid() || !temporal.valid() { return .None }
+    if !center_time.is_finite() || !readout_s.is_finite() || readout_s < 0.0 || readout_s > 3600.0 { return .None }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    let motion: Vec<MotionVector> = []
+    let start_time = center_time - readout_s / 2.0
+    for y in 0..settings.height {
+        let staged = s.clone()
+        let time = cam3_row_time(start_time, readout_s, y, settings.height)
+        let t = if settings.height <= 1 { 0.0 } else { y.to_f64() / (settings.height - 1).to_f64() }
+        let row_camera = lerp_camera(start, end, t)
+        row_camera.flare_strength = 0.0
+        if staged.render_temporal_frame_systems(time, row_camera, .None, lights, settings, temporal, animation, cloners, particles, .None) is .Some(frame) {
+            for x in 0..settings.width {
+                let i = y * settings.width + x
+                pixels.push(frame.image.pixels[i])
+                coverage.push(frame.image.coverage[i])
+                motion.push(frame.motion[i])
+            }
+        } else {
+            return .None
+        }
+    }
+    let image = RenderImage {
+        revision: s.revision(), width: settings.width, height: settings.height
+        samples: settings.samples * temporal.aperture_samples * temporal.temporal_samples
+        seed: settings.seed, pixels: pixels
+        coverage: coverage
+        display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+        particle_system_ids: []
+        particle_ids: []
+        particle_coverage: []
+        particle_identity_alpha: []
+    }
+    let flared = if start.flare_strength > 0.0 {
+        apply_lens_flare(move image, start) ?? return .None
+    } else {
+        image
+    }
+    .Some(TemporalImage {
+        image: move flared
+        motion: motion
+        center_time: center_time
+        shutter_open: start_time + temporal.shutter_open(0.0)
+        shutter_close: start_time + readout_s + temporal.shutter_close(0.0)
+        temporal_samples: temporal.temporal_samples
+        aperture_samples: temporal.aperture_samples
+        subframe_times: temporal.subframe_times(center_time) ?? [center_time]
+        evaluated_samples: settings.samples * temporal.aperture_samples * temporal.temporal_samples
+    })
+}
+
+/// Rolling shutter + temporal GI: per-row temporal GI band
+/// centered at the row capture time.
+pub fn Scene.render_rolling_shutter_temporal_gi(s: Scene, start: PhysicalCamera, end: PhysicalCamera, center_time: f64, readout_s: f64, temporal: TemporalSpec, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<TemporalGiImage> {
+    if !start.valid() || !end.valid() || !settings.valid() || !temporal.valid() { return .None }
+    if !center_time.is_finite() || !readout_s.is_finite() || readout_s < 0.0 || readout_s > 3600.0 { return .None }
+    let assembled: Option<GiImage> = .None
+    let motion: Vec<MotionVector> = []
+    let start_time = center_time - readout_s / 2.0
+    for y in 0..settings.height {
+        let staged = s.clone()
+        let time = cam3_row_time(start_time, readout_s, y, settings.height)
+        let t = if settings.height <= 1 { 0.0 } else { y.to_f64() / (settings.height - 1).to_f64() }
+        let row_camera = lerp_camera(start, end, t)
+        row_camera.flare_strength = 0.0
+        if staged.render_temporal_gi_rows_particles(time, row_camera, .None, lights, settings, temporal, gi, portals, animation, cloners, y, y + 1, .None, particles) is .Some(frame) {
+            for x in 0..settings.width {
+                motion.push(frame.motion[x])
+            }
+            if assembled is .Some(acc) {
+                assembled = compose_gi_vertical(acc, frame.gi)
+                if assembled.is_none() { return .None }
+            } else {
+                assembled = .Some(frame.gi)
+            }
+        } else {
+            return .None
+        }
+    }
+    if assembled is .Some(result) {
+        result.image.revision = s.revision()
+        let flared = apply_flare_to_gi(move result, 6, start) ?? return .None
+        return .Some(TemporalGiImage {
+            gi: flared
+            motion: motion
+            center_time: center_time
+            shutter_open: start_time + temporal.shutter_open(0.0)
+            shutter_close: start_time + readout_s + temporal.shutter_close(0.0)
+            temporal_samples: temporal.temporal_samples
+            aperture_samples: temporal.aperture_samples
+            subframe_times: temporal.subframe_times(center_time) ?? [center_time]
+            evaluated_paths: settings.samples * temporal.aperture_samples * gi.path_samples * temporal.temporal_samples
+        })
+    }
+    .None
+}
+
+// --- Output row bands for jobs -------------------------------------------------
+
+
+fn cam3_eye_band(s: Scene, output: u64, eye: PhysicalCamera, lights: Vec<RenderLight>, settings: RenderSettings, y0: u64, y1: u64) -> Option<RenderImage> {
+    if output == 5 {
+        return s.render_equirect_rows(eye, lights, settings, y0, y1)
+    }
+    s.render_physical_camera_rows(eye, lights, settings, y0, y1)
+}
+
+fn cam3_eye_band_gi(s: Scene, output: u64, eye: PhysicalCamera, aperture_samples: u64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, y0: u64, y1: u64) -> Option<GiImage> {
+    if output == 5 {
+        return s.render_image_gi_equirect_rows(eye, lights, settings, gi, portals, y0, y1)
+    }
+    s.render_image_gi_physical_rows(eye, aperture_samples, lights, settings, gi, portals, y0, y1)
+}
+
+/// Still row band [y0, y1) of a dedicated output frame, without
+/// flare (applied at assembly via apply_camera_output_flare).
+/// Non-rolling outputs evaluate the scene at `time`; rolling
+/// evaluates per row over the readout starting at `time`.
+pub fn Scene.render_camera_output_rows(s: Scene, camera: PhysicalCamera, output: u64, baseline_m: f64, convergence_m: f64, end_camera: PhysicalCamera, time: f64, readout_s: f64, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>, lights: Vec<RenderLight>, settings: RenderSettings, y0: u64, y1: u64) -> Option<RenderImage> {
+    let dims = camera_output_dimensions(output, settings.width, settings.height)
+    if y0 > y1 || y1 > dims.1 { return .None }
+    let plain = camera
+    plain.flare_strength = 0.0
+    if output == 6 {
+        let pixels: Vec<Pixel> = []
+        let coverage: Vec<f64> = []
+        for y in y0..y1 {
+            let staged = s.clone()
+            if !cam3_evaluate(mut staged, cam3_row_time(time, readout_s, y, settings.height), animation, cloners, particles) { return .None }
+            let t = if settings.height <= 1 { 0.0 } else { y.to_f64() / (settings.height - 1).to_f64() }
+            let row_camera = lerp_camera(plain, end_camera, t)
+            row_camera.flare_strength = 0.0
+            if staged.render_physical_camera_rows(row_camera, lights, settings, y, y + 1) is .Some(row) {
+                for i in 0..row.pixels.len() {
+                    pixels.push(row.pixels[i])
+                    coverage.push(row.coverage[i])
+                }
+            } else {
+                return .None
+            }
+        }
+        return .Some(RenderImage {
+            revision: s.revision(), width: settings.width, height: y1 - y0
+            samples: settings.samples, seed: settings.seed, pixels: pixels
+            coverage: coverage
+            display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+            particle_system_ids: []
+            particle_ids: []
+            particle_coverage: []
+            particle_identity_alpha: []
+        })
+    }
+    let staged = s.clone()
+    if !cam3_evaluate(mut staged, time, animation, cloners, particles) { return .None }
+    if output == 0 {
+        return staged.render_physical_camera_rows(plain, lights, settings, y0, y1)
+    }
+    if output == 4 {
+        return staged.render_equirect_rows(plain, lights, settings, y0, y1)
+    }
+    if plain.stereo_pair(baseline_m, convergence_m) is .Some(pair) {
+        if output == 1 {
+            let left = staged.render_physical_camera_rows(pair.0, lights, settings, y0, y1) ?? return .None
+            let right = staged.render_physical_camera_rows(pair.1, lights, settings, y0, y1) ?? return .None
+            return compose_side_by_side(left, right)
+        }
+        if output == 3 {
+            let left = staged.render_physical_camera_rows(pair.0, lights, settings, y0, y1) ?? return .None
+            let right = staged.render_physical_camera_rows(pair.1, lights, settings, y0, y1) ?? return .None
+            let pixels: Vec<Pixel> = []
+            for i in 0..left.pixels.len() {
+                let pixel = left.pixels[i]
+                pixel.rgb = Vec3 { x: left.pixels[i].rgb.x, y: right.pixels[i].rgb.y, z: right.pixels[i].rgb.z }
+                pixels.push(pixel)
+            }
+            let out = left.clone()
+            out.pixels = pixels
+            return .Some(out)
+        }
+        // Top-bottom layouts: band rows map to one eye, or span
+        // the seam (split into two sub-bands and stack).
+        let height = settings.height
+        if y1 <= height {
+            return cam3_eye_band(staged, output, pair.0, lights, settings, y0, y1)
+        }
+        if y0 >= height {
+            return cam3_eye_band(staged, output, pair.1, lights, settings, y0 - height, y1 - height)
+        }
+        let top = cam3_eye_band(staged.clone(), output, pair.0, lights, settings, y0, height) ?? return .None
+        let bottom = cam3_eye_band(staged, output, pair.1, lights, settings, 0, y1 - height) ?? return .None
+        return cam3_image_vertical(top, bottom)
+    }
+    .None
+}
+
+/// GI row band [y0, y1) of a dedicated output frame, without
+/// flare (applied at assembly via apply_flare_to_gi after any
+/// denoising). Temporal GI bands are handled by the job layer
+/// through the mono temporal-GI row path per eye where needed;
+/// this band is the still-GI path.
+pub fn Scene.render_camera_output_gi_rows(s: Scene, camera: PhysicalCamera, output: u64, baseline_m: f64, convergence_m: f64, end_camera: PhysicalCamera, time: f64, readout_s: f64, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>, aperture_samples: u64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, y0: u64, y1: u64) -> Option<GiImage> {
+    let dims = camera_output_dimensions(output, settings.width, settings.height)
+    if y0 > y1 || y1 > dims.1 { return .None }
+    let plain = camera
+    plain.flare_strength = 0.0
+    if output == 6 {
+        let assembled: Option<GiImage> = .None
+        for y in y0..y1 {
+            let staged = s.clone()
+            if !cam3_evaluate(mut staged, cam3_row_time(time, readout_s, y, settings.height), animation, cloners, particles) { return .None }
+            let t = if settings.height <= 1 { 0.0 } else { y.to_f64() / (settings.height - 1).to_f64() }
+            let row_camera = lerp_camera(plain, end_camera, t)
+            row_camera.flare_strength = 0.0
+            if staged.render_image_gi_physical_rows(row_camera, aperture_samples, lights, settings, gi, portals, y, y + 1) is .Some(band) {
+                if assembled is .Some(acc) {
+                    assembled = compose_gi_vertical(acc, band)
+                    if assembled.is_none() { return .None }
+                } else {
+                    assembled = .Some(band)
+                }
+            } else {
+                return .None
+            }
+        }
+        return assembled
+    }
+    let staged = s.clone()
+    if !cam3_evaluate(mut staged, time, animation, cloners, particles) { return .None }
+    if output == 0 {
+        return staged.render_image_gi_physical_rows(plain, aperture_samples, lights, settings, gi, portals, y0, y1)
+    }
+    if output == 4 {
+        return staged.render_image_gi_equirect_rows(plain, lights, settings, gi, portals, y0, y1)
+    }
+    if plain.stereo_pair(baseline_m, convergence_m) is .Some(pair) {
+        if output == 1 {
+            let left = staged.render_image_gi_physical_rows(pair.0, aperture_samples, lights, settings, gi, portals, y0, y1) ?? return .None
+            let right = staged.render_image_gi_physical_rows(pair.1, aperture_samples, lights, settings, gi, portals, y0, y1) ?? return .None
+            return compose_gi_pair(left, right, 0)
+        }
+        if output == 3 {
+            let left = staged.render_image_gi_physical_rows(pair.0, aperture_samples, lights, settings, gi, portals, y0, y1) ?? return .None
+            let right = staged.render_image_gi_physical_rows(pair.1, aperture_samples, lights, settings, gi, portals, y0, y1) ?? return .None
+            return compose_gi_pair(left, right, 2)
+        }
+        let height = settings.height
+        if y1 <= height {
+            return cam3_eye_band_gi(staged, output, pair.0, aperture_samples, lights, settings, gi, portals, y0, y1)
+        }
+        if y0 >= height {
+            return cam3_eye_band_gi(staged, output, pair.1, aperture_samples, lights, settings, gi, portals, y0 - height, y1 - height)
+        }
+        let top = cam3_eye_band_gi(staged.clone(), output, pair.0, aperture_samples, lights, settings, gi, portals, y0, height) ?? return .None
+        let bottom = cam3_eye_band_gi(staged, output, pair.1, aperture_samples, lights, settings, gi, portals, 0, y1 - height) ?? return .None
+        return compose_gi_vertical(top, bottom)
+    }
+    .None
+}
+
+/// Row band of temporal GI equirect (job chunking): same
+/// subframe averaging as the full frame, AOV/motion rows only.
+pub fn Scene.render_equirect_temporal_gi_rows(mut s: Scene, center_time: f64, camera: PhysicalCamera, camera_id: Option<u64>, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>, y0: u64, y1: u64) -> Option<TemporalGiImage> {
+    if y0 >= y1 || y1 > settings.height { return .None }
+    if s.render_equirect_temporal_gi(center_time, camera, camera_id, lights, settings, temporal, gi, portals, animation, cloners, particles) is .Some(frame) {
+        // Band extraction from the deterministic full frame:
+        // subframe evaluation is absolute, so bands assemble
+        // identically to the one-shot frame. (Flare was applied
+        // to the full frame; job callers strip flare first and
+        // flare at assembly.)
+        let pixels: Vec<Pixel> = []
+        let coverage: Vec<f64> = []
+        let diffuse: Vec<Vec3> = []
+        let specular: Vec<Vec3> = []
+        let emission: Vec<Vec3> = []
+        let indirect: Vec<Vec3> = []
+        let volume: Vec<Vec3> = []
+        let variance: Vec<f64> = []
+        let sample_counts: Vec<u64> = []
+        let crypto_object_ids: Vec<i64> = []
+        let crypto_object_coverage: Vec<f64> = []
+        let crypto_material_ids: Vec<i64> = []
+        let crypto_material_coverage: Vec<f64> = []
+        let secondary_object_ids: Vec<i64> = []
+        let secondary_object_coverage: Vec<f64> = []
+        let secondary_material_ids: Vec<i64> = []
+        let secondary_material_coverage: Vec<f64> = []
+        let motion: Vec<MotionVector> = []
+        let rank = frame.gi.crypto_rank
+        for y in y0..y1 {
+            for x in 0..settings.width {
+                let i = y * settings.width + x
+                pixels.push(frame.gi.image.pixels[i])
+                coverage.push(frame.gi.image.coverage[i])
+                diffuse.push(frame.gi.diffuse[i])
+                specular.push(frame.gi.specular[i])
+                emission.push(frame.gi.emission[i])
+                indirect.push(frame.gi.indirect[i])
+                volume.push(frame.gi.volume[i])
+                variance.push(frame.gi.variance[i])
+                sample_counts.push(frame.gi.sample_counts[i])
+                motion.push(frame.motion[i])
+                for r in 0..rank {
+                    let at = i * rank + r
+                    crypto_object_ids.push(frame.gi.crypto_object_ids[at])
+                    crypto_object_coverage.push(frame.gi.crypto_object_coverage[at])
+                    crypto_material_ids.push(frame.gi.crypto_material_ids[at])
+                    crypto_material_coverage.push(frame.gi.crypto_material_coverage[at])
+                    secondary_object_ids.push(frame.gi.crypto_secondary_object_ids[at])
+                    secondary_object_coverage.push(frame.gi.crypto_secondary_object_coverage[at])
+                    secondary_material_ids.push(frame.gi.crypto_secondary_material_ids[at])
+                    secondary_material_coverage.push(frame.gi.crypto_secondary_material_coverage[at])
+                }
+            }
+        }
+        let out = frame.clone()
+        out.gi.image.height = y1 - y0
+        out.gi.image.pixels = pixels
+        out.gi.image.coverage = coverage
+        out.gi.diffuse = diffuse
+        out.gi.specular = specular
+        out.gi.emission = emission
+        out.gi.indirect = indirect
+        out.gi.volume = volume
+        out.gi.variance = variance
+        out.gi.sample_counts = sample_counts
+        out.gi.crypto_object_ids = crypto_object_ids
+        out.gi.crypto_object_coverage = crypto_object_coverage
+        out.gi.crypto_material_ids = crypto_material_ids
+        out.gi.crypto_material_coverage = crypto_material_coverage
+        out.gi.crypto_secondary_object_ids = secondary_object_ids
+        out.gi.crypto_secondary_object_coverage = secondary_object_coverage
+        out.gi.crypto_secondary_material_ids = secondary_material_ids
+        out.gi.crypto_secondary_material_coverage = secondary_material_coverage
+        out.motion = motion
+        return .Some(out)
+    }
+    .None
+}
+
+/// Temporal-GI row band of a dedicated output frame, flare
+/// stripped (job assembly flares once after denoising).
+pub fn Scene.render_camera_output_temporal_gi_rows(s: Scene, camera: PhysicalCamera, camera_id: Option<u64>, output: u64, baseline_m: f64, convergence_m: f64, end_camera: PhysicalCamera, center_time: f64, readout_s: f64, temporal: TemporalSpec, gi: GiSettings, portals: Vec<GiPortal>, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>, lights: Vec<RenderLight>, settings: RenderSettings, y0: u64, y1: u64) -> Option<TemporalGiImage> {
+    let dims = camera_output_dimensions(output, settings.width, settings.height)
+    if y0 >= y1 || y1 > dims.1 { return .None }
+    let plain = camera
+    plain.flare_strength = 0.0
+    if output == 4 {
+        let staged = s.clone()
+        return staged.render_equirect_temporal_gi_rows(center_time, plain, camera_id, lights, settings, temporal, gi, portals, animation, cloners, particles, y0, y1)
+    }
+    if output == 6 {
+        let assembled: Option<GiImage> = .None
+        let motion: Vec<MotionVector> = []
+        let start_time = center_time - readout_s / 2.0
+        for y in y0..y1 {
+            let staged = s.clone()
+            let time = cam3_row_time(start_time, readout_s, y, settings.height)
+            let t = if settings.height <= 1 { 0.0 } else { y.to_f64() / (settings.height - 1).to_f64() }
+            let row_camera = lerp_camera(plain, end_camera, t)
+            row_camera.flare_strength = 0.0
+            if staged.render_temporal_gi_rows_particles(time, row_camera, .None, lights, settings, temporal, gi, portals, animation, cloners, y, y + 1, .None, particles) is .Some(frame) {
+                for x in 0..settings.width { motion.push(frame.motion[x]) }
+                if assembled is .Some(acc) {
+                    assembled = compose_gi_vertical(acc, frame.gi)
+                    if assembled.is_none() { return .None }
+                } else {
+                    assembled = .Some(frame.gi)
+                }
+            } else {
+                return .None
+            }
+        }
+        if assembled is .Some(result) {
+            return .Some(TemporalGiImage {
+                gi: result
+                motion: motion
+                center_time: center_time
+                shutter_open: start_time + temporal.shutter_open(0.0)
+                shutter_close: start_time + readout_s + temporal.shutter_close(0.0)
+                temporal_samples: temporal.temporal_samples
+                aperture_samples: temporal.aperture_samples
+                subframe_times: temporal.subframe_times(center_time) ?? [center_time]
+                evaluated_paths: settings.samples * temporal.aperture_samples * gi.path_samples * temporal.temporal_samples
+            })
+        }
+        return .None
+    }
+    if plain.stereo_pair(baseline_m, convergence_m) is .Some(pair) {
+        if output == 1 || output == 3 {
+            let left_scene = s.clone()
+            let left = left_scene.render_temporal_gi_rows_particles(center_time, pair.0, .None, lights, settings, temporal, gi, portals, animation, cloners, y0, y1, .None, particles) ?? return .None
+            let right_scene = s.clone()
+            let right = right_scene.render_temporal_gi_rows_particles(center_time, pair.1, .None, lights, settings, temporal, gi, portals, animation, cloners, y0, y1, .None, particles) ?? return .None
+            return compose_temporal_gi_pair(left, right, if output == 1 { 0 } else { 2 })
+        }
+        // Top-bottom (2 stereo, 5 equirect stereo).
+        let height = settings.height
+        if y1 <= height {
+            if output == 5 {
+                let staged = s.clone()
+                return staged.render_equirect_temporal_gi_rows(center_time, pair.0, .None, lights, settings, temporal, gi, portals, animation, cloners, particles, y0, y1)
+            }
+            let staged = s.clone()
+            return staged.render_temporal_gi_rows_particles(center_time, pair.0, .None, lights, settings, temporal, gi, portals, animation, cloners, y0, y1, .None, particles)
+        }
+        if y0 >= height {
+            if output == 5 {
+                let staged = s.clone()
+                return staged.render_equirect_temporal_gi_rows(center_time, pair.1, .None, lights, settings, temporal, gi, portals, animation, cloners, particles, y0 - height, y1 - height)
+            }
+            let staged = s.clone()
+            return staged.render_temporal_gi_rows_particles(center_time, pair.1, .None, lights, settings, temporal, gi, portals, animation, cloners, y0 - height, y1 - height, .None, particles)
+        }
+        let top_scene = s.clone()
+        let top = if output == 5 {
+            top_scene.render_equirect_temporal_gi_rows(center_time, pair.0, .None, lights, settings, temporal, gi, portals, animation, cloners, particles, y0, height)
+        } else {
+            top_scene.render_temporal_gi_rows_particles(center_time, pair.0, .None, lights, settings, temporal, gi, portals, animation, cloners, y0, height, .None, particles)
+        } ?? return .None
+        let bottom_scene = s.clone()
+        let bottom = if output == 5 {
+            bottom_scene.render_equirect_temporal_gi_rows(center_time, pair.1, .None, lights, settings, temporal, gi, portals, animation, cloners, particles, 0, y1 - height)
+        } else {
+            bottom_scene.render_temporal_gi_rows_particles(center_time, pair.1, .None, lights, settings, temporal, gi, portals, animation, cloners, 0, y1 - height, .None, particles)
+        } ?? return .None
+        if compose_gi_vertical(top.gi.clone(), bottom.gi.clone()) is .Some(gi_image) {
+            let motion: Vec<MotionVector> = []
+            for i in 0..top.motion.len() { motion.push(top.motion[i]) }
+            for i in 0..bottom.motion.len() { motion.push(bottom.motion[i]) }
+            let out = top.clone()
+            out.gi = gi_image
+            out.motion = motion
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+pub fn TemporalGiImage.motion_valid_count(frame: TemporalGiImage) -> u64 {
+    let count: u64 = 0
+    for i in 0..frame.motion.len() {
+        if frame.motion[i].valid { count += 1 }
+    }
+    count
+}
+
+pub fn TemporalGiImage.max_motion_px(frame: TemporalGiImage) -> f64 {
+    let worst = 0.0
+    for i in 0..frame.motion.len() {
+        if frame.motion[i].valid {
+            let magnitude = frame.motion[i].magnitude()
+            if magnitude > worst { worst = magnitude }
+        }
+    }
+    worst
+}

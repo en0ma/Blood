@@ -643,6 +643,11 @@ struct StreamState {
     priv bytes_total: u64
     priv manifest_produced: bool
     priv error_reason: str
+    // Finished frame cache for flare / camera_output observe
+    // streams (M17 slice 3): flare is image-space, so the pinned
+    // frame renders once and row chunks slice it. Not journaled;
+    // recomputed deterministically after restore.
+    priv cached_image: Option<RenderImage>
 }
 
 fn stream_conflict(reason: str) -> ProtocolError {
@@ -778,10 +783,12 @@ fn stream_open(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64
             // Slice 3 (#171): temporal, GI (incl. in-path
             // volumetrics), still volume compositing and particle
             // observation streams chunk by rows like jobs do.
-            // Denoising needs the assembled frame and camera_output
-            // is a whole-frame transform, so both stay one-shot.
-            if request.camera_output != 0 {
-                return (.None, .Some(invalid_params("camera_output observation streams are not chunked; run observe.buffers one-shot")))
+            // Slice 3 (#160): still camera_output and flare
+            // streams slice the finished frame. Denoising needs
+            // the assembled frame; camera_output combined with
+            // temporal/GI/volumes/particles stays one-shot.
+            if request.camera_output != 0 && (render_request_temporal(request.clone()) || render_request_gi(request.clone()) || request.volumes || request.particles.len() > 0) {
+                return (.None, .Some(invalid_params("camera_output streams combined with temporal/GI/volumes/particles are not chunked; run observe.buffers one-shot or a render job")))
             }
             if request.gi_denoise || request.gi_temporal_denoise {
                 return (.None, .Some(invalid_params("denoised observation streams need the assembled frame; run observe.buffers one-shot or a render job")))
@@ -803,7 +810,7 @@ fn stream_open(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64
                     }
                 } else { return (.None, .Some(invalid_params("buffers must be an array"))) }
             }
-            units_total = request.settings.height
+            units_total = camera_output_dimensions(request.camera_output, request.settings.width, request.settings.height).1
         } else { return (.None, .Some(rejected("observe request rejected"))) }
     } else {
         let decoded = decode_sequence_request(pinned, inner.clone())
@@ -858,6 +865,7 @@ fn stream_open(mut session: ProtocolSession, slot_at: u64, branch_at: Option<u64
         bytes_total: 0
         manifest_produced: false
         error_reason: ""
+        cached_image: .None
     }
     session.next_stream_handle += 1
     session.streams.push(stream.clone())
@@ -1086,11 +1094,57 @@ fn stream_produce_chunk(mut session: ProtocolSession, at: u64) -> Option<Json> {
         if decoded.0 is .Some(request) {
             let y0 = stream.units_done
             let y1 = y0 + take
-            if stream_observe_band(stream.pinned, stream.params.clone(),
-                                   request.clone(), y0, y1) is .Some(band) {
-                let image = band.0
-                let gi_image = band.1
-                let motion = band.2
+            // Flare / dedicated outputs: render the finished
+            // pinned frame once, cache it, slice row chunks
+            // (identical to one-shot observe.buffers).
+            let needs_finished = request.camera_output != 0
+            if request.physical is .Some(physical) {
+                if physical.flare_strength > 0.0 { needs_finished = true }
+            }
+            if needs_finished && session.streams[at].cached_image.is_none() {
+                if request.physical is .Some(physical) {
+                    let convergence = physical.focus_distance_m
+                    if request.stereo_convergence_m is .Some(value) { convergence = value }
+                    let end_camera = physical
+                    if request.rolling_camera_end is .Some(decoded) { end_camera = decoded }
+                    let dims = camera_output_dimensions(request.camera_output, request.settings.width, request.settings.height)
+                    if stream.pinned.render_camera_output_rows(physical, request.camera_output, request.stereo_baseline_m, convergence, end_camera, request.time, physical.rolling_readout_s, request.animation, request.cloners.clone(), request.particles.clone(), request.lights.clone(), request.settings, 0, dims.1) is .Some(band) {
+                        if apply_camera_output_flare(move band, request.camera_output, physical) is .Some(finished) {
+                            session.streams[at].cached_image = .Some(finished)
+                        }
+                    }
+                }
+            }
+            let rows: Option<RenderImage> = if needs_finished {
+                if session.streams[at].cached_image is .Some(finished) {
+                    let pixels: Vec<Pixel> = []
+                    let coverage: Vec<f64> = []
+                    for y in y0..y1 {
+                        for x in 0..finished.width {
+                            pixels.push(finished.pixels[y * finished.width + x])
+                            coverage.push(finished.coverage[y * finished.width + x])
+                        }
+                    }
+                    let band = finished.clone()
+                    band.height = y1 - y0
+                    band.pixels = pixels
+                    band.coverage = coverage
+                    .Some(band)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let band: Option<(RenderImage, Option<GiImage>, Vec<MotionVector>)> = if needs_finished {
+                if rows is .Some(image) { .Some((image, .None, [])) } else { .None }
+            } else {
+                stream_observe_band(stream.pinned, stream.params.clone(), request.clone(), y0, y1)
+            }
+            if band is .Some(resolved) {
+                let image = resolved.0
+                let gi_image = resolved.1
+                let motion = resolved.2
                 let wanted: Vec<str> = ["object_ids", "depths", "rgb", "coverage"]
                 if stream.params.clone().field("buffers") is .Some(v) {
                     if v.as_array() is .Some(items) {
@@ -1189,7 +1243,7 @@ fn stream_produce_chunk(mut session: ProtocolSession, at: u64) -> Option<Json> {
                     JsonField { key: "stream", value: json_number(stream.handle) }
                     JsonField { key: "y0", value: json_number(y0) }
                     JsonField { key: "y1", value: json_number(y1) }
-                    JsonField { key: "width", value: json_number(request.settings.width) }
+                    JsonField { key: "width", value: json_number(camera_output_dimensions(request.camera_output, request.settings.width, request.settings.height).0) }
                     JsonField { key: "buffers", value: Json.Object(buffers) }
                 ]))
             }
@@ -2280,6 +2334,7 @@ fn execute_session_restore(mut session: ProtocolSession, params: Json) -> (Optio
                 bytes_total: journal_u64(raw_stream.clone(), "bytes_total") ?? 0
                 manifest_produced: manifest_produced
                 error_reason: journal_text(raw_stream.clone(), "error_reason") ?? ""
+                cached_image: .None
             })
         }
         if open_streams > stream_max_streams() {
