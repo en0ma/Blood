@@ -554,3 +554,8 @@ protocol version 0.2:
 - Plugin records are data-only: no plugin code execution, signing,
   or marketplace. Cost is deterministic work counters, not
   wall-clock or billing.
+
+`attribute.evaluated` (read-only) reports named channels for
+evaluated/subdivided geometry derived from cage channels without
+baking, with subdivision level, evaluated counts and a channel-set
+digest; cage channels stay editable while subdivided.
