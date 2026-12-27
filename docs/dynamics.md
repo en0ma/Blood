@@ -116,3 +116,4 @@ bit-identical (M29 simulation shot, `docs/simulation-shot.md`).
   awake one is treated as static until struck.
 - Capsule inertia and capsule–box contact points are approximations.
 - No soft bodies, cloth or fluids in this world (M09/M21–M23).
+
