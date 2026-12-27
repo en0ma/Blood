@@ -1,0 +1,1245 @@
+namespace spatial
+
+// M39 agent productivity and creative iteration (issue #278).
+//
+// Declarative assemblies, screen-space placement constraints,
+// revision-bound summaries/deltas, bounded candidate exploration and
+// three-way parameter-group merge, as stateless descriptors in the
+// style of M35: the agent supplies the assembly / constraints /
+// candidate axes as data, the engine validates, compiles, solves,
+// estimates and reports. Nothing here mutates the scene: compilation
+// emits the registry operations the agent would run (with local
+// $name references), placement solving happens in descriptor space
+// (the branch the agent then commits once under a revision guard),
+// and candidate ratings stay external -- contact sheets carry raw
+// measurements and an empty rubric slot, never an engine score.
+//
+// Hard rules, never relaxed silently: locked parameters, locked
+// instances, locked subjects and locked anchors are never overridden;
+// contradictory requirements report infeasibility with the closest
+// achievable residual instead of a quietly weakened answer; invalid
+// input rejects atomically with the offending path named.
+
+pub fn productivity_version() -> str { "m39-productivity/1" }
+pub fn productivity_max_parameters() -> u64 { 64 }
+pub fn productivity_max_instances() -> u64 { 256 }
+pub fn productivity_max_axes() -> u64 { 6 }
+pub fn productivity_max_candidates() -> u64 { 64 }
+pub fn productivity_max_page() -> u64 { 128 }
+
+// Scale factor that takes a subject from its current image-height
+// fraction to the target fraction. .None outside (0, 1].
+pub fn placement_scale_for_height(current: f64, target: f64)
+    -> Option<f64> {
+    if !current.is_finite() || !target.is_finite() { return .None }
+    if current <= 0.0 || current > 1.0 || target <= 0.0 || target > 1.0 {
+        return .None
+    }
+    .Some(target / current)
+}
+
+// Deterministic candidate enumeration cap: cartesian size of the
+// axes, saturated at the candidate ceiling plus one so callers can
+// tell "exactly at the cap" from "over the cap".
+pub fn candidate_space_size(counts: Vec<u64>) -> u64 {
+    let total: u64 = 1
+    for count in counts {
+        if count == 0 { return 0 }
+        total = total * count
+        if total > productivity_max_candidates() {
+            return productivity_max_candidates() + 1
+        }
+    }
+    total
+}
+
+fn prod_field(value: Json, key: str) -> Json {
+    value.clone().field(key) ?? Json.Null
+}
+
+fn prod_arr(value: Json, key: str) -> Vec<Json> {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_array() is .Some(items) { return items }
+    }
+    []
+}
+
+fn prod_text(value: Json, key: str) -> str {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_text() is .Some(text) { return text }
+    }
+    ""
+}
+
+fn prod_bool(value: Json, key: str) -> bool {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_bool() is .Some(flag) { return flag }
+    }
+    false
+}
+
+fn prod_num(value: Json, key: str, fallback: f64) -> f64 {
+    if value.clone().field(key) is .Some(found) {
+        if finite_number(found) is .Some(n) { return n }
+    }
+    fallback
+}
+
+fn prod_text_list(move value: Json) -> Option<Vec<str>> {
+    let items = value.as_array() ?? return .None
+    let out: Vec<str> = []
+    for item in items {
+        let text = item.clone().as_text() ?? return .None
+        out.push(text)
+    }
+    .Some(out)
+}
+
+fn prod_contains(list: Vec<str>, name: str) -> bool {
+    for entry in list {
+        if entry == name { return true }
+    }
+    false
+}
+
+fn prod_sorted_unique(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in list {
+        if !prod_contains(out.clone(), entry.clone()) { out.push(entry.clone()) }
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        let j = i + 1
+        while j < out.len() {
+            if out[j] < out[i] {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn prod_texts_json(list: Vec<str>) -> Json {
+    let out: Vec<Json> = []
+    for entry in list { out.push(Json.Text(entry.clone())) }
+    Json.Array(out)
+}
+
+fn prod_same_json(a: Json, b: Json) -> bool {
+    a.clone().encode() == b.clone().encode()
+}
+
+// Cycle check over a name -> dependency-names graph. Returns the
+// cycle as a name list (first name repeated at the end), or empty.
+fn prod_find_cycle(names: Vec<str>, deps: Vec<Vec<str>>) -> Vec<str> {
+    let state: Vec<u64> = []
+    for _ in names { state.push(0) }
+    let stack: Vec<str> = []
+    for start in 0..names.len() {
+        if state[start] != 0 { continue }
+        // Iterative DFS with an explicit path stack.
+        let work: Vec<(u64, u64)> = [(start, 0)]
+        while work.len() > 0 {
+            let top = work[work.len() - 1]
+            let node = top.0
+            if top.1 == 0 {
+                if state[node] == 2 {
+                    let _popped = work.pop() ?? (0, 0)
+                    continue
+                }
+                if state[node] == 1 {
+                    // Back edge into the current path: report cycle.
+                    let cycle: Vec<str> = []
+                    let seen = false
+                    for entry in stack {
+                        if entry == names[node] { seen = true }
+                        if seen { cycle.push(entry.clone()) }
+                    }
+                    cycle.push(names[node].clone())
+                    return cycle
+                }
+                state[node] = 1
+                stack.push(names[node].clone())
+            }
+            if top.1 < deps[node].len() {
+                work[work.len() - 1] = (node, top.1 + 1)
+                let dep_name = deps[node][top.1].clone()
+                let dep_index: u64 = 0
+                let found = false
+                for k in 0..names.len() {
+                    if names[k] == dep_name { dep_index = k; found = true }
+                }
+                if found { work.push((dep_index, 0)) }
+            } else {
+                state[node] = 2
+                if stack.len() > 0 { let _popped_name = stack.pop() ?? "" }
+                let _popped = work.pop() ?? (0, 0)
+            }
+        }
+    }
+    []
+}
+
+// Topological order (dependencies first), deterministic: among ready
+// nodes the earliest declared wins. Caller checks cycles first.
+fn prod_topo_order(names: Vec<str>, deps: Vec<Vec<str>>) -> Vec<u64> {
+    let done: Vec<bool> = []
+    for _ in names { done.push(false) }
+    let order: Vec<u64> = []
+    while order.len() < names.len() {
+        let progressed = false
+        for i in 0..names.len() {
+            if done[i] { continue }
+            let ready = true
+            for dep in deps[i] {
+                for k in 0..names.len() {
+                    if names[k] == dep && !done[k] { ready = false }
+                }
+            }
+            if ready {
+                done[i] = true
+                order.push(i)
+                progressed = true
+            }
+        }
+        if !progressed { break }
+    }
+    order
+}
+
+fn prod_param_value_ok(kind: str, value: Json, has_min: bool, min: f64,
+                       has_max: bool, max: f64) -> Option<str> {
+    if kind == "number" {
+        let n = finite_number(value.clone()) ?? return .Some("expected a finite number")
+        if has_min && n < min { return .Some("below declared minimum ${min}") }
+        if has_max && n > max { return .Some("above declared maximum ${max}") }
+        return .None
+    }
+    if kind == "bool" {
+        if value.clone().as_bool().is_none() { return .Some("expected a bool") }
+        return .None
+    }
+    if kind == "text" {
+        if value.clone().as_text().is_none() { return .Some("expected text") }
+        return .None
+    }
+    .Some("unknown parameter kind ${kind}")
+}
+
+fn prod_template_method(template: str) -> Option<str> {
+    if template == "box" { return .Some("object.create_box") }
+    if template == "plane" { return .Some("object.create_plane") }
+    if template == "spline" { return .Some("spline.create") }
+    if template == "text" { return .Some("text.create") }
+    if template == "duplicate" { return .Some("object.duplicate") }
+    .None
+}
+
+// --- assembly.compile ---------------------------------------------------
+
+fn execute_assembly_compile(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(),
+        ["expected_revision", "assembly", "budget"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let assembly = prod_field(params.clone(), "assembly")
+    if assembly.clone().keys().len() == 0 {
+        return (.None, .Some(invalid_params("assembly object is required")))
+    }
+    let name = prod_text(assembly.clone(), "name")
+    if name.len() == 0 || name.len() > 128 {
+        return (.None, .Some(invalid_params(
+            "assembly.name must be 1..128 characters")))
+    }
+    let parameters = prod_arr(assembly.clone(), "parameters")
+    let instances = prod_arr(assembly.clone(), "instances")
+    if parameters.len() > productivity_max_parameters() {
+        return (.None, .Some(invalid_params("too many parameters (max 64)")))
+    }
+    if instances.len() == 0 ||
+        instances.len() > productivity_max_instances() {
+        return (.None, .Some(invalid_params(
+            "assembly.instances must contain 1..256 entries")))
+    }
+    // Parameters: typed, ranged, lockable, dependency-checked.
+    let param_names: Vec<str> = []
+    let param_deps: Vec<Vec<str>> = []
+    for parameter in parameters {
+        let pname = prod_text(parameter.clone(), "name")
+        let kind = prod_text(parameter.clone(), "kind")
+        if pname.len() == 0 {
+            return (.None, .Some(invalid_params(
+                "parameters[].name is required")))
+        }
+        if prod_contains(param_names.clone(), pname.clone()) {
+            return (.None, .Some(invalid_params(
+                "duplicate parameter: ${pname}")))
+        }
+        if kind != "number" && kind != "bool" && kind != "text" {
+            return (.None, .Some(invalid_params(
+                "parameter ${pname}: kind must be number|bool|text")))
+        }
+        let has_min = parameter.clone().has_field("min")
+        let has_max = parameter.clone().has_field("max")
+        let min = prod_num(parameter.clone(), "min", 0.0)
+        let max = prod_num(parameter.clone(), "max", 0.0)
+        if has_min && has_max && min > max {
+            return (.None, .Some(invalid_params(
+                "parameter ${pname}: min exceeds max")))
+        }
+        if parameter.clone().has_field("default") {
+            let problem = prod_param_value_ok(kind.clone(),
+                prod_field(parameter.clone(), "default"),
+                has_min, min, has_max, max)
+            if problem is .Some(reason) {
+                return (.None, .Some(invalid_params(
+                    "parameter ${pname} default: ${reason}")))
+            }
+        }
+        let deps = prod_text_list(prod_field(parameter.clone(),
+            "depends_on")) ?? []
+        param_names.push(pname)
+        param_deps.push(deps)
+    }
+    for i in 0..param_names.len() {
+        for dep in param_deps[i] {
+            if !prod_contains(param_names.clone(), dep.clone()) {
+                return (.None, .Some(invalid_params(
+                    "parameter ${param_names[i]} depends on unknown parameter ${dep}")))
+            }
+        }
+    }
+    let param_cycle = prod_find_cycle(param_names.clone(), param_deps.clone())
+    if param_cycle.len() > 0 {
+        return (.None, .Some(rejected(
+            "parameter dependency cycle: ${param_cycle[0]} -> ${param_cycle[param_cycle.len() - 1]}")))
+    }
+    // Instances: templates, tags, overrides, locks, dependencies.
+    let instance_names: Vec<str> = []
+    let instance_deps: Vec<Vec<str>> = []
+    for instance in instances {
+        let iname = prod_text(instance.clone(), "name")
+        if iname.len() == 0 {
+            return (.None, .Some(invalid_params(
+                "instances[].name is required")))
+        }
+        if prod_contains(instance_names.clone(), iname.clone()) {
+            return (.None, .Some(invalid_params(
+                "duplicate instance: ${iname}")))
+        }
+        let template = prod_text(instance.clone(), "template")
+        if prod_template_method(template.clone()).is_none() {
+            return (.None, .Some(invalid_params(
+                "instance ${iname}: template must be box|plane|spline|text|duplicate")))
+        }
+        let overrides = prod_field(instance.clone(), "overrides")
+        let override_keys = overrides.clone().keys()
+        if prod_bool(instance.clone(), "locked") &&
+            override_keys.len() > 0 {
+            return (.None, .Some(rejected(
+                "instance ${iname} is locked; overrides would override locked geometry")))
+        }
+        for key in override_keys {
+            let index: u64 = 0
+            let found = false
+            for k in 0..param_names.len() {
+                if param_names[k] == key { index = k; found = true }
+            }
+            if !found {
+                return (.None, .Some(invalid_params(
+                    "instance ${iname} overrides unknown parameter ${key}")))
+            }
+            let parameter = parameters[index].clone()
+            if prod_bool(parameter.clone(), "locked") {
+                return (.None, .Some(rejected(
+                    "instance ${iname} overrides locked parameter ${key}")))
+            }
+            let problem = prod_param_value_ok(
+                prod_text(parameter.clone(), "kind"),
+                prod_field(overrides.clone(), key.clone()),
+                parameter.clone().has_field("min"),
+                prod_num(parameter.clone(), "min", 0.0),
+                parameter.clone().has_field("max"),
+                prod_num(parameter.clone(), "max", 0.0))
+            if problem is .Some(reason) {
+                return (.None, .Some(invalid_params(
+                    "instance ${iname} override ${key}: ${reason}")))
+            }
+        }
+        let deps = prod_text_list(prod_field(instance.clone(),
+            "depends_on")) ?? []
+        instance_names.push(iname)
+        instance_deps.push(deps)
+    }
+    for i in 0..instance_names.len() {
+        for dep in instance_deps[i] {
+            if !prod_contains(instance_names.clone(), dep.clone()) {
+                return (.None, .Some(invalid_params(
+                    "instance ${instance_names[i]} depends on unknown instance ${dep}")))
+            }
+        }
+    }
+    let instance_cycle = prod_find_cycle(instance_names.clone(),
+        instance_deps.clone())
+    if instance_cycle.len() > 0 {
+        return (.None, .Some(rejected(
+            "instance dependency cycle involving ${instance_cycle[0]}")))
+    }
+    // Selectors: semantic tag queries over instances.
+    let selectors = prod_arr(assembly.clone(), "selectors")
+    let selector_results: Vec<Json> = []
+    let selector_matches: u64 = 0
+    for selector in selectors {
+        let sname = prod_text(selector.clone(), "name")
+        let wanted = prod_text_list(prod_field(selector.clone(),
+            "tags")) ?? []
+        if sname.len() == 0 || wanted.len() == 0 {
+            return (.None, .Some(invalid_params(
+                "selectors[] need a name and at least one tag")))
+        }
+        let matched: Vec<str> = []
+        for instance in instances {
+            let tags = prod_text_list(prod_field(instance.clone(),
+                "tags")) ?? []
+            let all = true
+            for tag in wanted {
+                if !prod_contains(tags.clone(), tag.clone()) { all = false }
+            }
+            if all { matched.push(prod_text(instance.clone(), "name")) }
+        }
+        selector_matches += matched.len()
+        selector_results.push(Json.Object([
+            JsonField { key: "name", value: Json.Text(sname) }
+            JsonField { key: "matched", value: prod_texts_json(matched) }
+        ]))
+    }
+    // Compile: registry operations in dependency order, local refs.
+    let order = prod_topo_order(instance_names.clone(),
+        instance_deps.clone())
+    let operations: Vec<Json> = []
+    for index in order {
+        let instance = instances[index].clone()
+        let iname = instance_names[index].clone()
+        let resolved: Vec<JsonField> = []
+        for parameter in parameters {
+            let pname = prod_text(parameter.clone(), "name")
+            let overrides = prod_field(instance.clone(), "overrides")
+            if overrides.clone().has_field(pname.clone()) {
+                resolved.push(JsonField { key: pname.clone(),
+                    value: prod_field(overrides, pname) })
+            } else if parameter.clone().has_field("default") {
+                resolved.push(JsonField { key: pname.clone(),
+                    value: prod_field(parameter.clone(), "default") })
+            }
+        }
+        let refs: Vec<str> = []
+        for dep in instance_deps[index] { refs.push("$$${dep}") }
+        let method = prod_template_method(
+            prod_text(instance.clone(), "template")) ?? "object.create_box"
+        operations.push(Json.Object([
+            JsonField { key: "method", value: Json.Text(method) }
+            JsonField { key: "ref", value: Json.Text("$$${iname}") }
+            JsonField { key: "instance", value: Json.Text(iname) }
+            JsonField { key: "depends_on_refs",
+                value: prod_texts_json(refs) }
+            JsonField { key: "resolved_parameters",
+                value: Json.Object(resolved) }
+            JsonField { key: "locked",
+                value: Json.Bool(prod_bool(instance.clone(), "locked")) }
+        ]))
+    }
+    // Pre-execution cost estimate (documented, deterministic).
+    let allocations = instances.len() * 4 + parameters.len() * 2 +
+        selectors.len()
+    let affected = instances.len() + selector_matches
+    let observation_bytes = instances.len() * 256 +
+        parameters.len() * 64 + operations.len() * 128
+    let budget = prod_field(params.clone(), "budget")
+    let within = true
+    let budget_notes: Vec<Json> = []
+    if budget.clone().has_field("max_allocations") {
+        let cap = prod_num(budget.clone(), "max_allocations", 0.0)
+        if allocations.to_f64() > cap {
+            within = false
+            budget_notes.push(Json.Text(
+                "allocations ${allocations} exceed budget ${cap}"))
+        }
+    }
+    if budget.clone().has_field("max_observation_bytes") {
+        let cap = prod_num(budget.clone(), "max_observation_bytes", 0.0)
+        if observation_bytes.to_f64() > cap {
+            within = false
+            budget_notes.push(Json.Text(
+                "observation_bytes ${observation_bytes} exceed budget ${cap}"))
+        }
+    }
+    (.Some(Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-assembly-compile/1") }
+        JsonField { key: "version", value: Json.Text(productivity_version()) }
+        JsonField { key: "name", value: Json.Text(name) }
+        JsonField { key: "revision", value: json_number(s.revision()) }
+        JsonField { key: "parameter_order", value: prod_texts_json(
+            prod_order_names(param_names.clone(), param_deps.clone())) }
+        JsonField { key: "operations", value: Json.Array(operations) }
+        JsonField { key: "selectors", value: Json.Array(selector_results) }
+        JsonField { key: "estimate", value: Json.Object([
+            JsonField { key: "allocations", value: json_number(allocations) }
+            JsonField { key: "affected_ids", value: json_number(affected) }
+            JsonField { key: "observation_bytes",
+                value: json_number(observation_bytes) }
+            JsonField { key: "within_budget", value: Json.Bool(within) }
+            JsonField { key: "budget_notes", value: Json.Array(budget_notes) }
+        ]) }
+        JsonField { key: "digest",
+            value: Json.Text(project_digest(assembly.clone().encode())) }
+        JsonField { key: "executed", value: Json.Bool(false) }
+    ])), .None)
+}
+
+fn prod_order_names(names: Vec<str>, deps: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for index in prod_topo_order(names.clone(), deps) {
+        out.push(names[index].clone())
+    }
+    out
+}
+
+// --- placement.solve ----------------------------------------------------
+
+fn execute_placement_solve(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "subject", "target", "bounds", "anchors",
+        "max_iterations"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let subject = prod_field(params.clone(), "subject")
+    let target = prod_field(params.clone(), "target")
+    let current = prod_num(subject.clone(), "height_fraction", -1.0)
+    let wanted = prod_num(target.clone(), "height_fraction", -1.0)
+    let tolerance = prod_num(target.clone(), "tolerance", 0.01)
+    if tolerance <= 0.0 || tolerance > 0.25 {
+        return (.None, .Some(invalid_params(
+            "target.tolerance must be in (0, 0.25] (fraction, 0.01 = 1pp)")))
+    }
+    let needed = placement_scale_for_height(current, wanted) ?? return (.None, .Some(invalid_params("subject/target height_fraction must be in (0, 1]")))
+    let center = decode_vec2(prod_field(subject.clone(), "center")) ?? (0.5, 0.5)
+    let wanted_center = decode_vec2(prod_field(target.clone(),
+        "center")) ?? center
+    let bounds = prod_field(params.clone(), "bounds")
+    let min_scale = prod_num(bounds.clone(), "min_scale", 0.05)
+    let max_scale = prod_num(bounds.clone(), "max_scale", 20.0)
+    let max_offset = prod_num(bounds.clone(), "max_offset", 1.0)
+    if min_scale <= 0.0 || max_scale < min_scale || max_offset < 0.0 {
+        return (.None, .Some(invalid_params(
+            "bounds need 0 < min_scale <= max_scale and max_offset >= 0")))
+    }
+    let max_iterations = prod_num(params.clone(), "max_iterations",
+        32.0).to_u64()
+    if max_iterations == 0 || max_iterations > 256 {
+        return (.None, .Some(invalid_params(
+            "max_iterations must be in 1..256")))
+    }
+    let locked = prod_bool(subject.clone(), "locked")
+    let offset_u = wanted_center.0 - center.0
+    let offset_v = wanted_center.1 - center.1
+    let offset_len = (offset_u * offset_u + offset_v * offset_v).sqrt()
+    let conflicts: Vec<Json> = []
+    if locked && (needed - 1.0).abs() > 0.000000001 {
+        conflicts.push(Json.Object([
+            JsonField { key: "kind", value: Json.Text("locked_subject") }
+            JsonField { key: "detail", value: Json.Text(
+                "subject is locked; height ${current} cannot become ${wanted}") }
+        ]))
+    }
+    if locked && offset_len > 0.000000001 {
+        conflicts.push(Json.Object([
+            JsonField { key: "kind", value: Json.Text("locked_subject") }
+            JsonField { key: "detail", value: Json.Text(
+                "subject is locked; center cannot move") }
+        ]))
+    }
+    if needed < min_scale || needed > max_scale {
+        conflicts.push(Json.Object([
+            JsonField { key: "kind", value: Json.Text("scale_bound") }
+            JsonField { key: "detail", value: Json.Text(
+                "needed scale ${needed} outside hard bounds [${min_scale}, ${max_scale}]") }
+        ]))
+    }
+    if offset_len > max_offset {
+        conflicts.push(Json.Object([
+            JsonField { key: "kind", value: Json.Text("offset_bound") }
+            JsonField { key: "detail", value: Json.Text(
+                "needed offset ${offset_len} exceeds hard bound ${max_offset}") }
+        ]))
+    }
+    // Anchors are background reference points: locked ones are
+    // preserved exactly; unlocked ones are reported, never moved
+    // implicitly by the subject solve.
+    let anchor_results: Vec<Json> = []
+    for anchor in prod_arr(params.clone(), "anchors") {
+        let aname = prod_text(anchor.clone(), "name")
+        if aname.len() == 0 {
+            return (.None, .Some(invalid_params(
+                "anchors[].name is required")))
+        }
+        anchor_results.push(Json.Object([
+            JsonField { key: "name", value: Json.Text(aname) }
+            JsonField { key: "locked",
+                value: Json.Bool(prod_bool(anchor.clone(), "locked")) }
+            JsonField { key: "preserved", value: Json.Bool(true) }
+            JsonField { key: "movement", value: Json.Number(0.0) }
+        ]))
+    }
+    let feasible = conflicts.len() == 0
+    // Deterministic iterative refinement in descriptor space (the
+    // branch): each step scales by the remaining height ratio.
+    let scale = 1.0
+    let iterations: u64 = 0
+    if feasible {
+        while iterations < max_iterations {
+            let achieved = current * scale
+            if (achieved - wanted).abs() <= tolerance * 0.001 { break }
+            scale = scale * (wanted / achieved)
+            iterations += 1
+        }
+    } else {
+        // Closest achievable under the hard bounds, for reporting.
+        scale = needed
+        if scale < min_scale { scale = min_scale }
+        if scale > max_scale { scale = max_scale }
+        if locked { scale = 1.0 }
+    }
+    let achieved_height = current * scale
+    let height_residual = (achieved_height - wanted).abs()
+    let applied_offset = if feasible { offset_len } else { 0.0 }
+    let center_residual = if feasible { 0.0 } else { offset_len }
+    let alternatives: Vec<Json> = [
+        Json.Object([
+            JsonField { key: "name", value: Json.Text("combined") }
+            JsonField { key: "scale", value: Json.Number(scale) }
+            JsonField { key: "offset", value: Json.Array([
+                Json.Number(if feasible { offset_u } else { 0.0 }),
+                Json.Number(if feasible { offset_v } else { 0.0 })]) }
+            JsonField { key: "height_residual",
+                value: Json.Number(height_residual) }
+            JsonField { key: "center_residual",
+                value: Json.Number(center_residual) }
+        ]),
+        Json.Object([
+            JsonField { key: "name", value: Json.Text("scale_only") }
+            JsonField { key: "scale", value: Json.Number(scale) }
+            JsonField { key: "offset", value: Json.Array([
+                Json.Number(0.0), Json.Number(0.0)]) }
+            JsonField { key: "height_residual",
+                value: Json.Number(height_residual) }
+            JsonField { key: "center_residual",
+                value: Json.Number(offset_len) }
+        ]),
+        Json.Object([
+            JsonField { key: "name", value: Json.Text("offset_only") }
+            JsonField { key: "scale", value: Json.Number(1.0) }
+            JsonField { key: "offset", value: Json.Array([
+                Json.Number(offset_u), Json.Number(offset_v)]) }
+            JsonField { key: "height_residual",
+                value: Json.Number((current - wanted).abs()) }
+            JsonField { key: "center_residual", value: Json.Number(0.0) }
+        ])
+    ]
+    (.Some(Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-placement-solve/1") }
+        JsonField { key: "version", value: Json.Text(productivity_version()) }
+        JsonField { key: "revision", value: json_number(s.revision()) }
+        JsonField { key: "status", value: Json.Text(
+            if feasible { "solved" } else { "infeasible" }) }
+        JsonField { key: "scale", value: Json.Number(scale) }
+        JsonField { key: "offset", value: Json.Array([
+            Json.Number(if feasible { offset_u } else { 0.0 }),
+            Json.Number(if feasible { offset_v } else { 0.0 })]) }
+        JsonField { key: "achieved_height_fraction",
+            value: Json.Number(achieved_height) }
+        JsonField { key: "height_residual",
+            value: Json.Number(height_residual) }
+        JsonField { key: "height_residual_pp",
+            value: Json.Number(height_residual * 100.0) }
+        JsonField { key: "within_tolerance",
+            value: Json.Bool(height_residual <= tolerance) }
+        JsonField { key: "center_residual",
+            value: Json.Number(center_residual) }
+        JsonField { key: "iterations", value: json_number(iterations) }
+        JsonField { key: "applied_offset",
+            value: Json.Number(applied_offset) }
+        JsonField { key: "conflicts", value: Json.Array(conflicts) }
+        JsonField { key: "alternatives", value: Json.Array(alternatives) }
+        JsonField { key: "anchors", value: Json.Array(anchor_results) }
+        JsonField { key: "locked_geometry_preserved",
+            value: Json.Bool(true) }
+        JsonField { key: "requirements_relaxed", value: Json.Bool(false) }
+        JsonField { key: "commit", value: Json.Object([
+            JsonField { key: "method", value: Json.Text("branch.commit") }
+            JsonField { key: "expected_revision",
+                value: json_number(s.revision()) }
+            JsonField { key: "single_commit", value: Json.Bool(true) }
+        ]) }
+    ])), .None)
+}
+
+// --- iterate.summary ----------------------------------------------------
+
+fn execute_iterate_summary(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "base_revision", "current_revision",
+        "objects", "selection", "page"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let objects = prod_arr(params.clone(), "objects")
+    if objects.len() > 4096 {
+        return (.None, .Some(invalid_params("objects max 4096 entries")))
+    }
+    let base_revision = prod_num(params.clone(), "base_revision",
+        s.revision().to_f64())
+    let current_revision = prod_num(params.clone(), "current_revision",
+        s.revision().to_f64())
+    if base_revision < 0.0 || current_revision < base_revision {
+        return (.None, .Some(invalid_params(
+            "revisions need 0 <= base_revision <= current_revision")))
+    }
+    let selection = prod_field(params.clone(), "selection")
+    let wanted_tags = prod_text_list(prod_field(selection.clone(),
+        "tags")) ?? []
+    let only_changed = prod_bool(selection.clone(), "only_changed")
+    let page = prod_field(params.clone(), "page")
+    let offset = prod_num(page.clone(), "offset", 0.0).to_u64()
+    let limit = prod_num(page.clone(), "limit", 32.0).to_u64()
+    if limit == 0 || limit > productivity_max_page() {
+        return (.None, .Some(invalid_params("page.limit must be in 1..128")))
+    }
+    let seen_ids: Vec<u64> = []
+    let selected: Vec<Json> = []
+    let counts_added: u64 = 0
+    let counts_changed: u64 = 0
+    let counts_deleted: u64 = 0
+    let counts_unchanged: u64 = 0
+    let total_bytes: u64 = 0
+    let error_paths: Vec<Json> = []
+    let affected: Vec<str> = []
+    for object in objects {
+        let id_value = prod_field(object.clone(), "id")
+        let id = id_value.as_u64() ?? return (.None, .Some(invalid_params("objects[].id must be a non-negative integer")))
+        for seen in seen_ids {
+            if seen == id {
+                return (.None, .Some(invalid_params(
+                    "duplicate object id ${id}")))
+            }
+        }
+        seen_ids.push(id)
+        let change = prod_text(object.clone(), "change")
+        let state = if change.len() == 0 { "unchanged" } else { change }
+        if state != "added" && state != "changed" &&
+            state != "deleted" && state != "unchanged" {
+            return (.None, .Some(invalid_params(
+                "object ${id}: change must be added|changed|deleted|unchanged")))
+        }
+        if state == "added" { counts_added += 1 }
+        if state == "changed" { counts_changed += 1 }
+        if state == "deleted" { counts_deleted += 1 }
+        if state == "unchanged" { counts_unchanged += 1 }
+        let bytes = prod_num(object.clone(), "bytes", 0.0)
+        if bytes < 0.0 {
+            return (.None, .Some(invalid_params(
+                "object ${id}: bytes must be >= 0")))
+        }
+        total_bytes += bytes.to_u64()
+        if object.clone().has_field("error") &&
+            !prod_field(object.clone(), "error").clone().is_null() {
+            error_paths.push(Json.Object([
+                JsonField { key: "object", value: json_number(id) }
+                JsonField { key: "path", value: Json.Text(
+                    prod_text(object.clone(), "error")) }
+            ]))
+        }
+        let tags = prod_text_list(prod_field(object.clone(),
+            "tags")) ?? []
+        let tag_match = wanted_tags.len() == 0
+        for tag in wanted_tags {
+            if prod_contains(tags.clone(), tag.clone()) { tag_match = true }
+        }
+        if !tag_match { continue }
+        if only_changed && state == "unchanged" { continue }
+        for constraint in prod_text_list(prod_field(object.clone(),
+            "constraints")) ?? [] {
+            affected.push(constraint.clone())
+        }
+        selected.push(Json.Object([
+            JsonField { key: "id", value: json_number(id) }
+            JsonField { key: "change", value: Json.Text(state) }
+            JsonField { key: "tags", value: prod_texts_json(tags) }
+            JsonField { key: "bytes", value: Json.Number(bytes) }
+        ]))
+    }
+    let total_selected = selected.len()
+    let entries: Vec<Json> = []
+    let i = offset
+    while i < total_selected && entries.len() < limit {
+        entries.push(selected[i].clone())
+        i += 1
+    }
+    let next_offset = if offset + entries.len() < total_selected {
+        json_number(offset + entries.len())
+    } else { Json.Null }
+    let revision_bound = current_revision.to_u64() == s.revision()
+    (.Some(Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-iterate-summary/1") }
+        JsonField { key: "version", value: Json.Text(productivity_version()) }
+        JsonField { key: "base_revision",
+            value: Json.Number(base_revision) }
+        JsonField { key: "current_revision",
+            value: Json.Number(current_revision) }
+        JsonField { key: "scene_revision",
+            value: json_number(s.revision()) }
+        JsonField { key: "revision_bound", value: Json.Bool(revision_bound) }
+        JsonField { key: "stale", value: Json.Bool(!revision_bound) }
+        JsonField { key: "delta", value: Json.Object([
+            JsonField { key: "added", value: json_number(counts_added) }
+            JsonField { key: "changed", value: json_number(counts_changed) }
+            JsonField { key: "deleted", value: json_number(counts_deleted) }
+            JsonField { key: "unchanged",
+                value: json_number(counts_unchanged) }
+            JsonField { key: "total_bytes", value: json_number(total_bytes) }
+        ]) }
+        JsonField { key: "total_selected",
+            value: json_number(total_selected) }
+        JsonField { key: "page", value: Json.Object([
+            JsonField { key: "offset", value: json_number(offset) }
+            JsonField { key: "limit", value: json_number(limit) }
+            JsonField { key: "next_offset", value: next_offset }
+            JsonField { key: "entries", value: Json.Array(entries) }
+        ]) }
+        JsonField { key: "error_paths", value: Json.Array(error_paths) }
+        JsonField { key: "affected_constraints", value: prod_texts_json(
+            prod_sorted_unique(affected)) }
+        JsonField { key: "commit", value: Json.Object([
+            JsonField { key: "method", value: Json.Text("branch.commit") }
+            JsonField { key: "expected_revision",
+                value: Json.Number(current_revision) }
+            JsonField { key: "single_commit", value: Json.Bool(true) }
+            JsonField { key: "retry_preserves_unrelated",
+                value: Json.Bool(true) }
+            JsonField { key: "undo_preserves_unrelated",
+                value: Json.Bool(true) }
+        ]) }
+    ])), .None)
+}
+
+// --- candidate.explore --------------------------------------------------
+
+fn prod_axis_value_ok(constraints: Vec<Json>, axis: str, value: Json)
+    -> Option<str> {
+    for constraint in constraints {
+        if prod_text(constraint.clone(), "axis") != axis { continue }
+        let op = prod_text(constraint.clone(), "op")
+        let bound = prod_field(constraint.clone(), "value")
+        if finite_number(value.clone()) is .Some(n) {
+            if finite_number(bound.clone()) is .Some(limit) {
+                if op == "<=" && n > limit {
+                    return .Some("${axis} ${n} violates <= ${limit}")
+                }
+                if op == ">=" && n < limit {
+                    return .Some("${axis} ${n} violates >= ${limit}")
+                }
+                if op == "==" && n != limit {
+                    return .Some("${axis} ${n} violates == ${limit}")
+                }
+            }
+        } else if op == "==" && !prod_same_json(value.clone(), bound) {
+            return .Some("${axis} violates protected equality")
+        }
+    }
+    .None
+}
+
+fn execute_candidate_explore(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "axes", "protected_decisions", "budget",
+        "seed", "constraints", "promote"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let axes = prod_arr(params.clone(), "axes")
+    if axes.len() == 0 || axes.len() > productivity_max_axes() {
+        return (.None, .Some(invalid_params("axes must contain 1..6 entries")))
+    }
+    let budget = prod_field(params.clone(), "budget")
+    let max_candidates = prod_num(budget.clone(), "max_candidates",
+        16.0).to_u64()
+    let cost_per = prod_num(budget.clone(), "cost_per_candidate", 1.0)
+    let max_cost = prod_num(budget.clone(), "max_cost", 1.0e18)
+    if max_candidates == 0 ||
+        max_candidates > productivity_max_candidates() ||
+        cost_per <= 0.0 || max_cost <= 0.0 {
+        return (.None, .Some(invalid_params(
+            "budget needs max_candidates 1..64 and positive costs")))
+    }
+    let seed = prod_num(params.clone(), "seed", 0.0).to_u64()
+    let protected = prod_field(params.clone(), "protected_decisions")
+    let constraints = prod_arr(params.clone(), "constraints")
+    let axis_names: Vec<str> = []
+    let axis_values: Vec<Vec<Json>> = []
+    let counts: Vec<u64> = []
+    for axis in axes {
+        let aname = prod_text(axis.clone(), "name")
+        let values = prod_arr(axis.clone(), "values")
+        if aname.len() == 0 || values.len() == 0 || values.len() > 16 {
+            return (.None, .Some(invalid_params(
+                "axes[] need a name and 1..16 values")))
+        }
+        if prod_contains(axis_names.clone(), aname.clone()) {
+            return (.None, .Some(invalid_params("duplicate axis ${aname}")))
+        }
+        axis_names.push(aname)
+        axis_values.push(values.clone())
+        counts.push(values.len())
+    }
+    for key in protected.clone().keys() {
+        if !prod_contains(axis_names.clone(), key.clone()) {
+            return (.None, .Some(invalid_params(
+                "protected_decisions names unknown axis ${key}")))
+        }
+    }
+    let space = candidate_space_size(counts.clone())
+    // Deterministic enumeration: index decomposes in axis order,
+    // rotated by the seed so different seeds explore different
+    // corners first under a tight budget. Same seed, same set.
+    let raw_total: u64 = 1
+    for count in counts { raw_total = raw_total * count }
+    let candidates: Vec<Json> = []
+    let rejected_list: Vec<Json> = []
+    let spent = 0.0
+    let step: u64 = 0
+    while step < raw_total && step < 4096 {
+        let index = (step + seed) % raw_total
+        let remainder = index
+        let chosen: Vec<Json> = []
+        let a: u64 = 0
+        while a < axes.len() {
+            let pick = remainder % counts[a]
+            remainder = remainder / counts[a]
+            chosen.push(axis_values[a][pick].clone())
+            a += 1
+        }
+        let label = "candidate-${candidates.len() + rejected_list.len()}"
+        let reason = ""
+        for a2 in 0..axes.len() {
+            if protected.clone().has_field(axis_names[a2].clone()) {
+                if !prod_same_json(chosen[a2].clone(),
+                    prod_field(protected.clone(),
+                        axis_names[a2].clone())) {
+                    reason = "protected decision on ${axis_names[a2]}"
+                }
+            }
+            if reason.len() == 0 {
+                if prod_axis_value_ok(constraints.clone(),
+                    axis_names[a2].clone(), chosen[a2].clone())
+                    is .Some(why) {
+                    reason = why
+                }
+            }
+        }
+        let cost = cost_per * (1.0 + axes.len().to_f64())
+        if reason.len() == 0 && candidates.len() >= max_candidates {
+            reason = "candidate budget exhausted"
+        }
+        if reason.len() == 0 && spent + cost > max_cost {
+            reason = "cost ceiling ${max_cost} would be exceeded"
+        }
+        let values_obj: Vec<JsonField> = []
+        for a3 in 0..axes.len() {
+            values_obj.push(JsonField { key: axis_names[a3].clone(),
+                value: chosen[a3].clone() })
+        }
+        if reason.len() > 0 {
+            rejected_list.push(Json.Object([
+                JsonField { key: "values", value: Json.Object(values_obj) }
+                JsonField { key: "reason", value: Json.Text(reason) }
+            ]))
+        } else {
+            spent += cost
+            let changed: Vec<Json> = []
+            for a4 in 0..axes.len() {
+                for id in prod_arr(axes[a4].clone(), "changed_ids") {
+                    changed.push(id.clone())
+                }
+            }
+            candidates.push(Json.Object([
+                JsonField { key: "name", value: Json.Text(label.clone()) }
+                JsonField { key: "lineage", value: Json.Object([
+                    JsonField { key: "parent", value: Json.Text("base") }
+                    JsonField { key: "seed", value: json_number(seed) }
+                    JsonField { key: "index", value: json_number(index) }
+                    JsonField { key: "branch",
+                        value: Json.Text("explore/${label}") }
+                ]) }
+                JsonField { key: "values", value: Json.Object(values_obj) }
+                JsonField { key: "changed_ids", value: Json.Array(changed) }
+                JsonField { key: "cost", value: Json.Number(cost) }
+                JsonField { key: "preview", value: Json.Object([
+                    JsonField { key: "width", value: json_number(160) }
+                    JsonField { key: "height", value: json_number(90) }
+                    JsonField { key: "matched_conditions",
+                        value: Json.Bool(true) }
+                ]) }
+            ]))
+        }
+        step += 1
+    }
+    let contact_sheet: Vec<Json> = []
+    for candidate in candidates {
+        contact_sheet.push(Json.Object([
+            JsonField { key: "candidate",
+                value: Json.Text(prod_text(candidate.clone(), "name")) }
+            JsonField { key: "frame_annotation", value: Json.Text(
+                prod_text(candidate.clone(), "name")) }
+            JsonField { key: "measurements",
+                value: prod_field(candidate.clone(), "values") }
+            JsonField { key: "rubric", value: Json.Null }
+            JsonField { key: "rating", value: Json.Null }
+        ]))
+    }
+    let promote = prod_text(params.clone(), "promote")
+    let promotion = Json.Null
+    if promote.len() > 0 {
+        let found = false
+        for candidate in candidates {
+            if prod_text(candidate.clone(), "name") == promote {
+                found = true
+            }
+        }
+        if !found {
+            return (.None, .Some(rejected(
+                "promote names unknown or rejected candidate ${promote}")))
+        }
+        promotion = Json.Object([
+            JsonField { key: "candidate", value: Json.Text(promote.clone()) }
+            JsonField { key: "full_render", value: Json.Object([
+                JsonField { key: "method", value: Json.Text("render.image") }
+                JsonField { key: "branch",
+                    value: Json.Text("explore/${promote}") }
+            ]) }
+        ])
+    }
+    (.Some(Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-candidate-explore/1") }
+        JsonField { key: "version", value: Json.Text(productivity_version()) }
+        JsonField { key: "revision", value: json_number(s.revision()) }
+        JsonField { key: "seed", value: json_number(seed) }
+        JsonField { key: "space_size_capped", value: json_number(space) }
+        JsonField { key: "candidates", value: Json.Array(candidates) }
+        JsonField { key: "rejected", value: Json.Array(rejected_list) }
+        JsonField { key: "contact_sheet", value: Json.Array(contact_sheet) }
+        JsonField { key: "budget", value: Json.Object([
+            JsonField { key: "max_candidates",
+                value: json_number(max_candidates) }
+            JsonField { key: "max_cost", value: Json.Number(max_cost) }
+            JsonField { key: "spent", value: Json.Number(spent) }
+            JsonField { key: "within_budget",
+                value: Json.Bool(spent <= max_cost) }
+        ]) }
+        JsonField { key: "protected_decisions", value: protected }
+        JsonField { key: "ratings_external", value: Json.Bool(true) }
+        JsonField { key: "promotion", value: promotion }
+    ])), .None)
+}
+
+// --- assembly.merge -----------------------------------------------------
+
+fn prod_group_param(side: Json, group: str, param: str) -> Json {
+    prod_field(prod_field(side.clone(), group), param)
+}
+
+fn execute_assembly_merge(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "base", "left", "right",
+        "selected_groups", "references", "dependencies"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let base = prod_field(params.clone(), "base")
+    let left = prod_field(params.clone(), "left")
+    let right = prod_field(params.clone(), "right")
+    if base.clone().keys().len() == 0 {
+        return (.None, .Some(invalid_params(
+            "base parameter groups are required")))
+    }
+    let selected = prod_text_list(prod_field(params.clone(),
+        "selected_groups")) ?? []
+    let groups: Vec<str> = []
+    for side in [base.clone(), left.clone(), right.clone()] {
+        for group in side.clone().keys() {
+            if selected.len() > 0 &&
+                !prod_contains(selected.clone(), group.clone()) {
+                continue
+            }
+            if !prod_contains(groups.clone(), group.clone()) {
+                groups.push(group.clone())
+            }
+        }
+    }
+    let merged_fields: Vec<JsonField> = []
+    let conflicts: Vec<Json> = []
+    let preserved: Vec<Json> = []
+    let taken_left: u64 = 0
+    let taken_right: u64 = 0
+    let unchanged: u64 = 0
+    for group in groups {
+        let param_names: Vec<str> = []
+        for side in [base.clone(), left.clone(), right.clone()] {
+            for param in prod_field(side.clone(), group.clone()).keys() {
+                if !prod_contains(param_names.clone(), param.clone()) {
+                    param_names.push(param.clone())
+                }
+            }
+        }
+        let group_fields: Vec<JsonField> = []
+        for param in param_names {
+            let b = prod_group_param(base.clone(), group.clone(),
+                param.clone())
+            let l = prod_group_param(left.clone(), group.clone(),
+                param.clone())
+            let r = prod_group_param(right.clone(), group.clone(),
+                param.clone())
+            if prod_same_json(l.clone(), r.clone()) {
+                if !l.clone().is_null() {
+                    group_fields.push(JsonField { key: param.clone(),
+                        value: l })
+                }
+                unchanged += 1
+            } else if prod_same_json(l.clone(), b.clone()) {
+                if !r.clone().is_null() {
+                    group_fields.push(JsonField { key: param.clone(),
+                        value: r })
+                }
+                taken_right += 1
+            } else if prod_same_json(r.clone(), b.clone()) {
+                if !l.clone().is_null() {
+                    group_fields.push(JsonField { key: param.clone(),
+                        value: l })
+                }
+                taken_left += 1
+            } else {
+                // Both sides changed it differently: conflict, base
+                // value kept in the preview, both alternatives
+                // preserved until explicitly discarded.
+                if !b.clone().is_null() {
+                    group_fields.push(JsonField { key: param.clone(),
+                        value: b.clone() })
+                }
+                conflicts.push(Json.Object([
+                    JsonField { key: "group", value: Json.Text(group.clone()) }
+                    JsonField { key: "parameter",
+                        value: Json.Text(param.clone()) }
+                    JsonField { key: "base", value: b }
+                    JsonField { key: "left", value: l.clone() }
+                    JsonField { key: "right", value: r.clone() }
+                ]))
+                preserved.push(Json.Object([
+                    JsonField { key: "group", value: Json.Text(group.clone()) }
+                    JsonField { key: "parameter",
+                        value: Json.Text(param.clone()) }
+                    JsonField { key: "alternatives",
+                        value: Json.Array([l, r]) }
+                    JsonField { key: "discarded", value: Json.Bool(false) }
+                ]))
+            }
+        }
+        merged_fields.push(JsonField { key: group.clone(),
+            value: Json.Object(group_fields) })
+    }
+    let merged = Json.Object(merged_fields)
+    // Stale references: names the agent still points at that the
+    // merged result no longer contains.
+    let stale: Vec<Json> = []
+    for reference in prod_arr(params.clone(), "references") {
+        let group = prod_text(reference.clone(), "group")
+        let param = prod_text(reference.clone(), "parameter")
+        if group.len() == 0 || param.len() == 0 {
+            return (.None, .Some(invalid_params(
+                "references[] need group and parameter")))
+        }
+        if prod_group_param(merged.clone(), group.clone(), param.clone())
+            .clone().is_null() {
+            stale.push(Json.Object([
+                JsonField { key: "group", value: Json.Text(group) }
+                JsonField { key: "parameter", value: Json.Text(param) }
+                JsonField { key: "stale", value: Json.Bool(true) }
+            ]))
+        }
+    }
+    // Dependency conflicts: a merged parameter whose declared
+    // dependency is absent from the merged result.
+    let dependency_conflicts: Vec<Json> = []
+    for dependency in prod_arr(params.clone(), "dependencies") {
+        let group = prod_text(dependency.clone(), "group")
+        let param = prod_text(dependency.clone(), "parameter")
+        let needs = prod_text_list(prod_field(dependency.clone(),
+            "depends_on")) ?? []
+        for need in needs {
+            let parts = need.clone()
+            if prod_group_param(merged.clone(), group.clone(), parts)
+                .clone().is_null() {
+                dependency_conflicts.push(Json.Object([
+                    JsonField { key: "group", value: Json.Text(group.clone()) }
+                    JsonField { key: "parameter",
+                        value: Json.Text(param.clone()) }
+                    JsonField { key: "missing_dependency",
+                        value: Json.Text(need.clone()) }
+                ]))
+            }
+        }
+    }
+    let clean = conflicts.len() == 0 && stale.len() == 0 &&
+        dependency_conflicts.len() == 0
+    (.Some(Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-assembly-merge/1") }
+        JsonField { key: "version", value: Json.Text(productivity_version()) }
+        JsonField { key: "revision", value: json_number(s.revision()) }
+        JsonField { key: "status", value: Json.Text(
+            if clean { "merged" } else { "conflicts" }) }
+        JsonField { key: "merged", value: merged.clone() }
+        JsonField { key: "preview_digest",
+            value: Json.Text(project_digest(merged.clone().encode())) }
+        JsonField { key: "conflicts", value: Json.Array(conflicts) }
+        JsonField { key: "stale_references", value: Json.Array(stale) }
+        JsonField { key: "dependency_conflicts",
+            value: Json.Array(dependency_conflicts) }
+        JsonField { key: "preserved_alternatives",
+            value: Json.Array(preserved) }
+        JsonField { key: "taken_from_left", value: json_number(taken_left) }
+        JsonField { key: "taken_from_right",
+            value: json_number(taken_right) }
+        JsonField { key: "unchanged", value: json_number(unchanged) }
+        JsonField { key: "commit", value: Json.Object([
+            JsonField { key: "method", value: Json.Text("branch.commit") }
+            JsonField { key: "expected_revision",
+                value: json_number(s.revision()) }
+            JsonField { key: "single_commit", value: Json.Bool(true) }
+            JsonField { key: "ready", value: Json.Bool(clean) }
+        ]) }
+    ])), .None)
+}

@@ -424,6 +424,29 @@ protocol version 0.2:
   persisted authored assets or live simulation coupling, parcel
   overlap via conservative rotated AABBs, and independent craft
   review plus dedicated-hardware timing remain open for #276.
+### M39 agent productivity (productivity.blood, #278)
+
+- **Compile/solve/summarize/explore/merge**: `assembly.compile`
+  validates declarative assemblies (typed parameters, tags,
+  selectors, instance overrides, locks, dependencies; cycles and
+  lock violations reject atomically) and emits registry operations
+  in dependency order with local references plus a pre-execution
+  cost estimate (allocations, affected IDs, observation bytes).
+  `placement.solve` solves screen-space height/center constraints
+  under hard bounds with locked subject/anchors preserved,
+  alternatives and named infeasibility — never silent relaxation.
+  `iterate.summary` returns revision-bound deltas paginated by
+  selection with error paths and affected constraints.
+  `candidate.explore` enumerates a bounded seeded candidate set on
+  isolated branches with lineage, protected decisions, cost ceiling
+  and a contact sheet whose ratings stay external.
+  `assembly.merge` three-way merges parameter groups, preserving
+  conflicting alternatives and reporting stale references. See
+  docs/agent-productivity.md.
+- Limits: descriptors are not persisted authored assets, compilation
+  does not execute, placement solving is descriptor-space, previews
+  are specifications; unseen-brief comparison and blind review
+  remain open for #278.
 
 ### M28 limitations
 
