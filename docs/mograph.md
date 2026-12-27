@@ -1,10 +1,12 @@
 # MoGraph cloners, effectors and fields (M04 + M20 depth)
 
-Implementation: `mograph.blood` (pure evaluation + scene assets) and
+Implementation: `mograph.blood` (pure evaluation + scene assets, incl.
+multi-source arrays and survivor-keyed instance slots) and
 `mograph_depth2.blood` (fracture/glue, tracer, growth, delay-history
 buffer), protocol access via `mograph.*` operations in
 `protocol.blood`, tests in `mograph_tests.blood`,
-`mograph_depth_tests.blood` and `mograph_depth2_tests.blood`.
+`mograph_depth_tests.blood`, `mograph_depth2_tests.blood` and
+`mograph_multisource_tests.blood`.
 Issues: #107, #163.
 
 ## Model
@@ -17,13 +19,34 @@ attributes (`weight`, `color`, optional material override).
 
 The scene layer stores cloner assets (`Scene.add_cloner`,
 `Scene.set_cloner`, `Scene.evaluate_cloner`, `Scene.add_cloner_effector`)
-and materializes evaluated clones as **linked instances** of the source
-object: geometry is shared through the existing instance mechanism, never
-copied per clone. Re-evaluation reuses instance objects by clone index, so
-object IDs are stable across count and parameter changes; surplus
-instances are hidden, not deleted. All scene operations are atomic
+and materializes evaluated clones as **linked instances** of their
+assigned source object: geometry is shared through the existing instance
+mechanism, never copied per clone. Instance slots are keyed by **stable
+clone ID**, not index: a survivor reuses its instance object across
+grow / shrink / restore, distribution edits that renumber indices (grid
+axis growth), and source-list edits; a slot is never recycled for a
+different clone ID, so restored clones get their original instance back
+and surplus instances are hidden, not deleted.
+`Scene.cloner_instance_for_clone` is the survivor lookup.
+
+**Multi-source arrays** (#107 next step): `ClonerSpec.sources` is an
+ordered list of up to 64 source objects (`source` mirrors `sources[0]`;
+empty = legacy single source). Assignment is keyed by stable clone ID,
+never index, in three modes: `cycle` (clone ID modulo source count),
+`random` (seeded hash of seed + clone ID), and `weighted` (same hash
+against positive `source_weights`). Survivors therefore keep their
+source when the array grows, shrinks or is restored. Editing the source
+list itself may reassign survivors; their clone and instance IDs do not
+change and the instance relinks to the new source geometry in place
+(material/smoothing follow the new source unless an effector overrides).
+Duplicate source entries are allowed. Sourcing a cloner's own instance
+rejects. Deleting one source object keeps the cloner running on the
+remaining sources (its clones relink on next evaluation); the cloner is
+removed only when no source remains. All scene operations are atomic
 (staged) and revision-guarded, and cloner assets participate in scene
-checkpoint/rollback.
+checkpoint/rollback. Multi-source and slot-keying fields persist in
+`blood-project/1` only when driven, so legacy single-source records
+stay byte-identical.
 
 ## Distributions
 
@@ -157,7 +180,9 @@ authored fallback for non-clone surfaces.
 
 ## Protocol
 
-- `mograph.create_cloner` — source, distribution name (incl. `spline`,
+- `mograph.create_cloner` — source, optional `sources` list with
+  `source_mode` (`cycle`|`random`|`weighted`) and `source_weights`,
+  distribution name (incl. `spline`,
   `honeycomb`/`matrix` with `counts`, `fracture`/`volume` with `step`
   as half extents, `inheritance` with source cloner ID in `object`),
   count/counts, step/center/axis/radius/angle, anchor object, parent,
@@ -172,17 +197,17 @@ authored fallback for non-clone surfaces.
 - `mograph.tracer` — sample a cloner at `times`, build ribbon objects.
 - `mograph.growth` — reveal a spline cloner prefix by growth curve.
 - `mograph.evaluate` — re-evaluate at a time.
-- `mograph.inspect` — clone count, time, evaluation counters, and a
-  sample (first 64) of per-clone ID/index/instance/origin/weight/
-  color/material/intermediate `field_weights`.
+- `mograph.inspect` — clone count, `sources`/`source_mode`, time,
+  evaluation counters, and a sample (first 64) of per-clone
+  ID/index/instance/source/origin/weight/color/material/intermediate
+  `field_weights`.
 
 Mutations require `expected_revision` and are checkpoint-wrapped like
 every other registry operation.
 
 ## Limitations / remaining gaps
 
-- No object-edge distribution, no per-clone source-object cycling
-  (multi-object cloners), no sound effector (excluded by spec), no
+- No object-edge distribution, no sound effector (excluded by spec), no
   volume (SDF-sampled) field kind — volume distribution exists, fields
   remain analytic/noise/shader.
 - Fracture is box-domain Voronoi only (no arbitrary-mesh fracture, no
@@ -200,3 +225,5 @@ every other registry operation.
   10k evaluation is measured above; dedicated-hardware p95 budgets
   remain #169.
 - Effector offsets compose in clone-local space, not world space.
+
+
