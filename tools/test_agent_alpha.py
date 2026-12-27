@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 205)
+        self.assertEqual(data["evidence"]["operation_count"], 208)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1730,6 +1730,67 @@ class TextSlice2(unittest.TestCase):
 
 
 
+class TextSlice3(unittest.TestCase):
+    """M18 slice 3 (#161): complex shaping/bidi, COLR v1, hinting."""
+
+    def test_text_slice3_ops(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        lines = [
+            call(1, "font.import", {"expected_revision": 0,
+                                    "data_base64": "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"}),
+            call(2, "font.inspect", {"font": 0}),
+            call(3, "font.shape", {"font": 0, "text": "A\u0301\u0300",
+                                    "size": 1.0}),
+            call(4, "font.layout", {"font": 0,
+                                     "text": "A \u05d0\u05d1 B",
+                                     "size": 1.0}),
+            call(5, "font.paint", {"font": 0, "glyph": 2}),
+            call(6, "font.paint", {"font": 0, "glyph": 14}),
+            call(7, "font.hint", {"font": 0, "glyph": 2, "ppem": 10}),
+            call(8, "text.create", {"expected_revision": 1, "font": 0,
+                                     "text": "A\u0301", "size": 1.0}),
+            call(9, "server.shutdown"),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertNotIn("error", entry, entry)
+        imported = out[0]["result"]
+        self.assertEqual(imported["colr_version"], 1)
+        self.assertEqual(imported["paint_bases"], 2)
+        self.assertEqual(imported["mark_pairs"], 9)
+        self.assertEqual(imported["mkmk_pairs"], 1)
+        self.assertEqual(imported["ccmp_entries"], 1)
+        complex_shaped = out[2]["result"]["complex"]
+        self.assertEqual([g["glyph"] for g in complex_shaped], [2, 4, 5])
+        self.assertAlmostEqual(complex_shaped[1]["x_offset"], 0.3)
+        self.assertAlmostEqual(complex_shaped[2]["y_offset"], 0.35)
+        layout = out[3]["result"]
+        self.assertEqual([g["glyph"] for g in layout["glyphs"]],
+                         [2, 7, 6, 14])
+        self.assertAlmostEqual(layout["width"], 3.0)
+        layers = out[4]["result"]["layers"]
+        self.assertEqual([l["kind"] for l in layers],
+                         ["solid", "linear", "solid"])
+        self.assertEqual(layers[0]["color"], [1, 0, 0, 1])
+        self.assertEqual(len(layers[1]["stops"]), 2)
+        self.assertEqual(layers[2]["transform"][5], 100)
+        composite = out[5]["result"]["layers"]
+        self.assertEqual([l["glyph"] for l in composite], [12, 13])
+        hint = out[6]["result"]
+        self.assertEqual(hint["cvt"], [100, -50, 700])
+        self.assertEqual(hint["gasp_behavior"], 6)
+        self.assertEqual(hint["instruction_bytes"], 9)
+        self.assertEqual(hint["points"][2], [3.5, 7, True])
+        self.assertEqual(hint["advance"], 7)
+        self.assertEqual(hint["storage"][3], 42)
+        self.assertEqual(hint["storage"][5], 2)
+
+
 class ClothHairSlice3(unittest.TestCase):
     """M22 slice 3 (#165): convex coupling, tear retriangulation,
     attachment substeps, strand shading over the protocol."""
@@ -1917,7 +1978,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 205)
+        self.assertEqual(out[3]["result"]["operation_count"], 208)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
