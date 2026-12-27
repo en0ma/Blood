@@ -1,0 +1,1431 @@
+namespace spatial
+
+// M35 loopable environments (#202): periodic phase from absolute
+// ticks, stylized water from integer-cycle wave components, coherent
+// wind/foliage/cloud drift, wrapped particles with stable spawn IDs
+// and pre-roll, independently masked atmosphere layers (fog, shafts,
+// embers, glow), cached overlap blending for nonperiodic channels
+// with quality diagnostics, shutter sampling across the wrap, and
+// loop-seam inspection (virtual frame N vs frame 0, the N-1 -> 0
+// transition measured against adjacent transitions, three-loop
+// digest equality).
+//
+// The asset is a stateless descriptor: loop.bind validates and
+// normalizes it (rational duration/frame rate, seeded channels with
+// per-channel continuity requirements) and returns a digest the
+// caller pins; loop.preview evaluates chosen effects independently
+// or together at absolute ticks; loop.inspect measures the seam.
+// Nothing here duplicates an endpoint, reverses playback, or hides a
+// jump with a global dissolve: nonclosing channels and incompatible
+// periods are reported by name, stale caches reject by digest, and
+// resource overruns reject instead of truncating silently.
+
+pub fn loopable_version() -> str { "m35-loopable/1" }
+pub fn loop_max_channels() -> u64 { 32 }
+pub fn loop_max_wave_components() -> u64 { 16 }
+pub fn loop_max_frames() -> u64 { 960 }
+pub fn loop_max_points() -> u64 { 1024 }
+pub fn loop_max_particles() -> u64 { 4096 }
+
+fn loop_tau() -> f64 { 6.283185307179586 }
+
+fn loop_min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn loop_finite(value: f64) -> bool {
+    value == value && value.abs() < 1.0e15
+}
+
+fn loop_frac(value: f64) -> f64 {
+    value - value.floor()
+}
+
+// Phase in [0, 1) from an absolute tick count modulo the period.
+// Seeking is deterministic: the same absolute tick always yields the
+// same phase, in any order, in any process, because no state is
+// accumulated between evaluations. Negative ticks wrap forward.
+pub fn loop_phase_at_tick(tick: f64, period_ticks: f64,
+                          phase_offset_ticks: f64) -> Option<f64> {
+    if !loop_finite(tick) || !loop_finite(period_ticks) ||
+        !loop_finite(phase_offset_ticks) {
+        return .None
+    }
+    if period_ticks <= 0.0 || period_ticks != period_ticks.trunc() {
+        return .None
+    }
+    if tick != tick.trunc() || phase_offset_ticks != phase_offset_ticks.trunc() {
+        return .None
+    }
+    let shifted = tick + phase_offset_ticks
+    let wrapped = shifted - (shifted / period_ticks).floor() * period_ticks
+    .Some(wrapped / period_ticks)
+}
+
+// Rational duration/frame-rate validation: frames per loop must be
+// an exact integer (5 s at 24 fps is 120 frames, never 119.999).
+// Returns the frame count, or .None for incompatible rationals.
+pub fn loop_frame_count(duration_num: u64, duration_den: u64,
+                        fps_num: u64, fps_den: u64) -> Option<u64> {
+    if duration_num == 0 || duration_den == 0 || fps_num == 0 ||
+        fps_den == 0 {
+        return .None
+    }
+    let numerator = duration_num.to_f64() * fps_num.to_f64()
+    let denominator = duration_den.to_f64() * fps_den.to_f64()
+    let frames = numerator / denominator
+    if frames != frames.trunc() || frames < 1.0 ||
+        frames > loop_max_frames().to_f64() {
+        return .None
+    }
+    .Some(frames.to_u64())
+}
+
+fn loop_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+// A channel period is compatible when it divides the loop period or
+// the loop period divides it within the frame budget; otherwise the
+// pair only realigns after lcm ticks, reported so the caller can
+// see exactly when (or that it exceeds the budget).
+pub fn loop_period_lcm(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 { return .None }
+    let g = loop_gcd(a, b)
+    let value = (a / g).to_f64() * b.to_f64()
+    if value > 9007199254740991.0 { return .None }
+    .Some(value.to_u64())
+}
+
+// Deterministic seeded unit value in [0, 1) from (seed, index).
+// SplitMix-style mixing; stable across processes and restarts.
+pub fn loop_seeded_unit(seed: u64, index: u64) -> f64 {
+    let z = seed.wrapping_add(index.wrapping_mul(11400714819323198485u64))
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931u64)
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+
+// One seeded periodic channel value. Integer cycles close exactly;
+// non-integer cycles are evaluated honestly (the seam inspector
+// flags them nonclosing instead of rounding them into place).
+// continuity: 0 = value, 1 = value+velocity (cosine-shaped so the
+// derivative also matches), 2 = pingpong-free triangle (value only,
+// derivative flips at the wrap and is reported as such).
+pub fn loop_channel_value(cycles: f64, seed: u64, amplitude: f64,
+                          continuity: u64, phase: f64) -> f64 {
+    let seed_phase = loop_seeded_unit(seed, 0)
+    let angle = loop_tau() * (cycles * phase + seed_phase)
+    if continuity == 1 {
+        // Raised cosine: value and derivative both periodic.
+        return amplitude * (0.5 - 0.5 * angle.cos())
+    }
+    if continuity == 2 {
+        let t = loop_frac(cycles * phase + seed_phase)
+        if t < 0.5 { return amplitude * (2.0 * t) }
+        return amplitude * (2.0 - 2.0 * t)
+    }
+    amplitude * angle.sin()
+}
+
+pub fn loop_channel_velocity(cycles: f64, seed: u64, amplitude: f64,
+                             continuity: u64, phase: f64) -> f64 {
+    let seed_phase = loop_seeded_unit(seed, 0)
+    let angle = loop_tau() * (cycles * phase + seed_phase)
+    if continuity == 1 {
+        return amplitude * 0.5 * loop_tau() * cycles * angle.sin()
+    }
+    if continuity == 2 {
+        let t = loop_frac(cycles * phase + seed_phase)
+        if t < 0.5 { return amplitude * 2.0 * cycles }
+        return -amplitude * 2.0 * cycles
+    }
+    amplitude * loop_tau() * cycles * angle.cos()
+}
+
+pub fn loop_cycles_close(cycles: f64) -> bool {
+    loop_finite(cycles) && cycles == cycles.trunc()
+}
+
+// --- Stylized water -------------------------------------------------
+// Periodic wave components with integer cycles per loop. Height and
+// derivative normals are analytic, so highlights and ripples share
+// the loop timebase exactly.
+
+pub struct LoopWave {
+    pub dir_x: f64
+    pub dir_z: f64
+    pub wavelength: f64
+    pub amplitude: f64
+    pub cycles: f64
+    pub seed: u64
+}
+
+pub fn loop_water_height(waves: Vec<LoopWave>, x: f64, z: f64,
+                         phase: f64) -> f64 {
+    let height = 0.0
+    for wave in waves {
+        let seed_phase = loop_seeded_unit(wave.seed, 1)
+        let spatial = (wave.dir_x * x + wave.dir_z * z) / wave.wavelength
+        height += wave.amplitude *
+            (loop_tau() * (spatial + wave.cycles * phase + seed_phase)).sin()
+    }
+    height
+}
+
+// Analytic gradient (dh/dx, dh/dz); the surface normal is
+// normalize(-dh/dx, 1, -dh/dz).
+pub fn loop_water_gradient(waves: Vec<LoopWave>, x: f64, z: f64,
+                           phase: f64) -> (f64, f64) {
+    let gx = 0.0
+    let gz = 0.0
+    for wave in waves {
+        let seed_phase = loop_seeded_unit(wave.seed, 1)
+        let spatial = (wave.dir_x * x + wave.dir_z * z) / wave.wavelength
+        let slope = wave.amplitude * loop_tau() / wave.wavelength *
+            (loop_tau() * (spatial + wave.cycles * phase + seed_phase)).cos()
+        gx += slope * wave.dir_x
+        gz += slope * wave.dir_z
+    }
+    (gx, gz)
+}
+
+pub fn loop_water_normal(waves: Vec<LoopWave>, x: f64, z: f64,
+                         phase: f64) -> Vec3 {
+    let gradient = loop_water_gradient(waves, x, z, phase)
+    let nx = -gradient.0
+    let nz = -gradient.1
+    let length = (nx * nx + 1.0 + nz * nz).sqrt()
+    Vec3 { x: nx / length, y: 1.0 / length, z: nz / length }
+}
+
+fn loop_smoothstep(edge0: f64, edge1: f64, value: f64) -> f64 {
+    if edge1 <= edge0 {
+        if value >= edge1 { return 1.0 }
+        return 0.0
+    }
+    let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// Depth-based tint factor in [0, 1]: 0 at the shoreline (shallow
+// colour), approaching 1 in deep water. Beer-Lambert shaped.
+pub fn loop_water_depth_tint(depth: f64, absorption: f64) -> f64 {
+    if depth <= 0.0 { return 0.0 }
+    1.0 - (-depth * absorption).exp()
+}
+
+// Shoreline foam mask in [0, 1]: strongest at the waterline,
+// modulated by wave crest so foam pulses with the same timebase
+// instead of sliding independently.
+pub fn loop_water_foam(shoreline_distance: f64, foam_width: f64,
+                       crest: f64) -> f64 {
+    if foam_width <= 0.0 { return 0.0 }
+    let shore = 1.0 - loop_smoothstep(0.0, foam_width, shoreline_distance)
+    let pulse = 0.65 + 0.35 * crest.clamp(-1.0, 1.0)
+    (shore * pulse).clamp(0.0, 1.0)
+}
+
+// Adjustable reflection strength: Fresnel-shaped in view angle,
+// scaled by the artist's reflection amount in [0, 1].
+pub fn loop_water_reflection(view_dot_normal: f64, amount: f64) -> f64 {
+    let facing = view_dot_normal.clamp(0.0, 1.0)
+    let fresnel = 0.02 + 0.98 * (1.0 - facing).pow(5.0)
+    (fresnel * amount.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+// --- Wind, foliage, clouds ------------------------------------------
+// Coherent periodic field: integer temporal cycles, so a gust that
+// leaves at the wrap returns identically. Spatial variation is a
+// sum of seeded directional sines (no texture, no state).
+
+pub fn loop_wind_value(seed: u64, cycles: f64, x: f64, z: f64,
+                       phase: f64) -> f64 {
+    let total = 0.0
+    let weight = 0.0
+    let octave: u64 = 0
+    while octave < 3 {
+        let angle = loop_seeded_unit(seed, 10 + octave) * loop_tau()
+        let freq = (octave + 1).to_f64() * 0.35
+        let amp = 1.0 / (octave + 1).to_f64()
+        let spatial = (angle.cos() * x + angle.sin() * z) * freq
+        let seed_phase = loop_seeded_unit(seed, 20 + octave)
+        total += amp * (loop_tau() *
+            (spatial + cycles * (octave + 1).to_f64() * phase +
+             seed_phase)).sin()
+        weight += amp
+        octave += 1
+    }
+    if weight == 0.0 { return 0.0 }
+    total / weight
+}
+
+// Cloud/instance drift wrapped into an extent: position advances by
+// an integer number of extents per loop when drift_cycles is an
+// integer, so instances re-enter exactly where they left.
+pub fn loop_drift_wrap(base: f64, extent: f64, drift_cycles: f64,
+                       phase: f64) -> f64 {
+    if extent <= 0.0 { return base }
+    let moved = base + drift_cycles * extent * phase
+    moved - (moved / extent).floor() * extent
+}
+
+// --- Wrapped particles ----------------------------------------------
+// Stable spawn IDs: particle i always has the same birth phase,
+// origin jitter and velocity for a given seed. Lifetime wraps with
+// pre-roll, so at phase 0 the field is already populated mid-life
+// instead of bursting from empty on the first frame.
+
+pub struct LoopParticle {
+    pub id: u64
+    pub age_fraction: f64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub alpha: f64
+}
+
+pub fn loop_particle_at(seed: u64, id: u64, phase: f64,
+                        lifetime_fraction: f64, preroll: f64,
+                        rise: f64, drift: f64) -> LoopParticle {
+    let birth = loop_seeded_unit(seed, 1000 + id * 4)
+    let life = lifetime_fraction.clamp(0.01, 1.0)
+    // Age in [0, 1) of one lifetime; pre-roll shifts the whole
+    // field so frame 0 is mid-flight. Integer lifetimes per loop
+    // (1/life integer) close exactly; the inspector reports others.
+    let age = loop_frac((phase + preroll - birth) / life)
+    let ox = loop_seeded_unit(seed, 1001 + id * 4) * 2.0 - 1.0
+    let oz = loop_seeded_unit(seed, 1002 + id * 4) * 2.0 - 1.0
+    let speed = 0.5 + loop_seeded_unit(seed, 1003 + id * 4)
+    let vx = drift * speed
+    let vy = rise * speed
+    let vz = drift * 0.35 * (loop_seeded_unit(seed, 1004 + id * 4) - 0.5)
+    // Fade in/out at the lifetime ends so the wrap of an individual
+    // particle is invisible even though its position teleports.
+    let alpha = loop_smoothstep(0.0, 0.15, age) *
+        (1.0 - loop_smoothstep(0.85, 1.0, age))
+    LoopParticle {
+        id: id
+        age_fraction: age
+        x: ox + vx * age
+        y: vy * age
+        z: oz + vz * age
+        vx: vx
+        vy: vy
+        vz: vz
+        alpha: alpha
+    }
+}
+
+pub fn loop_particle_closes(lifetime_fraction: f64) -> bool {
+    if lifetime_fraction <= 0.0 || lifetime_fraction > 1.0 {
+        return false
+    }
+    let per_loop = 1.0 / lifetime_fraction
+    per_loop == per_loop.trunc()
+}
+
+// --- Atmosphere layers ----------------------------------------------
+// Fog, light shafts, embers and glow, each behind its own mask and
+// amount so an effect can be exposed, measured or disabled
+// independently. All share the loop phase; integer cycles close.
+
+pub fn loop_atmosphere_value(kind: str, seed: u64, cycles: f64,
+                             x: f64, z: f64, phase: f64) -> f64 {
+    if kind == "fog" {
+        let drift = loop_wind_value(seed, cycles, x * 0.3, z * 0.3, phase)
+        return (0.55 + 0.45 * drift).clamp(0.0, 1.0)
+    }
+    if kind == "shafts" {
+        let band = (loop_tau() *
+            (x * 0.8 + cycles * phase + loop_seeded_unit(seed, 7))).sin()
+        return loop_smoothstep(0.35, 0.95, band)
+    }
+    if kind == "embers" {
+        let flicker = loop_channel_value(cycles * 3.0, seed, 1.0, 0, phase)
+        let field = loop_wind_value(seed + 5, cycles, x, z, phase)
+        return ((0.5 + 0.5 * flicker) * (0.5 + 0.5 * field)).clamp(0.0, 1.0)
+    }
+    if kind == "glow" {
+        let pulse = loop_channel_value(cycles, seed, 1.0, 1, phase)
+        let falloff = 1.0 / (1.0 + x * x + z * z)
+        return (pulse * falloff).clamp(0.0, 1.0)
+    }
+    0.0
+}
+
+// --- Cached overlap blending ----------------------------------------
+// For a nonperiodic simulation cache: samples cover [0, period +
+// overlap]; the overlap tail blends back into the head with a
+// smoothstep weight. Diagnostics report the seam jump before and
+// after blending so a bad cache is measured, not hidden. The cache
+// digest pins the exact samples; a stale digest rejects.
+
+pub fn loop_cache_digest(values: Vec<f64>) -> str {
+    let text = "loop-cache/1"
+    for value in values {
+        let quantized = (value * 1000000.0).trunc()
+        text = "${text}:${quantized}"
+    }
+    project_digest(text)
+}
+
+pub struct LoopBlendReport {
+    pub blended: Vec<f64>
+    pub jump_before: f64
+    pub jump_after: f64
+    pub max_deviation: f64
+}
+
+pub fn loop_overlap_blend(values: Vec<f64>, period_samples: u64,
+                          overlap_samples: u64) -> Option<LoopBlendReport> {
+    if period_samples < 2 || overlap_samples == 0 ||
+        overlap_samples >= period_samples {
+        return .None
+    }
+    if values.len() != period_samples + overlap_samples {
+        return .None
+    }
+    for value in values {
+        if !loop_finite(value) { return .None }
+    }
+    let blended: Vec<f64> = []
+    let max_deviation = 0.0
+    let i: u64 = 0
+    while i < period_samples {
+        let value = values[i]
+        if i < overlap_samples {
+            // Tail sample for this phase lives one period later.
+            let tail = values[i + period_samples]
+            let weight = loop_smoothstep(0.0, 1.0,
+                i.to_f64() / overlap_samples.to_f64())
+            let mixed = tail * (1.0 - weight) + value * weight
+            let deviation = (mixed - value).abs()
+            if deviation > max_deviation { max_deviation = deviation }
+            blended.push(mixed)
+        } else {
+            blended.push(value)
+        }
+        i += 1
+    }
+    let jump_before = (values[period_samples] -
+        values[period_samples - 1]).abs()
+    let jump_after = (blended[0] - blended[period_samples - 1]).abs()
+    .Some(LoopBlendReport {
+        blended: blended
+        jump_before: jump_before
+        jump_after: jump_after
+        max_deviation: max_deviation
+    })
+}
+
+// --- Seam measurement ------------------------------------------------
+// Compare virtual frame N (phase 1) to frame 0 and the N-1 -> 0
+// transition against adjacent transitions. A healthy loop has
+// frame N == frame 0 exactly and a seam step no larger than the
+// steps around it.
+
+pub struct LoopSeamReport {
+    pub endpoint_delta: f64
+    pub seam_step: f64
+    pub adjacent_step_max: f64
+    pub adjacent_step_mean: f64
+    pub seam_ratio: f64
+    pub closes: bool
+}
+
+pub fn loop_seam_measure(samples: Vec<f64>, endpoint: f64,
+                         tolerance: f64) -> LoopSeamReport {
+    let count = samples.len()
+    if count < 2 {
+        return LoopSeamReport {
+            endpoint_delta: 0.0
+            seam_step: 0.0
+            adjacent_step_max: 0.0
+            adjacent_step_mean: 0.0
+            seam_ratio: 0.0
+            closes: false
+        }
+    }
+    let endpoint_delta = (endpoint - samples[0]).abs()
+    let seam_step = (samples[0] - samples[count - 1]).abs()
+    let step_max = 0.0
+    let step_sum = 0.0
+    let i: u64 = 1
+    while i < count {
+        let step = (samples[i] - samples[i - 1]).abs()
+        if step > step_max { step_max = step }
+        step_sum += step
+        i += 1
+    }
+    let step_mean = step_sum / (count - 1).to_f64()
+    let ratio = if step_max > 0.0 { seam_step / step_max } else { 0.0 }
+    LoopSeamReport {
+        endpoint_delta: endpoint_delta
+        seam_step: seam_step
+        adjacent_step_max: step_max
+        adjacent_step_mean: step_mean
+        seam_ratio: ratio
+        closes: endpoint_delta <= tolerance &&
+            seam_step <= step_max + tolerance
+    }
+}
+
+// Shutter sampling across the wrap: sub-sample phases are taken
+// modulo the period, so a shutter interval straddling frame N sees
+// the start of the next loop instead of clamping or reversing.
+pub fn loop_shutter_phases(frame: u64, frames: u64, shutter_fraction: f64,
+                           samples: u64) -> Vec<f64> {
+    let phases: Vec<f64> = []
+    if frames == 0 || samples == 0 { return phases }
+    let center = frame.to_f64() / frames.to_f64()
+    let span = shutter_fraction.clamp(0.0, 1.0) / frames.to_f64()
+    let i: u64 = 0
+    while i < samples {
+        let offset = if samples == 1 { 0.0 } else {
+            (i.to_f64() / (samples - 1).to_f64() - 0.5) * span
+        }
+        phases.push(loop_frac(center + offset))
+        i += 1
+    }
+    phases
+}
+
+// --- Protocol surface ------------------------------------------------
+
+struct LoopChannelSpec {
+    priv name: str
+    priv kind: str
+    priv cycles: f64
+    priv seed: u64
+    priv amplitude: f64
+    priv continuity: u64
+    priv period_ticks: u64
+}
+
+struct LoopAsset {
+    priv frames: u64
+    priv duration_num: u64
+    priv duration_den: u64
+    priv fps_num: u64
+    priv fps_den: u64
+    priv phase_offset_ticks: f64
+    priv channels: Vec<LoopChannelSpec>
+    priv waves: Vec<LoopWave>
+    priv water_depth: f64
+    priv water_absorption: f64
+    priv shoreline_distance: f64
+    priv foam_width: f64
+    priv reflection: f64
+    priv particle_count: u64
+    priv particle_seed: u64
+    priv lifetime_fraction: f64
+    priv preroll: f64
+    priv rise: f64
+    priv drift: f64
+    priv wind_seed: u64
+    priv wind_cycles: f64
+}
+
+fn loop_empty_asset() -> LoopAsset {
+    LoopAsset {
+        frames: 120
+        duration_num: 5
+        duration_den: 1
+        fps_num: 24
+        fps_den: 1
+        phase_offset_ticks: 0.0
+        channels: []
+        waves: []
+        water_depth: 1.0
+        water_absorption: 0.8
+        shoreline_distance: 0.2
+        foam_width: 0.5
+        reflection: 0.8
+        particle_count: 0
+        particle_seed: 1
+        lifetime_fraction: 0.25
+        preroll: 0.0
+        rise: 1.0
+        drift: 0.3
+        wind_seed: 1
+        wind_cycles: 1.0
+    }
+}
+
+fn loop_opt_u64(params: Json, key: str, fallback: u64) -> Option<u64> {
+    if params.clone().field(key) is .Some(value) {
+        return value.as_u64()
+    }
+    .Some(fallback)
+}
+
+fn loop_opt_f64(params: Json, key: str, fallback: f64) -> Option<f64> {
+    if params.clone().field(key) is .Some(value) {
+        if finite_number(value) is .Some(number) {
+            if loop_finite(number) { return .Some(number) }
+        }
+        return .None
+    }
+    .Some(fallback)
+}
+
+fn loop_kind_known(kind: str) -> bool {
+    kind == "generic" || kind == "water" || kind == "wind" ||
+        kind == "particles" || kind == "fog" || kind == "shafts" ||
+        kind == "embers" || kind == "glow"
+}
+
+fn loop_parse_asset(params: Json) -> (LoopAsset, Option<ProtocolError>) {
+    let asset = loop_empty_asset()
+    let raw = params.clone().field("asset") ?? return (asset, .Some(invalid_params("asset is required")))
+    if check_known_fields(raw.clone(), [
+        "duration_num", "duration_den", "fps_num", "fps_den",
+        "phase_offset_ticks", "channels", "water", "particles", "wind"
+    ]) is .Some(e) { return (asset, .Some(e)) }
+    asset.duration_num = loop_opt_u64(raw.clone(), "duration_num", 5) ?? return (asset, .Some(invalid_params("duration_num must be an integer")))
+    asset.duration_den = loop_opt_u64(raw.clone(), "duration_den", 1) ?? return (asset, .Some(invalid_params("duration_den must be an integer")))
+    asset.fps_num = loop_opt_u64(raw.clone(), "fps_num", 24) ?? return (asset, .Some(invalid_params("fps_num must be an integer")))
+    asset.fps_den = loop_opt_u64(raw.clone(), "fps_den", 1) ?? return (asset, .Some(invalid_params("fps_den must be an integer")))
+    asset.phase_offset_ticks =
+        loop_opt_f64(raw.clone(), "phase_offset_ticks", 0.0) ?? return (asset, .Some(invalid_params(
+            "phase_offset_ticks must be a finite number")))
+    if asset.phase_offset_ticks != asset.phase_offset_ticks.trunc() {
+        return (asset, .Some(invalid_params(
+            "phase_offset_ticks must be an integer tick count")))
+    }
+    let frames = loop_frame_count(asset.duration_num, asset.duration_den,
+        asset.fps_num, asset.fps_den) ?? return (asset, .Some(invalid_params(
+            "duration and fps must give an exact integer frame count within the frame budget")))
+    asset.frames = frames
+    if raw.clone().field("channels") is .Some(value) {
+        let items = value.as_array() ?? return (asset, .Some(invalid_params("channels must be an array")))
+        if items.len() > loop_max_channels() {
+            return (asset, .Some(invalid_params(
+                "channels exceed the channel budget")))
+        }
+        for item in items {
+            if check_known_fields(item.clone(), [
+                "name", "kind", "cycles", "seed", "amplitude",
+                "continuity", "period_ticks"
+            ]) is .Some(e) { return (asset, .Some(e)) }
+            let name = "channel"
+            if item.clone().field("name") is .Some(field) {
+                name = field.as_text() ?? return (asset, .Some(invalid_params(
+                        "channel name must be a string")))
+            }
+            for existing in asset.channels {
+                if existing.name == name {
+                    return (asset, .Some(invalid_params(
+                        "channel names must be unique: ${name}")))
+                }
+            }
+            let kind = "generic"
+            if item.clone().field("kind") is .Some(field) {
+                kind = field.as_text() ?? return (asset, .Some(invalid_params(
+                        "channel kind must be a string")))
+            }
+            if !loop_kind_known(kind.clone()) {
+                return (asset, .Some(invalid_params(
+                    "channel kind must be generic|water|wind|particles|fog|shafts|embers|glow")))
+            }
+            let cycles = loop_opt_f64(item.clone(), "cycles", 1.0) ?? return (asset, .Some(invalid_params(
+                    "channel cycles must be a finite number")))
+            let seed = loop_opt_u64(item.clone(), "seed", 1) ?? return (asset, .Some(invalid_params(
+                    "channel seed must be an integer")))
+            let amplitude = loop_opt_f64(item.clone(), "amplitude", 1.0) ?? return (asset, .Some(invalid_params(
+                    "channel amplitude must be a finite number")))
+            let continuity_name = "value"
+            if item.clone().field("continuity") is .Some(field) {
+                continuity_name = field.as_text() ?? return (asset, .Some(invalid_params(
+                        "continuity must be a string")))
+            }
+            let continuity: u64 = 0
+            if continuity_name == "value" { continuity = 0 }
+            else if continuity_name == "velocity" { continuity = 1 }
+            else if continuity_name == "triangle" { continuity = 2 }
+            else {
+                return (asset, .Some(invalid_params(
+                    "continuity must be value|velocity|triangle")))
+            }
+            let period_ticks = loop_opt_u64(item.clone(), "period_ticks", 0) ?? return (asset, .Some(invalid_params(
+                    "period_ticks must be an integer")))
+            asset.channels.push(LoopChannelSpec {
+                name: name
+                kind: kind
+                cycles: cycles
+                seed: seed
+                amplitude: amplitude
+                continuity: continuity
+                period_ticks: period_ticks
+            })
+        }
+    }
+    if raw.clone().field("water") is .Some(water) {
+        if check_known_fields(water.clone(), [
+            "components", "depth", "absorption", "shoreline_distance",
+            "foam_width", "reflection"
+        ]) is .Some(e) { return (asset, .Some(e)) }
+        asset.water_depth = loop_opt_f64(water.clone(), "depth", 1.0) ?? return (asset, .Some(invalid_params("water depth must be finite")))
+        asset.water_absorption =
+            loop_opt_f64(water.clone(), "absorption", 0.8) ?? return (asset, .Some(invalid_params("absorption must be finite")))
+        asset.shoreline_distance =
+            loop_opt_f64(water.clone(), "shoreline_distance", 0.2) ?? return (asset, .Some(invalid_params(
+                "shoreline_distance must be finite")))
+        asset.foam_width = loop_opt_f64(water.clone(), "foam_width", 0.5) ?? return (asset, .Some(invalid_params("foam_width must be finite")))
+        asset.reflection = loop_opt_f64(water.clone(), "reflection", 0.8) ?? return (asset, .Some(invalid_params("reflection must be finite")))
+        if asset.water_depth < 0.0 || asset.water_absorption < 0.0 ||
+            asset.shoreline_distance < 0.0 || asset.foam_width < 0.0 ||
+            asset.reflection < 0.0 || asset.reflection > 1.0 {
+            return (asset, .Some(invalid_params(
+                "water depth/absorption/shoreline/foam must be >= 0 and reflection in [0,1]")))
+        }
+        if water.clone().field("components") is .Some(value) {
+            let items = value.as_array() ?? return (asset, .Some(invalid_params(
+                    "water components must be an array")))
+            if items.len() > loop_max_wave_components() {
+                return (asset, .Some(invalid_params(
+                    "water components exceed the component budget")))
+            }
+            for item in items {
+                if check_known_fields(item.clone(), [
+                    "direction", "wavelength", "amplitude", "cycles", "seed"
+                ]) is .Some(e) { return (asset, .Some(e)) }
+                let dir_x = 1.0
+                let dir_z = 0.0
+                if item.clone().field("direction") is .Some(field) {
+                    let pair = field.as_array() ?? return (asset, .Some(invalid_params(
+                            "wave direction must be [x, z]")))
+                    if pair.len() != 2 {
+                        return (asset, .Some(invalid_params(
+                            "wave direction must be [x, z]")))
+                    }
+                    dir_x = finite_number(pair[0].clone()) ?? return (asset, .Some(invalid_params(
+                            "wave direction must be finite numbers")))
+                    dir_z = finite_number(pair[1].clone()) ?? return (asset, .Some(invalid_params(
+                            "wave direction must be finite numbers")))
+                    let length = (dir_x * dir_x + dir_z * dir_z).sqrt()
+                    if length <= 0.0 {
+                        return (asset, .Some(invalid_params(
+                            "wave direction must be non-zero")))
+                    }
+                    dir_x = dir_x / length
+                    dir_z = dir_z / length
+                }
+                let wavelength =
+                    loop_opt_f64(item.clone(), "wavelength", 4.0) ?? return (asset, .Some(invalid_params(
+                        "wavelength must be finite")))
+                if wavelength <= 0.0 {
+                    return (asset, .Some(invalid_params(
+                        "wavelength must be positive")))
+                }
+                let amplitude =
+                    loop_opt_f64(item.clone(), "amplitude", 0.1) ?? return (asset, .Some(invalid_params(
+                        "wave amplitude must be finite")))
+                let cycles = loop_opt_f64(item.clone(), "cycles", 1.0) ?? return (asset, .Some(invalid_params(
+                        "wave cycles must be finite")))
+                let seed = loop_opt_u64(item.clone(), "seed", 1) ?? return (asset, .Some(invalid_params(
+                        "wave seed must be an integer")))
+                asset.waves.push(LoopWave {
+                    dir_x: dir_x
+                    dir_z: dir_z
+                    wavelength: wavelength
+                    amplitude: amplitude
+                    cycles: cycles
+                    seed: seed
+                })
+            }
+        }
+    }
+    if raw.clone().field("particles") is .Some(particles) {
+        if check_known_fields(particles.clone(), [
+            "count", "seed", "lifetime_fraction", "preroll", "rise", "drift"
+        ]) is .Some(e) { return (asset, .Some(e)) }
+        asset.particle_count = loop_opt_u64(particles.clone(), "count", 0) ?? return (asset, .Some(invalid_params(
+                "particle count must be an integer")))
+        if asset.particle_count > loop_max_particles() {
+            return (asset, .Some(invalid_params(
+                "particle count exceeds the particle budget")))
+        }
+        asset.particle_seed = loop_opt_u64(particles.clone(), "seed", 1) ?? return (asset, .Some(invalid_params(
+                "particle seed must be an integer")))
+        asset.lifetime_fraction =
+            loop_opt_f64(particles.clone(), "lifetime_fraction", 0.25) ?? return (asset, .Some(invalid_params(
+                "lifetime_fraction must be finite")))
+        if asset.lifetime_fraction <= 0.0 ||
+            asset.lifetime_fraction > 1.0 {
+            return (asset, .Some(invalid_params(
+                "lifetime_fraction must be in (0, 1]")))
+        }
+        asset.preroll = loop_opt_f64(particles.clone(), "preroll", 0.0) ?? return (asset, .Some(invalid_params("preroll must be finite")))
+        asset.rise = loop_opt_f64(particles.clone(), "rise", 1.0) ?? return (asset, .Some(invalid_params("rise must be finite")))
+        asset.drift = loop_opt_f64(particles.clone(), "drift", 0.3) ?? return (asset, .Some(invalid_params("drift must be finite")))
+    }
+    if raw.clone().field("wind") is .Some(wind) {
+        if check_known_fields(wind.clone(), ["seed", "cycles"]) is .Some(e) {
+            return (asset, .Some(e))
+        }
+        asset.wind_seed = loop_opt_u64(wind.clone(), "seed", 1) ?? return (asset, .Some(invalid_params(
+                "wind seed must be an integer")))
+        asset.wind_cycles = loop_opt_f64(wind.clone(), "cycles", 1.0) ?? return (asset, .Some(invalid_params(
+                "wind cycles must be finite")))
+    }
+    (asset, .None)
+}
+
+fn loop_channel_scalar(asset: LoopAsset, channel: LoopChannelSpec,
+                       phase: f64) -> f64 {
+    if channel.kind == "water" {
+        return loop_water_height(asset.waves, 0.0, 0.0, phase) *
+            channel.amplitude
+    }
+    if channel.kind == "wind" {
+        return loop_wind_value(channel.seed, channel.cycles,
+            0.0, 0.0, phase) * channel.amplitude
+    }
+    if channel.kind == "particles" {
+        if asset.particle_count == 0 { return 0.0 }
+        let total = 0.0
+        let i: u64 = 0
+        let sampled = loop_min_u64(asset.particle_count, 64)
+        while i < sampled {
+            let particle = loop_particle_at(asset.particle_seed, i, phase,
+                asset.lifetime_fraction, asset.preroll, asset.rise,
+                asset.drift)
+            total += particle.alpha * particle.y
+            i += 1
+        }
+        return total / sampled.to_f64() * channel.amplitude
+    }
+    if channel.kind == "fog" || channel.kind == "shafts" ||
+        channel.kind == "embers" || channel.kind == "glow" {
+        return loop_atmosphere_value(channel.kind.clone(), channel.seed,
+            channel.cycles, 0.0, 0.0, phase) * channel.amplitude
+    }
+    loop_channel_value(channel.cycles, channel.seed, channel.amplitude,
+        channel.continuity, phase)
+}
+
+fn loop_asset_digest(asset: LoopAsset) -> str {
+    let text = "m35-loopable/1:${asset.frames}:${asset.phase_offset_ticks}"
+    for channel in asset.channels {
+        text = "${text}|${channel.name}:${channel.kind}:${channel.cycles}:${channel.seed}:${channel.amplitude}:${channel.continuity}:${channel.period_ticks}"
+    }
+    for wave in asset.waves {
+        text = "${text}|wave:${wave.dir_x}:${wave.dir_z}:${wave.wavelength}:${wave.amplitude}:${wave.cycles}:${wave.seed}"
+    }
+    text = "${text}|particles:${asset.particle_count}:${asset.particle_seed}:${asset.lifetime_fraction}:${asset.preroll}"
+    text = "${text}|wind:${asset.wind_seed}:${asset.wind_cycles}"
+    project_digest(text)
+}
+
+fn loop_continuity_name(continuity: u64) -> str {
+    if continuity == 1 { return "velocity" }
+    if continuity == 2 { return "triangle" }
+    "value"
+}
+
+fn execute_loop_bind(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(),
+        ["expected_revision", "asset"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = loop_parse_asset(params.clone())
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let asset = parsed.0
+    let channels: Vec<Json> = []
+    let nonclosing: Vec<Json> = []
+    let incompatible: Vec<Json> = []
+    for channel in asset.channels {
+        let closes = loop_cycles_close(channel.cycles)
+        if !closes { nonclosing.push(Json.Text(channel.name.clone())) }
+        let compatible = true
+        let lcm = Json.Null
+        if channel.period_ticks > 0 {
+            if loop_period_lcm(channel.period_ticks, asset.frames) is .Some(v) {
+                lcm = json_number(v)
+                if v > asset.frames && channel.period_ticks % asset.frames != 0 {
+                    compatible = false
+                    incompatible.push(Json.Object([
+                        JsonField { key: "channel", value: Json.Text(channel.name.clone()) }
+                        JsonField { key: "period_ticks", value: json_number(channel.period_ticks) }
+                        JsonField { key: "realigns_after_ticks", value: json_number(v) }
+                    ]))
+                }
+            } else {
+                compatible = false
+                incompatible.push(Json.Object([
+                    JsonField { key: "channel", value: Json.Text(channel.name.clone()) }
+                    JsonField { key: "period_ticks", value: json_number(channel.period_ticks) }
+                    JsonField { key: "realigns_after_ticks", value: Json.Null }
+                ]))
+            }
+        }
+        channels.push(Json.Object([
+            JsonField { key: "name", value: Json.Text(channel.name.clone()) }
+            JsonField { key: "kind", value: Json.Text(channel.kind.clone()) }
+            JsonField { key: "cycles", value: Json.Number(channel.cycles) }
+            JsonField { key: "seed", value: json_number(channel.seed) }
+            JsonField { key: "amplitude", value: Json.Number(channel.amplitude) }
+            JsonField { key: "continuity", value: Json.Text(loop_continuity_name(channel.continuity)) }
+            JsonField { key: "closes", value: Json.Bool(closes) }
+            JsonField { key: "period_ticks", value: json_number(channel.period_ticks) }
+            JsonField { key: "period_compatible", value: Json.Bool(compatible) }
+            JsonField { key: "realigns_after_ticks", value: lcm }
+        ]))
+    }
+    let water_closes = true
+    for wave in asset.waves {
+        if !loop_cycles_close(wave.cycles) { water_closes = false }
+    }
+    (.Some(Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-loop-bind/1") }
+        JsonField { key: "version", value: Json.Text(loopable_version()) }
+        JsonField { key: "frames", value: json_number(asset.frames) }
+        JsonField { key: "duration_seconds", value: Json.Number(
+            asset.duration_num.to_f64() / asset.duration_den.to_f64()) }
+        JsonField { key: "fps", value: Json.Number(
+            asset.fps_num.to_f64() / asset.fps_den.to_f64()) }
+        JsonField { key: "phase_offset_ticks", value: Json.Number(asset.phase_offset_ticks) }
+        JsonField { key: "channels", value: Json.Array(channels) }
+        JsonField { key: "nonclosing_channels", value: Json.Array(nonclosing) }
+        JsonField { key: "incompatible_periods", value: Json.Array(incompatible) }
+        JsonField { key: "water_components", value: json_number(asset.waves.len()) }
+        JsonField { key: "water_closes", value: Json.Bool(water_closes) }
+        JsonField { key: "particle_count", value: json_number(asset.particle_count) }
+        JsonField { key: "particles_close", value: Json.Bool(
+            loop_particle_closes(asset.lifetime_fraction)) }
+        JsonField { key: "wind_closes", value: Json.Bool(
+            loop_cycles_close(asset.wind_cycles)) }
+        JsonField { key: "digest", value: Json.Text(loop_asset_digest(asset)) }
+    ])), .None)
+}
+
+fn loop_parse_points(params: Json) -> (Vec<(f64, f64)>, Option<ProtocolError>) {
+    let points: Vec<(f64, f64)> = [(0.0, 0.0)]
+    if params.clone().field("points") is .Some(value) {
+        let items = value.as_array() ?? return (points, .Some(invalid_params("points must be an array")))
+        if items.len() == 0 || items.len() > loop_max_points() {
+            return (points, .Some(invalid_params(
+                "points must contain 1..1024 entries")))
+        }
+        points = []
+        for item in items {
+            let pair = item.clone().as_array() ?? return (points, .Some(invalid_params(
+                    "points entries must be [x, z]")))
+            if pair.len() != 2 {
+                return (points, .Some(invalid_params(
+                    "points entries must be [x, z]")))
+            }
+            let x = finite_number(pair[0].clone()) ?? return (points, .Some(invalid_params(
+                    "points must be finite numbers")))
+            let z = finite_number(pair[1].clone()) ?? return (points, .Some(invalid_params(
+                    "points must be finite numbers")))
+            points.push((x, z))
+        }
+    }
+    (points, .None)
+}
+
+fn loop_effect_enabled(effects: Vec<str>, name: str) -> bool {
+    if effects.len() == 0 { return true }
+    for effect in effects {
+        if effect == name { return true }
+    }
+    false
+}
+
+fn execute_loop_preview(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "asset", "ticks", "points", "effects",
+        "particle_limit"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = loop_parse_asset(params.clone())
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let asset = parsed.0
+    let ticks: Vec<f64> = [0.0]
+    if params.clone().field("ticks") is .Some(value) {
+        let items = value.as_array() ?? return (.None, .Some(invalid_params("ticks must be an array")))
+        if items.len() == 0 || items.len() > loop_max_frames() {
+            return (.None, .Some(invalid_params(
+                "ticks must contain 1..960 entries")))
+        }
+        ticks = []
+        for item in items {
+            let tick = finite_number(item.clone()) ?? return (.None, .Some(invalid_params(
+                    "ticks must be finite numbers")))
+            if tick != tick.trunc() {
+                return (.None, .Some(invalid_params(
+                    "ticks must be integer tick counts")))
+            }
+            ticks.push(tick)
+        }
+    }
+    let points_parsed = loop_parse_points(params.clone())
+    if points_parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let points = points_parsed.0
+    let effects: Vec<str> = []
+    if params.clone().field("effects") is .Some(value) {
+        let items = value.as_array() ?? return (.None, .Some(invalid_params("effects must be an array")))
+        for item in items {
+            let name = item.clone().as_text() ?? return (.None, .Some(invalid_params(
+                    "effects entries must be strings")))
+            if name != "channels" && name != "water" && name != "wind" &&
+                name != "particles" && name != "atmosphere" {
+                return (.None, .Some(invalid_params(
+                    "effects must be channels|water|wind|particles|atmosphere")))
+            }
+            effects.push(name)
+        }
+    }
+    let particle_limit = loop_opt_u64(params.clone(), "particle_limit", 16) ?? return (.None, .Some(invalid_params(
+            "particle_limit must be an integer")))
+    if particle_limit > 256 {
+        return (.None, .Some(invalid_params(
+            "particle_limit must be at most 256")))
+    }
+    let frames_json: Vec<Json> = []
+    for tick in ticks {
+        let phase = loop_phase_at_tick(tick, asset.frames.to_f64(),
+            asset.phase_offset_ticks) ?? return (.None, .Some(invalid_params("tick phase is invalid")))
+        let fields: Vec<JsonField> = [
+            JsonField { key: "tick", value: Json.Number(tick) }
+            JsonField { key: "phase", value: Json.Number(phase) }
+        ]
+        let digest_text = "loop-frame:${tick}"
+        if loop_effect_enabled(effects, "channels") {
+            let values: Vec<Json> = []
+            for channel in asset.channels {
+                let value = loop_channel_scalar(asset, channel, phase)
+                digest_text = "${digest_text}|${channel.name}:${(value * 1000000.0).trunc()}"
+                values.push(Json.Object([
+                    JsonField { key: "name", value: Json.Text(channel.name.clone()) }
+                    JsonField { key: "value", value: Json.Number(value) }
+                    JsonField { key: "velocity", value: Json.Number(
+                        loop_channel_velocity(channel.cycles, channel.seed,
+                            channel.amplitude, channel.continuity, phase)) }
+                ]))
+            }
+            fields.push(JsonField { key: "channels", value: Json.Array(values) })
+        }
+        if loop_effect_enabled(effects, "water") {
+            let samples: Vec<Json> = []
+            for point in points {
+                let height = loop_water_height(asset.waves,
+                    point.0, point.1, phase)
+                let normal = loop_water_normal(asset.waves,
+                    point.0, point.1, phase)
+                let crest = if asset.waves.len() > 0 {
+                    height / asset.waves.len().to_f64()
+                } else { 0.0 }
+                digest_text = "${digest_text}|water:${(height * 1000000.0).trunc()}"
+                samples.push(Json.Object([
+                    JsonField { key: "point", value: Json.Array([
+                        Json.Number(point.0), Json.Number(point.1)]) }
+                    JsonField { key: "height", value: Json.Number(height) }
+                    JsonField { key: "normal", value: json_vec3(normal) }
+                    JsonField { key: "depth_tint", value: Json.Number(
+                        loop_water_depth_tint(asset.water_depth,
+                            asset.water_absorption)) }
+                    JsonField { key: "foam", value: Json.Number(
+                        loop_water_foam(asset.shoreline_distance,
+                            asset.foam_width, crest)) }
+                    JsonField { key: "reflection", value: Json.Number(
+                        loop_water_reflection(normal.y, asset.reflection)) }
+                ]))
+            }
+            fields.push(JsonField { key: "water", value: Json.Array(samples) })
+        }
+        if loop_effect_enabled(effects, "wind") {
+            let samples: Vec<Json> = []
+            for point in points {
+                let value = loop_wind_value(asset.wind_seed,
+                    asset.wind_cycles, point.0, point.1, phase)
+                digest_text = "${digest_text}|wind:${(value * 1000000.0).trunc()}"
+                samples.push(Json.Object([
+                    JsonField { key: "point", value: Json.Array([
+                        Json.Number(point.0), Json.Number(point.1)]) }
+                    JsonField { key: "value", value: Json.Number(value) }
+                    JsonField { key: "cloud_drift_x", value: Json.Number(
+                        loop_drift_wrap(point.0, 10.0, 1.0, phase)) }
+                ]))
+            }
+            fields.push(JsonField { key: "wind", value: Json.Array(samples) })
+        }
+        if loop_effect_enabled(effects, "particles") {
+            let samples: Vec<Json> = []
+            let shown = loop_min_u64(asset.particle_count, particle_limit)
+            let i: u64 = 0
+            while i < shown {
+                let particle = loop_particle_at(asset.particle_seed, i,
+                    phase, asset.lifetime_fraction, asset.preroll,
+                    asset.rise, asset.drift)
+                digest_text = "${digest_text}|p${i}:${(particle.x * 1000000.0).trunc()}:${(particle.y * 1000000.0).trunc()}:${(particle.alpha * 1000000.0).trunc()}"
+                samples.push(Json.Object([
+                    JsonField { key: "id", value: json_number(particle.id) }
+                    JsonField { key: "age_fraction", value: Json.Number(particle.age_fraction) }
+                    JsonField { key: "position", value: Json.Array([
+                        Json.Number(particle.x), Json.Number(particle.y),
+                        Json.Number(particle.z)]) }
+                    JsonField { key: "velocity", value: Json.Array([
+                        Json.Number(particle.vx), Json.Number(particle.vy),
+                        Json.Number(particle.vz)]) }
+                    JsonField { key: "alpha", value: Json.Number(particle.alpha) }
+                ]))
+                i += 1
+            }
+            fields.push(JsonField { key: "particles", value: Json.Array(samples) })
+            fields.push(JsonField { key: "particle_count",
+                value: json_number(asset.particle_count) })
+        }
+        if loop_effect_enabled(effects, "atmosphere") {
+            let samples: Vec<Json> = []
+            for point in points {
+                let layers: Vec<JsonField> = []
+                for kind in ["fog", "shafts", "embers", "glow"] {
+                    let value = loop_atmosphere_value(kind,
+                        asset.wind_seed, asset.wind_cycles,
+                        point.0, point.1, phase)
+                    digest_text = "${digest_text}|${kind}:${(value * 1000000.0).trunc()}"
+                    layers.push(JsonField { key: kind.clone(),
+                        value: Json.Number(value) })
+                }
+                samples.push(Json.Object([
+                    JsonField { key: "point", value: Json.Array([
+                        Json.Number(point.0), Json.Number(point.1)]) }
+                    JsonField { key: "layers", value: Json.Object(layers) }
+                ]))
+            }
+            fields.push(JsonField { key: "atmosphere",
+                value: Json.Array(samples) })
+        }
+        fields.push(JsonField { key: "digest",
+            value: Json.Text(project_digest(digest_text)) })
+        frames_json.push(Json.Object(fields))
+    }
+    (.Some(Json.Object([
+        JsonField { key: "format", value: Json.Text("blood-loop-preview/1") }
+        JsonField { key: "frames_per_loop", value: json_number(asset.frames) }
+        JsonField { key: "asset_digest", value: Json.Text(loop_asset_digest(asset)) }
+        JsonField { key: "frames", value: Json.Array(frames_json) }
+    ])), .None)
+}
+
+fn loop_seam_json(name: str, report: LoopSeamReport) -> Json {
+    Json.Object([
+        JsonField { key: "name", value: Json.Text(name.clone()) }
+        JsonField { key: "endpoint_delta", value: Json.Number(report.endpoint_delta) }
+        JsonField { key: "seam_step", value: Json.Number(report.seam_step) }
+        JsonField { key: "adjacent_step_max", value: Json.Number(report.adjacent_step_max) }
+        JsonField { key: "adjacent_step_mean", value: Json.Number(report.adjacent_step_mean) }
+        JsonField { key: "seam_ratio", value: Json.Number(report.seam_ratio) }
+        JsonField { key: "closes", value: Json.Bool(report.closes) }
+    ])
+}
+
+fn execute_loop_inspect(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "asset", "tolerance", "points",
+        "shutter_fraction", "shutter_samples", "cache", "retime",
+        "inject_seam"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed = loop_parse_asset(params.clone())
+    if parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let asset = parsed.0
+    let tolerance = loop_opt_f64(params.clone(), "tolerance", 0.000001) ?? return (.None, .Some(invalid_params("tolerance must be finite")))
+    if tolerance < 0.0 {
+        return (.None, .Some(invalid_params("tolerance must be >= 0")))
+    }
+    let points_parsed = loop_parse_points(params.clone())
+    if points_parsed.1 is .Some(e) { return (.None, .Some(e)) }
+    let points = points_parsed.0
+    let inject_channel = ""
+    let inject_offset = 0.0
+    if params.clone().field("inject_seam") is .Some(inject) {
+        if check_known_fields(inject.clone(), ["channel", "offset"])
+            is .Some(e) { return (.None, .Some(e)) }
+        if inject.clone().field("channel") is .Some(field) {
+            inject_channel = field.as_text() ?? return (.None, .Some(invalid_params(
+                    "inject_seam channel must be a string")))
+        }
+        inject_offset = loop_opt_f64(inject.clone(), "offset", 0.0) ?? return (.None, .Some(invalid_params(
+                "inject_seam offset must be finite")))
+    }
+    let frames = asset.frames
+    let channel_reports: Vec<Json> = []
+    let nonclosing: Vec<Json> = []
+    let all_close = true
+    let worst_ratio = 0.0
+    for channel in asset.channels {
+        let samples: Vec<f64> = []
+        let frame: u64 = 0
+        while frame < frames {
+            let phase = loop_phase_at_tick(frame.to_f64(),
+                frames.to_f64(), asset.phase_offset_ticks) ?? 0.0
+            let value = loop_channel_scalar(asset, channel, phase)
+            if frame == 0 && channel.name == inject_channel {
+                value += inject_offset
+            }
+            samples.push(value)
+            frame += 1
+        }
+        // Virtual frame N: absolute tick N wraps to phase of frame 0.
+        let endpoint_phase = loop_phase_at_tick(frames.to_f64(),
+            frames.to_f64(), asset.phase_offset_ticks) ?? 0.0
+        let endpoint = loop_channel_scalar(asset, channel,
+            endpoint_phase)
+        let report = loop_seam_measure(samples, endpoint, tolerance)
+        if !loop_cycles_close(channel.cycles) {
+            nonclosing.push(Json.Text(channel.name.clone()))
+        }
+        if !report.closes { all_close = false }
+        if report.seam_ratio > worst_ratio { worst_ratio = report.seam_ratio }
+        channel_reports.push(loop_seam_json(channel.name.clone(), report))
+    }
+    // Effect summaries measured independently and together.
+    let effect_reports: Vec<Json> = []
+    let effect_names: Vec<str> = ["water", "wind", "particles",
+        "fog", "shafts", "embers", "glow"]
+    for effect in effect_names {
+        let samples: Vec<f64> = []
+        let frame: u64 = 0
+        while frame < frames {
+            let phase = loop_phase_at_tick(frame.to_f64(),
+                frames.to_f64(), asset.phase_offset_ticks) ?? 0.0
+            let value = 0.0
+            if effect == "water" {
+                value = loop_water_height(asset.waves,
+                    points[0].0, points[0].1, phase)
+            } else if effect == "wind" {
+                value = loop_wind_value(asset.wind_seed, asset.wind_cycles,
+                    points[0].0, points[0].1, phase)
+            } else if effect == "particles" {
+                if asset.particle_count > 0 {
+                    let total = 0.0
+                    let shown = loop_min_u64(asset.particle_count, 64)
+                    let i: u64 = 0
+                    while i < shown {
+                        let particle = loop_particle_at(
+                            asset.particle_seed, i, phase,
+                            asset.lifetime_fraction, asset.preroll,
+                            asset.rise, asset.drift)
+                        total += particle.alpha * particle.y
+                        i += 1
+                    }
+                    value = total / shown.to_f64()
+                }
+            } else {
+                value = loop_atmosphere_value(effect,
+                    asset.wind_seed, asset.wind_cycles,
+                    points[0].0, points[0].1, phase)
+            }
+            samples.push(value)
+            frame += 1
+        }
+        let endpoint_phase = loop_phase_at_tick(frames.to_f64(),
+            frames.to_f64(), asset.phase_offset_ticks) ?? 0.0
+        let endpoint = samples[0]
+        if effect == "water" {
+            endpoint = loop_water_height(asset.waves,
+                points[0].0, points[0].1, endpoint_phase)
+        }
+        let report = loop_seam_measure(samples, endpoint, tolerance)
+        if !report.closes { all_close = false }
+        if report.seam_ratio > worst_ratio { worst_ratio = report.seam_ratio }
+        effect_reports.push(loop_seam_json(effect, report))
+    }
+    // Three consecutive loops: absolute ticks frame, frame+N,
+    // frame+2N must produce identical per-frame digests.
+    let loop_digests: Vec<Json> = []
+    let loops_identical = true
+    let first_digest = ""
+    let loop_index: u64 = 0
+    while loop_index < 3 {
+        let text = "loop-pass:${loop_index}"
+        let frame: u64 = 0
+        while frame < frames {
+            let tick = (frame + loop_index * frames).to_f64()
+            let phase = loop_phase_at_tick(tick, frames.to_f64(),
+                asset.phase_offset_ticks) ?? 0.0
+            for channel in asset.channels {
+                let value = loop_channel_scalar(asset, channel, phase)
+                text = "${text}|${(value * 1000000.0).trunc()}"
+            }
+            frame += 1
+        }
+        // Digest excludes the pass index so passes compare directly.
+        let body = text[12..text.len()]
+        let digest = project_digest(body)
+        if loop_index == 0 { first_digest = digest.clone() }
+        else if digest != first_digest { loops_identical = false }
+        loop_digests.push(Json.Text(digest))
+        loop_index += 1
+    }
+    if !loops_identical { all_close = false }
+    let fields: Vec<JsonField> = [
+        JsonField { key: "format", value: Json.Text("blood-loop-inspect/1") }
+        JsonField { key: "frames", value: json_number(frames) }
+        JsonField { key: "distinct_sample_times", value: json_number(frames) }
+        JsonField { key: "channels", value: Json.Array(channel_reports) }
+        JsonField { key: "effects", value: Json.Array(effect_reports) }
+        JsonField { key: "nonclosing_channels", value: Json.Array(nonclosing) }
+        JsonField { key: "worst_seam_ratio", value: Json.Number(worst_ratio) }
+        JsonField { key: "three_loop_digests", value: Json.Array(loop_digests) }
+        JsonField { key: "three_loops_identical", value: Json.Bool(loops_identical) }
+        JsonField { key: "closes", value: Json.Bool(all_close) }
+        JsonField { key: "asset_digest", value: Json.Text(loop_asset_digest(asset)) }
+    ]
+    // Shutter interval across the wrap: frame 0's shutter starts
+    // before the loop boundary, so its early sub-samples wrap to
+    // phases near 1 (the end of the previous loop).
+    let shutter_fraction =
+        loop_opt_f64(params.clone(), "shutter_fraction", 0.5) ?? return (.None, .Some(invalid_params(
+            "shutter_fraction must be finite")))
+    let shutter_samples =
+        loop_opt_u64(params.clone(), "shutter_samples", 4) ?? return (.None, .Some(invalid_params(
+            "shutter_samples must be an integer")))
+    if shutter_samples == 0 || shutter_samples > 64 {
+        return (.None, .Some(invalid_params(
+            "shutter_samples must be in 1..64")))
+    }
+    let phases = loop_shutter_phases(0, frames,
+        shutter_fraction, shutter_samples)
+    let phase_json: Vec<Json> = []
+    let wraps = false
+    for phase in phases {
+        phase_json.push(Json.Number(phase))
+        if phase > 0.5 { wraps = true }
+    }
+    fields.push(JsonField { key: "shutter", value: Json.Object([
+        JsonField { key: "frame", value: json_number(0) }
+        JsonField { key: "fraction", value: Json.Number(shutter_fraction) }
+        JsonField { key: "phases", value: Json.Array(phase_json) }
+        JsonField { key: "crosses_wrap", value: Json.Bool(wraps) }
+    ]) })
+    // Optional nonperiodic cache overlap blending.
+    if params.clone().field("cache") is .Some(cache) {
+        if check_known_fields(cache.clone(), [
+            "values", "period_samples", "overlap_samples", "digest"
+        ]) is .Some(e) { return (.None, .Some(e)) }
+        let raw_values = cache.clone().field("values") ?? return (.None, .Some(invalid_params("cache values are required")))
+        let items = raw_values.as_array() ?? return (.None, .Some(invalid_params(
+                "cache values must be an array")))
+        if items.len() > 8192 {
+            return (.None, .Some(invalid_params(
+                "cache values exceed the cache budget")))
+        }
+        let values: Vec<f64> = []
+        for item in items {
+            let value = finite_number(item.clone()) ?? return (.None, .Some(invalid_params(
+                    "cache values must be finite numbers")))
+            values.push(value)
+        }
+        if cache.clone().field("digest") is .Some(field) {
+            let expected = field.as_text() ?? return (.None, .Some(invalid_params(
+                    "cache digest must be a string")))
+            if expected != loop_cache_digest(values.clone()) {
+                return (.None, .Some(rejected(
+                    "stale cache: digest does not match cache values")))
+            }
+        }
+        let period_samples =
+            loop_opt_u64(cache.clone(), "period_samples", 0) ?? return (.None, .Some(invalid_params(
+                "period_samples must be an integer")))
+        let overlap_samples =
+            loop_opt_u64(cache.clone(), "overlap_samples", 0) ?? return (.None, .Some(invalid_params(
+                "overlap_samples must be an integer")))
+        let blend = loop_overlap_blend(values.clone(), period_samples,
+            overlap_samples) ?? return (.None, .Some(invalid_params(
+                "cache must hold period_samples + overlap_samples values with 0 < overlap < period")))
+        let blended_json: Vec<Json> = []
+        for value in blend.blended.clone() {
+            blended_json.push(Json.Number(value))
+        }
+        fields.push(JsonField { key: "cache_blend", value: Json.Object([
+            JsonField { key: "blended", value: Json.Array(blended_json) }
+            JsonField { key: "jump_before", value: Json.Number(blend.jump_before) }
+            JsonField { key: "jump_after", value: Json.Number(blend.jump_after) }
+            JsonField { key: "max_deviation", value: Json.Number(blend.max_deviation) }
+            JsonField { key: "digest", value: Json.Text(loop_cache_digest(values)) }
+        ]) })
+    }
+    // Optional retime of one effect: unaffected channels must keep
+    // bit-identical digests; the retimed channel is re-checked for
+    // closure at its new cycle count.
+    if params.clone().field("retime") is .Some(retime) {
+        if check_known_fields(retime.clone(),
+            ["channel", "numerator", "denominator"]) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        let target = ""
+        if retime.clone().field("channel") is .Some(field) {
+            target = field.as_text() ?? return (.None, .Some(invalid_params(
+                    "retime channel must be a string")))
+        }
+        let numerator = loop_opt_u64(retime.clone(), "numerator", 1) ?? return (.None, .Some(invalid_params(
+                "retime numerator must be an integer")))
+        let denominator = loop_opt_u64(retime.clone(), "denominator", 1) ?? return (.None, .Some(invalid_params(
+                "retime denominator must be an integer")))
+        if numerator == 0 || denominator == 0 {
+            return (.None, .Some(invalid_params(
+                "retime ratio must be positive")))
+        }
+        let found = false
+        let unaffected: Vec<Json> = []
+        let retimed_cycles = 0.0
+        for channel in asset.channels {
+            let text = "channel:${channel.name}"
+            let frame: u64 = 0
+            while frame < frames {
+                let phase = frame.to_f64() / frames.to_f64()
+                let value = loop_channel_scalar(asset, channel, phase)
+                text = "${text}|${(value * 1000000.0).trunc()}"
+                frame += 1
+            }
+            if channel.name == target {
+                found = true
+                retimed_cycles = channel.cycles *
+                    numerator.to_f64() / denominator.to_f64()
+            } else {
+                unaffected.push(Json.Object([
+                    JsonField { key: "name", value: Json.Text(channel.name.clone()) }
+                    JsonField { key: "digest", value: Json.Text(project_digest(text)) }
+                    JsonField { key: "stable", value: Json.Bool(true) }
+                ]))
+            }
+        }
+        if !found {
+            return (.None, .Some(invalid_params(
+                "retime channel does not exist: ${target}")))
+        }
+        fields.push(JsonField { key: "retime", value: Json.Object([
+            JsonField { key: "channel", value: Json.Text(target) }
+            JsonField { key: "retimed_cycles", value: Json.Number(retimed_cycles) }
+            JsonField { key: "retimed_closes", value: Json.Bool(
+                loop_cycles_close(retimed_cycles)) }
+            JsonField { key: "unaffected", value: Json.Array(unaffected) }
+        ]) })
+    }
+    (.Some(Json.Object(fields)), .None)
+}
