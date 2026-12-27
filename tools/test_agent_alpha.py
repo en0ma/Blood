@@ -1354,7 +1354,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 217)
+        self.assertEqual(data["evidence"]["operation_count"], 220)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +1978,63 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 217)
+        self.assertEqual(out[3]["result"]["operation_count"], 220)
+        self.assertTrue(out[3]["result"]["conforming"])
+
+
+class LightingDesign(unittest.TestCase):
+    """M36 lighting design (#275): design/evaluate/compare ops."""
+
+    def test_lighting_ops(self):
+        design_a = {"name": "warm", "lights": [
+            {"name": "key", "group": "key", "role": "key",
+             "kind": "point", "position": [0, 3, 0], "intensity": 9,
+             "temperature_k": 3200},
+            {"name": "fill", "group": "fill", "role": "fill",
+             "kind": "point", "position": [0, 1, 4], "intensity": 2,
+             "temperature_k": 4500},
+            {"name": "sun", "group": "sky", "role": "rim",
+             "kind": "sun", "intensity": 1, "unit": "lux",
+             "sun": {"latitude_deg": 51.5, "longitude_deg": -0.12,
+                     "day_of_year": 172, "utc_hours": 12}}]}
+        design_b = {"name": "nocturne", "lights": [
+            {"name": "key", "group": "key", "role": "key",
+             "kind": "point", "position": [0, 3, 0], "intensity": 2.25,
+             "temperature_k": 6500}]}
+        receivers = [
+            {"name": "floor", "region": "room", "object": 0,
+             "point": [0, 0, 0], "normal": [0, 1, 0]},
+            {"name": "corner", "region": "room", "object": 1,
+             "point": [3, 0, 0], "normal": [0, 1, 0]}]
+        lines = [
+            {"jsonrpc": "2.0", "id": 1, "method": "lighting.design",
+             "params": {"design": design_a}},
+            {"jsonrpc": "2.0", "id": 2, "method": "lighting.evaluate",
+             "params": {"design": design_a, "receivers": receivers}},
+            {"jsonrpc": "2.0", "id": 3, "method": "lighting.compare",
+             "params": {"design_a": design_a, "design_b": design_b,
+                        "receivers": receivers}},
+            {"jsonrpc": "2.0", "id": 4,
+             "method": "protocol.conformance", "params": {}},
+        ]
+        proc = run_engine(["serve"], "\n".join(
+            json.dumps(line) for line in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(out[0]["result"]["format"],
+                         "blood-lighting-design/1")
+        sun = out[0]["result"]["design"]["lights"][2]
+        self.assertGreater(sun["sun_altitude_deg"], 55)
+        evaluation = out[1]["result"]["evaluation"]
+        self.assertEqual(len(evaluation["receivers"]), 2)
+        self.assertGreater(
+            evaluation["regions"][0]["key_to_fill_ratio"], 1)
+        self.assertEqual(
+            sum(evaluation["exposure_histogram_stops"]), 2)
+        compare = out[2]["result"]
+        self.assertTrue(compare["geometry_unchanged"])
+        self.assertLess(compare["drift"][0]["drift_stops"], 0)
+        self.assertEqual(out[3]["result"]["operation_count"], 220)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2103,7 +2159,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 217)
+        self.assertEqual(out[4]["result"]["operation_count"], 220)
 
 
 class McpAdapter(unittest.TestCase):
