@@ -4029,7 +4029,7 @@ class ProgressiveDiscoveryB15(unittest.TestCase):
                                       "params": {"size": [1, 1, 1]}}}},
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
              "params": {"name": "blood_call",
-                        "arguments": {"operation": "nope.nope",
+                        "arguments": {"operation": "camera.nope",
                                       "params": {}}}},
         ]
         proc = subprocess.run(
