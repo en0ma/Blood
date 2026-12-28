@@ -4226,5 +4226,98 @@ class BodyA20(unittest.TestCase):
             self.assertIn(name, names)
 
 
+
+class ProgressiveDiscoveryB15(unittest.TestCase):
+    """B15 #115: compact/task-scoped discovery vs full schemas."""
+
+    def discover(self, params):
+        proc = run_engine(["request", json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "protocol.discover",
+             "params": params})])
+        return proc, json.loads(proc.stdout)
+
+    def test_detail_levels_and_filters(self):
+        _, full = self.discover({"limit": 512})
+        total = full["result"]["total"]
+        self.assertEqual(full["result"]["returned"], total)
+        self.assertIn("session", full["result"])
+        sizes = {}
+        for detail in ("categories", "names", "index", "compact"):
+            proc, out = self.discover({"detail": detail, "limit": 512})
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            sizes[detail] = len(proc.stdout)
+            self.assertEqual(out["result"]["matched"], total)
+        self.assertLess(sizes["categories"], sizes["names"])
+        self.assertLess(sizes["names"], sizes["index"])
+        self.assertLess(sizes["index"], sizes["compact"])
+        _, scoped = self.discover(
+            {"detail": "compact", "task": "camera", "limit": 64})
+        self.assertTrue(all(op["name"].startswith("camera.")
+                            or "camera" in op["summary"].lower()
+                            for op in scoped["result"]["operations"]))
+        _, exact = self.discover(
+            {"names": ["object.create_box", "scene.describe"]})
+        self.assertEqual(exact["result"]["returned"], 2)
+        proc, unknown = self.discover({"names": ["camera"]})
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("did you mean", json.dumps(unknown))
+
+    def test_cli_flags_and_byte_budget(self):
+        proc = run_engine(["discover", "--categories"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("namespaces", json.loads(proc.stdout)["result"])
+        proc = run_engine(["discover", "--compact", "--task", "camera",
+                           "--max-bytes", "2048"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertLessEqual(len(proc.stdout), 2048 + 1)
+        result = json.loads(proc.stdout)["result"]
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["next_offset"], result["returned"])
+        proc = run_engine(["discover", "--name",
+                           "object.create_box,scene.describe"])
+        self.assertEqual(json.loads(proc.stdout)["result"]["returned"], 2)
+        self.assertEqual(run_engine(["discover", "--bogus"]).returncode, 2)
+
+    def test_mcp_compact_mode(self):
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "blood_discover",
+                        "arguments": {"detail": "compact",
+                                      "task": "camera",
+                                      "max_bytes": 4096}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+             "params": {"name": "blood_call",
+                        "arguments": {"operation": "object.create_box",
+                                      "params": {"size": [1, 1, 1]}}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+             "params": {"name": "blood_call",
+                        "arguments": {"operation": "camera.nope",
+                                      "params": {}}}},
+        ]
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "tools", "blood_mcp.py")],
+            input="\n".join(json.dumps(m) for m in messages) + "\n",
+            text=True, capture_output=True, timeout=60,
+            env={**os.environ, "BLOOD_ENGINE": ENGINE,
+                 "BLOOD_MCP_DISCOVERY": "compact"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        tools = out[1]["result"]["tools"]
+        names = [t["name"] for t in tools]
+        self.assertIn("blood_discover", names)
+        self.assertIn("blood_call", names)
+        self.assertLess(len(tools), 12)
+        discovered = out[2]["result"]["structuredContent"]
+        self.assertGreater(discovered["matched"], 0)
+        self.assertEqual(out[3]["result"]["structuredContent"],
+                         {"revision": 1, "object": 0})
+        self.assertTrue(out[4]["result"]["isError"])
+        self.assertIn("did you mean", json.dumps(out[4]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

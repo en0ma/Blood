@@ -31,7 +31,7 @@ supported.
   clay review; independent visual review (L6) remains open.
 
 Protocol (read-only, scene unchanged, registry 285 → 288):
-`body.build`, `body.stress`, `body.revise`. Smoke exit 232.
+`body.build`, `body.stress`, `body.revise`. Smoke exit 233.
 Tests: `body_tests.blood` (9) plus alpha `BodyA20`.
 
 Gaps: welded continuous skin, sculpted hands/face, retopology and
