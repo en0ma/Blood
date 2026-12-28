@@ -1,0 +1,257 @@
+namespace spatial
+
+// B02/B03 semantic world matrix (#281): live stored intent,
+// hierarchy/region navigation without resending the asset, ranked
+// resolution with ambiguity, deleted/missing/unbound status,
+// bounded bytes + paging, stale digest rejection, authored
+// persistence round-trip and older-project empty layer.
+
+fn intent2_asset() -> str { intent_asset() }
+
+fn intent2_status(nav: Json, id: str) -> str {
+    for entry in intent_arr_of(nav, "entities") {
+        if aw_text(entry.clone(), "id") == id {
+            return aw_text(entry, "status")
+        }
+    }
+    ""
+}
+
+fn intent2_store(mut session: ProtocolSession, revision: u64) -> (Json, i64) {
+    aw_exec(mut session, "intent.store",
+        "{\"expected_revision\":${revision},\"asset\":${intent2_asset()}}")
+}
+
+test "intent store then navigate without resending asset" {
+    let session = ProtocolSession.new()
+    // Nothing stored yet: navigation rejects with recovery guidance.
+    let empty = aw_exec(mut session, "intent.navigate", "{}")
+    assert empty.1 != 0
+    let stored = intent2_store(mut session, 0)
+    assert stored.1 == 0
+    assert aw_text(stored.0.clone(), "format") == "blood-intent-store/1"
+    assert aw_text(stored.0.clone(), "digest").starts_with("fnv1a64:")
+    assert aw_text(stored.0.clone(), "persisted") == "blood-project/1"
+    // World level: root region + every entity, compact entries.
+    let world = aw_exec(mut session, "intent.navigate", "{}")
+    assert world.1 == 0
+    assert aw_text(world.0.clone(), "level") == "world"
+    assert aw_u64(world.0.clone(), "matched_count") == 4
+    assert aw_u64(world.0.clone(), "returned_count") == 4
+    assert !aw_bool(world.0.clone(), "truncated")
+    let regions = intent_arr_of(world.0.clone(), "regions")
+    assert regions.len() == 1
+    assert aw_text(regions[0].clone(), "id") == "film"
+    // Region level: child regions + descendant entities.
+    let region_nav = aw_exec(mut session, "intent.navigate",
+        "{\"scope\":\"film\"}")
+    assert region_nav.1 == 0
+    assert aw_text(region_nav.0.clone(), "level") == "region"
+    assert intent_arr_of(region_nav.0.clone(), "regions").len() == 1
+    assert aw_u64(region_nav.0.clone(), "matched_count") == 4
+    let shot = aw_exec(mut session, "intent.navigate",
+        "{\"scope\":\"shot1\",\"role\":\"hero\"}")
+    assert aw_u64(shot.0.clone(), "matched_count") == 2
+    // Entity/component level: relationships ride along.
+    let entity = aw_exec(mut session, "intent.navigate",
+        "{\"entity\":\"can\"}")
+    assert entity.1 == 0
+    assert aw_text(entity.0.clone(), "level") == "entity"
+    assert aw_u64(entity.0.clone(), "matched_count") == 1
+    assert intent_arr_of(entity.0.clone(), "components").len() == 3
+    // Stored asset also serves inspect/query without resending.
+    let seen = aw_exec(mut session, "intent.inspect",
+        "{\"scope\":\"shot1\"}")
+    assert seen.1 == 0
+    assert aw_text(seen.0.clone(), "digest") ==
+        aw_text(stored.0.clone(), "digest")
+    let heroes = aw_exec(mut session, "scene.query",
+        "{\"role\":\"hero\"}")
+    assert aw_u64(heroes.0.clone(), "matched_count") == 2
+    // Unknown scope/entity/level reject.
+    assert aw_exec(mut session, "intent.navigate",
+        "{\"scope\":\"nope\"}").1 != 0
+    assert aw_exec(mut session, "intent.navigate",
+        "{\"entity\":\"nope\"}").1 != 0
+    assert aw_exec(mut session, "intent.navigate",
+        "{\"level\":\"galaxy\"}").1 != 0
+    assert http_role_allows("reader", "intent.navigate")
+    assert http_role_allows("reader", "intent.resolve")
+    assert !http_role_allows("reader", "intent.store")
+    assert http_role_allows("editor", "intent.store")
+}
+
+test "intent navigate paging and byte budget are bounded and measured" {
+    let session = ProtocolSession.new()
+    assert intent2_store(mut session, 0).1 == 0
+    let page1 = aw_exec(mut session, "intent.navigate",
+        "{\"limit\":2,\"offset\":0}")
+    assert aw_u64(page1.0.clone(), "returned_count") == 2
+    assert aw_bool(page1.0.clone(), "truncated")
+    let page2 = aw_exec(mut session, "intent.navigate",
+        "{\"limit\":2,\"offset\":2}")
+    assert aw_u64(page2.0.clone(), "returned_count") == 2
+    assert !aw_bool(page2.0.clone(), "truncated")
+    // Pages tile the match set exactly, canonical order.
+    let ids: Vec<str> = []
+    for entry in intent_arr_of(page1.0.clone(), "entities") {
+        ids.push(aw_text(entry, "id"))
+    }
+    for entry in intent_arr_of(page2.0.clone(), "entities") {
+        ids.push(aw_text(entry, "id"))
+    }
+    assert ids == ["can", "label", "practical", "window"]
+    // Byte budget trims the page and reports measured bytes.
+    let tight = aw_exec(mut session, "intent.navigate",
+        "{\"max_bytes\":1024}")
+    assert tight.1 == 0
+    assert aw_u64(tight.0.clone(), "response_bytes") <= 1024
+    assert aw_bool(tight.0.clone(), "truncated")
+    assert aw_u64(tight.0.clone(), "returned_count") < 4
+    assert aw_u64(tight.0.clone(), "matched_count") == 4
+    // Out-of-range bounds reject rather than clamp.
+    assert aw_exec(mut session, "intent.navigate",
+        "{\"limit\":0}").1 != 0
+    assert aw_exec(mut session, "intent.navigate",
+        "{\"limit\":257}").1 != 0
+    assert aw_exec(mut session, "intent.navigate",
+        "{\"max_bytes\":100}").1 != 0
+    assert aw_exec(mut session, "intent.navigate",
+        "{\"max_bytes\":70000}").1 != 0
+    // Determinism: identical request, identical bytes.
+    let again = aw_exec(mut session, "intent.navigate",
+        "{\"max_bytes\":1024}")
+    assert again.0.clone().encode() == tight.0.clone().encode()
+}
+
+test "intent resolve ranks, reports ambiguity and status" {
+    let session = ProtocolSession.new()
+    assert intent2_store(mut session, 0).1 == 0
+    let by_id = aw_exec(mut session, "intent.resolve",
+        "{\"query\":\"can\"}")
+    assert by_id.1 == 0
+    let candidates = intent_arr_of(by_id.0.clone(), "candidates")
+    assert candidates.len() == 1
+    assert aw_u64(candidates[0].clone(), "score") == 100
+    assert aw_text(candidates[0].clone(), "matched_on") == "id"
+    assert !aw_bool(by_id.0.clone(), "ambiguous")
+    // Two heroes tie at role score: ambiguous, never guessed.
+    let heroes = aw_exec(mut session, "intent.resolve",
+        "{\"query\":\"hero\"}")
+    assert aw_u64(heroes.0.clone(), "matched_count") == 2
+    assert aw_bool(heroes.0.clone(), "ambiguous")
+    // Prefix + substring tiers.
+    let prefix = aw_exec(mut session, "intent.resolve",
+        "{\"query\":\"win\"}")
+    assert aw_text(intent_arr_of(prefix.0.clone(),
+        "candidates")[0].clone(), "matched_on") == "prefix"
+    let sub = aw_exec(mut session, "intent.resolve",
+        "{\"query\":\"amp\"}")
+    assert aw_u64(sub.0.clone(), "matched_count") == 1
+    // Scope filter + empty query + no match.
+    let scoped = aw_exec(mut session, "intent.resolve",
+        "{\"query\":\"hero\",\"scope\":\"film\"}")
+    assert aw_u64(scoped.0.clone(), "matched_count") == 2
+    assert aw_exec(mut session, "intent.resolve", "{}").1 != 0
+    let none = aw_exec(mut session, "intent.resolve",
+        "{\"query\":\"zzz\"}")
+    assert aw_u64(none.0.clone(), "matched_count") == 0
+    assert aw_u64(none.0.clone(), "response_bytes") > 0
+}
+
+test "intent entity status tracks live deleted missing unbound" {
+    let session = ProtocolSession.new()
+    // Two scene objects: can=0, label=1; window=2/practical=3 missing.
+    assert aw_exec(mut session, "object.create_box",
+        "{\"expected_revision\":0,\"size\":[1,1,1]}").1 == 0
+    assert aw_exec(mut session, "object.create_box",
+        "{\"expected_revision\":1,\"size\":[1,1,1],\"origin\":[2,0,0]}").1 == 0
+    assert intent2_store(mut session, 2).1 == 0
+    let nav = aw_exec(mut session, "intent.navigate", "{}")
+    assert intent2_status(nav.0.clone(), "can") == "live"
+    assert intent2_status(nav.0.clone(), "window") == "missing"
+    // Delete object 0: the semantic link surfaces as deleted.
+    let revision = aw_u64(nav.0.clone(), "revision")
+    assert aw_exec(mut session, "object.delete",
+        "{\"expected_revision\":${revision},\"object\":0}").1 == 0
+    let after = aw_exec(mut session, "intent.navigate",
+        "{\"entity\":\"can\"}")
+    let entries = intent_arr_of(after.0.clone(), "entities")
+    assert aw_text(entries[0].clone(), "status") == "deleted"
+    // Unbound entity (no scene_id).
+    let asset = "{\"name\":\"u\",\"revision\":1,\"brief\":{\"goal\":\"g\"},\"scopes\":[{\"id\":\"film\",\"kind\":\"project\"}],\"entities\":[{\"id\":\"idea\",\"name\":\"Idea\",\"scope\":\"film\"}],\"decisions\":[],\"roles\":[],\"relationships\":[]}"
+    let rev2 = aw_u64(after.0.clone(), "revision")
+    assert aw_exec(mut session, "intent.store",
+        "{\"expected_revision\":${rev2},\"asset\":${asset}}").1 == 0
+    let unbound = aw_exec(mut session, "intent.navigate",
+        "{\"entity\":\"idea\"}")
+    assert aw_text(intent_arr_of(unbound.0.clone(),
+        "entities")[0].clone(), "status") == "unbound"
+}
+
+test "intent store stale digest and revision guards reject atomically" {
+    let session = ProtocolSession.new()
+    let stored = intent2_store(mut session, 0)
+    assert stored.1 == 0
+    let digest = aw_text(stored.0.clone(), "digest")
+    // Stale expected_digest rejects; stored asset untouched.
+    let stale = aw_exec(mut session, "intent.store",
+        "{\"expected_revision\":1,\"expected_digest\":\"fnv1a64:0000000000000000\",\"asset\":${intent2_asset()}}")
+    assert stale.1 != 0
+    let nav = aw_exec(mut session, "intent.navigate", "{}")
+    assert aw_text(nav.0.clone(), "digest") == digest
+    // Correct digest replaces.
+    let replaced = aw_exec(mut session, "intent.store",
+        "{\"expected_revision\":1,\"expected_digest\":\"${digest}\",\"asset\":${intent2_asset()}}")
+    assert replaced.1 == 0
+    // Stale scene revision rejects.
+    assert intent2_store(mut session, 0).1 != 0
+    // Invalid asset rejects without mutation.
+    let bad = aw_exec(mut session, "intent.store",
+        "{\"expected_revision\":2,\"asset\":{\"format\":\"nope\"}}")
+    assert bad.1 != 0
+    let nav2 = aw_exec(mut session, "intent.navigate", "{}")
+    assert aw_text(nav2.0.clone(), "digest") == digest
+}
+
+test "intent persists in authored project and reopens compactly" {
+    let session = ProtocolSession.new()
+    assert aw_exec(mut session, "object.create_box",
+        "{\"expected_revision\":0,\"size\":[1,1,1]}").1 == 0
+    let stored = intent2_store(mut session, 1)
+    assert stored.1 == 0
+    let digest = aw_text(stored.0.clone(), "digest")
+    let saved = aw_exec(mut session, "project.save", "{}")
+    assert saved.1 == 0
+    let document = aw_text(saved.0.clone(), "document")
+    assert document.contains("\"intent\"")
+    assert document.contains(digest.clone())
+    // Fresh session: open, then navigate/resolve with no asset sent.
+    let session2 = ProtocolSession.new()
+    let opened = session2.execute("project.open", Json.Object([
+        JsonField { key: "expected_revision", value: json_number(0) }
+        JsonField { key: "data", value: Json.Text(document) }
+    ]))
+    assert opened.1.is_none()
+    let nav = aw_exec(mut session2, "intent.navigate",
+        "{\"scope\":\"shot1\",\"role\":\"hero\"}")
+    assert nav.1 == 0
+    assert aw_text(nav.0.clone(), "digest") == digest
+    assert aw_u64(nav.0.clone(), "matched_count") == 2
+    assert aw_u64(nav.0.clone(), "asset_revision") == 3
+    // Compact retrieval is far smaller than resending the asset.
+    assert aw_u64(nav.0.clone(), "response_bytes") <
+        intent2_asset().len()
+    // Older project (no intent): empty layer, navigate rejects.
+    let session3 = ProtocolSession.new()
+    assert aw_exec(mut session3, "object.create_box",
+        "{\"expected_revision\":0,\"size\":[1,1,1]}").1 == 0
+    let saved3 = aw_exec(mut session3, "project.save", "{}")
+    assert !aw_text(saved3.0.clone(), "document").contains("\"intent\"")
+    // Native API surface.
+    let scene = Scene.new()
+    assert !scene.intent_stored()
+    assert scene.intent_digest_stored() == ""
+    assert intent2_version() == "b02-semantic-world/1"
+    assert intent_navigate_max_limit() == 256
+}

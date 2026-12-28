@@ -1,7 +1,13 @@
 # Persistent creative intent and semantic scene roles (M41, #281)
 
-Five read-only descriptor operations (`intent.blood`,
-`m41-intent/1`) over a versioned brief asset, `blood-intent/1`.
+Descriptor operations (`intent.blood`, `m41-intent/1`) over a
+versioned brief asset, `blood-intent/1`, plus the live semantic
+world (`intent2.blood`, `b02-semantic-world/1`, #281 B02/B03):
+`intent.store` pins the normalized asset as authored scene state
+persisted in `blood-project/1`, and `intent.navigate` /
+`intent.resolve` read that stored index without the caller
+resending the asset. `intent.inspect` and `scene.query` also fall
+back to the stored asset when `asset` is omitted.
 The external agent owns interpretation: descriptive goals
 (`brief.goal`, mood) stay separate from executable constraints
 (locked decisions, permitted deviations), reference documents are
@@ -104,11 +110,39 @@ Base vs current: decisions added/removed/changed, protected
 changes, digests and revisions — the preview evidence candidate
 exploration (#278) consumes.
 
+## intent.store / intent.navigate / intent.resolve
+
+`intent.store` (mutating, revision-guarded) validates and
+normalizes the asset, pins it on the scene by digest and persists
+it in `blood-project/1` under `scene.intent` (omitted when empty,
+so intent-free documents stay byte-identical; older documents open
+with an empty intent layer). Staged open revalidates and
+renormalizes the asset and requires the stored digest to match.
+`expected_digest` guards replacement: a stale digest rejects
+without mutation.
+
+`intent.navigate` walks world -> region (scope) -> entity ->
+component (the entity's relationships): child regions with member
+counts, entities in scope (descendants included) with roles and
+scene status (`live` / `deleted` / `missing` / `unbound`, so stale
+semantic links surface instead of silently resolving), scope
+chain and index counts. `intent.resolve` ranks candidates by exact
+id (100), name (90), role (80), prefix (60) and substring (40);
+equal top scores report `ambiguous` instead of guessing. Both are
+bounded: `limit` 1..256 (default 32), `offset` paging over the
+canonical order, and `max_bytes` 512..65536 (default 4096) — the
+page trims to the serialized budget with `truncated: true`, exact
+`matched_count`, and measured `response_bytes`. Out-of-range
+bounds reject rather than clamp.
+
 ## Limits
 
-The asset is a descriptor: it is not yet persisted inside
-`blood-project/1` authored documents (serialize/diff/preview are
-the operations above; storage is the caller's project file),
-derived indexes rebuild per call rather than on open, and
-independent review plus dedicated-hardware timing remain open for
-#281. No acceptance checkbox is closed by this slice.
+The stored index is rebuilt from the normalized asset per call
+(bounded by the asset caps); there is no cross-session delta feed
+yet (#397), region navigation is scope-based rather than spatial
+(#399), and independent review plus dedicated-hardware timing
+remain open for #281. No acceptance checkbox is closed by this
+slice.
+
+
+
