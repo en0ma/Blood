@@ -1,0 +1,460 @@
+namespace spatial
+
+// M11 acceptance depth (#114): visible-versus-isolated subject masks,
+// ambiguous sample coverage, and frame-bound projection evidence.
+//
+// The named next step on #114 is to validate off-axis masks and
+// ambiguous coverage for #195 (perspective), and the acceptance
+// criteria ask for frame-bound projection data plus visible versus
+// isolated masks for #195/#196, validated on an occluded subject, a
+// cropped silhouette and a center miss with positive sample coverage.
+//
+// Definitions (pixel centers, row-major, top-left origin, as in
+// perception_identity.blood):
+// - visible pixel: the full-scene center ray hits the subject.
+// - isolated pixel: the center ray hits the subject when every other
+//   object is hidden (ancestors kept, so the subject's world pose is
+//   unchanged). This is the silhouette the subject would have alone.
+// - occluded pixel: isolated hit, full-scene center ray hits a
+//   different object. Something is provably in front.
+// - ambiguous pixel: isolated hit, full-scene center ray misses
+//   everything but sample coverage is positive. The samples hit
+//   *something* near the silhouette edge; center-ray evidence cannot
+//   attribute that coverage to the subject or to a neighbour, so it
+//   is reported as ambiguous, never silently counted either way.
+// - unattributed coverage: center miss with positive coverage where
+//   the isolated subject also misses. Coverage exists but belongs to
+//   other geometry (or an edge of it); a subject mask must not claim
+//   it, and "no center pixels" must not be read as "nothing there".
+//
+// A subject with isolated pixels but zero visible pixels is occluded
+// or ambiguous-only, not absent. A subject with zero isolated pixels
+// is not_observed (out of frame, behind the camera, or sub-pixel at
+// this resolution/sampling) — also unknown, not absent. Hidden and
+// deleted are authored facts and take priority in the state, while
+// the isolated mask still measures the would-be silhouette.
+
+pub fn perception2_slice() -> u64 { 2 }
+
+/// SubjectMask.state values.
+pub fn mask_state_visible() -> u64 { 0 }
+pub fn mask_state_partially_occluded() -> u64 { 1 }
+pub fn mask_state_fully_occluded() -> u64 { 2 }
+pub fn mask_state_cropped() -> u64 { 3 }
+pub fn mask_state_not_observed() -> u64 { 4 }
+pub fn mask_state_hidden() -> u64 { 5 }
+pub fn mask_state_deleted() -> u64 { 6 }
+pub fn mask_state_ambiguous_only() -> u64 { 7 }
+
+pub fn mask_state_name(state: u64) -> str {
+    if state == mask_state_visible() { return "visible" }
+    if state == mask_state_partially_occluded() { return "partially_occluded" }
+    if state == mask_state_fully_occluded() { return "fully_occluded" }
+    if state == mask_state_cropped() { return "cropped" }
+    if state == mask_state_not_observed() { return "not_observed" }
+    if state == mask_state_hidden() { return "hidden" }
+    if state == mask_state_deleted() { return "deleted" }
+    if state == mask_state_ambiguous_only() { return "ambiguous_only" }
+    "unknown"
+}
+
+pub struct SubjectMask {
+    pub object: u64
+    pub width: u64
+    pub height: u64
+    /// mask_state_* classification.
+    pub state: u64
+    pub visible_pixels: u64
+    pub isolated_pixels: u64
+    pub occluded_pixels: u64
+    pub ambiguous_pixels: u64
+    /// Center-miss covered pixels the isolated subject does not
+    /// explain; coverage that must not be attributed to the subject.
+    pub unattributed_coverage_pixels: u64
+    /// visible / isolated (0 when isolated is 0).
+    pub visible_fraction_of_isolated: f64
+    /// visible / total pixels.
+    pub visible_fraction_of_frame: f64
+    /// Inclusive pixel bounding boxes; -1s when empty.
+    pub visible_min_x: i64
+    pub visible_min_y: i64
+    pub visible_max_x: i64
+    pub visible_max_y: i64
+    pub isolated_min_x: i64
+    pub isolated_min_y: i64
+    pub isolated_max_x: i64
+    pub isolated_max_y: i64
+    /// Centroid of visible / isolated pixels in pixel coordinates
+    /// (pixel centers); -1 when empty.
+    pub visible_centroid_u: f64
+    pub visible_centroid_v: f64
+    pub isolated_centroid_u: f64
+    pub isolated_centroid_v: f64
+    /// Isolated silhouette touches the frame border: the subject is
+    /// cropped by the frame (or exactly fills it), so its full
+    /// extent is not in evidence.
+    pub cropped: bool
+    /// Nearest/farthest visible center-ray depth in ray meters
+    /// (0 when nothing is visible).
+    pub nearest_depth: f64
+    pub farthest_depth: f64
+    /// Row-major 0/1 masks, width*height entries each.
+    pub visible_mask: Vec<u64>
+    pub isolated_mask: Vec<u64>
+    pub occluded_mask: Vec<u64>
+    pub ambiguous_mask: Vec<u64>
+}
+
+fn mask2_empty(object: u64, width: u64, height: u64, state: u64) -> SubjectMask {
+    SubjectMask {
+        object: object
+        width: width
+        height: height
+        state: state
+        visible_pixels: 0
+        isolated_pixels: 0
+        occluded_pixels: 0
+        ambiguous_pixels: 0
+        unattributed_coverage_pixels: 0
+        visible_fraction_of_isolated: 0.0
+        visible_fraction_of_frame: 0.0
+        visible_min_x: -1
+        visible_min_y: -1
+        visible_max_x: -1
+        visible_max_y: -1
+        isolated_min_x: -1
+        isolated_min_y: -1
+        isolated_max_x: -1
+        isolated_max_y: -1
+        visible_centroid_u: -1.0
+        visible_centroid_v: -1.0
+        isolated_centroid_u: -1.0
+        isolated_centroid_v: -1.0
+        cropped: false
+        nearest_depth: 0.0
+        farthest_depth: 0.0
+        visible_mask: []
+        isolated_mask: []
+        occluded_mask: []
+        ambiguous_mask: []
+    }
+}
+
+/// Classify one subject from a full-scene observation and an isolated
+/// observation of the same subject at the same resolution/sampling.
+/// Returns .None on mismatched or malformed images instead of
+/// guessing. `authored_state` is mask_state_hidden/deleted when the
+/// scene says so, else mask_state_visible as a neutral input.
+pub fn subject_mask_from_images(full: RenderImage, isolated: RenderImage, object: u64, authored_state: u64) -> Option<SubjectMask> {
+    if full.width == 0 || full.height == 0 { return .None }
+    if full.width != isolated.width || full.height != isolated.height { return .None }
+    let total = full.width * full.height
+    if full.pixels.len() != total || isolated.pixels.len() != total { return .None }
+    if full.coverage.len() != total || isolated.coverage.len() != total { return .None }
+    let mask = mask2_empty(object, full.width, full.height, mask_state_not_observed())
+    let visible_mask: Vec<u64> = []
+    let isolated_mask: Vec<u64> = []
+    let occluded_mask: Vec<u64> = []
+    let ambiguous_mask: Vec<u64> = []
+    let visible_sum_u = 0.0
+    let visible_sum_v = 0.0
+    let isolated_sum_u = 0.0
+    let isolated_sum_v = 0.0
+    for y in 0..full.height {
+        for x in 0..full.width {
+            let i = y * full.width + x
+            let f = full.pixels[i]
+            let iso = isolated.pixels[i]
+            let is_visible = f.valid && f.object == object
+            let is_isolated = iso.valid && iso.object == object
+            let is_occluded = is_isolated && f.valid && f.object != object
+            let is_ambiguous = is_isolated && !f.valid && full.coverage[i] > 0.0
+            visible_mask.push(if is_visible { 1 } else { 0 })
+            isolated_mask.push(if is_isolated { 1 } else { 0 })
+            occluded_mask.push(if is_occluded { 1 } else { 0 })
+            ambiguous_mask.push(if is_ambiguous { 1 } else { 0 })
+            if is_visible {
+                if mask.visible_pixels == 0 || f.depth < mask.nearest_depth { mask.nearest_depth = f.depth }
+                if mask.visible_pixels == 0 || f.depth > mask.farthest_depth { mask.farthest_depth = f.depth }
+                mask.visible_pixels += 1
+                visible_sum_u += x.to_f64() + 0.5
+                visible_sum_v += y.to_f64() + 0.5
+                if mask.visible_min_x < 0 || x.to_i64() < mask.visible_min_x { mask.visible_min_x = x.to_i64() }
+                if mask.visible_min_y < 0 || y.to_i64() < mask.visible_min_y { mask.visible_min_y = y.to_i64() }
+                if x.to_i64() > mask.visible_max_x { mask.visible_max_x = x.to_i64() }
+                if y.to_i64() > mask.visible_max_y { mask.visible_max_y = y.to_i64() }
+            }
+            if is_isolated {
+                mask.isolated_pixels += 1
+                isolated_sum_u += x.to_f64() + 0.5
+                isolated_sum_v += y.to_f64() + 0.5
+                if mask.isolated_min_x < 0 || x.to_i64() < mask.isolated_min_x { mask.isolated_min_x = x.to_i64() }
+                if mask.isolated_min_y < 0 || y.to_i64() < mask.isolated_min_y { mask.isolated_min_y = y.to_i64() }
+                if x.to_i64() > mask.isolated_max_x { mask.isolated_max_x = x.to_i64() }
+                if y.to_i64() > mask.isolated_max_y { mask.isolated_max_y = y.to_i64() }
+                if x == 0 || y == 0 || x + 1 == full.width || y + 1 == full.height {
+                    mask.cropped = true
+                }
+            }
+            if is_occluded { mask.occluded_pixels += 1 }
+            if is_ambiguous { mask.ambiguous_pixels += 1 }
+            if !f.valid && full.coverage[i] > 0.0 && !is_isolated {
+                mask.unattributed_coverage_pixels += 1
+            }
+        }
+    }
+    mask.visible_mask = move visible_mask
+    mask.isolated_mask = move isolated_mask
+    mask.occluded_mask = move occluded_mask
+    mask.ambiguous_mask = move ambiguous_mask
+    if mask.isolated_pixels > 0 {
+        mask.visible_fraction_of_isolated =
+            mask.visible_pixels.to_f64() / mask.isolated_pixels.to_f64()
+        mask.isolated_centroid_u = isolated_sum_u / mask.isolated_pixels.to_f64()
+        mask.isolated_centroid_v = isolated_sum_v / mask.isolated_pixels.to_f64()
+    }
+    if mask.visible_pixels > 0 {
+        mask.visible_centroid_u = visible_sum_u / mask.visible_pixels.to_f64()
+        mask.visible_centroid_v = visible_sum_v / mask.visible_pixels.to_f64()
+    }
+    mask.visible_fraction_of_frame = mask.visible_pixels.to_f64() / total.to_f64()
+    // State priority: authored facts, then evidence classes. A
+    // subject seen only through ambiguous coverage is not "absent"
+    // and not "visible"; it needs a different camera or sampling.
+    if authored_state == mask_state_hidden() || authored_state == mask_state_deleted() {
+        mask.state = authored_state
+    } else if mask.isolated_pixels == 0 {
+        mask.state = mask_state_not_observed()
+    } else if mask.visible_pixels == 0 && mask.ambiguous_pixels > 0 && mask.occluded_pixels == 0 {
+        mask.state = mask_state_ambiguous_only()
+    } else if mask.visible_pixels == 0 {
+        mask.state = mask_state_fully_occluded()
+    } else if mask.cropped {
+        mask.state = mask_state_cropped()
+    } else if mask.occluded_pixels > 0 || mask.ambiguous_pixels > 0 {
+        mask.state = mask_state_partially_occluded()
+    } else {
+        mask.state = mask_state_visible()
+    }
+    .Some(mask)
+}
+
+/// Render the full scene and the isolated subject (all other objects
+/// hidden in a clone; the subject and its ancestors keep their pose,
+/// and the subject is forced visible in the clone so hidden subjects
+/// still measure their would-be silhouette). The live scene is not
+/// mutated. Returns the mask plus both images for further evidence.
+pub fn Scene.subject_mask(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, object: u64) -> Option<(SubjectMask, RenderImage, RenderImage)> {
+    if object >= s.object_count() { return .None }
+    if !camera.valid() { return .None }
+    let full = s.render_image(camera, lights, settings) ?? return .None
+    let isolated_scene = s.clone()
+    let keep: Vec<u64> = [object]
+    let cursor = s.parent(object)
+    while cursor is .Some(parent) {
+        keep.push(parent)
+        cursor = s.parent(parent)
+    }
+    for id in 0..isolated_scene.object_count() {
+        let kept = false
+        for wanted in keep {
+            if wanted == id { kept = true }
+        }
+        isolated_scene.objects[id].visible = kept
+    }
+    let isolated = isolated_scene.render_image(camera, lights, settings) ?? return .None
+    let authored = mask_state_visible()
+    if s.object_deleted(object) {
+        authored = mask_state_deleted()
+    } else if !s.visible(object) {
+        authored = mask_state_hidden()
+    }
+    if subject_mask_from_images(full, isolated, object, authored) is .Some(mask) {
+        return .Some((mask, full, isolated))
+    }
+    .None
+}
+
+/// Whole-frame ambiguous-coverage summary: how much of the frame is
+/// provably covered (center hits), provably empty (background with
+/// zero coverage), or ambiguous (center miss, positive coverage).
+/// The true covered fraction lies in
+/// [covered_fraction_min, covered_fraction_max]; reporting a single
+/// number inside that interval would invent evidence.
+@derive(Copy)
+pub struct CoverageAmbiguity {
+    pub total_pixels: u64
+    pub center_hit_pixels: u64
+    pub background_pixels: u64
+    pub ambiguous_pixels: u64
+    /// Mean sample coverage over ambiguous pixels (0 when none).
+    pub ambiguous_mean_coverage: f64
+    pub covered_fraction_min: f64
+    pub covered_fraction_max: f64
+}
+
+pub fn coverage_ambiguity(image: RenderImage) -> Option<CoverageAmbiguity> {
+    if image.width == 0 || image.height == 0 { return .None }
+    let total = image.width * image.height
+    if image.pixels.len() != total || image.coverage.len() != total { return .None }
+    let hits: u64 = 0
+    let background: u64 = 0
+    let ambiguous: u64 = 0
+    let ambiguous_coverage = 0.0
+    for i in 0..total {
+        if image.pixels[i].valid {
+            hits += 1
+        } else if image.coverage[i] > 0.0 {
+            ambiguous += 1
+            ambiguous_coverage += image.coverage[i]
+        } else {
+            background += 1
+        }
+    }
+    .Some(CoverageAmbiguity {
+        total_pixels: total
+        center_hit_pixels: hits
+        background_pixels: background
+        ambiguous_pixels: ambiguous
+        ambiguous_mean_coverage: if ambiguous > 0 { ambiguous_coverage / ambiguous.to_f64() } else { 0.0 }
+        covered_fraction_min: hits.to_f64() / total.to_f64()
+        covered_fraction_max: (hits + ambiguous).to_f64() / total.to_f64()
+    })
+}
+
+/// Frame-bound projection evidence for one subject: world-space
+/// evaluated bounds, the eight bounds corners projected through the
+/// observation camera (u/v may fall outside the frame; corners
+/// behind the eye plane or outside near/far are marked invalid
+/// rather than clamped), and the projected extent. This is the data
+/// #195/#196 need to reason about scale and cropping without
+/// re-deriving the camera.
+pub struct SubjectProjection {
+    pub object: u64
+    pub bounds_min: Vec3
+    pub bounds_max: Vec3
+    /// World size of the evaluated bounds, meters.
+    pub size: Vec3
+    pub corner_u: Vec<f64>
+    pub corner_v: Vec<f64>
+    pub corner_axial_depth: Vec<f64>
+    pub corner_valid: Vec<bool>
+    pub corners_in_frame: u64
+    /// Any valid corner projects outside the frame, or any corner is
+    /// invalid (behind/near/far): the subject is not fully framed.
+    pub cropped: bool
+    /// Projected extent over valid corners, pixels (0 when none).
+    pub projected_width_px: f64
+    pub projected_height_px: f64
+    /// Axial depth of the bounds center, meters (0 when invalid).
+    pub center_axial_depth: f64
+}
+
+/// World bounds of one object's evaluated geometry. .None for
+/// unknown/deleted objects, empty geometry, or geometry beyond the
+/// bounded face budget (reported, not approximated).
+pub fn Scene.object_world_bounds(s: Scene, object: u64) -> Option<Bounds> {
+    if object >= s.object_count() || s.object_deleted(object) { return .None }
+    let faces = s.evaluated_face_count(object)
+    if faces == 0 || faces > 262144 { return .None }
+    let found = false
+    let min = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let max = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for face in 0..faces {
+        if s.world_triangle(object, face) is .Some(t) {
+            let points = [t.a, t.b, t.c]
+            for p in points {
+                if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) { return .None }
+                if !found {
+                    min = p
+                    max = p
+                    found = true
+                } else {
+                    if p.x < min.x { min.x = p.x }
+                    if p.y < min.y { min.y = p.y }
+                    if p.z < min.z { min.z = p.z }
+                    if p.x > max.x { max.x = p.x }
+                    if p.y > max.y { max.y = p.y }
+                    if p.z > max.z { max.z = p.z }
+                }
+            }
+        } else {
+            return .None
+        }
+    }
+    if !found { return .None }
+    .Some(Bounds { min: min, max: max })
+}
+
+pub fn Scene.subject_projection(s: Scene, camera: RenderCamera, width: u64, height: u64, object: u64) -> Option<SubjectProjection> {
+    if width == 0 || height == 0 || !camera.valid() { return .None }
+    let bounds = s.object_world_bounds(object) ?? return .None
+    let corner_u: Vec<f64> = []
+    let corner_v: Vec<f64> = []
+    let corner_axial: Vec<f64> = []
+    let corner_valid: Vec<bool> = []
+    let in_frame: u64 = 0
+    let cropped = false
+    let min_u = 0.0
+    let max_u = 0.0
+    let min_v = 0.0
+    let max_v = 0.0
+    let any_valid = false
+    for i in 0..8 {
+        let corner = Vec3 {
+            x: if i % 2 == 0 { bounds.min.x } else { bounds.max.x }
+            y: if (i / 2) % 2 == 0 { bounds.min.y } else { bounds.max.y }
+            z: if (i / 4) % 2 == 0 { bounds.min.z } else { bounds.max.z }
+        }
+        if camera.project_point(width, height, corner) is .Some(projected) {
+            corner_u.push(projected.u)
+            corner_v.push(projected.v)
+            corner_axial.push(projected.axial_depth)
+            corner_valid.push(true)
+            if projected.u >= 0.0 && projected.v >= 0.0
+                && projected.u < width.to_f64() && projected.v < height.to_f64() {
+                in_frame += 1
+            } else {
+                cropped = true
+            }
+            if !any_valid {
+                min_u = projected.u
+                max_u = projected.u
+                min_v = projected.v
+                max_v = projected.v
+                any_valid = true
+            } else {
+                if projected.u < min_u { min_u = projected.u }
+                if projected.u > max_u { max_u = projected.u }
+                if projected.v < min_v { min_v = projected.v }
+                if projected.v > max_v { max_v = projected.v }
+            }
+        } else {
+            corner_u.push(0.0)
+            corner_v.push(0.0)
+            corner_axial.push(0.0)
+            corner_valid.push(false)
+            cropped = true
+        }
+    }
+    let center = bounds.min.add(bounds.max).scale(0.5)
+    let center_axial = 0.0
+    if camera.project_point(width, height, center) is .Some(projected) {
+        center_axial = projected.axial_depth
+    }
+    .Some(SubjectProjection {
+        object: object
+        bounds_min: bounds.min
+        bounds_max: bounds.max
+        size: bounds.size()
+        corner_u: move corner_u
+        corner_v: move corner_v
+        corner_axial_depth: move corner_axial
+        corner_valid: move corner_valid
+        corners_in_frame: in_frame
+        cropped: cropped
+        projected_width_px: if any_valid { max_u - min_u } else { 0.0 }
+        projected_height_px: if any_valid { max_v - min_v } else { 0.0 }
+        center_axial_depth: center_axial
+    })
+}
