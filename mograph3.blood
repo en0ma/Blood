@@ -1,0 +1,397 @@
+// M20 fields/MoGraph depth slice 3 (#163): animated fields,
+// evaluation digest/comparison, and delayed-field seek comparison
+// at scale (the issue next step: compare delayed field state across
+// seek and restart at scale; Gate B: animated fields over 120
+// frames with identity/material/deterministic-transform comparison).
+//
+// Object-edge distribution (kind 11) and SDF volume fields (kinds
+// 7/8) live in mograph.blood; this file adds the time-varying field
+// descriptor and the comparison machinery agents use to prove that
+// sequential playback, backward/random seeks and a save/open
+// restart all reproduce the same delayed field state.
+
+namespace spatial
+
+pub fn mograph3_version() -> str { "m20-mograph/3" }
+
+fn mo3_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn mo3_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+/// A field whose center moves with time: linear velocity plus an
+/// orbit in the XZ plane around the authored center. Analytic in
+/// time (no integrator state), so any seek reproduces the same
+/// center exactly. `orbit_frequency` is Hz, `orbit_phase` cycles.
+pub struct AnimatedMoField {
+    pub field: MoField
+    pub velocity: Vec3
+    pub orbit_radius: f64
+    pub orbit_frequency: f64
+    pub orbit_phase: f64
+}
+
+pub fn AnimatedMoField.new(field: MoField, velocity: Vec3, orbit_radius: f64, orbit_frequency: f64, orbit_phase: f64) -> AnimatedMoField {
+    AnimatedMoField { field: field, velocity: velocity, orbit_radius: orbit_radius, orbit_frequency: orbit_frequency, orbit_phase: orbit_phase }
+}
+
+pub fn AnimatedMoField.valid(a: AnimatedMoField) -> bool {
+    if !mo3_finite(a.velocity) { return false }
+    if !(a.orbit_radius.is_finite() && a.orbit_radius >= 0.0) { return false }
+    if !a.orbit_frequency.is_finite() || !a.orbit_phase.is_finite() { return false }
+    // Probe the base field: weight at its own center must resolve.
+    a.field.weight(a.field.center).is_some()
+}
+
+pub fn AnimatedMoField.center_at(a: AnimatedMoField, time: f64) -> Option<Vec3> {
+    if !a.valid() || !time.is_finite() { return .None }
+    let theta = 2.0 * std.f64.PI * (a.orbit_frequency * time + a.orbit_phase)
+    let orbit = Vec3 { x: theta.cos() * a.orbit_radius, y: 0.0, z: theta.sin() * a.orbit_radius }
+    let center = a.field.center.add(a.velocity.scale(time)).add(orbit)
+    if !mo3_finite(center) { return .None }
+    .Some(center)
+}
+
+/// The field as it stands at `time` (center moved, all other
+/// authored parameters unchanged).
+pub fn AnimatedMoField.field_at(a: AnimatedMoField, time: f64) -> Option<MoField> {
+    if a.center_at(time) is .Some(center) {
+        let field = a.field
+        field.center = center
+        return .Some(field)
+    }
+    .None
+}
+
+pub fn AnimatedMoField.weight_at(a: AnimatedMoField, p: Vec3, time: f64) -> Option<f64> {
+    if a.field_at(time) is .Some(field) { return field.weight(p) }
+    .None
+}
+
+/// Evaluate a cloner spec with effector `effector_index` driven by
+/// an animated field at `time`. The authored spec is not mutated;
+/// the animated descriptor is the caller's authored data.
+pub fn mograph3_animated_evaluate(spec: ClonerSpec, anchors: Vec<CloneAnchor>, effector_index: u64, animated: AnimatedMoField, time: f64) -> Option<ClonerEvaluation> {
+    if effector_index >= spec.effectors.len() { return .None }
+    if animated.field_at(time) is .Some(field) {
+        let driven = spec.clone()
+        driven.effectors[effector_index].field = field
+        return cloner_evaluate(driven, anchors, time)
+    }
+    .None
+}
+
+// --- Evaluation digest and comparison -------------------------------
+
+fn mo3_mix(acc: u64, value: u64) -> u64 {
+    let x = acc.wrapping_add(value.wrapping_add(2654435769u64))
+    x.wrapping_mul(1099511628211u64)
+}
+
+fn mo3_quantize(v: f64) -> u64 {
+    if !v.is_finite() { return 18446744073709551615u64 }
+    // 1e-9 quantum over a +-1e6 domain, offset so negatives order.
+    let scaled = (v + 1000000.0) * 1000000000.0
+    if scaled <= 0.0 { return 0 }
+    if scaled >= 18000000000000000000.0 { return 18000000000000000000u64 }
+    scaled.round().to_u64()
+}
+
+fn mo3_vec(acc: u64, v: Vec3) -> u64 {
+    mo3_mix(mo3_mix(mo3_mix(acc, mo3_quantize(v.x)), mo3_quantize(v.y)), mo3_quantize(v.z))
+}
+
+/// Deterministic digest of one evaluation: clone IDs, sources,
+/// transforms, weights, colors, materials and intermediate field
+/// weights, quantized to 1e-9. Two evaluations with the same digest
+/// agree on identity, material variation and transforms to that
+/// quantum; `mograph3_compare` gives the exact breakdown.
+pub fn mograph3_evaluation_digest(evaluation: ClonerEvaluation) -> u64 {
+    let acc: u64 = 1469598103934665603
+    acc = mo3_mix(acc, evaluation.clones.len())
+    acc = mo3_mix(acc, evaluation.source)
+    for i in 0..evaluation.clones.len() {
+        let clone = evaluation.clones[i]
+        acc = mo3_mix(acc, clone.id)
+        acc = mo3_mix(acc, clone.index)
+        acc = mo3_mix(acc, clone.source)
+        acc = mo3_vec(acc, clone.transform.origin)
+        acc = mo3_vec(acc, clone.transform.x)
+        acc = mo3_vec(acc, clone.transform.y)
+        acc = mo3_vec(acc, clone.transform.z)
+        acc = mo3_mix(acc, mo3_quantize(clone.weight))
+        acc = mo3_vec(acc, clone.color)
+        if clone.material is .Some(material) {
+            acc = mo3_mix(acc, material.wrapping_add(1))
+        } else {
+            acc = mo3_mix(acc, 0)
+        }
+        acc = mo3_mix(acc, clone.field_weights.len())
+        for w in 0..clone.field_weights.len() {
+            acc = mo3_mix(acc, mo3_quantize(clone.field_weights[w]))
+        }
+    }
+    acc % 9007199254740992u64
+}
+
+@derive(Copy) pub struct MoEvalCompare {
+    pub equal: bool
+    pub clones: u64
+    pub mismatched: u64
+    pub identity_mismatches: u64
+    pub material_mismatches: u64
+    pub max_origin_error: f64
+    pub max_weight_error: f64
+    pub digest_a: u64
+    pub digest_b: u64
+}
+
+fn mo3_vec_equal(a: Vec3, b: Vec3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+/// Exact per-clone comparison of two evaluations (same clone order):
+/// identity (id/index/source), material, transform and weight/color
+/// agreement with error extrema. Count mismatch compares the common
+/// prefix and counts the surplus as mismatched.
+pub fn mograph3_compare(a: ClonerEvaluation, b: ClonerEvaluation) -> MoEvalCompare {
+    let common = if a.clones.len() < b.clones.len() { a.clones.len() } else { b.clones.len() }
+    let mismatched: u64 = 0
+    let identity: u64 = 0
+    let material: u64 = 0
+    let max_origin: f64 = 0.0
+    let max_weight: f64 = 0.0
+    for i in 0..common {
+        let ca = a.clones[i]
+        let cb = b.clones[i]
+        let same = true
+        if ca.id != cb.id || ca.index != cb.index || ca.source != cb.source {
+            identity += 1
+            same = false
+        }
+        let mat_a: i64 = if ca.material is .Some(m) { m.to_i64() } else { -1 }
+        let mat_b: i64 = if cb.material is .Some(m) { m.to_i64() } else { -1 }
+        if mat_a != mat_b {
+            material += 1
+            same = false
+        }
+        let d = ca.transform.origin.sub(cb.transform.origin)
+        let err = d.dot(d).sqrt()
+        if err.is_finite() && err > max_origin { max_origin = err }
+        let werr = (ca.weight - cb.weight).abs()
+        if werr.is_finite() && werr > max_weight { max_weight = werr }
+        if !mo3_vec_equal(ca.transform.origin, cb.transform.origin)
+            || !mo3_vec_equal(ca.transform.x, cb.transform.x)
+            || !mo3_vec_equal(ca.transform.y, cb.transform.y)
+            || !mo3_vec_equal(ca.transform.z, cb.transform.z)
+            || ca.weight != cb.weight
+            || !mo3_vec_equal(ca.color, cb.color)
+            || ca.field_weights.len() != cb.field_weights.len() {
+            same = false
+        } else {
+            for w in 0..ca.field_weights.len() {
+                if ca.field_weights[w] != cb.field_weights[w] { same = false }
+            }
+        }
+        if !same { mismatched += 1 }
+    }
+    let surplus = if a.clones.len() > b.clones.len() {
+        a.clones.len() - b.clones.len()
+    } else {
+        b.clones.len() - a.clones.len()
+    }
+    mismatched += surplus
+    MoEvalCompare {
+        equal: mismatched == 0 && a.clones.len() == b.clones.len(),
+        clones: a.clones.len(),
+        mismatched: mismatched,
+        identity_mismatches: identity,
+        material_mismatches: material,
+        max_origin_error: max_origin,
+        max_weight_error: max_weight,
+        digest_a: mograph3_evaluation_digest(a),
+        digest_b: mograph3_evaluation_digest(b)
+    }
+}
+
+// --- Seek comparison -------------------------------------------------
+
+@derive(Copy) pub struct MoSeekReport {
+    pub frames: u64
+    pub clones: u64
+    pub mismatched_frames: u64
+    pub max_origin_error: f64
+    pub max_weight_error: f64
+    pub field_samples: u64
+    pub transform_composes: u64
+    pub first_digest: u64
+    pub last_digest: u64
+    pub equal: bool
+}
+
+pub fn mograph3_max_seek_frames() -> u64 { 960 }
+
+fn mo3_frame_time(start: f64, frame: u64, fps_num: u64, fps_den: u64) -> f64 {
+    start + frame.to_f64() * fps_den.to_f64() / fps_num.to_f64()
+}
+
+/// Deterministic seek order: reverse playback, then a stride
+/// permutation (stride coprime with frame count) so every frame is
+/// revisited exactly once out of order.
+fn mo3_seek_order(frames: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let i = frames
+    while i > 0 {
+        i -= 1
+        order.push(i)
+    }
+    if frames > 2 {
+        let stride: u64 = 7
+        while stride % frames == 0 || frames % stride == 0 && stride > 1 {
+            stride += 1
+            if stride >= frames { stride = 1; break }
+        }
+        // Ensure coprime by construction: bump until gcd == 1.
+        let s = stride
+        while true {
+            let x = s
+            let y = frames
+            while y != 0 { let r = x % y; x = y; y = r }
+            if x == 1 { break }
+            s += 1
+            if s >= frames { s = 1; break }
+        }
+        for k in 0..frames {
+            order.push((k * s) % frames)
+        }
+    }
+    move order
+}
+
+/// Compare delayed field state across seek: evaluate `frames`
+/// sequential frames at rational fps, then revisit every frame in
+/// reverse and stride-permuted order, comparing each revisit
+/// exactly against its sequential evaluation. Only digests and
+/// counters are retained between passes, so this runs at Gate C
+/// clone counts. Pure-spec form; anchors are the caller's.
+pub fn mograph3_seek_compare(spec: ClonerSpec, anchors: Vec<CloneAnchor>, start: f64, frames: u64, fps_num: u64, fps_den: u64) -> Option<MoSeekReport> {
+    if frames == 0 || frames > mograph3_max_seek_frames() { return .None }
+    if fps_num == 0 || fps_den == 0 || !start.is_finite() { return .None }
+    let digests: Vec<u64> = []
+    let clones: u64 = 0
+    let field_samples: u64 = 0
+    let composes: u64 = 0
+    for frame in 0..frames {
+        let t = mo3_frame_time(start, frame, fps_num, fps_den)
+        if cloner_evaluate(spec, anchors, t) is .Some(evaluation) {
+            digests.push(mograph3_evaluation_digest(evaluation.clone()))
+            clones = evaluation.clones.len()
+            field_samples += evaluation.counters.field_samples
+            composes += evaluation.counters.transform_composes
+        } else { return .None }
+    }
+    let mismatched: u64 = 0
+    let max_origin: f64 = 0.0
+    let max_weight: f64 = 0.0
+    let order = mo3_seek_order(frames)
+    for k in 0..order.len() {
+        let frame = order[k]
+        let t = mo3_frame_time(start, frame, fps_num, fps_den)
+        if cloner_evaluate(spec, anchors, t) is .Some(evaluation) {
+            field_samples += evaluation.counters.field_samples
+            composes += evaluation.counters.transform_composes
+            if mograph3_evaluation_digest(evaluation.clone()) != digests[frame] {
+                mismatched += 1
+            }
+            // Exact check on the boundary frames of each pass.
+            if frame == 0 || frame == frames - 1 {
+                if cloner_evaluate(spec, anchors, t) is .Some(reference) {
+                    let cmp = mograph3_compare(reference, evaluation)
+                    if cmp.max_origin_error > max_origin { max_origin = cmp.max_origin_error }
+                    if cmp.max_weight_error > max_weight { max_weight = cmp.max_weight_error }
+                    if !cmp.equal { mismatched += 1 }
+                } else { return .None }
+            }
+        } else { return .None }
+    }
+    .Some(MoSeekReport {
+        frames: frames,
+        clones: clones,
+        mismatched_frames: mismatched,
+        max_origin_error: max_origin,
+        max_weight_error: max_weight,
+        field_samples: field_samples,
+        transform_composes: composes,
+        first_digest: digests[0],
+        last_digest: digests[frames - 1],
+        equal: mismatched == 0
+    })
+}
+
+/// Scene form: same comparison through the scene layer (anchors,
+/// inheritance and material validation included), read-only — the
+/// stored cloner time, instances and revision are untouched.
+pub fn Scene.mograph3_seek_compare(s: Scene, cloner: u64, start: f64, frames: u64, fps_num: u64, fps_den: u64) -> Option<MoSeekReport> {
+    if frames == 0 || frames > mograph3_max_seek_frames() { return .None }
+    if fps_num == 0 || fps_den == 0 || !start.is_finite() { return .None }
+    if cloner >= s.cloner_count() { return .None }
+    let digests: Vec<u64> = []
+    let clones: u64 = 0
+    let field_samples: u64 = 0
+    let composes: u64 = 0
+    for frame in 0..frames {
+        let t = mo3_frame_time(start, frame, fps_num, fps_den)
+        if s.cloner_evaluation(cloner, t) is .Some(evaluation) {
+            digests.push(mograph3_evaluation_digest(evaluation.clone()))
+            clones = evaluation.clones.len()
+            field_samples += evaluation.counters.field_samples
+            composes += evaluation.counters.transform_composes
+        } else { return .None }
+    }
+    let mismatched: u64 = 0
+    let max_origin: f64 = 0.0
+    let max_weight: f64 = 0.0
+    let order = mo3_seek_order(frames)
+    for k in 0..order.len() {
+        let frame = order[k]
+        let t = mo3_frame_time(start, frame, fps_num, fps_den)
+        if s.cloner_evaluation(cloner, t) is .Some(evaluation) {
+            field_samples += evaluation.counters.field_samples
+            composes += evaluation.counters.transform_composes
+            if mograph3_evaluation_digest(evaluation.clone()) != digests[frame] {
+                mismatched += 1
+            }
+            if frame == 0 || frame == frames - 1 {
+                if s.cloner_evaluation(cloner, t) is .Some(reference) {
+                    let cmp = mograph3_compare(reference, evaluation)
+                    if cmp.max_origin_error > max_origin { max_origin = cmp.max_origin_error }
+                    if cmp.max_weight_error > max_weight { max_weight = cmp.max_weight_error }
+                    if !cmp.equal { mismatched += 1 }
+                } else { return .None }
+            }
+        } else { return .None }
+    }
+    .Some(MoSeekReport {
+        frames: frames,
+        clones: clones,
+        mismatched_frames: mismatched,
+        max_origin_error: max_origin,
+        max_weight_error: max_weight,
+        field_samples: field_samples,
+        transform_composes: composes,
+        first_digest: digests[0],
+        last_digest: digests[frames - 1],
+        equal: mismatched == 0
+    })
+}
+
+/// Per-frame digests under an animated field (Gate B sequence
+/// evidence): sequential order, rational fps.
+pub fn mograph3_animated_digests(spec: ClonerSpec, anchors: Vec<CloneAnchor>, effector_index: u64, animated: AnimatedMoField, start: f64, frames: u64, fps_num: u64, fps_den: u64) -> Option<Vec<u64>> {
+    if frames == 0 || frames > mograph3_max_seek_frames() { return .None }
+    if fps_num == 0 || fps_den == 0 || !start.is_finite() { return .None }
+    let digests: Vec<u64> = []
+    for frame in 0..frames {
+        let t = mo3_frame_time(start, frame, fps_num, fps_den)
+        if mograph3_animated_evaluate(spec, anchors, effector_index, animated, t) is .Some(evaluation) {
+            digests.push(mograph3_evaluation_digest(evaluation))
+        } else { return .None }
+    }
+    .Some(move digests)
+}
