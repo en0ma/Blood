@@ -634,3 +634,9 @@ overview or pick. Full report, budgets and the
 `docs/agent-benchmark.md`. #396–#399 repeat the identical task
 against bounded observations, deltas, previews/picking and
 surroundings measurement.
+
+Spatial measurement (#399, `blood-measure/1`): `measure.surroundings`
+(bounded nearest neighbours, exact clearance with witnesses, signed
+offsets/alignment, support and ground height) and `measure.ratio`
+(physical vs apparent proportions, perspective and orthographic,
+undefined ratios flagged). See `docs/measurement.md`.
