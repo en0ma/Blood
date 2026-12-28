@@ -237,3 +237,4 @@ gap against world geometry.
   non-box silhouettes. Independent visual review and
   dedicated-hardware timing remain open.
 
+
