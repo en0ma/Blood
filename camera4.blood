@@ -1,0 +1,624 @@
+namespace spatial
+
+// M17 cameras slice 4 (issue #160): calibration workflow and
+// animated stereo.
+//
+// Slice 3 left three named gaps: intrinsics/basis/crop/lens were
+// not exposed as one export for perspective (#195) and reference
+// matching (#197); a fitted pose could be previewed on a branch
+// but there was no locked-parameter preview/commit against a
+// stored take with stale-revision rejection (undo restoring the
+// prior calibration through the session journal); and temporal
+// stereo kept the eye pair fixed at the center time while the
+// base camera animated. This slice closes those three, and adds
+// a deterministic cinematography fixture report (dolly / orbit /
+// handheld / crane shots of a known landmark set, analytic
+// distortion and exposure checks, take switching) as evidence.
+
+pub fn camera4_slice() -> u64 { 4 }
+
+fn cam4_finite(x: f64) -> bool { x.is_finite() }
+
+fn cam4_close(a: f64, b: f64, tolerance: f64) -> bool {
+    cam4_finite(a) && cam4_finite(b) && (a - b).abs() <= tolerance
+}
+
+fn cam4_vec_close(a: Vec3, b: Vec3, tolerance: f64) -> bool {
+    cam4_close(a.x, b.x, tolerance) && cam4_close(a.y, b.y, tolerance) &&
+        cam4_close(a.z, b.z, tolerance)
+}
+
+fn cam4_distance(a: Vec3, b: Vec3) -> f64 {
+    let d = a.sub(b)
+    d.dot(d).sqrt()
+}
+
+// --- Intrinsics export (#195 / #197) -------------------------------------
+
+/// Everything a perspective or reference-matching consumer needs
+/// about one camera at one frame size, in one record: the pixel
+/// intrinsics matrix K (undistorted space, mapping
+/// [X/depth, Y/depth, 1] to pixels), the camera basis in world
+/// space, gate/crop, and the full lens model. fx_px is the scale
+/// applied to distorted normalized coordinates by `project`
+/// (x = X/(depth*squeeze)); k_fx already folds the squeeze in.
+pub struct CameraIntrinsics {
+    pub width: u64
+    pub height: u64
+    pub fx_px: f64
+    pub fy_px: f64
+    pub k_fx: f64
+    pub k_fy: f64
+    pub cx: f64
+    pub cy: f64
+    pub matrix: Vec<f64>
+    pub eye: Vec3
+    pub right: Vec3
+    pub up: Vec3
+    pub forward: Vec3
+    pub focal_mm: f64
+    pub effective_focal_mm: f64
+    pub equivalent_focal_mm: f64
+    pub sensor_width_mm: f64
+    pub sensor_height_mm: f64
+    pub crop_factor: f64
+    pub anamorphic_squeeze: f64
+    pub shift_x_mm: f64
+    pub shift_y_mm: f64
+    pub k1: f64
+    pub k2: f64
+    pub k3: f64
+    pub p1: f64
+    pub p2: f64
+    pub k4: f64
+    pub k5: f64
+    pub k6: f64
+    pub near: f64
+    pub far: f64
+    pub fov_horizontal_rad: f64
+    pub fov_vertical_rad: f64
+}
+
+pub fn PhysicalCamera.intrinsics(c: PhysicalCamera, width: u64, height: u64) -> Option<CameraIntrinsics> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 { return .None }
+    if !c.valid() { return .None }
+    if c.pose() is .Some(pose) {
+        let fx = c.effective_focal_mm() / c.sensor_width_mm * width.to_f64()
+        let fy = c.effective_focal_mm() / c.sensor_height_mm * height.to_f64()
+        let cx = width.to_f64() / 2.0 + c.shift_x_mm / c.sensor_width_mm * width.to_f64()
+        let cy = height.to_f64() / 2.0 - c.shift_y_mm / c.sensor_height_mm * height.to_f64()
+        let k_fx = fx / c.anamorphic_squeeze
+        return .Some(CameraIntrinsics {
+            width: width, height: height
+            fx_px: fx, fy_px: fy, k_fx: k_fx, k_fy: fy, cx: cx, cy: cy
+            matrix: [k_fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0]
+            eye: c.eye, right: pose.x, up: pose.y, forward: pose.z.scale(-1.0)
+            focal_mm: c.focal_mm
+            effective_focal_mm: c.effective_focal_mm()
+            equivalent_focal_mm: c.equivalent_focal_mm()
+            sensor_width_mm: c.sensor_width_mm
+            sensor_height_mm: c.sensor_height_mm
+            crop_factor: c.crop_factor()
+            anamorphic_squeeze: c.anamorphic_squeeze
+            shift_x_mm: c.shift_x_mm, shift_y_mm: c.shift_y_mm
+            k1: c.k1, k2: c.k2, k3: c.k3, p1: c.p1, p2: c.p2
+            k4: c.k4, k5: c.k5, k6: c.k6
+            near: c.near, far: c.far
+            fov_horizontal_rad: c.fov_horizontal()
+            fov_vertical_rad: c.fov_vertical()
+        })
+    }
+    .None
+}
+
+/// Project a world point through the exported K matrix and basis
+/// only (undistorted space). Agrees with `project` for a
+/// distortion-free lens; with distortion it is the ideal point
+/// the lens model then displaces.
+pub fn CameraIntrinsics.project_ideal(k: CameraIntrinsics, world: Vec3) -> Option<(f64, f64, f64)> {
+    let delta = world.sub(k.eye)
+    let depth = delta.dot(k.forward)
+    if !(depth > 0.0) || depth < k.near || depth > k.far { return .None }
+    let x = delta.dot(k.right) / depth
+    let y = delta.dot(k.up) / depth
+    .Some((k.cx + k.k_fx * x, k.cy - k.k_fy * y, depth))
+}
+
+// --- Calibration preview / commit -----------------------------------------
+
+/// Parameters a calibration fit must not move. A locked group
+/// that differs between the stored take and the fitted camera
+/// (beyond 1e-9) is a violation: preview reports it and commit
+/// rejects, leaving the take and revision untouched.
+@derive(Copy)
+pub struct CalibrationLocks {
+    pub position: bool
+    pub orientation: bool
+    pub focal: bool
+    pub gate: bool
+    pub principal_point: bool
+    pub distortion: bool
+    pub exposure: bool
+}
+
+pub fn CalibrationLocks.none() -> CalibrationLocks {
+    CalibrationLocks {
+        position: false, orientation: false, focal: false, gate: false
+        principal_point: false, distortion: false, exposure: false
+    }
+}
+
+pub struct CalibrationPreview {
+    pub committable: bool
+    pub violations: Vec<str>
+    pub eye_delta_m: f64
+    pub target_delta_m: f64
+    pub focal_delta_mm: f64
+    pub principal_delta_px: f64
+    pub distortion_delta_max: f64
+    pub landmarks: u64
+    pub rms_before_px: f64
+    pub rms_after_px: f64
+    pub max_after_px: f64
+}
+
+fn cam4_lock_violations(base: PhysicalCamera, fitted: PhysicalCamera, locks: CalibrationLocks) -> Vec<str> {
+    let violations: Vec<str> = []
+    let tol = 0.000000001
+    if locks.position && !cam4_vec_close(base.eye, fitted.eye, tol) {
+        violations.push("position")
+    }
+    if locks.orientation &&
+        (!cam4_vec_close(base.target, fitted.target, tol) ||
+         !cam4_vec_close(base.up, fitted.up, tol)) {
+        violations.push("orientation")
+    }
+    if locks.focal && !cam4_close(base.focal_mm, fitted.focal_mm, tol) {
+        violations.push("focal")
+    }
+    if locks.gate &&
+        (!cam4_close(base.sensor_width_mm, fitted.sensor_width_mm, tol) ||
+         !cam4_close(base.sensor_height_mm, fitted.sensor_height_mm, tol) ||
+         !cam4_close(base.anamorphic_squeeze, fitted.anamorphic_squeeze, tol)) {
+        violations.push("gate")
+    }
+    if locks.principal_point &&
+        (!cam4_close(base.shift_x_mm, fitted.shift_x_mm, tol) ||
+         !cam4_close(base.shift_y_mm, fitted.shift_y_mm, tol)) {
+        violations.push("principal_point")
+    }
+    if locks.distortion &&
+        (!cam4_close(base.k1, fitted.k1, tol) || !cam4_close(base.k2, fitted.k2, tol) ||
+         !cam4_close(base.k3, fitted.k3, tol) || !cam4_close(base.p1, fitted.p1, tol) ||
+         !cam4_close(base.p2, fitted.p2, tol) || !cam4_close(base.k4, fitted.k4, tol) ||
+         !cam4_close(base.k5, fitted.k5, tol) || !cam4_close(base.k6, fitted.k6, tol)) {
+        violations.push("distortion")
+    }
+    if locks.exposure &&
+        (!cam4_close(base.aperture_fstop, fitted.aperture_fstop, tol) ||
+         !cam4_close(base.shutter_angle_deg, fitted.shutter_angle_deg, tol) ||
+         !cam4_close(base.fps, fitted.fps, tol) ||
+         !cam4_close(base.iso, fitted.iso, tol) ||
+         !cam4_close(base.focus_distance_m, fitted.focus_distance_m, tol)) {
+        violations.push("exposure")
+    }
+    violations
+}
+
+/// Preview a fitted camera against a base camera: locked-group
+/// violations, parameter deltas, and landmark reprojection RMS
+/// before/after (points/pixels may be empty). Read-only.
+pub fn calibration_preview(base: PhysicalCamera, fitted: PhysicalCamera, locks: CalibrationLocks, width: u64, height: u64, points: Vec<Vec3>, pixels: Vec<(f64, f64)>) -> Option<CalibrationPreview> {
+    if !base.valid() || !fitted.valid() { return .None }
+    if width == 0 || height == 0 || width > 16384 || height > 16384 { return .None }
+    if points.len() != pixels.len() || points.len() > 4096 { return .None }
+    let violations = cam4_lock_violations(base, fitted, locks)
+    let base_k = base.intrinsics(width, height) ?? return .None
+    let fitted_k = fitted.intrinsics(width, height) ?? return .None
+    let principal_delta = ((base_k.cx - fitted_k.cx) * (base_k.cx - fitted_k.cx) +
+        (base_k.cy - fitted_k.cy) * (base_k.cy - fitted_k.cy)).sqrt()
+    let distortion_delta = (base.k1 - fitted.k1).abs()
+        .max((base.k2 - fitted.k2).abs()).max((base.k3 - fitted.k3).abs())
+        .max((base.p1 - fitted.p1).abs()).max((base.p2 - fitted.p2).abs())
+        .max((base.k4 - fitted.k4).abs()).max((base.k5 - fitted.k5).abs())
+        .max((base.k6 - fitted.k6).abs())
+    let sum_before = 0.0
+    let sum_after = 0.0
+    let max_after = 0.0
+    for i in 0..points.len() {
+        if !cam4_finite(pixels[i].0) || !cam4_finite(pixels[i].1) { return .None }
+        if base.project(points[i], width, height) is .Some(p) {
+            let du = p.u - pixels[i].0
+            let dv = p.v - pixels[i].1
+            sum_before += du * du + dv * dv
+        } else { return .None }
+        if fitted.project(points[i], width, height) is .Some(p) {
+            let du = p.u - pixels[i].0
+            let dv = p.v - pixels[i].1
+            let err2 = du * du + dv * dv
+            sum_after += err2
+            if err2.sqrt() > max_after { max_after = err2.sqrt() }
+        } else { return .None }
+    }
+    let n = points.len().to_f64()
+    .Some(CalibrationPreview {
+        committable: violations.len() == 0
+        violations: violations
+        eye_delta_m: cam4_distance(base.eye, fitted.eye)
+        target_delta_m: cam4_distance(base.target, fitted.target)
+        focal_delta_mm: fitted.focal_mm - base.focal_mm
+        principal_delta_px: principal_delta
+        distortion_delta_max: distortion_delta
+        landmarks: points.len()
+        rms_before_px: if n > 0.0 { (sum_before / n).sqrt() } else { 0.0 }
+        rms_after_px: if n > 0.0 { (sum_after / n).sqrt() } else { 0.0 }
+        max_after_px: max_after
+    })
+}
+
+/// Preview against a stored take. Read-only; the scene revision
+/// is reported by the caller so a later commit can be guarded.
+pub fn Scene.calibration_preview(s: Scene, camera_id: u64, fitted: PhysicalCamera, locks: CalibrationLocks, width: u64, height: u64, points: Vec<Vec3>, pixels: Vec<(f64, f64)>) -> Option<CalibrationPreview> {
+    if s.scene_camera(camera_id) is .Some(base) {
+        return calibration_preview(base, fitted, locks, width, height, points, pixels)
+    }
+    .None
+}
+
+/// Commit a fitted camera onto a stored take. Rejects (leaving
+/// scene and revision untouched) on a stale expected revision,
+/// an unknown take, an invalid fitted camera, or any locked
+/// group that moved. Returns the previous camera so callers can
+/// verify undo restored it exactly.
+pub fn Scene.calibration_commit(mut s: Scene, expected: u64, camera_id: u64, fitted: PhysicalCamera, locks: CalibrationLocks) -> Option<PhysicalCamera> {
+    if expected != s.revision() || !fitted.valid() { return .None }
+    if s.scene_camera(camera_id) is .Some(base) {
+        if cam4_lock_violations(base, fitted, locks).len() > 0 { return .None }
+        if s.update_camera(s.revision(), camera_id, fitted) {
+            return .Some(base)
+        }
+    }
+    .None
+}
+
+// --- Animated stereo -------------------------------------------------------
+
+pub struct AnimatedStereoImage {
+    pub image: RenderImage
+    pub subframe_times: Vec<f64>
+    pub evaluated_samples: u64
+    pub left_eyes: Vec<Vec3>
+    pub right_eyes: Vec<Vec3>
+    pub eye_travel_m: f64
+}
+
+fn cam4_evaluate(mut s: Scene, time: f64, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>) -> bool {
+    if !time.is_finite() { return false }
+    if animation is .Some(id) {
+        if id >= s.animation_count() { return false }
+        if !s.evaluate_animation(s.revision(), id, time) { return false }
+    }
+    for i in 0..cloners.len() {
+        if cloners[i] >= s.cloner_count() { return false }
+        for j in 0..i {
+            if cloners[j] == cloners[i] { return false }
+        }
+        if !s.evaluate_cloner(s.revision(), cloners[i], time) { return false }
+    }
+    for i in 0..particles.len() {
+        if particles[i] >= s.particle_system_count() { return false }
+        for j in 0..i {
+            if particles[j] == particles[i] { return false }
+        }
+        if !s.particle_evaluate_to(s.revision(), particles[i], time) { return false }
+    }
+    true
+}
+
+fn cam4_average(frames: Vec<RenderImage>) -> Option<RenderImage> {
+    if frames.len() == 0 { return .None }
+    let out = frames[frames.len() / 2].clone()
+    let n = frames.len().to_f64()
+    for i in 0..out.pixels.len() {
+        let rgb = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let coverage = 0.0
+        for f in 0..frames.len() {
+            if frames[f].pixels.len() != out.pixels.len() { return .None }
+            rgb = rgb.add(frames[f].pixels[i].rgb)
+            coverage += frames[f].coverage[i]
+        }
+        let pixel = out.pixels[i]
+        pixel.rgb = rgb.scale(1.0 / n)
+        out.pixels[i] = pixel
+        out.coverage[i] = coverage / n
+    }
+    .Some(out)
+}
+
+fn cam4_compose(move left: RenderImage, move right: RenderImage, layout: u64) -> Option<RenderImage> {
+    if left.width != right.width || left.height != right.height { return .None }
+    if layout == 2 {
+        let pixels: Vec<Pixel> = []
+        for i in 0..left.pixels.len() {
+            let pixel = left.pixels[i]
+            pixel.rgb = Vec3 { x: left.pixels[i].rgb.x, y: right.pixels[i].rgb.y, z: right.pixels[i].rgb.z }
+            pixels.push(pixel)
+        }
+        return .Some(RenderImage {
+            revision: left.revision, width: left.width, height: left.height
+            samples: left.samples, seed: left.seed, pixels: pixels
+            coverage: left.coverage, display: left.display
+            particle_system_ids: [], particle_ids: []
+            particle_coverage: [], particle_identity_alpha: []
+        })
+    }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    if layout == 0 {
+        for y in 0..left.height {
+            for x in 0..left.width {
+                pixels.push(left.pixels[y * left.width + x])
+                coverage.push(left.coverage[y * left.width + x])
+            }
+            for x in 0..right.width {
+                pixels.push(right.pixels[y * right.width + x])
+                coverage.push(right.coverage[y * right.width + x])
+            }
+        }
+        return .Some(RenderImage {
+            revision: left.revision, width: left.width * 2, height: left.height
+            samples: left.samples, seed: left.seed, pixels: pixels
+            coverage: coverage, display: left.display
+            particle_system_ids: [], particle_ids: []
+            particle_coverage: [], particle_identity_alpha: []
+        })
+    }
+    for i in 0..left.pixels.len() {
+        pixels.push(left.pixels[i])
+        coverage.push(left.coverage[i])
+    }
+    for i in 0..right.pixels.len() {
+        pixels.push(right.pixels[i])
+        coverage.push(right.coverage[i])
+    }
+    .Some(RenderImage {
+        revision: left.revision, width: left.width, height: left.height * 2
+        samples: left.samples, seed: left.seed, pixels: pixels
+        coverage: coverage, display: left.display
+        particle_system_ids: [], particle_ids: []
+        particle_coverage: [], particle_identity_alpha: []
+    })
+}
+
+/// Temporal stereo where the eye pair is re-derived from the
+/// evaluated base camera at every subframe: an animated take
+/// (camera channels) moves both eyes through the shutter
+/// interval instead of freezing the center-time pair (slice 3).
+/// Scene animation/cloners/particles evaluate per subframe too.
+/// AOVs come from the middle subframe; rgb/coverage average.
+pub fn Scene.render_stereo_animated(mut s: Scene, center_time: f64, camera: PhysicalCamera, camera_id: Option<u64>, baseline_m: f64, convergence_m: f64, layout: u64, lights: Vec<RenderLight>, settings: RenderSettings, temporal: TemporalSpec, animation: Option<u64>, cloners: Vec<u64>, particles: Vec<u64>) -> Option<AnimatedStereoImage> {
+    if layout > 2 || !temporal.valid() || !settings.valid() { return .None }
+    if !center_time.is_finite() { return .None }
+    if settings.width * settings.height * temporal.joint_samples(settings.samples) > 4194304 * 4 {
+        return .None
+    }
+    let times = temporal.subframe_times(center_time) ?? return .None
+    let left_frames: Vec<RenderImage> = []
+    let right_frames: Vec<RenderImage> = []
+    let left_eyes: Vec<Vec3> = []
+    let right_eyes: Vec<Vec3> = []
+    for t in 0..times.len() {
+        let staged = s.clone()
+        if !cam4_evaluate(mut staged, times[t], animation, cloners, particles) {
+            return .None
+        }
+        let base = camera
+        if camera_id is .Some(id) {
+            if staged.scene_camera(id) is .Some(evaluated) {
+                base = evaluated
+            } else { return .None }
+        }
+        if base.stereo_pair(baseline_m, convergence_m) is .Some(pair) {
+            left_eyes.push(pair.0.eye)
+            right_eyes.push(pair.1.eye)
+            if staged.render_physical_camera(pair.0, lights, settings) is .Some(frame) {
+                left_frames.push(frame)
+            } else { return .None }
+            if staged.render_physical_camera(pair.1, lights, settings) is .Some(frame) {
+                right_frames.push(frame)
+            } else { return .None }
+        } else { return .None }
+    }
+    let left = cam4_average(left_frames) ?? return .None
+    let right = cam4_average(right_frames) ?? return .None
+    let image = cam4_compose(move left, move right, layout) ?? return .None
+    let travel = 0.0
+    for i in 1..left_eyes.len() {
+        travel += cam4_distance(left_eyes[i - 1], left_eyes[i])
+    }
+    .Some(AnimatedStereoImage {
+        image: image
+        subframe_times: times
+        evaluated_samples: settings.samples * temporal.temporal_samples
+        left_eyes: left_eyes
+        right_eyes: right_eyes
+        eye_travel_m: travel
+    })
+}
+
+// --- Cinematography fixture -------------------------------------------------
+
+pub struct CinematographyReport {
+    pub shots: u64
+    pub samples: u64
+    pub max_projection_roundtrip_m: f64
+    pub max_distortion_roundtrip: f64
+    pub exposure_stops_range: f64
+    pub handheld_max_offset_m: f64
+    pub orbit_radius_error_m: f64
+    pub dolly_framing_error_m: f64
+    pub take_switch_preserved: bool
+    pub stereo_eye_travel_m: f64
+}
+
+/// Deterministic fixture: dolly, orbit, handheld and crane shots
+/// of a known landmark set. Projection round-trips through rays,
+/// distortion inverts, exposure stops are analytic, handheld
+/// noise is bounded and reproducible, orbit radius and dolly
+/// framing are exact, take switching preserves IDs, and a
+/// stereo pair derived along the dolly travels with it.
+pub fn cinematography_fixture() -> Option<CinematographyReport> {
+    let base = PhysicalCamera.default(
+        Vec3 { x: 0.0, y: 1.6, z: 6.0 },
+        Vec3 { x: 0.0, y: 1.2, z: 0.0 },
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    base.k1 = -0.12
+    base.k2 = 0.04
+    base.p1 = 0.001
+    base.p2 = -0.002
+    if !base.valid() { return .None }
+    let landmarks: Vec<Vec3> = [
+        Vec3 { x: -1.5, y: 0.0, z: -2.0 }
+        Vec3 { x: 1.5, y: 0.0, z: -2.0 }
+        Vec3 { x: 0.0, y: 2.5, z: -3.0 }
+        Vec3 { x: 0.8, y: 1.0, z: 0.5 }
+    ]
+    let rigs: Vec<CameraRig> = [
+        CameraRig.dolly(base, Vec3 { x: 0.0, y: 1.6, z: 7.0 }, Vec3 { x: 0.0, y: 1.6, z: 3.5 }, 4.0)
+        CameraRig.orbit(base, Vec3 { x: 0.0, y: 1.2, z: -1.0 }, 6.0, 1.8, 0.25, 0.0)
+        CameraRig.handheld(base, 0.02, 1.5, 42)
+        CameraRig.crane(base, Vec3 { x: -2.0, y: 0.8, z: 6.0 }, Vec3 { x: 2.0, y: 3.2, z: 6.0 }, 4.0)
+    ]
+    let samples: u64 = 0
+    let max_roundtrip = 0.0
+    let handheld_max = 0.0
+    let orbit_error = 0.0
+    let dolly_error = 0.0
+    let stereo_travel = 0.0
+    let previous_left = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let have_previous = false
+    for r in 0..rigs.len() {
+        for step in 0..9 {
+            let time = step.to_f64() * 0.5
+            let shot = rigs[r].evaluate(time) ?? return .None
+            samples += 1
+            for i in 0..landmarks.len() {
+                if shot.project(landmarks[i], 640, 360) is .Some(p) {
+                    if p.in_frame {
+                        if shot.ray(640, 360, p.u, p.v) is .Some(ray) {
+                            let delta = landmarks[i].sub(ray.origin)
+                            let along = delta.dot(ray.direction)
+                            let closest = ray.origin.add(ray.direction.scale(along))
+                            let err = cam4_distance(landmarks[i], closest)
+                            if err > max_roundtrip { max_roundtrip = err }
+                        } else { return .None }
+                    }
+                }
+            }
+            if r == 0 {
+                let framing = shot.target.sub(shot.eye)
+                let authored = base.target.sub(base.eye)
+                let err = cam4_distance(framing, authored)
+                if err > dolly_error { dolly_error = err }
+                if shot.stereo_pair(0.065, 4.0) is .Some(pair) {
+                    if have_previous {
+                        stereo_travel += cam4_distance(previous_left, pair.0.eye)
+                    }
+                    previous_left = pair.0.eye
+                    have_previous = true
+                } else { return .None }
+            }
+            if r == 1 {
+                let dx = shot.eye.x - 0.0
+                let dz = shot.eye.z - (-1.0)
+                let err = ((dx * dx + dz * dz).sqrt() - 6.0).abs()
+                if err > orbit_error { orbit_error = err }
+            }
+            if r == 2 {
+                let offset = cam4_distance(shot.eye, base.eye)
+                if offset > handheld_max { handheld_max = offset }
+                let again = rigs[r].evaluate(time) ?? return .None
+                if !cam4_vec_close(shot.eye, again.eye, 0.0) { return .None }
+            }
+        }
+    }
+    let max_distortion = 0.0
+    for i in 0..41 {
+        let x = -0.5 + i.to_f64() * 0.025
+        let y = 0.3 - i.to_f64() * 0.015
+        let distorted = base.distort_normalized(x, y)
+        if base.undistort_normalized(distorted.0, distorted.1) is .Some(back) {
+            let err = ((back.0 - x) * (back.0 - x) + (back.1 - y) * (back.1 - y)).sqrt()
+            if err > max_distortion { max_distortion = err }
+        } else { return .None }
+    }
+    let wide = base
+    wide.aperture_fstop = 2.0
+    let stopped = base
+    stopped.aperture_fstop = 8.0
+    let stops = wide.stops_from(stopped) ?? return .None
+    let scene = Scene.new()
+    let first = scene.add_camera(scene.revision(), base) ?? return .None
+    let second_camera = base
+    second_camera.focal_mm = 85.0
+    let second = scene.add_camera(scene.revision(), second_camera) ?? return .None
+    if !scene.set_active_camera(scene.revision(), second) { return .None }
+    if !scene.set_active_camera(scene.revision(), first) { return .None }
+    let preserved = scene.camera_count() == 2 && first == 0 && second == 1 &&
+        scene.active_camera_id() is .Some(0)
+    .Some(CinematographyReport {
+        shots: rigs.len()
+        samples: samples
+        max_projection_roundtrip_m: max_roundtrip
+        max_distortion_roundtrip: max_distortion
+        exposure_stops_range: stops.abs()
+        handheld_max_offset_m: handheld_max
+        orbit_radius_error_m: orbit_error
+        dolly_framing_error_m: dolly_error
+        take_switch_preserved: preserved
+        stereo_eye_travel_m: stereo_travel
+    })
+}
+
+pub fn camera4_smoke() -> bool {
+    if camera4_slice() != 4 { return false }
+    if cinematography_fixture() is .Some(report) {
+        if report.shots != 4 || report.samples != 36 { return false }
+        if report.max_projection_roundtrip_m > 0.000001 { return false }
+        if report.max_distortion_roundtrip > 0.000001 { return false }
+        if (report.exposure_stops_range - 4.0).abs() > 0.000001 { return false }
+        if report.handheld_max_offset_m > 0.04 { return false }
+        if report.orbit_radius_error_m > 0.000000001 { return false }
+        if report.dolly_framing_error_m > 0.000000001 { return false }
+        if !report.take_switch_preserved { return false }
+        if report.stereo_eye_travel_m < 3.0 { return false }
+    } else { return false }
+    // Production wiring: intrinsics K projection and animated
+    // stereo over a stored take.
+    let camera = PhysicalCamera.default(
+        Vec3 { x: 0.0, y: 0.0, z: 6.0 },
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    if camera.intrinsics(640, 360) is .Some(k) {
+        if k.project_ideal(Vec3 { x: 0.0, y: 0.0, z: 0.0 }) is .Some(ideal) {
+            if (ideal.0 - 320.0).abs() > 0.000001 { return false }
+            if (ideal.1 - 180.0).abs() > 0.000001 { return false }
+        } else { return false }
+    } else { return false }
+    let scene = Scene.new()
+    if Mesh.box(2.0, 2.0, 2.0) is .Some(mesh) {
+        let _ = scene.add(move mesh, Transform.translation(Vec3 { x: 0.0, y: 0.0, z: -2.0 }), .None)
+    } else { return false }
+    if scene.add_camera(scene.revision(), camera).is_none() { return false }
+    let settings = RenderSettings.default(16, 12)
+    settings.samples = 1
+    settings.environment = false
+    settings.reflections = false
+    let light = RenderLight.directional(Vec3 { x: 0.3, y: 0.5, z: 1.0 }, Vec3 { x: 1.0, y: 1.0, z: 1.0 }, 3.0)
+    if scene.render_stereo_animated(0.0, camera, .Some(0), 0.2, 6.0, 0,
+        [light], settings, TemporalSpec.new(0.5, 3, 1, 7), .None, [], []) is .Some(result) {
+        if result.image.width != 32 || result.left_eyes.len() != 3 { return false }
+        return true
+    }
+    false
+}
