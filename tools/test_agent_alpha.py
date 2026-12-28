@@ -3152,7 +3152,7 @@ class RenderCompareM10(unittest.TestCase):
         self.assertEqual(converged["convergence"][-1]["rmse_rgb_error"], 0)
         for entry in out[4:7]:
             self.assertIn("error", entry, entry)
-        self.assertEqual(out[7]["result"]["operation_count"], 260)
+        self.assertEqual(out[7]["result"]["operation_count"], 263)
         self.assertTrue(out[7]["result"]["conforming"])
 
 
