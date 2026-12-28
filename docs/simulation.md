@@ -136,5 +136,3 @@ self-colliding cloth stability run.
   p95 timings remain open for M09 acceptance.
 
 Garment cloth with mesh colliders, tearing and hair grooming build on this core; see `docs/cloth-hair.md` (M22).
-
-
