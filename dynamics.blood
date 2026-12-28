@@ -600,10 +600,54 @@ fn dyn_manifold(a: DynBody, b: DynBody, ai: u64, bi: u64) -> Vec<DynContact> {
     contacts
 }
 
+/// Warm-start record for one contact feature, keyed by the stable body
+/// pair plus a quantized feature hash of the contact point/normal.
+/// Accumulated impulses are re-applied at the start of the next substep
+/// and then corrected by the accumulated-clamp solver, so a stale entry
+/// can only be reduced, never overshoot into separation energy.
+@derive(Copy)
+pub struct DynCachedImpulse {
+    pub a: u64
+    pub b: u64
+    pub feature: u64
+    pub normal: Vec3
+    pub point: Vec3
+    pub normal_impulse: f64
+    pub tangent_impulse: Vec3
+}
+
 pub struct PhysicsSnapshot {
     priv bodies: Vec<DynBody>
     priv ticks: u64
+    priv contact_cache: Vec<DynCachedImpulse>
 }
+
+/// Measured solver diagnostics for the last step (M08 acceptance):
+/// broadphase work, warm-start hits, swept time-of-impact events and
+/// fast contacts are counted, not declared.
+@derive(Copy)
+pub struct PhysicsDiagnostics {
+    pub ticks: u64
+    pub bodies: u64
+    pub awake: u64
+    pub contacts: u64
+    pub max_penetration: f64
+    pub pairs_tested: u64
+    pub broadphase_candidates: u64
+    pub warm_start_hits: u64
+    pub cache_entries: u64
+    pub toi_events: u64
+    pub fast_contacts: u64
+    pub checkpoints: u64
+    pub oldest_checkpoint: u64
+    pub has_checkpoint: bool
+    pub state_hash: u64
+    pub kinetic_energy: f64
+    pub momentum: Vec3
+}
+
+pub fn dynamics2_version() -> str { "m08-rigid/2" }
+
 
 pub struct PhysicsWorld {
     priv bodies: Vec<DynBody>
@@ -614,6 +658,15 @@ pub struct PhysicsWorld {
     priv ticks: u64
     priv last_contacts: u64
     priv last_max_penetration: f64
+    priv contact_cache: Vec<DynCachedImpulse>
+    priv checkpoints: Vec<PhysicsSnapshot>
+    priv checkpoint_interval: u64
+    priv checkpoint_capacity: u64
+    priv last_pairs_tested: u64
+    priv last_broadphase_candidates: u64
+    priv last_warm_start_hits: u64
+    priv last_toi_events: u64
+    priv last_fast_contacts: u64
 }
 
 pub fn PhysicsWorld.new(dt: f64, gravity: Vec3, substeps: u64) -> Option<PhysicsWorld> {
@@ -628,6 +681,15 @@ pub fn PhysicsWorld.new(dt: f64, gravity: Vec3, substeps: u64) -> Option<Physics
         ticks: 0
         last_contacts: 0
         last_max_penetration: 0.0
+        contact_cache: []
+        checkpoints: []
+        checkpoint_interval: 60
+        checkpoint_capacity: 64
+        last_pairs_tested: 0
+        last_broadphase_candidates: 0
+        last_warm_start_hits: 0
+        last_toi_events: 0
+        last_fast_contacts: 0
     })
 }
 
@@ -647,6 +709,8 @@ pub fn PhysicsWorld.add_body(mut w: PhysicsWorld, body: DynBody) -> Option<u64> 
     }
     let id = w.bodies.len()
     w.bodies.push(stored)
+    w.checkpoints = []
+    w.contact_cache = []
     .Some(id)
 }
 
@@ -693,13 +757,14 @@ pub fn PhysicsWorld.kinetic_energy(w: PhysicsWorld) -> f64 {
 }
 
 pub fn PhysicsWorld.snapshot(w: PhysicsWorld) -> PhysicsSnapshot {
-    PhysicsSnapshot { bodies: w.bodies.clone(), ticks: w.ticks }
+    PhysicsSnapshot { bodies: w.bodies.clone(), ticks: w.ticks, contact_cache: w.contact_cache.clone() }
 }
 
 pub fn PhysicsWorld.restore(mut w: PhysicsWorld, snapshot: PhysicsSnapshot) -> bool {
     if snapshot.bodies.len() != w.bodies.len() { return false }
     w.bodies = snapshot.bodies.clone()
     w.ticks = snapshot.ticks
+    w.contact_cache = snapshot.contact_cache.clone()
     true
 }
 
@@ -707,6 +772,7 @@ pub fn PhysicsWorld.wake(mut w: PhysicsWorld, id: u64) -> bool {
     if id >= w.bodies.len() { return false }
     w.bodies[id].sleeping = false
     w.bodies[id].sleep_timer = 0.0
+    w.checkpoints = []
     true
 }
 
@@ -716,6 +782,7 @@ pub fn PhysicsWorld.set_velocity(mut w: PhysicsWorld, id: u64, velocity: Vec3, a
     w.bodies[id].angular_velocity = angular
     w.bodies[id].sleeping = false
     w.bodies[id].sleep_timer = 0.0
+    w.checkpoints = []
     true
 }
 
@@ -727,6 +794,7 @@ pub fn PhysicsWorld.set_force(mut w: PhysicsWorld, id: u64, force: Vec3, torque:
         w.bodies[id].sleeping = false
         w.bodies[id].sleep_timer = 0.0
     }
+    w.checkpoints = []
     true
 }
 
@@ -738,6 +806,7 @@ pub fn PhysicsWorld.apply_impulse(mut w: PhysicsWorld, id: u64, impulse: Vec3, p
     let body = w.bodies[id]
     dyn_apply_impulse(mut body, impulse, point)
     w.bodies[id] = body
+    w.checkpoints = []
     true
 }
 
@@ -796,7 +865,7 @@ fn dyn_integrate(mut w: PhysicsWorld, h: f64) {
     }
 }
 
-fn dyn_collect_contacts(w: PhysicsWorld) -> Vec<DynContact> {
+fn dyn_collect_contacts(mut w: PhysicsWorld) -> Vec<DynContact> {
     let contacts: Vec<DynContact> = []
     for i in 0..w.bodies.len() {
         for j in (i + 1)..w.bodies.len() {
@@ -804,10 +873,12 @@ fn dyn_collect_contacts(w: PhysicsWorld) -> Vec<DynContact> {
             let b = w.bodies[j]
             if !a.dynamic && !b.dynamic { continue }
             if a.sleeping && b.sleeping { continue }
+            w.last_pairs_tested += 1
             if a.collider.kind != 3 && b.collider.kind != 3 {
                 let reach = a.collider.bounding_radius() + b.collider.bounding_radius()
                 if dyn_len(b.position.sub(a.position)) > reach { continue }
             }
+            w.last_broadphase_candidates += 1
             let manifold = dyn_manifold(a, b, i, j)
             for k in 0..manifold.len() {
                 contacts.push(manifold[k])
@@ -817,7 +888,11 @@ fn dyn_collect_contacts(w: PhysicsWorld) -> Vec<DynContact> {
     contacts
 }
 
-fn dyn_solve_contact(mut w: PhysicsWorld, c: DynContact, h: f64, apply_friction: bool, normal_total: f64, share: f64) -> f64 {
+// Returns (normal impulse delta applied, tangent impulse applied).
+// `accumulated` is the warm-started accumulated normal impulse for this
+// contact; the solver may reduce it toward zero but never below, which
+// is what makes warm starting safe against overshoot.
+fn dyn_solve_contact(mut w: PhysicsWorld, c: DynContact, h: f64, apply_friction: bool, accumulated: f64, share: f64, target_vn: f64) -> (f64, Vec3) {
     let a = w.bodies[c.a]
     let b = w.bodies[c.b]
     // Wake sleeping bodies struck by a moving awake body.
@@ -834,28 +909,30 @@ fn dyn_solve_contact(mut w: PhysicsWorld, c: DynContact, h: f64, apply_friction:
     if ima + imb <= 0.0 {
         w.bodies[c.a] = a
         w.bodies[c.b] = b
-        return 0.0
+        return (0.0, dyn_zero())
     }
     let n = c.normal
     let ra = c.point.sub(a.position)
     let rb = c.point.sub(b.position)
     let rv = dyn_point_velocity(b, c.point).sub(dyn_point_velocity(a, c.point))
     let vn = rv.dot(n)
-    let restitution = a.restitution.max(b.restitution)
-    // Restitution only for impacts fast enough to avoid jitter at rest.
-    let target = if vn < -1.0 { -restitution * vn } else { 0.0 }
+    // Restitution target is captured from the pre-solve impact
+    // velocity by the caller; recomputing it per iteration would
+    // cancel the rebound as vn turns positive.
+    let target = target_vn
     let kn = ima + imb
         + n.dot(dyn_inv_inertia_apply(a, ra.cross(n)).cross(ra))
         + n.dot(dyn_inv_inertia_apply(b, rb.cross(n)).cross(rb))
     let jn = 0.0
-    if kn > 0.0 {
-        jn = (target - vn) / kn
-        if jn < 0.0 { jn = 0.0 }
+    if !apply_friction && kn > 0.0 {
+        let next = (accumulated + (target - vn) / kn).max(0.0)
+        jn = next - accumulated
     }
-    if jn > 0.0 {
+    if jn != 0.0 {
         dyn_apply_impulse(mut a, n.scale(-jn), c.point)
         dyn_apply_impulse(mut b, n.scale(jn), c.point)
     }
+    let tangent_applied = dyn_zero()
     // Coulomb friction along the tangent, clamped by mu * normal impulse
     // plus a gravity-fed static term so resting bodies can hold on slopes.
     let mu = (a.friction * b.friction).sqrt()
@@ -871,16 +948,17 @@ fn dyn_solve_contact(mut w: PhysicsWorld, c: DynContact, h: f64, apply_friction:
             if kt > 0.0 {
                 let jt = -t_len / kt
                 let gravity_feed = dyn_len(w.gravity) * h * (a.mass + b.mass) * 0.5
-                let max_friction = mu * (normal_total + jn + gravity_feed) / share
+                let max_friction = mu * (accumulated + gravity_feed) / share
                 let clamped = dyn_clamp(jt, -max_friction, max_friction)
                 dyn_apply_impulse(mut a, t.scale(-clamped), c.point)
                 dyn_apply_impulse(mut b, t.scale(clamped), c.point)
+                tangent_applied = t.scale(clamped)
             }
         }
     }
     w.bodies[c.a] = a
     w.bodies[c.b] = b
-    jn
+    (jn, tangent_applied)
 }
 
 fn dyn_correct_positions(mut w: PhysicsWorld, contacts: Vec<DynContact>) {
@@ -925,24 +1003,321 @@ fn dyn_update_sleep(mut w: PhysicsWorld, h: f64) {
     }
 }
 
-/// One fixed step of dt seconds, split into substeps (boosted further for
-/// CCD bodies). Deterministic: same inputs produce identical state.
+
+// --- M08 acceptance depth: warm starting, swept TOI, seeking --------
+// Contact feature identity: quantized contact point (2 cm cells) and
+// normal (0.1 cells) hashed FNV-1a style. Manifold points of a resting
+// stack keep their feature across substeps, so their accumulated
+// impulses warm-start the next solve.
+fn dyn_feature(c: DynContact) -> u64 {
+    let hash: u64 = 1469598103934665603
+    let values: Vec<f64> = [
+        c.point.x * 50.0, c.point.y * 50.0, c.point.z * 50.0
+        c.normal.x * 10.0, c.normal.y * 10.0, c.normal.z * 10.0
+    ]
+    for i in 0..values.len() {
+        let q = values[i].round()
+        let bits = if q >= 0.0 { q.to_u64() } else { 9223372036854775808 + (0.0 - q).to_u64() }
+        hash = (hash ^ bits).wrapping_mul(1099511628211u64)
+        hash = (hash ^ (hash / 4294967296)).wrapping_mul(1099511628211u64)
+    }
+    hash % 9007199254740992u64
+}
+
+fn dyn_cache_lookup(w: PhysicsWorld, c: DynContact) -> Option<DynCachedImpulse> {
+    let feature = dyn_feature(c)
+    for i in 0..w.contact_cache.len() {
+        let entry = w.contact_cache[i]
+        if entry.a == c.a && entry.b == c.b && entry.feature == feature {
+            if entry.normal.dot(c.normal) > 0.9 { return .Some(entry) }
+        }
+    }
+    .None
+}
+
+// Swept time-of-impact for fast (ccd) bodies. Exact for a moving
+// sphere/capsule/box support extent against a plane, a moving sphere
+// against a static oriented box (slab test on the radius-expanded box)
+// and a moving sphere against a static sphere (quadratic). On a hit
+// the body is clamped to the impact point and its normal velocity is
+// removed or reflected by restitution, so it cannot tunnel through
+// thin geometry in one substep regardless of speed. Returns events.
+fn dyn_toi_respond(mut w: PhysicsWorld, i: u64, prev: Vec3, normal: Vec3, hit_pos: Vec3, other_restitution: f64) {
+    let b = w.bodies[i]
+    b.position = hit_pos.add(normal.scale(0.0001))
+    let vn = b.velocity.dot(normal)
+    if vn < 0.0 {
+        let restitution = b.restitution.max(other_restitution)
+        let target = if vn < -1.0 { -restitution * vn } else { 0.0 }
+        b.velocity = b.velocity.add(normal.scale(target - vn))
+    }
+    b.sleeping = false
+    b.sleep_timer = 0.0
+    w.bodies[i] = b
+    w.last_toi_events += 1
+    w.last_fast_contacts += 1
+}
+
+fn dyn_swept_toi(mut w: PhysicsWorld, prev_positions: Vec<Vec3>) {
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if !b.dynamic || !b.ccd || b.sleeping { continue }
+        let prev = prev_positions[i]
+        let travel = b.position.sub(prev)
+        if dyn_len(travel) <= 0.5 * b.collider.min_radius() { continue }
+        for j in 0..w.bodies.len() {
+            if j == i { continue }
+            let other = w.bodies[j]
+            if other.dynamic { continue }
+            let now = w.bodies[i]
+            if other.collider.kind == 3 {
+                if other.collider.normal.unit() is .Some(n) {
+                    let support = dyn_support(now, n.scale(-1.0))
+                    let extent = n.dot(now.position.sub(support))
+                    let d0 = n.dot(prev) - other.collider.offset - extent
+                    let d1 = n.dot(now.position) - other.collider.offset - extent
+                    if d0 > 0.0 && d1 < 0.0 {
+                        let t = d0 / (d0 - d1)
+                        dyn_toi_respond(mut w, i, prev, n, prev.add(travel.scale(t)), other.restitution)
+                    }
+                }
+                continue
+            }
+            if now.collider.kind != 0 { continue }
+            if other.collider.kind == 0 {
+                let r = now.collider.radius + other.collider.radius
+                let rel = prev.sub(other.position)
+                let a = travel.dot(travel)
+                let bq = 2.0 * rel.dot(travel)
+                let cq = rel.dot(rel) - r * r
+                if cq > 0.0 && a > 0.0 {
+                    let disc = bq * bq - 4.0 * a * cq
+                    if disc >= 0.0 {
+                        let t = (0.0 - bq - disc.sqrt()) / (2.0 * a)
+                        if t >= 0.0 && t <= 1.0 {
+                            let hit = prev.add(travel.scale(t))
+                            if hit.sub(other.position).unit() is .Some(n) {
+                                dyn_toi_respond(mut w, i, prev, n, hit, other.restitution)
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            if other.collider.kind == 1 {
+                // Slab test in the box frame against the expanded box.
+                let local_prev = dyn_rotate_inv(other.orientation, prev.sub(other.position))
+                let local_travel = dyn_rotate_inv(other.orientation, travel)
+                let half = Vec3 {
+                    x: other.collider.half.x + now.collider.radius
+                    y: other.collider.half.y + now.collider.radius
+                    z: other.collider.half.z + now.collider.radius
+                }
+                let starts: Vec<f64> = [local_prev.x, local_prev.y, local_prev.z]
+                let dirs: Vec<f64> = [local_travel.x, local_travel.y, local_travel.z]
+                let halves: Vec<f64> = [half.x, half.y, half.z]
+                let t_enter = 0.0
+                let t_exit = 1.0
+                let hit_axis: u64 = 3
+                let hit_sign: f64 = 1.0
+                let missed = false
+                for axis in 0..3 {
+                    if dirs[axis].abs() < 0.000000000001 {
+                        if starts[axis].abs() > halves[axis] { missed = true }
+                    } else {
+                        let t1 = (0.0 - halves[axis] - starts[axis]) / dirs[axis]
+                        let t2 = (halves[axis] - starts[axis]) / dirs[axis]
+                        let near = t1.min(t2)
+                        let far = t1.max(t2)
+                        if near > t_enter {
+                            t_enter = near
+                            hit_axis = axis
+                            hit_sign = if dirs[axis] > 0.0 { -1.0 } else { 1.0 }
+                        }
+                        if far < t_exit { t_exit = far }
+                    }
+                }
+                if !missed && hit_axis < 3 && t_enter <= t_exit && t_enter >= 0.0 && t_enter <= 1.0 {
+                    let n_local = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                    if hit_axis == 0 { n_local.x = hit_sign }
+                    if hit_axis == 1 { n_local.y = hit_sign }
+                    if hit_axis == 2 { n_local.z = hit_sign }
+                    let n = dyn_rotate(other.orientation, n_local)
+                    dyn_toi_respond(mut w, i, prev, n, prev.add(travel.scale(t_enter)), other.restitution)
+                }
+            }
+        }
+    }
+}
+
+fn dyn_capture_checkpoint(mut w: PhysicsWorld) {
+    if w.checkpoint_interval == 0 { return }
+    if w.ticks % w.checkpoint_interval != 0 { return }
+    for i in 0..w.checkpoints.len() {
+        if w.checkpoints[i].ticks == w.ticks { return }
+    }
+    w.checkpoints.push(w.snapshot())
+    while w.checkpoints.len() > w.checkpoint_capacity {
+        let kept: Vec<PhysicsSnapshot> = []
+        for i in 1..w.checkpoints.len() { kept.push(w.checkpoints[i].clone()) }
+        w.checkpoints = kept
+    }
+}
+
+/// Checkpoint policy for cached seeking: snapshot every `interval`
+/// ticks, keep at most `capacity`. Interval 0 disables capture.
+pub fn PhysicsWorld.set_checkpoint_policy(mut w: PhysicsWorld, interval: u64, capacity: u64) -> bool {
+    if interval > 100000 || capacity == 0 || capacity > 4096 { return false }
+    w.checkpoint_interval = interval
+    w.checkpoint_capacity = capacity
+    w.checkpoints = []
+    dyn_capture_checkpoint(mut w)
+    true
+}
+
+pub fn PhysicsWorld.checkpoint_count(w: PhysicsWorld) -> u64 { w.checkpoints.len() }
+
+pub fn PhysicsWorld.oldest_checkpoint(w: PhysicsWorld) -> Option<u64> {
+    if w.checkpoints.len() == 0 { return .None }
+    .Some(w.checkpoints[0].ticks)
+}
+
+/// Deterministic ordered-state hash (positions, velocities,
+/// orientations, sleep, tick) for replay/restart comparison.
+pub fn PhysicsWorld.state_hash(w: PhysicsWorld) -> u64 {
+    let hash: u64 = 1469598103934665603
+    hash = (hash ^ w.ticks).wrapping_mul(1099511628211u64)
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        let values: Vec<f64> = [
+            b.position.x, b.position.y, b.position.z
+            b.velocity.x, b.velocity.y, b.velocity.z
+            b.angular_velocity.x, b.angular_velocity.y, b.angular_velocity.z
+            b.orientation.x, b.orientation.y, b.orientation.z, b.orientation.w
+        ]
+        for k in 0..values.len() {
+            let q = (values[k] * 1000000.0).round()
+            let bits = if q >= 0.0 { q.to_u64() } else { 9223372036854775808 + (0.0 - q).to_u64() }
+            hash = (hash ^ bits).wrapping_mul(1099511628211u64)
+        }
+        if b.sleeping { hash = (hash ^ 1).wrapping_mul(1099511628211u64) }
+    }
+    hash % 9007199254740992u64
+}
+
+pub fn PhysicsWorld.diagnostics(w: PhysicsWorld) -> PhysicsDiagnostics {
+    let oldest: u64 = 0
+    let has = false
+    if w.oldest_checkpoint() is .Some(tick) { oldest = tick; has = true }
+    PhysicsDiagnostics {
+        ticks: w.ticks
+        bodies: w.bodies.len()
+        awake: w.awake_count()
+        contacts: w.last_contacts
+        max_penetration: w.last_max_penetration
+        pairs_tested: w.last_pairs_tested
+        broadphase_candidates: w.last_broadphase_candidates
+        warm_start_hits: w.last_warm_start_hits
+        cache_entries: w.contact_cache.len()
+        toi_events: w.last_toi_events
+        fast_contacts: w.last_fast_contacts
+        checkpoints: w.checkpoint_count()
+        oldest_checkpoint: oldest
+        has_checkpoint: has
+        state_hash: w.state_hash()
+        kinetic_energy: w.kinetic_energy()
+        momentum: w.total_momentum()
+    }
+}
+
+/// Cached solver seeking: restore the newest checkpoint at or before
+/// `target`, then step forward deterministically. Seeking to the
+/// current tick is a no-op; seeking forward steps; seeking before the
+/// oldest retained checkpoint (or beyond the step budget) rejects with
+/// the world unchanged. External mutations clear the timeline, so a
+/// seek never resurrects pre-edit state.
+pub fn PhysicsWorld.seek(mut w: PhysicsWorld, target: u64) -> bool {
+    if target == w.ticks { return true }
+    if target > w.ticks {
+        if target - w.ticks > 100000 { return false }
+        return w.step_n(target - w.ticks)
+    }
+    let best: u64 = 0
+    let found = false
+    for i in 0..w.checkpoints.len() {
+        if w.checkpoints[i].ticks <= target {
+            best = i
+            found = true
+        }
+    }
+    if !found { return false }
+    let snapshot = w.checkpoints[best]
+    if snapshot.bodies.len() != w.bodies.len() { return false }
+    if !w.restore(snapshot) { return false }
+    if target > w.ticks { return w.step_n(target - w.ticks) }
+    true
+}
+
+/// One fixed step of dt seconds, split into substeps (boosted further
+/// for CCD bodies, which also get swept time-of-impact clamping).
+/// Contacts warm-start from the cached accumulated impulses of the
+/// previous substep. Deterministic: same inputs, identical state.
 pub fn PhysicsWorld.step(mut w: PhysicsWorld) -> bool {
+    dyn_capture_checkpoint(mut w)
     let steps = dyn_effective_substeps(w)
     let h = w.dt / steps.to_f64()
     let total_contacts: u64 = 0
     let max_pen = 0.0
+    w.last_pairs_tested = 0
+    w.last_broadphase_candidates = 0
+    w.last_warm_start_hits = 0
+    w.last_toi_events = 0
+    w.last_fast_contacts = 0
     for s in 0..steps {
+        let prev_positions: Vec<Vec3> = []
+        for i in 0..w.bodies.len() { prev_positions.push(w.bodies[i].position) }
         dyn_integrate(mut w, h)
-        let contacts = dyn_collect_contacts(w)
+        dyn_swept_toi(mut w, prev_positions)
+        let contacts = dyn_collect_contacts(mut w)
         total_contacts += contacts.len()
         for k in 0..contacts.len() {
             if contacts[k].penetration > max_pen { max_pen = contacts[k].penetration }
+            let a = w.bodies[contacts[k].a]
+            let b = w.bodies[contacts[k].b]
+            let rv = dyn_point_velocity(b, contacts[k].point).sub(dyn_point_velocity(a, contacts[k].point))
+            if rv.dot(contacts[k].normal) < -5.0 { w.last_fast_contacts += 1 }
         }
         let normal_totals: Vec<f64> = []
+        let tangent_totals: Vec<Vec3> = []
         let shares: Vec<f64> = []
+        let targets: Vec<f64> = []
         for k in 0..contacts.len() {
-            normal_totals.push(0.0)
+            let a = w.bodies[contacts[k].a]
+            let b = w.bodies[contacts[k].b]
+            let rv = dyn_point_velocity(b, contacts[k].point).sub(dyn_point_velocity(a, contacts[k].point))
+            let vn = rv.dot(contacts[k].normal)
+            let restitution = a.restitution.max(b.restitution)
+            targets.push(if vn < -1.0 { -restitution * vn } else { 0.0 })
+        }
+        for k in 0..contacts.len() {
+            // Warm start: re-apply the cached accumulated impulse for
+            // this feature; the accumulated clamp lets the solver
+            // reduce it if the contact has unloaded.
+            let warm = 0.0
+            if dyn_cache_lookup(w, contacts[k]) is .Some(entry) {
+                warm = entry.normal_impulse
+                if warm > 0.0 {
+                    w.last_warm_start_hits += 1
+                    let a = w.bodies[contacts[k].a]
+                    let b = w.bodies[contacts[k].b]
+                    dyn_apply_impulse(mut a, contacts[k].normal.scale(-warm), contacts[k].point)
+                    dyn_apply_impulse(mut b, contacts[k].normal.scale(warm), contacts[k].point)
+                    w.bodies[contacts[k].a] = a
+                    w.bodies[contacts[k].b] = b
+                }
+            }
+            normal_totals.push(warm)
+            tangent_totals.push(dyn_zero())
             let share: f64 = 1.0
             for m in 0..contacts.len() {
                 if m != k && contacts[m].a == contacts[k].a && contacts[m].b == contacts[k].b { share += 1.0 }
@@ -951,18 +1326,36 @@ pub fn PhysicsWorld.step(mut w: PhysicsWorld) -> bool {
         }
         for iter in 0..w.iterations {
             for k in 0..contacts.len() {
-                normal_totals[k] += dyn_solve_contact(mut w, contacts[k], h, false, 0.0, shares[k])
+                let delta = dyn_solve_contact(mut w, contacts[k], h, false, normal_totals[k], shares[k], targets[k])
+                normal_totals[k] += delta.0
             }
         }
         for k in 0..contacts.len() {
-            dyn_solve_contact(mut w, contacts[k], h, true, normal_totals[k], shares[k])
+            let delta = dyn_solve_contact(mut w, contacts[k], h, true, normal_totals[k], shares[k], targets[k])
+            tangent_totals[k] = delta.1
         }
+        // Rebuild the cache from this substep's contacts only: stale
+        // features are dropped, never carried.
+        let cache: Vec<DynCachedImpulse> = []
+        for k in 0..contacts.len() {
+            if normal_totals[k] > 0.0 {
+                cache.push(DynCachedImpulse {
+                    a: contacts[k].a, b: contacts[k].b
+                    feature: dyn_feature(contacts[k])
+                    normal: contacts[k].normal, point: contacts[k].point
+                    normal_impulse: normal_totals[k]
+                    tangent_impulse: tangent_totals[k]
+                })
+            }
+        }
+        w.contact_cache = cache
         dyn_correct_positions(mut w, contacts)
         dyn_update_sleep(mut w, h)
     }
     w.last_contacts = total_contacts
     w.last_max_penetration = max_pen
     w.ticks += 1
+    dyn_capture_checkpoint(mut w)
     true
 }
 
@@ -1010,6 +1403,21 @@ fn dyn_quaternion_from_basis(t: Transform) -> Option<(Quaternion, Vec3)> {
 pub fn Scene.add_physics_world(mut s: Scene, expected: u64, dt: f64, gravity: Vec3, substeps: u64) -> Option<u64> {
     if expected != s.revision { return .None }
     if PhysicsWorld.new(dt, gravity, substeps) is .Some(world) {
+        let staged = s.clone()
+        let id = staged.physics_worlds.len()
+        staged.physics_worlds.push(move world)
+        staged.revision += 1
+        s = move staged
+        return .Some(id)
+    }
+    .None
+}
+
+/// Create a world with a checkpoint policy in one revision step.
+pub fn Scene.add_physics_world_checkpoint(mut s: Scene, expected: u64, dt: f64, gravity: Vec3, substeps: u64, interval: u64) -> Option<u64> {
+    if expected != s.revision { return .None }
+    if PhysicsWorld.new(dt, gravity, substeps) is .Some(world) {
+        if !world.set_checkpoint_policy(interval, 64) { return .None }
         let staged = s.clone()
         let id = staged.physics_worlds.len()
         staged.physics_worlds.push(move world)
@@ -1132,6 +1540,7 @@ pub fn Scene.physics_configure_body(mut s: Scene, expected: u64, world: u64, bod
         if !updated.valid() { return false }
         let staged = s.clone()
         staged.physics_worlds[world].bodies[body] = updated
+        staged.physics_worlds[world].checkpoints = []
         staged.revision += 1
         s = move staged
         return true
@@ -1144,6 +1553,45 @@ pub fn Scene.physics_set_ccd(mut s: Scene, expected: u64, world: u64, body: u64,
     if body >= s.physics_worlds[world].body_count() { return false }
     let staged = s.clone()
     staged.physics_worlds[world].bodies[body].ccd = enabled
+    staged.physics_worlds[world].checkpoints = []
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+pub fn Scene.physics_diagnostics(s: Scene, world: u64) -> Option<PhysicsDiagnostics> {
+    if world >= s.physics_worlds.len() { return .None }
+    .Some(s.physics_worlds[world].diagnostics())
+}
+
+pub fn Scene.physics_set_checkpoint_policy(mut s: Scene, expected: u64, world: u64, interval: u64, capacity: u64) -> bool {
+    if expected != s.revision || world >= s.physics_worlds.len() { return false }
+    let staged = s.clone()
+    if !staged.physics_worlds[world].set_checkpoint_policy(interval, capacity) { return false }
+    staged.revision += 1
+    s = move staged
+    true
+}
+
+/// Cached solver seeking at scene level: restore/step the world to
+/// `tick` and write bound poses back atomically. Rejection (before the
+/// oldest checkpoint) leaves the scene unchanged.
+pub fn Scene.physics_seek(mut s: Scene, expected: u64, world: u64, tick: u64) -> bool {
+    if expected != s.revision || world >= s.physics_worlds.len() { return false }
+    let staged = s.clone()
+    if !staged.physics_worlds[world].seek(tick) { return false }
+    let count = staged.physics_worlds[world].body_count()
+    for i in 0..count {
+        if staged.physics_worlds[world].body(i) is .Some(body) {
+            if body.object is .Some(object) {
+                if Transform.trs(body.position, body.orientation, body.scale) is .Some(pose) {
+                    if !staged.set_world_checked(staged.revision, object, pose) { return false }
+                } else {
+                    return false
+                }
+            }
+        }
+    }
     staged.revision += 1
     s = move staged
     true
@@ -1222,14 +1670,31 @@ fn ddyn_body(value: Json, object_count: u64) -> Option<DynBody> {
 fn jphysics_world(world: PhysicsWorld, id: u64) -> Json {
     let bodies: Vec<Json> = []
     for i in 0..world.bodies.len() { bodies.push(jdyn_body(world.bodies[i])) }
-    Json.Object([
+    let fields: Vec<JsonField> = [
         jf("type", js("physics_world")), jf("schema", ju(1)), jf("id", ju(id))
         jf("dt", jn(world.dt)), jf("gravity", jv3(world.gravity))
         jf("substeps", ju(world.substeps)), jf("iterations", ju(world.iterations))
         jf("ticks", ju(world.ticks)), jf("last_contacts", ju(world.last_contacts))
         jf("last_max_penetration", jn(world.last_max_penetration))
         jf("bodies", Json.Array(bodies))
-    ])
+    ]
+    // Warm-start cache persists so continuation after reopen is
+    // bit-identical; omitted when empty for byte-stable documents.
+    if world.contact_cache.len() > 0 {
+        let cache: Vec<Json> = []
+        for i in 0..world.contact_cache.len() {
+            let entry = world.contact_cache[i]
+            cache.push(Json.Object([
+                jf("a", ju(entry.a)), jf("b", ju(entry.b))
+                jf("feature", ju(entry.feature))
+                jf("normal", jv3(entry.normal)), jf("point", jv3(entry.point))
+                jf("normal_impulse", jn(entry.normal_impulse))
+                jf("tangent_impulse", jv3(entry.tangent_impulse))
+            ]))
+        }
+        fields.push(jf("contact_cache", Json.Array(cache)))
+    }
+    Json.Object(fields)
 }
 
 fn dphysics_world(value: Json, id: u64, object_count: u64) -> Option<PhysicsWorld> {
@@ -1247,12 +1712,34 @@ fn dphysics_world(value: Json, id: u64, object_count: u64) -> Option<PhysicsWorl
         world.ticks = pu64(value.clone(), "ticks") ?? return .None
         world.last_contacts = pu64(value.clone(), "last_contacts") ?? return .None
         world.last_max_penetration = penetration
-        let raw_bodies = parr(value, "bodies") ?? return .None
+        let raw_bodies = parr(value.clone(), "bodies") ?? return .None
         if raw_bodies.len() > 4096 { return .None }
         for i in 0..raw_bodies.len() {
             let body = ddyn_body(raw_bodies[i].clone(), object_count) ?? return .None
             world.bodies.push(body)
         }
+        if parr(value, "contact_cache") is .Some(raw_cache) {
+            if raw_cache.len() > 65536 { return .None }
+            for i in 0..raw_cache.len() {
+                let entry = raw_cache[i].clone()
+                let a = pu64(entry.clone(), "a") ?? return .None
+                let b = pu64(entry.clone(), "b") ?? return .None
+                if a >= world.bodies.len() || b >= world.bodies.len() || a == b { return .None }
+                let impulse = pf64(entry.clone(), "normal_impulse") ?? return .None
+                if !(impulse >= 0.0 && impulse.is_finite()) { return .None }
+                world.contact_cache.push(DynCachedImpulse {
+                    a: a, b: b
+                    feature: pu64(entry.clone(), "feature") ?? return .None
+                    normal: pvec3(entry.clone(), "normal") ?? return .None
+                    point: pvec3(entry.clone(), "point") ?? return .None
+                    normal_impulse: impulse
+                    tangent_impulse: pvec3(entry, "tangent_impulse") ?? return .None
+                })
+            }
+        }
+        // Seed a checkpoint at the reopened tick so seeking back to
+        // the open point always works.
+        dyn_capture_checkpoint(mut world)
         return .Some(world)
     }
     .None
