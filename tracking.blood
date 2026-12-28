@@ -1,0 +1,601 @@
+namespace spatial
+
+// B19 cinematic subject tracking and camera choreography (#420).
+//
+// A tracking shot is a constraint problem, not a parented camera:
+// the agent authors framing, focus, distance, horizon, motion
+// limits, clearance and planned occlusion; this module solves a
+// camera path against a moving subject and *measures* the result
+// frame by frame (projection through the physical camera, focus
+// blur, occlusion against moving obstacles). Conflicts are
+// reported as compact failing intervals, never silently relaxed:
+// if velocity/acceleration limits keep the camera from holding
+// framing, the framing error shows it.
+//
+// Shots: side track (lateral, the 4 m / 50 mm first
+// implementation), close-up (shorter distance, same solver) and
+// overhead (camera above the subject, heading-up). Obstacles are
+// moving spheres with an authored active window; an occlusion
+// inside a planned window is reported as planned, any other
+// occlusion is a failing interval. Takes are reversible: a take
+// set remembers the previous selection so selection can be undone,
+// and every plan carries a deterministic digest so replay can be
+// verified bit-for-bit. Revising to the opposite side lowered by
+// 0.30 m re-solves the camera while the subject motion digest is
+// provably unchanged.
+//
+// Units: meters, seconds, millimeters for lens/sensor, pixels for
+// framing. Nothing here renders or judges the shot; independent
+// visual review remains open (L6).
+
+pub fn tracking_version() -> str { "b19-tracking/1" }
+pub fn tracking_max_samples() -> u64 { 4096 }
+pub fn tracking_max_obstacles() -> u64 { 256 }
+
+fn tr_finite(x: f64) -> bool { x.is_finite() && x.abs() < 1.0e12 }
+fn tr_vec_finite(v: Vec3) -> bool {
+    tr_finite(v.x) && tr_finite(v.y) && tr_finite(v.z)
+}
+fn tr_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn tr_dist(a: Vec3, b: Vec3) -> f64 { tr_len(a.sub(b)) }
+
+@derive(Copy)
+pub struct TrackSubjectSample {
+    pub time_s: f64
+    pub position: Vec3
+}
+
+@derive(Copy)
+pub struct TrackObstacle {
+    pub center: Vec3
+    pub velocity: Vec3
+    pub radius_m: f64
+    pub start_s: f64
+    pub end_s: f64
+    pub planned: bool
+}
+
+@derive(Copy)
+pub struct TrackShotSpec {
+    /// 0 = side track, 1 = close-up, 2 = overhead.
+    pub kind: u64
+    /// +1 camera on the subject's left of travel, -1 on the right.
+    pub side: f64
+    pub distance_m: f64
+    pub height_offset_m: f64
+    pub focal_mm: f64
+    pub sensor_width_mm: f64
+    pub sensor_height_mm: f64
+    pub width: u64
+    pub height: u64
+    /// Desired subject position in frame, normalized 0..1.
+    pub frame_u: f64
+    pub frame_v: f64
+    pub aperture_fstop: f64
+    pub max_velocity_mps: f64
+    pub max_acceleration_mps2: f64
+    pub min_clearance_m: f64
+    pub horizon_roll_deg: f64
+    pub max_framing_error_px: f64
+}
+
+/// The #420 first implementation: 4 m lateral track, 50 mm lens
+/// on a documented 36x24 mm full-frame gate, 1920x1080.
+pub fn tracking_default_spec() -> TrackShotSpec {
+    TrackShotSpec {
+        kind: 0, side: 1.0, distance_m: 4.0, height_offset_m: 0.0
+        focal_mm: 50.0, sensor_width_mm: 36.0, sensor_height_mm: 24.0
+        width: 1920, height: 1080, frame_u: 0.5, frame_v: 0.5
+        aperture_fstop: 2.8, max_velocity_mps: 30.0
+        max_acceleration_mps2: 60.0, min_clearance_m: 0.5
+        horizon_roll_deg: 0.0, max_framing_error_px: 24.0
+    }
+}
+
+pub fn TrackShotSpec.valid(spec: TrackShotSpec) -> bool {
+    if spec.kind > 2 { return false }
+    if spec.side != 1.0 && spec.side != -1.0 { return false }
+    if !tr_finite(spec.distance_m) || spec.distance_m < 0.2 || spec.distance_m > 500.0 { return false }
+    if !tr_finite(spec.height_offset_m) || spec.height_offset_m.abs() > 100.0 { return false }
+    if !tr_finite(spec.focal_mm) || spec.focal_mm < 4.0 || spec.focal_mm > 2000.0 { return false }
+    if !tr_finite(spec.sensor_width_mm) || spec.sensor_width_mm < 1.0 || spec.sensor_width_mm > 200.0 { return false }
+    if !tr_finite(spec.sensor_height_mm) || spec.sensor_height_mm < 1.0 || spec.sensor_height_mm > 200.0 { return false }
+    if spec.width == 0 || spec.height == 0 || spec.width > 16384 || spec.height > 16384 { return false }
+    if !tr_finite(spec.frame_u) || spec.frame_u < 0.0 || spec.frame_u > 1.0 { return false }
+    if !tr_finite(spec.frame_v) || spec.frame_v < 0.0 || spec.frame_v > 1.0 { return false }
+    if !tr_finite(spec.aperture_fstop) || spec.aperture_fstop < 0.7 || spec.aperture_fstop > 64.0 { return false }
+    if !tr_finite(spec.max_velocity_mps) || spec.max_velocity_mps <= 0.0 { return false }
+    if !tr_finite(spec.max_acceleration_mps2) || spec.max_acceleration_mps2 <= 0.0 { return false }
+    if !tr_finite(spec.min_clearance_m) || spec.min_clearance_m < 0.0 { return false }
+    if !tr_finite(spec.horizon_roll_deg) || spec.horizon_roll_deg.abs() > 45.0 { return false }
+    if !tr_finite(spec.max_framing_error_px) || spec.max_framing_error_px < 0.0 { return false }
+    true
+}
+
+fn tr_subject_valid(samples: Vec<TrackSubjectSample>) -> bool {
+    if samples.len() < 2 || samples.len() > tracking_max_samples() { return false }
+    let i: u64 = 0
+    while i < samples.len() {
+        if !tr_finite(samples[i].time_s) || !tr_vec_finite(samples[i].position) { return false }
+        if i > 0 && !(samples[i].time_s > samples[i - 1].time_s) { return false }
+        i += 1
+    }
+    true
+}
+
+fn tr_obstacles_valid(obstacles: Vec<TrackObstacle>) -> bool {
+    if obstacles.len() > tracking_max_obstacles() { return false }
+    let i: u64 = 0
+    while i < obstacles.len() {
+        let o = obstacles[i]
+        if !tr_vec_finite(o.center) || !tr_vec_finite(o.velocity) { return false }
+        if !tr_finite(o.radius_m) || o.radius_m <= 0.0 || o.radius_m > 1000.0 { return false }
+        if !tr_finite(o.start_s) || !tr_finite(o.end_s) || o.end_s < o.start_s { return false }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy)
+pub struct TrackFrame {
+    pub time_s: f64
+    pub eye: Vec3
+    pub target: Vec3
+    pub subject: Vec3
+    pub focus_distance_m: f64
+    pub subject_u_px: f64
+    pub subject_v_px: f64
+    pub framing_error_px: f64
+    pub in_frame: bool
+    pub horizon_roll_deg: f64
+    pub velocity_mps: f64
+    pub acceleration_mps2: f64
+    pub clearance_m: f64
+    pub occluded: bool
+    pub planned_occlusion: bool
+    pub focus_coc_mm: f64
+}
+
+pub struct TrackInterval {
+    pub code: str
+    pub start_s: f64
+    pub end_s: f64
+    pub frames: u64
+    pub peak: f64
+}
+
+pub struct TrackPlan {
+    pub frames: Vec<TrackFrame>
+    pub intervals: Vec<TrackInterval>
+    pub digest: u64
+    pub subject_digest: u64
+    pub max_framing_error_px: f64
+    pub max_velocity_mps: f64
+    pub max_acceleration_mps2: f64
+    pub min_clearance_m: f64
+    pub occluded_frames: u64
+    pub planned_occluded_frames: u64
+    pub out_of_frame_frames: u64
+}
+
+fn tr_mix(hash: u64, value: u64) -> u64 {
+    let h = hash ^ value
+    h * 1099511628211
+}
+
+fn tr_quantize(x: f64) -> u64 {
+    // Deterministic 1e-6 quantization for digests (sign folded in).
+    let scaled = (x * 1000000.0).round()
+    if scaled >= 0.0 { return scaled.to_u64() * 2 }
+    (0.0 - scaled).to_u64() * 2 + 1
+}
+
+pub fn tracking_subject_digest(samples: Vec<TrackSubjectSample>) -> u64 {
+    let hash: u64 = 1469598103934665603
+    let i: u64 = 0
+    while i < samples.len() {
+        hash = tr_mix(hash, tr_quantize(samples[i].time_s))
+        hash = tr_mix(hash, tr_quantize(samples[i].position.x))
+        hash = tr_mix(hash, tr_quantize(samples[i].position.y))
+        hash = tr_mix(hash, tr_quantize(samples[i].position.z))
+        i += 1
+    }
+    hash
+}
+
+fn tr_heading(samples: Vec<TrackSubjectSample>, index: u64) -> Vec3 {
+    // Horizontal heading of travel; stationary subjects keep +X so
+    // the side vector stays defined and deterministic.
+    let a = samples[index]
+    let b = samples[index]
+    if index + 1 < samples.len() { b = samples[index + 1] }
+    else if index > 0 { a = samples[index - 1] }
+    let delta = Vec3 { x: b.position.x - a.position.x, y: 0.0, z: b.position.z - a.position.z }
+    if tr_len(delta) < 0.000000001 { return Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    delta.unit() ?? Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+}
+
+fn tr_desired_eye(spec: TrackShotSpec, samples: Vec<TrackSubjectSample>, index: u64) -> Vec3 {
+    let subject = samples[index].position
+    let heading = tr_heading(samples, index)
+    if spec.kind == 2 {
+        // Overhead: above the subject, offset back along travel so
+        // the subject leads the frame; height is the distance.
+        return Vec3 {
+            x: subject.x - heading.x * spec.distance_m * 0.25
+            y: subject.y + spec.distance_m + spec.height_offset_m
+            z: subject.z - heading.z * spec.distance_m * 0.25
+        }
+    }
+    // Left of travel is heading rotated +90 degrees about +Y in a
+    // right-handed Y-up world: left = (heading.z, 0, -heading.x)
+    // when heading is +X gives -Z... verify: facing +X with up +Y,
+    // left hand points to -Z? Cross(up, heading) = (1*... ) use
+    // cross(heading, up) for right and negate for left.
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let right = heading.cross(up)
+    let offset = right.scale(0.0 - spec.side * spec.distance_m)
+    Vec3 {
+        x: subject.x + offset.x
+        y: subject.y + spec.height_offset_m
+        z: subject.z + offset.z
+    }
+}
+
+fn tr_segment_sphere_clearance(a: Vec3, b: Vec3, center: Vec3, radius: f64) -> (f64, f64) {
+    // Returns (clearance of segment to sphere surface, parameter of
+    // closest approach 0..1). Negative clearance = segment passes
+    // through the sphere.
+    let ab = b.sub(a)
+    let length2 = ab.dot(ab)
+    let t = 0.0
+    if length2 > 0.000000000001 {
+        t = center.sub(a).dot(ab) / length2
+        if t < 0.0 { t = 0.0 }
+        if t > 1.0 { t = 1.0 }
+    }
+    let closest = a.add(ab.scale(t))
+    (tr_dist(closest, center) - radius, t)
+}
+
+fn tr_obstacle_center(o: TrackObstacle, time_s: f64) -> Vec3 {
+    o.center.add(o.velocity.scale(time_s - o.start_s))
+}
+
+fn tr_roll_up(forward: Vec3, roll_deg: f64) -> Vec3 {
+    // World up rotated about the view axis by the authored horizon
+    // roll; overhead shots use heading-up handled by the caller.
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    if roll_deg == 0.0 { return up }
+    let axis = forward.unit() ?? Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    let angle = roll_deg * std.f64.PI / 180.0
+    let cos_a = angle.cos()
+    let sin_a = angle.sin()
+    // Rodrigues rotation of up about axis.
+    up.scale(cos_a)
+        .add(axis.cross(up).scale(sin_a))
+        .add(axis.scale(axis.dot(up) * (1.0 - cos_a)))
+}
+
+fn tr_camera(spec: TrackShotSpec, eye: Vec3, target: Vec3, up: Vec3, focus_m: f64) -> PhysicalCamera {
+    let camera = PhysicalCamera.default(eye, target, up)
+    camera.focal_mm = spec.focal_mm
+    camera.sensor_width_mm = spec.sensor_width_mm
+    camera.sensor_height_mm = spec.sensor_height_mm
+    camera.aperture_fstop = spec.aperture_fstop
+    camera.focus_distance_m = focus_m.max(0.05)
+    camera
+}
+
+/// Solve and measure a tracking shot. None on invalid spec,
+/// subject or obstacles (never a partial plan).
+pub fn tracking_plan(
+    spec: TrackShotSpec,
+    samples: Vec<TrackSubjectSample>,
+    obstacles: Vec<TrackObstacle>
+) -> Option<TrackPlan> {
+    if !spec.valid() || !tr_subject_valid(samples) || !tr_obstacles_valid(obstacles) {
+        return .None
+    }
+    let count = samples.len()
+    // Desired eyes, then velocity/acceleration limiting. Limiting
+    // is forward-only and honest: the measured framing error shows
+    // whatever the limits cost.
+    let eyes: Vec<Vec3> = []
+    let i: u64 = 0
+    while i < count {
+        eyes.push(tr_desired_eye(spec, samples, i))
+        i += 1
+    }
+    let limited: Vec<Vec3> = [eyes[0]]
+    let prev_velocity = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    i = 1
+    while i < count {
+        let dt = samples[i].time_s - samples[i - 1].time_s
+        let desired_velocity = eyes[i].sub(limited[i - 1]).scale(1.0 / dt)
+        let velocity = desired_velocity
+        let speed = tr_len(velocity)
+        if speed > spec.max_velocity_mps {
+            velocity = velocity.scale(spec.max_velocity_mps / speed)
+        }
+        let delta_v = velocity.sub(prev_velocity)
+        let accel = tr_len(delta_v) / dt
+        if i > 1 && accel > spec.max_acceleration_mps2 {
+            velocity = prev_velocity.add(
+                delta_v.scale(spec.max_acceleration_mps2 * dt / tr_len(delta_v)))
+        }
+        limited.push(limited[i - 1].add(velocity.scale(dt)))
+        prev_velocity = velocity
+        i += 1
+    }
+
+    let frames: Vec<TrackFrame> = []
+    let max_framing = 0.0
+    let max_velocity = 0.0
+    let max_accel = 0.0
+    let min_clearance = 1.0e12
+    let occluded_frames: u64 = 0
+    let planned_frames: u64 = 0
+    let out_frames: u64 = 0
+    let prev_eye_velocity = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    i = 0
+    while i < count {
+        let subject = samples[i].position
+        let eye = limited[i]
+        let heading = tr_heading(samples, i)
+        // View basis before framing offset.
+        let forward_raw = subject.sub(eye)
+        let forward = forward_raw.unit() ?? Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+        let base_up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        if spec.kind == 2 {
+            // Heading-up overhead: screen up is direction of travel.
+            base_up = heading
+        }
+        let up = tr_roll_up(forward, spec.horizon_roll_deg)
+        if spec.kind == 2 { up = base_up }
+        let right_raw = forward.cross(up)
+        let right = right_raw.unit() ?? Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        let true_up = right.cross(forward)
+        let distance = tr_dist(eye, subject)
+        // Offset the target so the subject lands at frame_u/frame_v:
+        // shifting the target right moves the subject left in frame.
+        let tan_h = spec.sensor_width_mm / (2.0 * spec.focal_mm)
+        let tan_v = spec.sensor_height_mm / (2.0 * spec.focal_mm)
+        let shift_x = (spec.frame_u - 0.5) * 2.0 * tan_h * distance
+        let shift_y = (0.5 - spec.frame_v) * 2.0 * tan_v * distance
+        let target = subject.sub(right.scale(shift_x)).sub(true_up.scale(shift_y))
+        let camera = tr_camera(spec, eye, target, up, distance)
+        let u_px = -1.0
+        let v_px = -1.0
+        let in_frame = false
+        if camera.project(subject, spec.width, spec.height) is .Some(p) {
+            u_px = p.u
+            v_px = p.v
+            in_frame = p.in_frame
+        }
+        let want_u = spec.frame_u * spec.width.to_f64()
+        let want_v = spec.frame_v * spec.height.to_f64()
+        let framing_error = 1.0e12
+        if u_px >= 0.0 {
+            let du = u_px - want_u
+            let dv = v_px - want_v
+            framing_error = (du * du + dv * dv).sqrt()
+        }
+        if framing_error > max_framing && framing_error < 1.0e11 { max_framing = framing_error }
+        if !in_frame { out_frames += 1 }
+        // Motion measurement.
+        let velocity_mps = 0.0
+        let accel_mps2 = 0.0
+        if i > 0 {
+            let dt = samples[i].time_s - samples[i - 1].time_s
+            let vel = eye.sub(limited[i - 1]).scale(1.0 / dt)
+            velocity_mps = tr_len(vel)
+            if i > 1 {
+                accel_mps2 = tr_len(vel.sub(prev_eye_velocity)) / dt
+            }
+            prev_eye_velocity = vel
+        }
+        if velocity_mps > max_velocity { max_velocity = velocity_mps }
+        if accel_mps2 > max_accel { max_accel = accel_mps2 }
+        // Clearance and occlusion against active obstacles.
+        let clearance = 1.0e12
+        let occluded = false
+        let planned_occlusion = false
+        let j: u64 = 0
+        while j < obstacles.len() {
+            let o = obstacles[j]
+            if samples[i].time_s >= o.start_s && samples[i].time_s <= o.end_s {
+                let center = tr_obstacle_center(o, samples[i].time_s)
+                let eye_clearance = tr_dist(eye, center) - o.radius_m
+                if eye_clearance < clearance { clearance = eye_clearance }
+                let seg = tr_segment_sphere_clearance(eye, subject, center, o.radius_m)
+                if seg.0 < 0.0 && seg.1 > 0.001 && seg.1 < 0.999 {
+                    occluded = true
+                    if o.planned { planned_occlusion = true }
+                }
+            }
+            j += 1
+        }
+        if clearance < min_clearance { min_clearance = clearance }
+        if occluded {
+            occluded_frames += 1
+            if planned_occlusion { planned_frames += 1 }
+        }
+        // Focus blur at the subject: focus is pulled to the subject
+        // distance, so this is ~0 by construction; report the coc
+        // the authored aperture would give at that distance if
+        // focus lagged one frame (pull-focus evidence).
+        let coc = 0.0
+        if i > 0 {
+            let lag_camera = tr_camera(spec, eye, target, up, tr_dist(limited[i - 1], samples[i - 1].position))
+            if lag_camera.coc_mm_at(distance) is .Some(value) { coc = value }
+        }
+        frames.push(TrackFrame {
+            time_s: samples[i].time_s, eye: eye, target: target, subject: subject
+            focus_distance_m: distance, subject_u_px: u_px, subject_v_px: v_px
+            framing_error_px: framing_error, in_frame: in_frame
+            horizon_roll_deg: spec.horizon_roll_deg
+            velocity_mps: velocity_mps, acceleration_mps2: accel_mps2
+            clearance_m: clearance, occluded: occluded
+            planned_occlusion: planned_occlusion, focus_coc_mm: coc
+        })
+        i += 1
+    }
+
+    // Compact failing intervals per code.
+    let intervals: Vec<TrackInterval> = []
+    let codes: Vec<str> = ["framing", "velocity", "acceleration", "clearance", "occlusion", "out_of_frame"]
+    let c: u64 = 0
+    while c < codes.len() {
+        let active = false
+        let start = 0.0
+        let end = 0.0
+        let run: u64 = 0
+        let peak = 0.0
+        i = 0
+        while i < count {
+            let f = frames[i]
+            let failing = false
+            let value = 0.0
+            if c == 0 { failing = f.framing_error_px > spec.max_framing_error_px; value = f.framing_error_px }
+            if c == 1 { failing = f.velocity_mps > spec.max_velocity_mps + 0.000001; value = f.velocity_mps }
+            if c == 2 { failing = f.acceleration_mps2 > spec.max_acceleration_mps2 + 0.000001; value = f.acceleration_mps2 }
+            if c == 3 { failing = f.clearance_m < spec.min_clearance_m; value = f.clearance_m }
+            if c == 4 { failing = f.occluded && !f.planned_occlusion; value = 1.0 }
+            if c == 5 { failing = !f.in_frame; value = 1.0 }
+            if failing {
+                if !active { active = true; start = f.time_s; run = 0; peak = value }
+                end = f.time_s
+                run += 1
+                if c == 3 { if value < peak { peak = value } }
+                else if value > peak { peak = value }
+            } else if active {
+                intervals.push(TrackInterval {
+                    code: codes[c].clone(), start_s: start, end_s: end
+                    frames: run, peak: peak
+                })
+                active = false
+            }
+            i += 1
+        }
+        if active {
+            intervals.push(TrackInterval {
+                code: codes[c].clone(), start_s: start, end_s: end
+                frames: run, peak: peak
+            })
+        }
+        c += 1
+    }
+
+    let digest: u64 = 1469598103934665603
+    i = 0
+    while i < count {
+        digest = tr_mix(digest, tr_quantize(frames[i].eye.x))
+        digest = tr_mix(digest, tr_quantize(frames[i].eye.y))
+        digest = tr_mix(digest, tr_quantize(frames[i].eye.z))
+        digest = tr_mix(digest, tr_quantize(frames[i].target.x))
+        digest = tr_mix(digest, tr_quantize(frames[i].target.y))
+        digest = tr_mix(digest, tr_quantize(frames[i].target.z))
+        i += 1
+    }
+    if min_clearance > 1.0e11 { min_clearance = -1.0 }
+    .Some(TrackPlan {
+        frames: frames, intervals: intervals, digest: digest
+        subject_digest: tracking_subject_digest(samples)
+        max_framing_error_px: max_framing, max_velocity_mps: max_velocity
+        max_acceleration_mps2: max_accel, min_clearance_m: min_clearance
+        occluded_frames: occluded_frames, planned_occluded_frames: planned_frames
+        out_of_frame_frames: out_frames
+    })
+}
+
+/// Opposite-side revision lowered by 0.30 m (#420 acceptance):
+/// subject motion is untouched, only the camera re-solves.
+pub fn tracking_opposite_lowered(spec: TrackShotSpec) -> TrackShotSpec {
+    let revised = spec
+    revised.side = 0.0 - spec.side
+    revised.height_offset_m = spec.height_offset_m - 0.30
+    revised
+}
+
+pub struct TrackTake {
+    pub name: str
+    pub spec: TrackShotSpec
+    pub digest: u64
+    pub subject_digest: u64
+}
+
+pub struct TrackTakeSet {
+    pub takes: Vec<TrackTake>
+    pub active: u64
+    pub previous: u64
+    pub has_previous: bool
+}
+
+pub fn tracking_take_set(move takes: Vec<TrackTake>) -> Option<TrackTakeSet> {
+    if takes.len() == 0 || takes.len() > 64 { return .None }
+    .Some(TrackTakeSet { takes: takes, active: 0, previous: 0, has_previous: false })
+}
+
+/// Select a take, remembering the previous selection so the
+/// choice is reversible. Returns the previous active index.
+pub fn TrackTakeSet.select(mut set: TrackTakeSet, index: u64) -> Option<u64> {
+    if index >= set.takes.len() { return .None }
+    let was = set.active
+    set.previous = was
+    set.has_previous = true
+    set.active = index
+    .Some(was)
+}
+
+/// Undo the last selection. Returns the restored active index.
+pub fn TrackTakeSet.undo_select(mut set: TrackTakeSet) -> Option<u64> {
+    if !set.has_previous { return .None }
+    let current = set.active
+    set.active = set.previous
+    set.previous = current
+    .Some(set.active)
+}
+
+/// Deterministic fixture subject: constant-speed lateral subject
+/// (cyclist proxy pace) for smoke/alpha evidence.
+pub fn tracking_fixture_subject(frames: u64, fps: f64, speed_mps: f64) -> Vec<TrackSubjectSample> {
+    let samples: Vec<TrackSubjectSample> = []
+    let i: u64 = 0
+    while i < frames {
+        let t = i.to_f64() / fps
+        samples.push(TrackSubjectSample {
+            time_s: t
+            position: Vec3 { x: speed_mps * t, y: 1.0, z: 0.0 }
+        })
+        i += 1
+    }
+    samples
+}
+
+pub fn tracking_smoke() -> bool {
+    let spec = tracking_default_spec()
+    let samples = tracking_fixture_subject(49, 24.0, 5.0)
+    if tracking_plan(spec, samples, []) is .Some(plan) {
+        if plan.frames.len() != 49 { return false }
+        if plan.max_framing_error_px > 1.0 { return false }
+        if plan.out_of_frame_frames != 0 { return false }
+        // 4 m lateral distance held, focus pulled to subject.
+        let f = plan.frames[24]
+        if (tr_dist(f.eye, f.subject) - 4.0).abs() > 0.000001 { return false }
+        if (f.focus_distance_m - 4.0).abs() > 0.000001 { return false }
+        // Deterministic replay.
+        if tracking_plan(spec, samples, []) is .Some(again) {
+            if again.digest != plan.digest { return false }
+        } else { return false }
+        // Opposite side lowered: subject digest unchanged, eye flips.
+        let revised = tracking_opposite_lowered(spec)
+        if tracking_plan(revised, samples, []) is .Some(other) {
+            if other.subject_digest != plan.subject_digest { return false }
+            if (other.frames[24].eye.z + plan.frames[24].eye.z).abs() > 0.000001 { return false }
+            if (plan.frames[24].eye.y - other.frames[24].eye.y - 0.30).abs() > 0.000001 { return false }
+        } else { return false }
+        return true
+    }
+    false
+}
