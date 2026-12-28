@@ -5,7 +5,8 @@ existing PBR `Material` (linear base color, roughness, metallic,
 emission), procedural and image textures, presets as data, and
 protocol operations. Implementation: `materials.blood`, tests:
 `materials_tests.blood`, `materials_depth_tests.blood`,
-`materials2_tests.blood`.
+`materials2_tests.blood`, `materials3.blood` /
+`materials3_tests.blood`.
 
 ## Shade graph
 
@@ -182,6 +183,57 @@ texture fields inside these extensions reject the import atomically.
 Displacement has no KHR form and is a documented export loss (bake
 it with `material.displace` first).
 
+
+## Liquid through glass and labels (M15 slice 3)
+
+A filled bottle is not a surface closure: light crosses glass,
+travels through an absorbing liquid, and crosses glass again,
+while a paper label occludes part of the wall. `materials3.blood`
+models that stack directly:
+
+- `VolumeMedium` is a per-channel absorption coefficient sigma
+  with Beer-Lambert transmittance `exp(-sigma * distance)`, built
+  from the KHR-style attenuation color + distance pair
+  (`sigma = -ln(color) / distance`; a zero channel rejects rather
+  than becoming infinite sigma).
+- `medium_stack_evaluate` crosses a sequence of medium layers in
+  air at a given incidence cosine. Each interface uses the exact
+  dielectric Fresnel reflectance, the ray refracts by Snell's law
+  between layers, absorption uses the slanted path, total
+  internal reflection is reported, and reflected + absorbed +
+  transmitted energy sums to exactly one per channel. Multiple
+  internal reflections between interfaces are neglected.
+- `LabelBand` is a cylindrical label (height range, angular wrap
+  in turns with seam handling, feathered edges) with alpha, UV
+  (rejecting outside the band instead of clamping) and area.
+  `label_composite` layers a label material over glass:
+  base/roughness/metallic/emission mix by coverage, transmission
+  is suppressed by `1 - alpha`, and an optional laminate
+  clearcoat replaces the glass coat where covered.
+- `BottleProfile` is a lathe profile of radius/height points.
+  Segments are conical frusta, so enclosed volume, volume below
+  a fill height, lateral area and centroid height are exact for
+  the profile as authored; the inner profile offsets by the wall
+  thickness and `liquid_chord` gives the head-on liquid path at
+  any height/offset.
+- `product_evaluate` / protocol `material.product` (read-only,
+  registry 261 → 262) is the profiled commercial-asset fixture:
+  outer/liquid/glass volumes and masses, fill fraction, combined
+  centroid, label coverage against the lateral wall, and
+  glass-liquid-glass transmittance at the axis and at 80% of the
+  inner radius. The edge ray crosses less liquid and transmits
+  more — the bright rim of a real bottle. Defaults are a 230 mm
+  amber-filled labeled bottle in metres; every input is
+  overridable and invalid profiles/fills/labels reject atomically
+  with the scene untouched.
+
+Honest gaps: the stack is a single-pass model (no multiple
+internal reflections, no scattering inside the liquid, no
+meniscus curvature or bubbles), the label is a cylindrical band
+(not a free-form decal projection), the wall is uniform
+thickness, and the report is analytic — it does not replace
+rendering the asset through the GI path, which still uses the
+authored/graph transmission record rather than volume sigma.
 
 ## Limitations (honest gaps)
 

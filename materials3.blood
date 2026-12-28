@@ -1,0 +1,590 @@
+namespace spatial
+
+// Production materials slice 3 (M15, issue #158): liquid through
+// glass and label materials on a profiled commercial asset.
+//
+// The shade graph (materials.blood) evaluates surface closures, but
+// a filled bottle is not a surface: light crosses glass, travels
+// through an absorbing liquid volume, and crosses glass again,
+// while a paper label occludes part of the wall. This module models
+// that stack directly and deterministically:
+//
+// - `VolumeMedium`: per-channel absorption coefficient sigma with
+//   Beer-Lambert transmittance exp(-sigma * distance), constructible
+//   from the KHR-style attenuation color + distance pair.
+// - `medium_stack_evaluate`: a sequence of medium layers at a given
+//   incidence cosine. Every interface uses the exact dielectric
+//   Fresnel reflectance (`dielectric_scatter`), the ray angle
+//   refracts by Snell's law between layers, total internal
+//   reflection is detected, and reflected + absorbed + transmitted
+//   energy sums to exactly one per channel. Multiple internal
+//   reflections between interfaces are neglected (documented).
+// - `LabelBand`: a cylindrical label band (height range, angular
+//   wrap with seam handling, feathered edges) with alpha, UV and
+//   area/coverage queries, plus `label_composite`, which layers a
+//   label material over glass and suppresses transmission under it.
+// - `BottleProfile`: a lathe profile (radius/height points) with
+//   frustum volume, volume below a fill height, lateral area,
+//   centroid height, radius interpolation and liquid chord length.
+// - `product_evaluate`: the commercial-asset fixture combining all
+//   of it — outer/liquid/glass volumes and masses, fill fraction,
+//   label coverage, and center/edge transmittance through
+//   glass-liquid-glass at a sample height.
+//
+// All lengths share one unit (metres for the protocol defaults);
+// densities are mass per cubic unit. Invalid inputs reject with
+// .None instead of clamping, matching the rest of the engine.
+
+pub fn product_material_version() -> str { "blood-product-material/1" }
+
+fn m3_finite(x: f64) -> bool { x.is_finite() }
+fn m3_unit(x: f64) -> bool { x.is_finite() && x >= 0.0 && x <= 1.0 }
+fn m3_color(v: Vec3) -> bool { m3_unit(v.x) && m3_unit(v.y) && m3_unit(v.z) }
+
+/// Absorbing volume medium: per-channel absorption coefficient
+/// sigma (1/length) and refractive index.
+@derive(Copy)
+pub struct VolumeMedium {
+    pub sigma: Vec3
+    pub ior: f64
+}
+
+pub fn VolumeMedium.valid(m: VolumeMedium) -> bool {
+    m.sigma.x.is_finite() && m.sigma.y.is_finite() && m.sigma.z.is_finite()
+        && m.sigma.x >= 0.0 && m.sigma.y >= 0.0 && m.sigma.z >= 0.0
+        && m.sigma.x <= 100000.0 && m.sigma.y <= 100000.0 && m.sigma.z <= 100000.0
+        && m.ior.is_finite() && m.ior >= 1.0 && m.ior <= 10.0
+}
+
+/// Build a medium from an attenuation color reached at a given
+/// distance (KHR_materials_volume semantics):
+/// sigma = -ln(color) / distance per channel. A white color is a
+/// clear medium; a zero channel would need infinite sigma and
+/// rejects, as do non-positive distances.
+pub fn VolumeMedium.from_attenuation(color: Vec3, distance: f64, ior: f64) -> Option<VolumeMedium> {
+    if !distance.is_finite() || distance <= 0.0 { return .None }
+    if color.x <= 0.0 || color.y <= 0.0 || color.z <= 0.0 { return .None }
+    if !m3_color(color) { return .None }
+    let medium = VolumeMedium {
+        sigma: Vec3 {
+            x: -color.x.ln() / distance,
+            y: -color.y.ln() / distance,
+            z: -color.z.ln() / distance
+        },
+        ior: ior
+    }
+    if medium.valid() { return .Some(medium) }
+    .None
+}
+
+/// Beer-Lambert transmittance over a path length, per channel.
+pub fn VolumeMedium.transmittance(m: VolumeMedium, distance: f64) -> Option<Vec3> {
+    if !m.valid() || !distance.is_finite() || distance < 0.0 { return .None }
+    .Some(Vec3 {
+        x: (-m.sigma.x * distance).exp(),
+        y: (-m.sigma.y * distance).exp(),
+        z: (-m.sigma.z * distance).exp()
+    })
+}
+
+/// Optical depth sigma * distance per channel (dimensionless).
+pub fn VolumeMedium.optical_depth(m: VolumeMedium, distance: f64) -> Option<Vec3> {
+    if !m.valid() || !distance.is_finite() || distance < 0.0 { return .None }
+    .Some(m.sigma.scale(distance))
+}
+
+@derive(Copy)
+pub struct MediumLayer {
+    pub medium: VolumeMedium
+    pub thickness: f64
+}
+
+pub fn MediumLayer.valid(l: MediumLayer) -> bool {
+    l.medium.valid() && l.thickness.is_finite() && l.thickness >= 0.0
+}
+
+@derive(Copy)
+pub struct MediumStackResult {
+    pub reflected: Vec3
+    pub absorbed: Vec3
+    pub transmitted: Vec3
+    pub interfaces: u64
+    pub total_internal: bool
+    pub path_length: f64
+}
+
+/// Evaluate light crossing a stack of medium layers surrounded by
+/// air (ior 1) on both sides, entering with incidence cosine
+/// `cos_incidence` against the layer normal (1 = head-on).
+/// Interfaces refract by Snell's law; absorption uses the slanted
+/// path thickness / cos inside each layer. Energy is conserved
+/// exactly per channel: reflected + absorbed + transmitted = 1.
+/// On total internal reflection the surviving energy is reported
+/// as reflected (trapped light eventually leaves the entry side
+/// in this single-pass model) and transmitted is zero.
+pub fn medium_stack_evaluate(layers: Vec<MediumLayer>, cos_incidence: f64) -> Option<MediumStackResult> {
+    if layers.len() == 0 || layers.len() > 64 { return .None }
+    if !cos_incidence.is_finite() || cos_incidence <= 0.0 || cos_incidence > 1.0 { return .None }
+    for i in 0..layers.len() {
+        if !layers[i].valid() { return .None }
+    }
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let survival = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let reflected = zero
+    let absorbed = zero
+    let path_length = 0.0
+    let interfaces: u64 = 0
+    // Sine of the ray angle in the current medium (air first).
+    let sin_theta = (1.0 - cos_incidence * cos_incidence).max(0.0).sqrt()
+    let current_ior = 1.0
+    for i in 0..layers.len() {
+        let layer = layers[i]
+        // Interface: current medium -> layer medium.
+        let sin_next = sin_theta * current_ior / layer.medium.ior
+        interfaces += 1
+        if sin_next >= 1.0 {
+            // Total internal reflection entering the layer.
+            return .Some(MediumStackResult {
+                reflected: reflected.add(survival), absorbed: absorbed,
+                transmitted: zero, interfaces: interfaces,
+                total_internal: true, path_length: path_length
+            })
+        }
+        let cos_next = (1.0 - sin_next * sin_next).sqrt()
+        let incident = Vec3 { x: sin_theta, y: 0.0, z: -((1.0 - sin_theta * sin_theta).max(0.0).sqrt()) }
+        if dielectric_scatter(incident, Vec3 { x: 0.0, y: 0.0, z: 1.0 }, current_ior, layer.medium.ior) is .Some(scatter) {
+            if scatter.total_internal {
+                return .Some(MediumStackResult {
+                    reflected: reflected.add(survival), absorbed: absorbed,
+                    transmitted: zero, interfaces: interfaces,
+                    total_internal: true, path_length: path_length
+                })
+            }
+            reflected = reflected.add(survival.scale(scatter.reflectance))
+            survival = survival.scale(1.0 - scatter.reflectance)
+        } else { return .None }
+        sin_theta = sin_next
+        current_ior = layer.medium.ior
+        // Absorption across the slanted path inside the layer.
+        let slant = layer.thickness / cos_next
+        path_length += slant
+        if layer.medium.transmittance(slant) is .Some(t) {
+            absorbed = absorbed.add(Vec3 {
+                x: survival.x * (1.0 - t.x),
+                y: survival.y * (1.0 - t.y),
+                z: survival.z * (1.0 - t.z)
+            })
+            survival = Vec3 { x: survival.x * t.x, y: survival.y * t.y, z: survival.z * t.z }
+        } else { return .None }
+    }
+    // Exit interface: last medium -> air.
+    let sin_exit = sin_theta * current_ior
+    interfaces += 1
+    if sin_exit >= 1.0 {
+        return .Some(MediumStackResult {
+            reflected: reflected.add(survival), absorbed: absorbed,
+            transmitted: zero, interfaces: interfaces,
+            total_internal: true, path_length: path_length
+        })
+    }
+    let incident = Vec3 { x: sin_theta, y: 0.0, z: -((1.0 - sin_theta * sin_theta).max(0.0).sqrt()) }
+    if dielectric_scatter(incident, Vec3 { x: 0.0, y: 0.0, z: 1.0 }, current_ior, 1.0) is .Some(scatter) {
+        if scatter.total_internal {
+            return .Some(MediumStackResult {
+                reflected: reflected.add(survival), absorbed: absorbed,
+                transmitted: zero, interfaces: interfaces,
+                total_internal: true, path_length: path_length
+            })
+        }
+        reflected = reflected.add(survival.scale(scatter.reflectance))
+        survival = survival.scale(1.0 - scatter.reflectance)
+    } else { return .None }
+    .Some(MediumStackResult {
+        reflected: reflected, absorbed: absorbed, transmitted: survival,
+        interfaces: interfaces, total_internal: false, path_length: path_length
+    })
+}
+
+/// Cylindrical label band on a bottle wall. Heights share the
+/// profile unit; angles are turns (1 = full circumference) so the
+/// seam arithmetic is exact. `feather` softens the top/bottom
+/// edges in height units, `angular_feather` the wrap edges in
+/// turns; both are centered on the band boundary.
+@derive(Copy)
+pub struct LabelBand {
+    pub bottom: f64
+    pub top: f64
+    pub wrap_start: f64
+    pub wrap_fraction: f64
+    pub feather: f64
+    pub angular_feather: f64
+}
+
+pub fn LabelBand.valid(b: LabelBand) -> bool {
+    b.bottom.is_finite() && b.top.is_finite() && b.top > b.bottom
+        && b.wrap_start.is_finite() && b.wrap_start >= 0.0 && b.wrap_start < 1.0
+        && b.wrap_fraction.is_finite() && b.wrap_fraction > 0.0 && b.wrap_fraction <= 1.0
+        && b.feather.is_finite() && b.feather >= 0.0 && b.feather <= (b.top - b.bottom) / 2.0
+        && b.angular_feather.is_finite() && b.angular_feather >= 0.0
+        && b.angular_feather <= b.wrap_fraction / 2.0
+}
+
+fn m3_smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if edge1 <= edge0 { return if x >= edge1 { 1.0 } else { 0.0 } }
+    let t = ((x - edge0) / (edge1 - edge0)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Position of an angle within the label wrap, in turns from the
+/// wrap start, wrapped into [0, 1). Seam-safe for any finite angle.
+fn m3_wrap_position(b: LabelBand, angle_turns: f64) -> f64 {
+    let rel = angle_turns - b.wrap_start
+    rel - rel.floor()
+}
+
+/// Label coverage alpha at a wall height and angle: 1 inside the
+/// band, 0 outside, smooth across the feathered edges. A full
+/// wrap (fraction 1) has no angular edge.
+pub fn LabelBand.alpha(b: LabelBand, height: f64, angle_turns: f64) -> Option<f64> {
+    if !b.valid() || !height.is_finite() || !angle_turns.is_finite() { return .None }
+    let vertical = if b.feather == 0.0 {
+        if height >= b.bottom && height <= b.top { 1.0 } else { 0.0 }
+    } else {
+        m3_smoothstep(b.bottom - b.feather / 2.0, b.bottom + b.feather / 2.0, height)
+            * (1.0 - m3_smoothstep(b.top - b.feather / 2.0, b.top + b.feather / 2.0, height))
+    }
+    if vertical == 0.0 { return .Some(0.0) }
+    if b.wrap_fraction >= 1.0 { return .Some(vertical) }
+    let pos = m3_wrap_position(b, angle_turns)
+    let angular = if b.angular_feather == 0.0 {
+        if pos <= b.wrap_fraction { 1.0 } else { 0.0 }
+    } else {
+        // Distance into the wrap from the nearer angular edge;
+        // negative outside the wrap.
+        let inside = pos.min(b.wrap_fraction - pos)
+        let outside_gap = (pos - b.wrap_fraction).min(1.0 - pos)
+        let signed = if pos <= b.wrap_fraction { inside } else { -outside_gap }
+        m3_smoothstep(-b.angular_feather / 2.0, b.angular_feather / 2.0, signed)
+    }
+    .Some(vertical * angular)
+}
+
+/// Label UV (u across the wrap, v bottom-to-top) when the point
+/// lies inside the unfeathered band rectangle; .None outside, so
+/// texture sampling never silently clamps onto the label.
+pub fn LabelBand.uv(b: LabelBand, height: f64, angle_turns: f64) -> Option<(f64, f64)> {
+    if !b.valid() || !height.is_finite() || !angle_turns.is_finite() { return .None }
+    if height < b.bottom || height > b.top { return .None }
+    let pos = m3_wrap_position(b, angle_turns)
+    if pos > b.wrap_fraction { return .None }
+    .Some((pos / b.wrap_fraction, (height - b.bottom) / (b.top - b.bottom)))
+}
+
+/// Cylindrical label area at a wall radius.
+pub fn LabelBand.area(b: LabelBand, radius: f64) -> Option<f64> {
+    if !b.valid() || !radius.is_finite() || radius < 0.0 { return .None }
+    .Some(2.0 * std.f64.PI * radius * b.wrap_fraction * (b.top - b.bottom))
+}
+
+/// Composite a label material over a glass surface at coverage
+/// alpha. Base/roughness/metallic/emission mix toward the label;
+/// transmission is suppressed by (1 - alpha) because the paper
+/// blocks the wall behind it; an optional clearcoat over the
+/// label (laminate) replaces the glass clearcoat where covered.
+pub fn label_composite(glass: Material, layers: MaterialLayers, label: Material, alpha: f64, laminate_clearcoat: f64) -> Option<(Material, MaterialLayers)> {
+    if !glass.valid() || !label.valid() || !layers.valid() { return .None }
+    if !m3_unit(alpha) || !m3_unit(laminate_clearcoat) { return .None }
+    let material = Material {
+        base: glass.base.scale(1.0 - alpha).add(label.base.scale(alpha)),
+        roughness: glass.roughness * (1.0 - alpha) + label.roughness * alpha,
+        metallic: glass.metallic * (1.0 - alpha) + label.metallic * alpha,
+        emission: glass.emission.scale(1.0 - alpha).add(label.emission.scale(alpha))
+    }
+    let out = layers
+    out.transmission = layers.transmission * (1.0 - alpha)
+    out.clearcoat = layers.clearcoat * (1.0 - alpha) + laminate_clearcoat * alpha
+    if material.valid() && out.valid() { return .Some((material, out)) }
+    .None
+}
+
+@derive(Copy)
+pub struct ProfilePoint {
+    pub radius: f64
+    pub height: f64
+}
+
+/// Lathe profile of a commercial container: radius/height points
+/// with strictly increasing heights. Segments are conical frusta,
+/// so volume/area/centroid are exact for the profile as authored.
+pub struct BottleProfile {
+    pub points: Vec<ProfilePoint>
+}
+
+pub fn BottleProfile.valid(p: BottleProfile) -> bool {
+    if p.points.len() < 2 || p.points.len() > 256 { return false }
+    let any_radius = false
+    for i in 0..p.points.len() {
+        let point = p.points[i]
+        if !point.radius.is_finite() || !point.height.is_finite() { return false }
+        if point.radius < 0.0 || point.radius > 100.0 { return false }
+        if point.radius > 0.0 { any_radius = true }
+        if i > 0 && point.height <= p.points[i - 1].height { return false }
+    }
+    any_radius
+}
+
+pub fn BottleProfile.height_range(p: BottleProfile) -> Option<(f64, f64)> {
+    if !p.valid() { return .None }
+    .Some((p.points[0].height, p.points[p.points.len() - 1].height))
+}
+
+pub fn BottleProfile.max_radius(p: BottleProfile) -> Option<f64> {
+    if !p.valid() { return .None }
+    let best = 0.0
+    for i in 0..p.points.len() {
+        if p.points[i].radius > best { best = p.points[i].radius }
+    }
+    .Some(best)
+}
+
+/// Linearly interpolated wall radius at a height inside the
+/// profile range; .None outside (no extrapolation).
+pub fn BottleProfile.radius_at(p: BottleProfile, height: f64) -> Option<f64> {
+    if !p.valid() || !height.is_finite() { return .None }
+    if height < p.points[0].height || height > p.points[p.points.len() - 1].height { return .None }
+    for i in 1..p.points.len() {
+        let a = p.points[i - 1]
+        let b = p.points[i]
+        if height <= b.height {
+            let t = (height - a.height) / (b.height - a.height)
+            return .Some(a.radius + t * (b.radius - a.radius))
+        }
+    }
+    .Some(p.points[p.points.len() - 1].radius)
+}
+
+fn m3_frustum_volume(r1: f64, r2: f64, h: f64) -> f64 {
+    std.f64.PI * h / 3.0 * (r1 * r1 + r1 * r2 + r2 * r2)
+}
+
+/// Exact enclosed volume of the lathe solid.
+pub fn BottleProfile.volume(p: BottleProfile) -> Option<f64> {
+    if !p.valid() { return .None }
+    let total = 0.0
+    for i in 1..p.points.len() {
+        let a = p.points[i - 1]
+        let b = p.points[i]
+        total += m3_frustum_volume(a.radius, b.radius, b.height - a.height)
+    }
+    .Some(total)
+}
+
+/// Volume below a fill height (the liquid volume when the profile
+/// is the inner wall). Fill must lie inside the profile range;
+/// segments crossing the fill plane are clipped with the
+/// interpolated radius there.
+pub fn BottleProfile.volume_below(p: BottleProfile, fill_height: f64) -> Option<f64> {
+    if !p.valid() || !fill_height.is_finite() { return .None }
+    if fill_height < p.points[0].height || fill_height > p.points[p.points.len() - 1].height { return .None }
+    let total = 0.0
+    for i in 1..p.points.len() {
+        let a = p.points[i - 1]
+        let b = p.points[i]
+        if fill_height >= b.height {
+            total += m3_frustum_volume(a.radius, b.radius, b.height - a.height)
+        } else if fill_height > a.height {
+            if p.radius_at(fill_height) is .Some(r) {
+                total += m3_frustum_volume(a.radius, r, fill_height - a.height)
+            } else { return .None }
+        }
+    }
+    .Some(total)
+}
+
+/// Lateral (wall) surface area, excluding end disks.
+pub fn BottleProfile.lateral_area(p: BottleProfile) -> Option<f64> {
+    if !p.valid() { return .None }
+    let total = 0.0
+    for i in 1..p.points.len() {
+        let a = p.points[i - 1]
+        let b = p.points[i]
+        let dh = b.height - a.height
+        let dr = b.radius - a.radius
+        let slant = (dh * dh + dr * dr).sqrt()
+        total += std.f64.PI * (a.radius + b.radius) * slant
+    }
+    .Some(total)
+}
+
+/// Volume-weighted centroid height of the lathe solid.
+pub fn BottleProfile.centroid_height(p: BottleProfile) -> Option<f64> {
+    if !p.valid() { return .None }
+    let volume = 0.0
+    let moment = 0.0
+    for i in 1..p.points.len() {
+        let a = p.points[i - 1]
+        let b = p.points[i]
+        let h = b.height - a.height
+        let v = m3_frustum_volume(a.radius, b.radius, h)
+        let denom = a.radius * a.radius + a.radius * b.radius + b.radius * b.radius
+        // Frustum centroid from its bottom; a degenerate segment
+        // (both radii zero) contributes no volume or moment.
+        let local = if denom > 0.0 {
+            h * (a.radius * a.radius + 2.0 * a.radius * b.radius + 3.0 * b.radius * b.radius) / (4.0 * denom)
+        } else { h / 2.0 }
+        volume += v
+        moment += v * (a.height + local)
+    }
+    if volume <= 0.0 { return .None }
+    .Some(moment / volume)
+}
+
+/// Inner profile offset inward by a uniform wall thickness
+/// (radius clamped at zero where the wall meets the axis).
+pub fn BottleProfile.inner(p: BottleProfile, wall_thickness: f64) -> Option<BottleProfile> {
+    if !p.valid() || !wall_thickness.is_finite() || wall_thickness < 0.0 { return .None }
+    if p.max_radius() is .Some(best) {
+        if wall_thickness >= best { return .None }
+    } else { return .None }
+    let points: Vec<ProfilePoint> = []
+    for i in 0..p.points.len() {
+        points.push(ProfilePoint {
+            radius: (p.points[i].radius - wall_thickness).max(0.0),
+            height: p.points[i].height
+        })
+    }
+    let inner = BottleProfile { points: points }
+    if inner.valid() { return .Some(inner) }
+    .None
+}
+
+/// Horizontal chord through the liquid at a height and lateral
+/// offset from the axis: the path length a head-on ray travels
+/// through liquid. Zero above the fill height or outside the
+/// inner wall; .None for heights outside the profile.
+pub fn liquid_chord(inner: BottleProfile, fill_height: f64, height: f64, offset: f64) -> Option<f64> {
+    if !offset.is_finite() { return .None }
+    if inner.radius_at(height) is .Some(r) {
+        if height > fill_height { return .Some(0.0) }
+        let rest = r * r - offset * offset
+        if rest <= 0.0 { return .Some(0.0) }
+        return .Some(2.0 * rest.sqrt())
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct ProductReport {
+    pub outer_volume: f64
+    pub liquid_volume: f64
+    pub glass_volume: f64
+    pub liquid_mass: f64
+    pub glass_mass: f64
+    pub total_mass: f64
+    pub fill_fraction: f64
+    pub centroid_height: f64
+    pub lateral_area: f64
+    pub label_area: f64
+    pub label_coverage: f64
+    pub label_alpha_center: f64
+    pub sample_radius: f64
+    pub center_transmitted: Vec3
+    pub center_reflected: Vec3
+    pub center_absorbed: Vec3
+    pub edge_transmitted: Vec3
+    pub interfaces: u64
+}
+
+/// The profiled commercial-asset fixture: a lathe bottle with a
+/// uniform glass wall, liquid filled to `fill_height`, and a label
+/// band. Reports volumes/masses from the exact profile, label
+/// coverage against the lateral wall, and head-on transmittance
+/// through glass-liquid-glass at the axis and at 80% of the inner
+/// radius (the edge ray crosses less liquid, so it transmits
+/// more — the bright rim of a real bottle). The combined centroid
+/// weights liquid (below fill, inner profile) and glass (wall
+/// shell approximated by the outer profile centroid).
+pub fn product_evaluate(profile: BottleProfile, fill_height: f64, wall_thickness: f64, glass: VolumeMedium, liquid: VolumeMedium, label: LabelBand, sample_height: f64, liquid_density: f64, glass_density: f64) -> Option<ProductReport> {
+    if !profile.valid() || !glass.valid() || !liquid.valid() || !label.valid() { return .None }
+    if !liquid_density.is_finite() || liquid_density <= 0.0 { return .None }
+    if !glass_density.is_finite() || glass_density <= 0.0 { return .None }
+    if profile.inner(wall_thickness) is .Some(inner) {
+        if profile.volume() is .Some(outer_volume) {
+            if inner.volume() is .Some(inner_volume) {
+                if inner.volume_below(fill_height) is .Some(liquid_volume) {
+                    if profile.lateral_area() is .Some(lateral) {
+                        if profile.radius_at(sample_height) is .Some(sample_radius) {
+                            if inner.radius_at(sample_height) is .Some(inner_radius) {
+                                if label.area(sample_radius) is .Some(label_area) {
+                                    if liquid_chord(inner, fill_height, sample_height, 0.0) is .Some(center_chord) {
+                                        if liquid_chord(inner, fill_height, sample_height, 0.8 * inner_radius) is .Some(edge_chord) {
+                                            let center_layers: Vec<MediumLayer> = [
+                                                MediumLayer { medium: glass, thickness: wall_thickness },
+                                                MediumLayer { medium: liquid, thickness: center_chord },
+                                                MediumLayer { medium: glass, thickness: wall_thickness }
+                                            ]
+                                            let edge_layers: Vec<MediumLayer> = [
+                                                MediumLayer { medium: glass, thickness: wall_thickness },
+                                                MediumLayer { medium: liquid, thickness: edge_chord },
+                                                MediumLayer { medium: glass, thickness: wall_thickness }
+                                            ]
+                                            if medium_stack_evaluate(center_layers, 1.0) is .Some(center) {
+                                                if medium_stack_evaluate(edge_layers, 1.0) is .Some(edge) {
+                                                    let glass_volume = (outer_volume - inner_volume).max(0.0)
+                                                    let liquid_mass = liquid_volume * liquid_density
+                                                    let glass_mass = glass_volume * glass_density
+                                                    let liquid_centroid = inner.centroid_height() ?? sample_height
+                                                    let glass_centroid = profile.centroid_height() ?? sample_height
+                                                    let total_mass = liquid_mass + glass_mass
+                                                    let centroid = if total_mass > 0.0 {
+                                                        (liquid_mass * liquid_centroid + glass_mass * glass_centroid) / total_mass
+                                                    } else { sample_height }
+                                                    let label_mid = (label.bottom + label.top) / 2.0
+                                                    let label_center_angle = label.wrap_start + label.wrap_fraction / 2.0
+                                                    let alpha_center = label.alpha(label_mid, label_center_angle) ?? 0.0
+                                                    return .Some(ProductReport {
+                                                        outer_volume: outer_volume,
+                                                        liquid_volume: liquid_volume,
+                                                        glass_volume: glass_volume,
+                                                        liquid_mass: liquid_mass,
+                                                        glass_mass: glass_mass,
+                                                        total_mass: total_mass,
+                                                        fill_fraction: if inner_volume > 0.0 { liquid_volume / inner_volume } else { 0.0 },
+                                                        centroid_height: centroid,
+                                                        lateral_area: lateral,
+                                                        label_area: label_area,
+                                                        label_coverage: if lateral > 0.0 { label_area / lateral } else { 0.0 },
+                                                        label_alpha_center: alpha_center,
+                                                        sample_radius: sample_radius,
+                                                        center_transmitted: center.transmitted,
+                                                        center_reflected: center.reflected,
+                                                        center_absorbed: center.absorbed,
+                                                        edge_transmitted: edge.transmitted,
+                                                        interfaces: center.interfaces
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Default commercial bottle used by the protocol op: 230 mm tall,
+/// 80 mm diameter body, shoulder and neck, in metres.
+pub fn product_default_profile() -> BottleProfile {
+    BottleProfile { points: [
+        ProfilePoint { radius: 0.040, height: 0.000 },
+        ProfilePoint { radius: 0.040, height: 0.150 },
+        ProfilePoint { radius: 0.038, height: 0.175 },
+        ProfilePoint { radius: 0.016, height: 0.205 },
+        ProfilePoint { radius: 0.014, height: 0.230 }
+    ] }
+}
