@@ -10,6 +10,11 @@ dedicated stereo / equirect-360 render outputs. Slice 3 combines
 those outputs with GI and temporal rendering, evaluates scene
 motion during rolling-shutter readout, and includes lens flare in
 row-chunked jobs and observation streams identical to one-shot.
+Slice 4 adds the intrinsics export for perspective/reference
+matching, a locked-parameter calibration preview/commit workflow
+against stored takes, animated stereo whose eye pair follows the
+animated base camera per subframe, and a cinematography fixture
+report.
 Issue #160 stays
 open; no acceptance checkbox closes on this slice alone
 (independent visual review and dedicated-hardware budgets remain).
@@ -156,6 +161,35 @@ camera_output streams combined with temporal/GI/volumes/
 particles stay one-shot. Temporal non-GI jobs remain
 unchunked, matching mono.
 
+Slice 4 (`camera4.blood`): `PhysicalCamera.intrinsics` exports
+one record for #195/#197 consumers — K matrix in undistorted
+space (squeeze folded into k_fx), fx/fy and principal point in
+pixels, world-space right/up/forward basis, gate, crop factor,
+equivalent focal and the full distortion set; `project_ideal`
+through K alone agrees with `project` for a distortion-free
+lens. Calibration workflow: `calibration_preview` reports
+locked-group violations (position, orientation, focal, gate,
+principal point, distortion, exposure), parameter deltas and
+landmark reprojection RMS before/after without mutating;
+`Scene.calibration_commit` applies a fitted camera to a stored
+take only when the expected revision is current and no locked
+group moved, returning the previous camera — in a session the
+commit is one undoable step and `scene.undo` restores the prior
+calibration exactly. Protocol: `camera.intrinsics`,
+`camera.calibration_preview`, `camera.calibration_commit`.
+Animated stereo (`Scene.render_stereo_animated`) re-derives the
+eye pair from the evaluated base camera at every subframe, so
+camera-channel animation moves both eyes through the shutter
+interval (slice 3 froze the center-time pair); it reports the
+per-subframe eye positions and total eye travel, averages
+rgb/coverage per eye, and takes AOVs from the middle subframe.
+`cinematography_fixture` is the deterministic evidence report:
+dolly/orbit/handheld/crane shots of known landmarks with
+projection and distortion round-trip errors, analytic exposure
+stops, bounded reproducible handheld offset, exact orbit radius
+and dolly framing, take-switch ID preservation and stereo eye
+travel along the dolly.
+
 ## Limitations
 
 - Thin-lens model: bokeh shape is the aperture polygon with cat-eye
@@ -166,9 +200,14 @@ unchunked, matching mono.
   flare the mixed frame, so ghost placement differs from
   one-shot). No spectral ghost tracing.
 - Calibration fits distortion coefficients from correspondences
-  with authored pose/gate; it does not solve pose, focal length or
-  principal point from images, and rational k4/k5/k6 are authored
-  only (the linear fit covers k1/k2/k3/p1/p2).
+  with authored pose/gate; pose/focal solving lives in
+  `camera.pose_solve` / `camera.match` / `camera.refine`, whose
+  fitted cameras feed the slice-4 preview/commit workflow.
+  Principal point is authored (shift) or supplied to the solver,
+  not solved from images, and rational k4/k5/k6 are authored
+  only (the linear fit covers k1/k2/k3/p1/p2). Animated stereo
+  is a native API; the protocol stereo-temporal path still
+  freezes the center-time eye pair.
 - Shutter angle/fps drive M16 temporal sampling
   (`render_depth.blood`): motion blur over the shutter interval and
   aperture depth of field on sequence frames, with a motion-vector
