@@ -1,0 +1,1106 @@
+namespace spatial
+
+// B01 observation identity and bounded world inspection (#396),
+// first vertical slice of blood-observation/1 (roadmap #103 P0).
+//
+// An external agent should not have to re-read a whole scene, or
+// guess which evaluated state a pixel came from, to make one edit.
+// observation.snapshot pins ONE evaluated frame (M05 EvalFrame,
+// #108) plus the authored scene it was evaluated from, bound to
+// project generation, scene slot, branch, revision, evaluation
+// time, camera, resolution, crop, sampling and seed, and returns a
+// bounded overview of that state. observation.overview pages the
+// overview, observation.entity reads one object (authored and
+// evaluated data side by side, never conflated) and
+// observation.point resolves one crop pixel back to the surface
+// hit on the same pinned state, so a projected point round-trips
+// through the camera and query paths on identical evidence.
+//
+// Lifetime is explicit and bounded: at most
+// observation_max_snapshots() pinned snapshots per session and at
+// most observation_max_pinned_bytes() estimated pinned bytes;
+// creating beyond either evicts the oldest snapshot and reports
+// the evicted handles. Each snapshot also carries a TTL in session
+// operations (deterministic, no wall clock); expired, released,
+// evicted, cross-scene, cross-branch and generation-stale handles
+// reject with recovery guidance instead of silently reading newer
+// state. Reads against a snapshot whose live scene has since moved
+// still answer from the pinned state and say so (stale_vs_live);
+// a mutation carrying the handle in its observation guard is
+// rejected before it applies once revision, branch or generation
+// no longer match, so a repair never lands on IDs from an old
+// observation. blood-project/1 stays authoritative: snapshots are
+// session state, are not persisted, and do not survive save/open
+// (project.open advances the generation and invalidates them).
+//
+// Conventions (also returned in every result): world units are
+// meters, right-handed Y-up; camera looks down its local -Z with
+// +X right and +Y up; pixels are row-major with top-left origin and
+// pixel centers at integer+0.5 in full-frame coordinates; crop
+// pixels are relative to the crop origin. Projection and picking
+// are exact center-ray geometry in f64 (method "center_ray");
+// the uncertainty is the pixel footprint, reported as
+// pixel_footprint_m at the entity depth, plus the sampling count
+// the identity binds. Overview visibility is a bounded summary
+// (projected bounds + center-ray hit), not a per-pixel mask;
+// observe.buffers/observe.mask remain the per-pixel evidence.
+
+pub fn observation_format() -> str { "blood-observation/1" }
+pub fn observation_max_snapshots() -> u64 { 8 }
+pub fn observation_max_pinned_bytes() -> u64 { 67108864 }
+pub fn observation_default_ttl_ops() -> u64 { 256 }
+pub fn observation_max_ttl_ops() -> u64 { 4096 }
+pub fn observation_max_overview_limit() -> u64 { 128 }
+pub fn rpc_observation_not_found() -> i64 { -32013 }
+pub fn rpc_observation_conflict() -> i64 { -32014 }
+
+pub fn is_observation_op(method: str) -> bool {
+    method == "observation.snapshot" || method == "observation.overview" ||
+    method == "observation.entity" || method == "observation.point" ||
+    method == "observation.list" || method == "observation.release"
+}
+
+struct ObservationSnapshot {
+    priv token: str
+    priv handle: u64
+    priv slot_uid: u64
+    priv slot_name: str
+    priv branch_name: Option<str>
+    priv generation: u64
+    priv project_id: str
+    priv revision: u64
+    priv authored: Scene
+    priv frame: EvalFrame
+    priv camera: RenderCamera
+    priv camera_id: Option<u64>
+    priv camera_digest: u64
+    priv width: u64
+    priv height: u64
+    priv crop_x: u64
+    priv crop_y: u64
+    priv crop_width: u64
+    priv crop_height: u64
+    priv samples: u64
+    priv seed: u64
+    priv time: f64
+    priv time_num: u64
+    priv time_den: u64
+    priv created_op: u64
+    priv ttl_ops: u64
+    priv pinned_bytes: u64
+    priv digest: u64
+}
+
+pub fn ProtocolSession.observation_count(session: ProtocolSession) -> u64 {
+    session.observations.len()
+}
+
+fn obs_mix(acc: u64, value: u64) -> u64 {
+    let x = acc.wrapping_add(value.wrapping_add(2654435769u64))
+    x.wrapping_mul(1099511628211u64)
+}
+
+fn obs_quantize(v: f64) -> u64 {
+    if !v.is_finite() { return 18446744073709551615u64 }
+    let scaled = (v + 1000000.0) * 1000000.0
+    if scaled <= 0.0 { return 0 }
+    if scaled >= 18000000000000000000.0 { return 18000000000000000000u64 }
+    scaled.to_u64()
+}
+
+fn obs_vec(acc: u64, v: Vec3) -> u64 {
+    obs_mix(obs_mix(obs_mix(acc, obs_quantize(v.x)), obs_quantize(v.y)), obs_quantize(v.z))
+}
+
+fn obs_camera_digest(camera: RenderCamera) -> u64 {
+    let acc = obs_mix(1469598103934665603u64, camera.projection)
+    acc = obs_vec(acc, camera.eye)
+    acc = obs_vec(acc, camera.target)
+    acc = obs_vec(acc, camera.up)
+    acc = obs_mix(acc, obs_quantize(camera.focal_mm))
+    acc = obs_mix(acc, obs_quantize(camera.sensor_width_mm))
+    acc = obs_mix(acc, obs_quantize(camera.ortho_width))
+    acc = obs_mix(acc, obs_quantize(camera.near))
+    acc = obs_mix(acc, obs_quantize(camera.far))
+    acc
+}
+
+fn obs_camera_equal(a: RenderCamera, b: RenderCamera) -> bool {
+    obs_camera_digest(a) == obs_camera_digest(b)
+}
+
+fn obs_camera_json(camera: RenderCamera, camera_id: Option<u64>, digest: u64) -> Json {
+    let id_json = Json.Null
+    if camera_id is .Some(id) { id_json = json_number(id) }
+    Json.Object([
+        JsonField { key: "projection", value: Json.Text(if camera.projection == 1 { "orthographic" } else { "perspective" }) }
+        JsonField { key: "eye", value: json_vec3(camera.eye) }
+        JsonField { key: "target", value: json_vec3(camera.target) }
+        JsonField { key: "up", value: json_vec3(camera.up) }
+        JsonField { key: "focal_mm", value: Json.Number(camera.focal_mm) }
+        JsonField { key: "sensor_width_mm", value: Json.Number(camera.sensor_width_mm) }
+        JsonField { key: "ortho_width_m", value: Json.Number(camera.ortho_width) }
+        JsonField { key: "near_m", value: Json.Number(camera.near) }
+        JsonField { key: "far_m", value: Json.Number(camera.far) }
+        JsonField { key: "camera_id", value: id_json }
+        JsonField { key: "digest", value: Json.Text(fluid_digest_text(digest)) }
+    ])
+}
+
+fn obs_conventions_json() -> Json {
+    Json.Object([
+        JsonField { key: "units", value: Json.Text("meters") }
+        JsonField { key: "axes", value: Json.Text("right_handed_y_up") }
+        JsonField { key: "camera_axes", value: Json.Text("x_right_y_up_looking_down_-z") }
+        JsonField { key: "pixel_convention", value: Json.Text("row_major_top_left_origin_pixel_centers_at_integer_plus_0.5") }
+        JsonField { key: "crop_pixels", value: Json.Text("relative_to_crop_origin") }
+        JsonField { key: "precision", value: Json.Text("f64_exact_center_ray") }
+        JsonField { key: "method", value: Json.Text("center_ray") }
+        JsonField { key: "uncertainty", value: Json.Text("pixel_footprint_at_depth; overview visibility is projected bounds plus center-ray hit, not a per-pixel mask") }
+    ])
+}
+
+fn obs_identity_json(snap: ObservationSnapshot) -> Json {
+    let branch_json = Json.Null
+    if snap.branch_name is .Some(name) { branch_json = Json.Text(name.clone()) }
+    Json.Object([
+        JsonField { key: "format", value: Json.Text(observation_format()) }
+        JsonField { key: "handle", value: Json.Text(snap.token.clone()) }
+        JsonField { key: "scene", value: Json.Text(snap.slot_name.clone()) }
+        JsonField { key: "branch", value: branch_json }
+        JsonField { key: "generation", value: json_number(snap.generation) }
+        JsonField { key: "project_id", value: Json.Text(snap.project_id.clone()) }
+        JsonField { key: "revision", value: json_number(snap.revision) }
+        JsonField { key: "geometry_revision", value: json_number(snap.frame.geometry_revision) }
+        JsonField { key: "placement_revision", value: json_number(snap.frame.placement_revision) }
+        JsonField { key: "time", value: Json.Number(snap.time) }
+        JsonField { key: "time_num", value: json_number(snap.time_num) }
+        JsonField { key: "time_den", value: json_number(snap.time_den) }
+        JsonField { key: "camera", value: obs_camera_json(snap.camera, snap.camera_id, snap.camera_digest) }
+        JsonField { key: "width", value: json_number(snap.width) }
+        JsonField { key: "height", value: json_number(snap.height) }
+        JsonField { key: "crop", value: Json.Object([
+            JsonField { key: "x", value: json_number(snap.crop_x) }
+            JsonField { key: "y", value: json_number(snap.crop_y) }
+            JsonField { key: "width", value: json_number(snap.crop_width) }
+            JsonField { key: "height", value: json_number(snap.crop_height) }
+        ]) }
+        JsonField { key: "samples", value: json_number(snap.samples) }
+        JsonField { key: "seed", value: json_number(snap.seed) }
+        JsonField { key: "frame_digest", value: Json.Text(fluid_digest_text(snap.frame.digest)) }
+        JsonField { key: "digest", value: Json.Text(fluid_digest_text(snap.digest)) }
+        JsonField { key: "pinned_bytes_estimate", value: json_number(snap.pinned_bytes) }
+        JsonField { key: "ttl_ops", value: json_number(snap.ttl_ops) }
+    ])
+}
+
+// Append measured request/response byte counts. The response count
+// is the exact encoded length of the result object; iterate to a
+// fixed point because the count's own digits contribute bytes.
+fn obs_finalize(move fields: Vec<JsonField>, request_bytes: u64) -> Json {
+    fields.push(JsonField { key: "request_bytes", value: json_number(request_bytes) })
+    fields.push(JsonField { key: "response_bytes", value: json_number(0) })
+    let at = fields.len() - 1
+    for round in 0..6 {
+        let encoded = Json.Object(fields.clone()).encode().len()
+        let current: u64 = 0
+        if fields[at].value.clone().as_u64() is .Some(n) { current = n }
+        if encoded == current { return Json.Object(fields) }
+        fields[at] = JsonField { key: "response_bytes", value: json_number(encoded) }
+        if round == 5 { return Json.Object(fields) }
+    }
+    Json.Object(fields)
+}
+
+fn obs_not_found(token: str) -> ProtocolError {
+    protocol_error(rpc_observation_not_found(), "Observation not found",
+        "observation handle ${token} is unknown, released or evicted in this session; take a fresh observation.snapshot and retry against its handle")
+}
+
+fn obs_conflict(reason: str) -> ProtocolError {
+    protocol_error(rpc_observation_conflict(), "Observation conflict", reason)
+}
+
+// Projected evaluated bounds of one entry: full-frame pixel bbox of
+// the eight bounds corners, crop-relative bbox, center pixel and
+// whether any corner is invalid (behind near / beyond far) or the
+// bbox leaves the crop. Invalid corners are reported, never clamped
+// into frame.
+fn obs_projection_json(snap: ObservationSnapshot, entry: EvalFrameEntry) -> Json {
+    if !entry.has_bounds {
+        return Json.Object([
+            JsonField { key: "state", value: Json.Text("no_bounds") }
+            JsonField { key: "center_pixel", value: Json.Null }
+            JsonField { key: "bbox_crop_px", value: Json.Null }
+        ])
+    }
+    let min_u: f64 = 0.0
+    let min_v: f64 = 0.0
+    let max_u: f64 = 0.0
+    let max_v: f64 = 0.0
+    let valid: u64 = 0
+    let invalid: u64 = 0
+    let nearest: f64 = 0.0
+    let farthest: f64 = 0.0
+    for corner in 0..8 {
+        let point = Vec3 {
+            x: if corner % 2 == 0 { entry.bounds_min.x } else { entry.bounds_max.x }
+            y: if (corner / 2) % 2 == 0 { entry.bounds_min.y } else { entry.bounds_max.y }
+            z: if corner / 4 == 0 { entry.bounds_min.z } else { entry.bounds_max.z }
+        }
+        if snap.camera.project_point(snap.width, snap.height, point) is .Some(projected) {
+            if valid == 0 || projected.u < min_u { min_u = projected.u }
+            if valid == 0 || projected.v < min_v { min_v = projected.v }
+            if valid == 0 || projected.u > max_u { max_u = projected.u }
+            if valid == 0 || projected.v > max_v { max_v = projected.v }
+            if valid == 0 || projected.axial_depth < nearest { nearest = projected.axial_depth }
+            if valid == 0 || projected.axial_depth > farthest { farthest = projected.axial_depth }
+            valid += 1
+        } else { invalid += 1 }
+    }
+    if valid == 0 {
+        return Json.Object([
+            JsonField { key: "state", value: Json.Text("not_projectable") }
+            JsonField { key: "invalid_corners", value: json_number(invalid) }
+            JsonField { key: "center_pixel", value: Json.Null }
+            JsonField { key: "bbox_crop_px", value: Json.Null }
+        ])
+    }
+    let center = Vec3 {
+        x: (entry.bounds_min.x + entry.bounds_max.x) / 2.0
+        y: (entry.bounds_min.y + entry.bounds_max.y) / 2.0
+        z: (entry.bounds_min.z + entry.bounds_max.z) / 2.0
+    }
+    let center_json = Json.Null
+    let center_depth: f64 = 0.0
+    if snap.camera.project_point(snap.width, snap.height, center) is .Some(projected) {
+        center_depth = projected.axial_depth
+        center_json = Json.Array([
+            Json.Number(projected.u - snap.crop_x.to_f64())
+            Json.Number(projected.v - snap.crop_y.to_f64())
+        ])
+    }
+    let crop_min_u = min_u - snap.crop_x.to_f64()
+    let crop_min_v = min_v - snap.crop_y.to_f64()
+    let crop_max_u = max_u - snap.crop_x.to_f64()
+    let crop_max_v = max_v - snap.crop_y.to_f64()
+    let in_crop = crop_max_u > 0.0 && crop_max_v > 0.0
+        && crop_min_u < snap.crop_width.to_f64()
+        && crop_min_v < snap.crop_height.to_f64()
+    let fully_in_crop = in_crop && invalid == 0
+        && crop_min_u >= 0.0 && crop_min_v >= 0.0
+        && crop_max_u <= snap.crop_width.to_f64()
+        && crop_max_v <= snap.crop_height.to_f64()
+    // Pixel footprint at center depth: world meters per pixel.
+    let footprint: f64 = 0.0
+    if snap.camera.projection == 0 {
+        if snap.camera.focal_mm > 0.0 {
+            footprint = center_depth * snap.camera.sensor_width_mm
+                / (snap.camera.focal_mm * snap.width.to_f64())
+        }
+    } else {
+        footprint = snap.camera.ortho_width / snap.width.to_f64()
+    }
+    Json.Object([
+        JsonField { key: "state", value: Json.Text(
+            if !in_crop { "out_of_crop" }
+            else if fully_in_crop { "in_crop" } else { "partially_in_crop" }) }
+        JsonField { key: "center_pixel", value: center_json }
+        JsonField { key: "bbox_crop_px", value: Json.Array([
+            Json.Number(crop_min_u), Json.Number(crop_min_v),
+            Json.Number(crop_max_u), Json.Number(crop_max_v)
+        ]) }
+        JsonField { key: "projected_width_px", value: Json.Number(max_u - min_u) }
+        JsonField { key: "projected_height_px", value: Json.Number(max_v - min_v) }
+        JsonField { key: "nearest_axial_depth_m", value: Json.Number(nearest) }
+        JsonField { key: "farthest_axial_depth_m", value: Json.Number(farthest) }
+        JsonField { key: "center_axial_depth_m", value: Json.Number(center_depth) }
+        JsonField { key: "pixel_footprint_m", value: Json.Number(footprint) }
+        JsonField { key: "invalid_corners", value: json_number(invalid) }
+    ])
+}
+
+// Center-ray hit at the entry's projected center pixel, on the
+// pinned evaluated scene: which object is actually in front there.
+fn obs_center_hit(snap: ObservationSnapshot, entry: EvalFrameEntry) -> Option<u64> {
+    if !entry.has_bounds { return .None }
+    let center = Vec3 {
+        x: (entry.bounds_min.x + entry.bounds_max.x) / 2.0
+        y: (entry.bounds_min.y + entry.bounds_max.y) / 2.0
+        z: (entry.bounds_min.z + entry.bounds_max.z) / 2.0
+    }
+    if snap.camera.project_point(snap.width, snap.height, center) is .Some(projected) {
+        if projected.u < 0.0 || projected.v < 0.0
+            || projected.u >= snap.width.to_f64()
+            || projected.v >= snap.height.to_f64() { return .None }
+        if snap.camera.ray(snap.width, snap.height, projected.u, projected.v) is .Some(ray) {
+            if snap.frame.scene.trace_ray(ray, snap.camera.near, snap.camera.far) is .Some(hit) {
+                return .Some(hit.object)
+            }
+        }
+    }
+    .None
+}
+
+fn obs_entry_state(snap: ObservationSnapshot, entry: EvalFrameEntry) -> str {
+    if snap.authored.object_deleted(entry.object) { return "deleted" }
+    if !entry.visible { return "hidden" }
+    let projection = obs_projection_json(snap.clone(), entry)
+    let proj_state = ""
+    if projection.clone().field("state") is .Some(v) {
+        if v.as_text() is .Some(text) { proj_state = text }
+    }
+    if proj_state == "out_of_crop" || proj_state == "not_projectable"
+        || proj_state == "no_bounds" { return "not_observed" }
+    if obs_center_hit(snap.clone(), entry) is .Some(hit_object) {
+        if hit_object == entry.object { return "visible_center" }
+        return "center_occluded"
+    }
+    "in_crop_center_miss"
+}
+
+fn obs_overview_entry_json(snap: ObservationSnapshot, entry: EvalFrameEntry) -> Json {
+    let material_json = Json.Null
+    if entry.material is .Some(m) { material_json = json_number(m) }
+    let parent_json = Json.Null
+    if snap.authored.parent(entry.object) is .Some(p) { parent_json = json_number(p) }
+    let center_hit_json = Json.Null
+    if obs_center_hit(snap.clone(), entry) is .Some(hit_object) {
+        center_hit_json = json_number(hit_object)
+    }
+    let bounds_json = Json.Null
+    if entry.has_bounds {
+        bounds_json = Json.Object([
+            JsonField { key: "min", value: json_vec3(entry.bounds_min) }
+            JsonField { key: "max", value: json_vec3(entry.bounds_max) }
+        ])
+    }
+    Json.Object([
+        JsonField { key: "object", value: json_number(entry.object) }
+        JsonField { key: "parent", value: parent_json }
+        JsonField { key: "state", value: Json.Text(obs_entry_state(snap.clone(), entry)) }
+        JsonField { key: "visible", value: Json.Bool(entry.visible) }
+        JsonField { key: "deleted", value: Json.Bool(snap.authored.object_deleted(entry.object)) }
+        JsonField { key: "material", value: material_json }
+        JsonField { key: "vertices", value: json_number(entry.vertices) }
+        JsonField { key: "faces", value: json_number(entry.faces) }
+        JsonField { key: "origin_m", value: json_vec3(entry.origin) }
+        JsonField { key: "bounds_m", value: bounds_json }
+        JsonField { key: "projection", value: obs_projection_json(snap.clone(), entry) }
+        JsonField { key: "center_hit_object", value: center_hit_json }
+    ])
+}
+
+fn obs_overview_json(snap: ObservationSnapshot, limit: u64, offset: u64) -> Json {
+    let total = snap.frame.entries.len()
+    let entities: Vec<Json> = []
+    let end = offset + limit
+    if end > total { end = total }
+    let i = offset
+    while i < end {
+        entities.push(obs_overview_entry_json(snap, snap.frame.entries[i]))
+        i += 1
+    }
+    let returned = entities.len()
+    let truncated = end < total
+    let next_offset = Json.Null
+    if truncated { next_offset = json_number(end) }
+    let visible_count: u64 = 0
+    let hidden_count: u64 = 0
+    let deleted_count: u64 = 0
+    for entry in snap.frame.entries {
+        if snap.authored.object_deleted(entry.object) { deleted_count += 1 }
+        else if entry.visible { visible_count += 1 } else { hidden_count += 1 }
+    }
+    Json.Object([
+        JsonField { key: "entities", value: Json.Array(entities) }
+        JsonField { key: "total_entities", value: json_number(total) }
+        JsonField { key: "returned", value: json_number(returned) }
+        JsonField { key: "offset", value: json_number(offset) }
+        JsonField { key: "limit", value: json_number(limit) }
+        JsonField { key: "truncated", value: Json.Bool(truncated) }
+        JsonField { key: "next_offset", value: next_offset }
+        JsonField { key: "visible_entities", value: json_number(visible_count) }
+        JsonField { key: "hidden_entities", value: json_number(hidden_count) }
+        JsonField { key: "deleted_entities", value: json_number(deleted_count) }
+        JsonField { key: "materials", value: json_number(snap.authored.materials.len()) }
+        JsonField { key: "cameras", value: json_number(snap.authored.cameras.len()) }
+        JsonField { key: "lights", value: json_number(snap.authored.lights.len()) }
+    ])
+}
+
+fn obs_entity_json(snap: ObservationSnapshot, object: u64) -> Option<Json> {
+    let entry: Option<EvalFrameEntry> = .None
+    for candidate in snap.frame.entries {
+        if candidate.object == object { entry = .Some(candidate) }
+    }
+    let found = entry ?? return .None
+    let authored_local = Json.Null
+    if snap.authored.local(object) is .Some(t) { authored_local = json_transform(t) }
+    let authored_world = Json.Null
+    if snap.authored.world(object) is .Some(t) { authored_world = json_transform(t) }
+    let evaluated_world = Json.Null
+    if snap.frame.scene.world(object) is .Some(t) { evaluated_world = json_transform(t) }
+    let parent_json = Json.Null
+    if snap.authored.parent(object) is .Some(p) { parent_json = json_number(p) }
+    let material_json = Json.Null
+    if found.material is .Some(m) { material_json = json_number(m) }
+    let bounds_json = Json.Null
+    if found.has_bounds {
+        bounds_json = Json.Object([
+            JsonField { key: "min", value: json_vec3(found.bounds_min) }
+            JsonField { key: "max", value: json_vec3(found.bounds_max) }
+            JsonField { key: "size_m", value: json_vec3(found.bounds_max.sub(found.bounds_min)) }
+        ])
+    }
+    let center_hit_json = Json.Null
+    if obs_center_hit(snap.clone(), found) is .Some(hit_object) {
+        center_hit_json = json_number(hit_object)
+    }
+    .Some(Json.Object([
+        JsonField { key: "object", value: json_number(object) }
+        JsonField { key: "state", value: Json.Text(obs_entry_state(snap.clone(), found)) }
+        JsonField { key: "authored", value: Json.Object([
+            JsonField { key: "parent", value: parent_json }
+            JsonField { key: "visible", value: Json.Bool(snap.authored.visible(object)) }
+            JsonField { key: "deleted", value: Json.Bool(snap.authored.object_deleted(object)) }
+            JsonField { key: "local_transform", value: authored_local }
+            JsonField { key: "world_transform", value: authored_world }
+        ]) }
+        JsonField { key: "evaluated", value: Json.Object([
+            JsonField { key: "visible", value: Json.Bool(found.visible) }
+            JsonField { key: "material", value: material_json }
+            JsonField { key: "vertices", value: json_number(found.vertices) }
+            JsonField { key: "faces", value: json_number(found.faces) }
+            JsonField { key: "origin_m", value: json_vec3(found.origin) }
+            JsonField { key: "world_transform", value: evaluated_world }
+            JsonField { key: "bounds_m", value: bounds_json }
+            JsonField { key: "checksum", value: Json.Text(fluid_digest_text(found.checksum)) }
+            JsonField { key: "evaluations", value: json_number(found.evaluations) }
+        ]) }
+        JsonField { key: "projection", value: obs_projection_json(snap.clone(), found) }
+        JsonField { key: "center_hit_object", value: center_hit_json }
+    ]))
+}
+
+fn obs_live_json(session: ProtocolSession, snap: ObservationSnapshot) -> Json {
+    // Where the bound live target stands now, so a reader can tell
+    // pinned evidence from current state without guessing.
+    for slot in session.slots {
+        if slot.uid == snap.slot_uid {
+            let live_revision: u64 = 0
+            let live_exists = true
+            if snap.branch_name is .Some(name) {
+                live_exists = false
+                for branch in slot.branches {
+                    if branch.name == name {
+                        live_revision = branch.state.scene.revision()
+                        live_exists = true
+                    }
+                }
+            } else {
+                live_revision = slot.main.scene.revision()
+            }
+            return Json.Object([
+                JsonField { key: "live_exists", value: Json.Bool(live_exists) }
+                JsonField { key: "live_generation", value: json_number(slot.generation) }
+                JsonField { key: "live_revision", value: json_number(live_revision) }
+                JsonField { key: "stale_vs_live", value: Json.Bool(
+                    !live_exists || slot.generation != snap.generation
+                    || live_revision != snap.revision) }
+            ])
+        }
+    }
+    Json.Object([
+        JsonField { key: "live_exists", value: Json.Bool(false) }
+        JsonField { key: "live_generation", value: json_number(0) }
+        JsonField { key: "live_revision", value: json_number(0) }
+        JsonField { key: "stale_vs_live", value: Json.Bool(true) }
+    ])
+}
+
+fn obs_remove_at(mut session: ProtocolSession, at: u64) {
+    let kept: Vec<ObservationSnapshot> = []
+    for i in 0..session.observations.len() {
+        if i != at { kept.push(session.observations[i].clone()) }
+    }
+    session.observations = move kept
+}
+
+// Drop expired snapshots; returns evicted tokens.
+fn obs_sweep_expired(mut session: ProtocolSession) -> Vec<str> {
+    let evicted: Vec<str> = []
+    let i: u64 = 0
+    while i < session.observations.len() {
+        let snap = session.observations[i].clone()
+        if session.cost.operations > snap.created_op + snap.ttl_ops {
+            evicted.push(snap.token.clone())
+            obs_remove_at(mut session, i)
+        } else { i += 1 }
+    }
+    evicted
+}
+
+// Resolve and validate a handle for a read. Rejects unknown,
+// expired, generation-stale (save/open or slot replacement) and
+// explicitly cross-scene/cross-branch routed references.
+fn obs_lookup(mut session: ProtocolSession, params: Json, slot_at: u64,
+              branch_name: Option<str>, branch_explicit: bool,
+              scene_explicit: bool) -> (Option<u64>, Option<ProtocolError>) {
+    let token = ""
+    if params.clone().field("handle") is .Some(v) {
+        if v.as_text() is .Some(text) { token = text } else {
+            return (.None, .Some(invalid_params("handle must be an observation handle string from observation.snapshot")))
+        }
+    } else {
+        return (.None, .Some(invalid_params("handle is required (from observation.snapshot)")))
+    }
+    let at: Option<u64> = .None
+    for i in 0..session.observations.len() {
+        if session.observations[i].token == token { at = .Some(i) }
+    }
+    let index = at ?? return (.None, .Some(obs_not_found(token.clone())))
+    let snap = session.observations[index].clone()
+    if session.cost.operations > snap.created_op + snap.ttl_ops {
+        obs_remove_at(mut session, index)
+        return (.None, .Some(obs_conflict(
+            "observation ${token} expired after ${snap.ttl_ops} session operations; take a fresh observation.snapshot at the current revision and retry")))
+    }
+    // Generation binding: project.open / slot replacement invalidates.
+    let generation_ok = false
+    for slot in session.slots {
+        if slot.uid == snap.slot_uid && slot.generation == snap.generation {
+            generation_ok = true
+        }
+    }
+    if !generation_ok {
+        obs_remove_at(mut session, index)
+        return (.None, .Some(obs_conflict(
+            "observation ${token} was bound to project generation ${snap.generation} of scene ${snap.slot_name}, which was reopened or replaced; take a fresh observation.snapshot and retry")))
+    }
+    if scene_explicit && session.slots[slot_at].uid != snap.slot_uid {
+        return (.None, .Some(obs_conflict(
+            "observation ${token} belongs to scene ${snap.slot_name}, not ${session.slots[slot_at].name}; route to its scene or take a fresh snapshot")))
+    }
+    if branch_explicit {
+        let same_branch = false
+        if branch_name.is_none() && snap.branch_name.is_none() { same_branch = true }
+        if branch_name is .Some(routed) {
+            if snap.branch_name is .Some(bound) {
+                if routed == bound { same_branch = true }
+            }
+        }
+        if !same_branch {
+            let bound_label = "mainline"
+            if snap.branch_name is .Some(bound) { bound_label = bound.clone() }
+            let routed_label = "mainline"
+            if branch_name is .Some(routed) { routed_label = routed.clone() }
+            return (.None, .Some(obs_conflict(
+                "observation ${token} is bound to branch ${bound_label}, not ${routed_label}; cross-branch observation reads reject — route to ${bound_label} or take a fresh snapshot on ${routed_label}")))
+        }
+    }
+    (.Some(index), .None)
+}
+
+// Optional caller expectations about the bound identity: a read
+// planned against a different camera, time or revision rejects
+// instead of answering from different evidence than intended.
+fn obs_expect_checks(snap: ObservationSnapshot, params: Json) -> Option<ProtocolError> {
+    if params.clone().field("expected_revision") is .Some(v) {
+        if v.as_u64() is .Some(expected) {
+            if expected != snap.revision {
+                return .Some(obs_conflict(
+                    "observation ${snap.token} is bound to revision ${snap.revision}, not ${expected}; take a fresh observation.snapshot at revision ${expected}"))
+            }
+        } else {
+            return .Some(invalid_params("expected_revision must be a non-negative integer"))
+        }
+    }
+    if params.clone().field("time") is .Some(v) {
+        if finite_number(v) is .Some(expected_time) {
+            if expected_time != snap.time {
+                return .Some(obs_conflict(
+                    "observation ${snap.token} is bound to evaluation time ${snap.time}, not ${expected_time}; take a fresh observation.snapshot at that time"))
+            }
+        } else {
+            return .Some(invalid_params("time must be a finite number"))
+        }
+    }
+    if params.has_field("camera") {
+        if decode_render_camera(params.clone()) is .Some(expected_camera) {
+            if !obs_camera_equal(expected_camera, snap.camera) {
+                return .Some(obs_conflict(
+                    "observation ${snap.token} is bound to a different camera (digest ${fluid_digest_text(snap.camera_digest)}); take a fresh observation.snapshot with the intended camera"))
+            }
+        } else {
+            return .Some(invalid_params("camera must be a valid camera object (see render.image)"))
+        }
+    }
+    .None
+}
+
+fn obs_limit_offset(params: Json) -> (u64, u64, Option<ProtocolError>) {
+    let limit: u64 = 32
+    let offset: u64 = 0
+    if params.clone().field("limit") is .Some(v) {
+        if v.as_u64() is .Some(n) { limit = n } else {
+            return (0, 0, .Some(invalid_params("limit must be an integer 1..128")))
+        }
+    }
+    if params.clone().field("offset") is .Some(v) {
+        if v.as_u64() is .Some(n) { offset = n } else {
+            return (0, 0, .Some(invalid_params("offset must be a non-negative integer")))
+        }
+    }
+    if limit == 0 || limit > observation_max_overview_limit() {
+        return (0, 0, .Some(invalid_params("limit must be 1..128")))
+    }
+    (limit, offset, .None)
+}
+
+fn execute_observation_snapshot(mut session: ProtocolSession, slot_at: u64,
+                                branch_at: Option<u64>, branch_name: Option<str>,
+                                params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "camera", "camera_id",
+        "width", "height", "crop", "samples", "seed", "time", "time_num", "time_den",
+        "ttl_ops", "limit", "offset", "object"]) is .Some(e) { return (.None, .Some(e)) }
+    let slot = session.slots[slot_at].clone()
+    let live = slot.main.scene.clone()
+    if branch_at is .Some(index) { live = slot.branches[index].state.scene.clone() }
+    if revision_guard(live.clone(), params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    // Camera: explicit pinhole/ortho, or a stored camera asset's
+    // pinhole equivalent (distortion/shift are not applied here).
+    let camera_id: Option<u64> = .None
+    let camera = RenderCamera.perspective(
+        Vec3 { x: 0.0, y: 0.0, z: 5.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 35.0, 36.0, 0.1, 1000.0)
+    if params.has_field("camera") && params.has_field("camera_id") {
+        return (.None, .Some(invalid_params("camera and camera_id are mutually exclusive")))
+    }
+    if params.clone().field("camera_id") is .Some(v) {
+        if v.as_u64() is .Some(id) {
+            if id >= live.cameras.len() {
+                return (.None, .Some(invalid_params("camera_id must name a stored camera asset")))
+            }
+            if live.cameras[id].to_render_camera() is .Some(render_camera) {
+                camera = render_camera
+                camera_id = .Some(id)
+            } else {
+                return (.None, .Some(invalid_params("stored camera ${id} has no valid pinhole equivalent")))
+            }
+        } else {
+            return (.None, .Some(invalid_params("camera_id must be a non-negative integer")))
+        }
+    } else if params.has_field("camera") {
+        if decode_render_camera(params.clone()) is .Some(decoded) {
+            camera = decoded
+        } else {
+            return (.None, .Some(invalid_params("camera must be a valid camera object (see render.image)")))
+        }
+    }
+    let width: u64 = 64
+    let height: u64 = 64
+    if params.clone().field("width") is .Some(v) {
+        if v.as_u64() is .Some(n) { width = n } else {
+            return (.None, .Some(invalid_params("width must be an integer 1..1024")))
+        }
+    }
+    if params.clone().field("height") is .Some(v) {
+        if v.as_u64() is .Some(n) { height = n } else {
+            return (.None, .Some(invalid_params("height must be an integer 1..1024")))
+        }
+    }
+    if width == 0 || width > 1024 || height == 0 || height > 1024 {
+        return (.None, .Some(invalid_params("width/height must be 1..1024")))
+    }
+    let crop_x: u64 = 0
+    let crop_y: u64 = 0
+    let crop_width = width
+    let crop_height = height
+    if params.clone().field("crop") is .Some(v) {
+        if check_known_fields(v.clone(), ["x", "y", "width", "height"]).is_some() {
+            return (.None, .Some(invalid_params("crop must be {x, y, width, height} in full-frame pixels")))
+        }
+        let fields_ok = true
+        if v.clone().field("x") is .Some(f) {
+            if f.as_u64() is .Some(n) { crop_x = n } else { fields_ok = false }
+        } else { fields_ok = false }
+        if v.clone().field("y") is .Some(f) {
+            if f.as_u64() is .Some(n) { crop_y = n } else { fields_ok = false }
+        } else { fields_ok = false }
+        if v.clone().field("width") is .Some(f) {
+            if f.as_u64() is .Some(n) { crop_width = n } else { fields_ok = false }
+        } else { fields_ok = false }
+        if v.clone().field("height") is .Some(f) {
+            if f.as_u64() is .Some(n) { crop_height = n } else { fields_ok = false }
+        } else { fields_ok = false }
+        if !fields_ok {
+            return (.None, .Some(invalid_params("crop must be {x, y, width, height} non-negative integers")))
+        }
+    }
+    if crop_width == 0 || crop_height == 0
+        || crop_x + crop_width > width || crop_y + crop_height > height {
+        return (.None, .Some(invalid_params(
+            "crop must be non-empty and inside the ${width}x${height} frame")))
+    }
+    let samples: u64 = 1
+    if params.clone().field("samples") is .Some(v) {
+        if v.as_u64() is .Some(n) { samples = n } else {
+            return (.None, .Some(invalid_params("samples must be an integer 1..16")))
+        }
+    }
+    if samples == 0 || samples > 16 {
+        return (.None, .Some(invalid_params("samples must be 1..16")))
+    }
+    let seed: u64 = 0
+    if params.clone().field("seed") is .Some(v) {
+        if v.as_u64() is .Some(n) { seed = n } else {
+            return (.None, .Some(invalid_params("seed must be a non-negative integer")))
+        }
+    }
+    let time: f64 = 0.0
+    if params.clone().field("time") is .Some(v) {
+        if finite_number(v) is .Some(n) { time = n } else {
+            return (.None, .Some(invalid_params("time must be a finite number")))
+        }
+    }
+    let time_num: u64 = 0
+    let time_den: u64 = 1
+    if params.clone().field("time_num") is .Some(v) {
+        if v.as_u64() is .Some(n) { time_num = n } else {
+            return (.None, .Some(invalid_params("time_num must be a non-negative integer")))
+        }
+    }
+    if params.clone().field("time_den") is .Some(v) {
+        if v.as_u64() is .Some(n) { time_den = n } else {
+            return (.None, .Some(invalid_params("time_den must be a positive integer")))
+        }
+    }
+    if time_den == 0 {
+        return (.None, .Some(invalid_params("time_den must be > 0")))
+    }
+    let ttl_ops = observation_default_ttl_ops()
+    if params.clone().field("ttl_ops") is .Some(v) {
+        if v.as_u64() is .Some(n) { ttl_ops = n } else {
+            return (.None, .Some(invalid_params("ttl_ops must be an integer 1..4096")))
+        }
+    }
+    if ttl_ops == 0 || ttl_ops > observation_max_ttl_ops() {
+        return (.None, .Some(invalid_params("ttl_ops must be 1..4096 session operations")))
+    }
+    let page = obs_limit_offset(params.clone())
+    if page.2 is .Some(e) { return (.None, .Some(e)) }
+    let object: Option<u64> = .None
+    if params.clone().field("object") is .Some(v) {
+        if v.as_u64() is .Some(id) {
+            if id >= live.object_count() {
+                return (.None, .Some(invalid_params("object must be an existing object ID")))
+            }
+            object = .Some(id)
+        } else {
+            return (.None, .Some(invalid_params("object must be a non-negative integer")))
+        }
+    }
+    // Evaluate on a private copy: pinning never mutates the live
+    // scene, its caches or its revision.
+    let authored = live.clone()
+    let staged = live.clone()
+    let frame = staged.evaluate_frame(staged.revision(), time, seed, false)
+        ?? return (.None, .Some(rejected(
+            "observation snapshot rejected (dependency cycle, missing producer, failed rebuild, or invalid evaluated object); live scene unchanged")))
+    // Estimated pinned payload: derived-cache estimate plus the
+    // authored/evaluated entry records. An estimate for budgeting,
+    // documented as such; the count and byte caps are hard.
+    let pinned_bytes = frame.cache_bytes + frame.entries.len() * 512 + 4096
+    if pinned_bytes > observation_max_pinned_bytes() {
+        return (.None, .Some(rejected(
+            "observation snapshot estimated pinned bytes ${pinned_bytes} exceed the ${observation_max_pinned_bytes()} bound; narrow the scene or observe a branch with fewer entities")))
+    }
+    let evicted = obs_sweep_expired(mut session)
+    // Evict oldest until count and byte bounds admit the new pin.
+    let total_bytes: u64 = 0
+    for existing in session.observations { total_bytes += existing.pinned_bytes }
+    while session.observations.len() >= observation_max_snapshots()
+        || total_bytes + pinned_bytes > observation_max_pinned_bytes() {
+        if session.observations.len() == 0 { break }
+        evicted.push(session.observations[0].token.clone())
+        total_bytes -= session.observations[0].pinned_bytes
+        obs_remove_at(mut session, 0)
+    }
+    let handle = session.next_observation_handle
+    session.next_observation_handle += 1
+    let camera_digest = obs_camera_digest(camera)
+    let digest = obs_mix(1469598103934665603u64, handle)
+    digest = obs_mix(digest, slot.uid)
+    digest = obs_mix(digest, slot.generation)
+    digest = obs_mix(digest, live.revision())
+    digest = obs_mix(digest, frame.digest)
+    digest = obs_mix(digest, camera_digest)
+    digest = obs_mix(digest, width * 4096 + height)
+    digest = obs_mix(digest, crop_x * 1048576 + crop_y * 1024 + crop_width)
+    digest = obs_mix(digest, crop_height * 64 + samples)
+    digest = obs_mix(digest, seed)
+    digest = obs_mix(digest, obs_quantize(time))
+    let token = "obs-${handle}-${fluid_digest_text(digest)}"
+    let snap = ObservationSnapshot {
+        token: token.clone(), handle: handle, slot_uid: slot.uid,
+        slot_name: slot.name.clone(), branch_name: branch_name.clone(),
+        generation: slot.generation, project_id: slot.project_id.clone(),
+        revision: live.revision(), authored: authored, frame: frame,
+        camera: camera, camera_id: camera_id, camera_digest: camera_digest,
+        width: width, height: height, crop_x: crop_x, crop_y: crop_y,
+        crop_width: crop_width, crop_height: crop_height,
+        samples: samples, seed: seed, time: time,
+        time_num: time_num, time_den: time_den,
+        created_op: session.cost.operations, ttl_ops: ttl_ops,
+        pinned_bytes: pinned_bytes, digest: digest
+    }
+    session.observations.push(snap.clone())
+    let evicted_json: Vec<Json> = []
+    for name in evicted { evicted_json.push(Json.Text(name.clone())) }
+    let fields: Vec<JsonField> = [
+        JsonField { key: "format", value: Json.Text(observation_format()) }
+        JsonField { key: "handle", value: Json.Text(token.clone()) }
+        JsonField { key: "identity", value: obs_identity_json(snap.clone()) }
+        JsonField { key: "conventions", value: obs_conventions_json() }
+        JsonField { key: "overview", value: obs_overview_json(snap.clone(), page.0, page.1) }
+        JsonField { key: "live", value: obs_live_json(session, snap.clone()) }
+        JsonField { key: "pinned_snapshots", value: json_number(session.observations.len()) }
+        JsonField { key: "max_snapshots", value: json_number(observation_max_snapshots()) }
+        JsonField { key: "evicted", value: Json.Array(evicted_json) }
+    ]
+    if object is .Some(id) {
+        if obs_entity_json(snap.clone(), id) is .Some(entity) {
+            fields.push(JsonField { key: "entity", value: entity })
+        }
+    }
+    (.Some(obs_finalize(move fields, params.clone().encode().len())), .None)
+}
+
+fn execute_observation_read(mut session: ProtocolSession, slot_at: u64,
+                            branch_name: Option<str>, branch_explicit: bool,
+                            scene_explicit: bool, method: str,
+                            params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    let allowed: Vec<str> = ["handle", "expected_revision", "time", "camera"]
+    if method == "observation.overview" { allowed = ["handle", "expected_revision", "time", "camera", "limit", "offset"] }
+    if method == "observation.entity" { allowed = ["handle", "expected_revision", "time", "camera", "object"] }
+    if method == "observation.point" { allowed = ["handle", "expected_revision", "time", "camera", "pixel"] }
+    if check_known_fields(params.clone(), allowed) is .Some(e) { return (.None, .Some(e)) }
+    let found = obs_lookup(mut session, params.clone(), slot_at, branch_name.clone(),
+        branch_explicit, scene_explicit)
+    if found.1 is .Some(e) { return (.None, .Some(e)) }
+    let index = found.0 ?? return (.None, .Some(obs_not_found("")))
+    let snap = session.observations[index].clone()
+    if obs_expect_checks(snap.clone(), params.clone()) is .Some(e) { return (.None, .Some(e)) }
+    let fields: Vec<JsonField> = [
+        JsonField { key: "format", value: Json.Text(observation_format()) }
+        JsonField { key: "handle", value: Json.Text(snap.token.clone()) }
+        JsonField { key: "identity", value: obs_identity_json(snap.clone()) }
+        JsonField { key: "conventions", value: obs_conventions_json() }
+        JsonField { key: "live", value: obs_live_json(session, snap.clone()) }
+    ]
+    if method == "observation.overview" {
+        let page = obs_limit_offset(params.clone())
+        if page.2 is .Some(e) { return (.None, .Some(e)) }
+        fields.push(JsonField { key: "overview",
+            value: obs_overview_json(snap.clone(), page.0, page.1) })
+    } else if method == "observation.entity" {
+        let object: Option<u64> = .None
+        if params.clone().field("object") is .Some(v) {
+            if v.as_u64() is .Some(id) { object = .Some(id) } else {
+                return (.None, .Some(invalid_params("object must be a non-negative integer")))
+            }
+        } else {
+            return (.None, .Some(invalid_params("object is required")))
+        }
+        let id = object ?? return (.None, .Some(invalid_params("object is required")))
+        if obs_entity_json(snap.clone(), id) is .Some(entity) {
+            fields.push(JsonField { key: "entity", value: entity })
+        } else {
+            return (.None, .Some(invalid_params(
+                "object ${id} does not exist in observation ${snap.token} (bound revision ${snap.revision}); it may have been created after the snapshot — take a fresh snapshot")))
+        }
+    } else if method == "observation.point" {
+        let pixel_x: Option<u64> = .None
+        let pixel_y: Option<u64> = .None
+        if params.clone().field("pixel") is .Some(v) {
+            if v.as_array() is .Some(items) {
+                if items.len() == 2 {
+                    if items[0].clone().as_u64() is .Some(x) { pixel_x = .Some(x) }
+                    if items[1].clone().as_u64() is .Some(y) { pixel_y = .Some(y) }
+                }
+            }
+        }
+        if pixel_x.is_none() || pixel_y.is_none() {
+            return (.None, .Some(invalid_params("pixel must be [x, y] crop-relative integer pixel coordinates")))
+        }
+        let px = pixel_x ?? 0
+        let py = pixel_y ?? 0
+        if px >= snap.crop_width || py >= snap.crop_height {
+            return (.None, .Some(invalid_params(
+                "pixel [${px}, ${py}] is outside the ${snap.crop_width}x${snap.crop_height} crop bound to observation ${snap.token}")))
+        }
+        let u = snap.crop_x.to_f64() + px.to_f64() + 0.5
+        let v = snap.crop_y.to_f64() + py.to_f64() + 0.5
+        let hit_json = Json.Null
+        if snap.camera.ray(snap.width, snap.height, u, v) is .Some(ray) {
+            if snap.frame.scene.trace_ray(ray, snap.camera.near, snap.camera.far) is .Some(hit) {
+                let material_json = Json.Null
+                if snap.frame.scene.material_id(hit.object) is .Some(m) {
+                    material_json = json_number(m)
+                }
+                // Project the hit back: the round-trip residual is
+                // evidence the pick and projection paths agree.
+                let residual_json = Json.Null
+                if snap.camera.project_point(snap.width, snap.height, hit.hit.point) is .Some(projected) {
+                    residual_json = Json.Array([
+                        Json.Number(projected.u - u)
+                        Json.Number(projected.v - v)
+                    ])
+                }
+                hit_json = Json.Object([
+                    JsonField { key: "object", value: json_number(hit.object) }
+                    JsonField { key: "face", value: json_number(hit.face) }
+                    JsonField { key: "material", value: material_json }
+                    JsonField { key: "distance_m", value: Json.Number(hit.hit.t) }
+                    JsonField { key: "point_m", value: json_vec3(hit.hit.point) }
+                    JsonField { key: "barycentric", value: Json.Array([
+                        Json.Number(hit.hit.u), Json.Number(hit.hit.v),
+                        Json.Number(1.0 - hit.hit.u - hit.hit.v)
+                    ]) }
+                    JsonField { key: "reproject_residual_px", value: residual_json }
+                ])
+            }
+        } else {
+            return (.None, .Some(rejected("bound camera cannot form a ray through that pixel")))
+        }
+        fields.push(JsonField { key: "pixel", value: Json.Array([
+            json_number(px), json_number(py)]) })
+        fields.push(JsonField { key: "full_frame_pixel_center", value: Json.Array([
+            Json.Number(u), Json.Number(v)]) })
+        fields.push(JsonField { key: "hit", value: hit_json })
+    }
+    (.Some(obs_finalize(move fields, params.clone().encode().len())), .None)
+}
+
+fn execute_observation_list(mut session: ProtocolSession,
+                            params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), []) is .Some(e) { return (.None, .Some(e)) }
+    let evicted = obs_sweep_expired(mut session)
+    let snapshots: Vec<Json> = []
+    let total_bytes: u64 = 0
+    for snap in session.observations {
+        total_bytes += snap.pinned_bytes
+        let branch_json = Json.Null
+        if snap.branch_name is .Some(name) { branch_json = Json.Text(name.clone()) }
+        snapshots.push(Json.Object([
+            JsonField { key: "handle", value: Json.Text(snap.token.clone()) }
+            JsonField { key: "scene", value: Json.Text(snap.slot_name.clone()) }
+            JsonField { key: "branch", value: branch_json }
+            JsonField { key: "generation", value: json_number(snap.generation) }
+            JsonField { key: "revision", value: json_number(snap.revision) }
+            JsonField { key: "time", value: Json.Number(snap.time) }
+            JsonField { key: "age_ops", value: json_number(
+                session.cost.operations - snap.created_op) }
+            JsonField { key: "ttl_ops", value: json_number(snap.ttl_ops) }
+            JsonField { key: "pinned_bytes_estimate", value: json_number(snap.pinned_bytes) }
+        ]))
+    }
+    let evicted_json: Vec<Json> = []
+    for name in evicted { evicted_json.push(Json.Text(name.clone())) }
+    (.Some(obs_finalize([
+        JsonField { key: "format", value: Json.Text(observation_format()) }
+        JsonField { key: "snapshots", value: Json.Array(snapshots) }
+        JsonField { key: "pinned_snapshots", value: json_number(session.observations.len()) }
+        JsonField { key: "max_snapshots", value: json_number(observation_max_snapshots()) }
+        JsonField { key: "pinned_bytes_estimate", value: json_number(total_bytes) }
+        JsonField { key: "max_pinned_bytes", value: json_number(observation_max_pinned_bytes()) }
+        JsonField { key: "evicted_expired", value: Json.Array(evicted_json) }
+    ], params.clone().encode().len())), .None)
+}
+
+fn execute_observation_release(mut session: ProtocolSession, slot_at: u64,
+                               branch_name: Option<str>, branch_explicit: bool,
+                               scene_explicit: bool,
+                               params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["handle"]) is .Some(e) { return (.None, .Some(e)) }
+    let found = obs_lookup(mut session, params.clone(), slot_at, branch_name.clone(),
+        branch_explicit, scene_explicit)
+    if found.1 is .Some(e) { return (.None, .Some(e)) }
+    let index = found.0 ?? return (.None, .Some(obs_not_found("")))
+    let token = session.observations[index].token.clone()
+    obs_remove_at(mut session, index)
+    (.Some(obs_finalize([
+        JsonField { key: "format", value: Json.Text(observation_format()) }
+        JsonField { key: "handle", value: Json.Text(token) }
+        JsonField { key: "released", value: Json.Bool(true) }
+        JsonField { key: "pinned_snapshots", value: json_number(session.observations.len()) }
+    ], params.clone().encode().len())), .None)
+}
+
+fn execute_observation_op(mut session: ProtocolSession, slot_at: u64,
+                          branch_at: Option<u64>, branch_name: Option<str>,
+                          branch_explicit: bool, scene_explicit: bool,
+                          method: str, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if method == "observation.snapshot" {
+        return execute_observation_snapshot(mut session, slot_at, branch_at, branch_name, params)
+    }
+    if method == "observation.list" {
+        return execute_observation_list(mut session, params)
+    }
+    if method == "observation.release" {
+        return execute_observation_release(mut session, slot_at, branch_name,
+            branch_explicit, scene_explicit, params)
+    }
+    execute_observation_read(mut session, slot_at, branch_name, branch_explicit,
+        scene_explicit, method, params)
+}
+
+// Mutation guard: a mutating request may carry
+// observation: {handle: "obs-..."} (or the identity object a
+// snapshot returned, whose handle field is read the same way).
+// The handle must exist, be unexpired, and still bind the routed
+// scene/branch/generation at the live revision; anything else
+// rejects before the mutation applies. Returns the params with
+// the observation field stripped, or the error to report. The
+// legacy {revision} identity guard stays in dispatch.
+fn observation_mutation_guard(mut session: ProtocolSession, slot_at: u64,
+                              branch_name: Option<str>, branch_explicit: bool,
+                              live_revision: u64,
+                              params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if params.clone().field("observation") is .Some(value) {
+        let token: Option<str> = .None
+        match value.clone() {
+            .Object(_) => {
+                if value.clone().field("handle") is .Some(field) {
+                    if field.as_text() is .Some(text) { token = .Some(text) }
+                }
+            }
+            _ => {}
+        }
+        if token is .Some(handle) {
+            let probe = Json.Object([
+                JsonField { key: "handle", value: Json.Text(handle.clone()) }])
+            let found = obs_lookup(mut session, probe, slot_at, branch_name.clone(),
+                branch_explicit, true)
+            if found.1 is .Some(e) { return (.None, .Some(e)) }
+            let index = found.0 ?? return (.None, .Some(obs_not_found(handle.clone())))
+            let snap = session.observations[index].clone()
+            if snap.revision != live_revision {
+                return (.None, .Some(obs_conflict(
+                    "observation ${handle} is bound to revision ${snap.revision}; live revision is ${live_revision}. Re-observe with observation.snapshot and replan the repair; nothing was applied")))
+            }
+            match params.clone() {
+                .Object(fields) => {
+                    let kept: Vec<JsonField> = []
+                    for field in move fields {
+                        if field.key != "observation" { kept.push(field) }
+                    }
+                    return (.Some(Json.Object(kept)), .None)
+                }
+                _ => { return (.None, .Some(invalid_params("params must be an object"))) }
+            }
+        }
+    }
+    (.Some(params.clone()), .None)
+}
