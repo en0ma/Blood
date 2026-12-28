@@ -97,6 +97,24 @@ protocol version 0.2:
   reason and revision. New codes: -32003 idempotency conflict, -32005
   scene not found, -32006 branch conflict, -32007 branch not found,
   -32008 job not found, -32009 job conflict (retryable).
+- **Conflict recovery contract (M12 acceptance depth, #115)**: every
+  error also carries `error.data.current_revision` and
+  `error.data.recovery = {action, retryable, reread, guidance}`, the
+  identical object on serve, CLI script, MCP and HTTP (all forward
+  the engine error verbatim; session framing errors use the same
+  shape). Actions are distinct per conflict: stale revision →
+  `reread_revision_and_retry`, idempotency conflict →
+  `use_original_request_or_new_key` (not blind-retryable), branch
+  conflict → `reread_branch_and_mainline`, job conflict →
+  `poll_job_then_decide`, stream conflict →
+  `inspect_stream_then_reopen`, session conflict →
+  `inspect_session_then_retry`, unknown method → `rediscover`.
+  `retryable` means re-read the named state, then re-issue the
+  intent — never blind-retry the identical request. Conflicts apply
+  nothing: scene, branch and recorded idempotent results are
+  untouched, and the documented recovery then succeeds.
+  `protocol.conformance` self-checks the contract
+  (`conflict_recovery_contract`, `bounded_semantic_query`).
 - **Background jobs with cost reporting**: `job.submit` pins a
   snapshot of the routed scene/branch bound to project generation and
   base revision, for `render.image`, `observe.buffers`,
@@ -504,7 +522,10 @@ protocol version 0.2:
   decisions hold against local preferences without an explicit
   scoped override, conflict reported with both IDs) and returns
   compact priority context plus decision history. `scene.query`
-  indexes by role/scope/relationship. `intent.edit` previews
+  indexes by role/scope/relationship with bounded pagination
+  (`limit` 1..512 default 128, `offset`, `matched_count` total vs
+  `returned_count` page, `truncated`/`next_offset`; index name lists
+  and unresolved references capped with exact counts). `intent.edit` previews
   guarded edits (rename preserves links, delete surfaces orphans,
   locked changes and over-permitted deviations need explicit
   approval, stale revisions reject, conflicts return before any
