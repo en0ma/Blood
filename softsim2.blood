@@ -1,0 +1,476 @@
+namespace spatial
+
+// M09 advanced simulation acceptance depth (issue #112): the named
+// next step is validating two-way coupling and subframe motion blur,
+// and Gate D requires cache invalidation plus deterministic restart
+// for cloth / particles / soft bodies — change a collider and verify
+// affected frames against a clean run.
+//
+// Two-way coupling itself lives in the XPBD core (softsim.blood:
+// SimDynamicBody contacts split correction by inverse mass). This
+// file adds the evidence layer an agent can gate on:
+//
+// - `ClothBake`: independently verifiable bake chunks. The header
+//   pins solver version, dt, substeps, iterations and an input
+//   digest over colliders / dynamic bodies / particle count; every
+//   frame stores positions plus full restart state (snapshot), with
+//   checkpoints every K ticks. `seek` restores the closest valid
+//   checkpoint and replays intervening ticks, reproducing the baked
+//   frame bit-for-bit. `invalidate(from_tick)` drops only the
+//   affected suffix (frames at/after the earliest edited input tick)
+//   and rewinds the cloth to the last kept frame, so an edited
+//   collider rebuilds exactly the suffix a clean run would produce.
+// - Shutter sampling: stratified subframe positions over a shutter
+//   interval centred on a tick, with per-vertex centroids (the
+//   motion-blurred position), swept bounds and displacement stats.
+//   Solver objects therefore have measured subframe motion instead
+//   of only frame-centre positions.
+// - `sim_validate_two_way`: a self-contained fixture (pinned cloth,
+//   dropped dynamic sphere, bake/seek, collider-edit invalidation
+//   against a clean run, shutter displacement) returning numbers,
+//   wired through protocol `sim.validate`.
+
+pub fn softsim2_slice() -> u64 { 2 }
+pub fn sim_solver_version() -> u64 { 2 }
+
+fn s2_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn s2_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+fn s2_mix(hash: u64, value: u64) -> u64 {
+    let mixed = hash ^ value
+    mixed.wrapping_mul(1099511628211)
+}
+
+fn s2_quantized(value: f64) -> u64 {
+    let scaled = (value * 1000000.0).floor()
+    if scaled >= 0.0 { return scaled.to_u64() }
+    0u64.wrapping_sub((0.0 - scaled).to_u64())
+}
+
+/// FNV-1a digest over positions quantized to micrometres: stable for
+/// identical replay, sensitive to any real trajectory change.
+pub fn sim_positions_digest(positions: Vec<Vec3>) -> u64 {
+    let hash: u64 = 1469598103934665603
+    hash = s2_mix(hash, positions.len())
+    for i in 0..positions.len() {
+        hash = s2_mix(hash, s2_quantized(positions[i].x))
+        hash = s2_mix(hash, s2_quantized(positions[i].y))
+        hash = s2_mix(hash, s2_quantized(positions[i].z))
+    }
+    hash
+}
+
+/// Digest of the inputs that determine a cloth trajectory: solver
+/// settings, colliders and dynamic bodies. A changed digest means
+/// baked frames after the edit tick cannot be trusted.
+pub fn sim_cloth_input_digest(cloth: Cloth) -> u64 {
+    let hash: u64 = 1469598103934665603
+    hash = s2_mix(hash, sim_solver_version())
+    hash = s2_mix(hash, s2_quantized(cloth.dt()))
+    hash = s2_mix(hash, cloth.substeps())
+    hash = s2_mix(hash, cloth.iterations())
+    hash = s2_mix(hash, cloth.particle_count())
+    hash = s2_mix(hash, cloth.collider_count())
+    for i in 0..cloth.collider_count() {
+        if cloth.collider(i) is .Some(c) {
+            hash = s2_mix(hash, c.collider.kind)
+            hash = s2_mix(hash, s2_quantized(c.center.x))
+            hash = s2_mix(hash, s2_quantized(c.center.y))
+            hash = s2_mix(hash, s2_quantized(c.center.z))
+            hash = s2_mix(hash, s2_quantized(c.collider.radius))
+            hash = s2_mix(hash, s2_quantized(c.collider.offset))
+            hash = s2_mix(hash, s2_quantized(c.friction))
+            hash = s2_mix(hash, s2_quantized(c.thickness))
+        }
+    }
+    hash = s2_mix(hash, cloth.dynamic_body_count())
+    for i in 0..cloth.dynamic_body_count() {
+        if cloth.dynamic_body(i) is .Some(b) {
+            hash = s2_mix(hash, b.collider.kind)
+            hash = s2_mix(hash, s2_quantized(b.center.x))
+            hash = s2_mix(hash, s2_quantized(b.center.y))
+            hash = s2_mix(hash, s2_quantized(b.center.z))
+            hash = s2_mix(hash, s2_quantized(b.mass))
+            hash = s2_mix(hash, s2_quantized(b.collider.radius))
+        }
+    }
+    hash
+}
+
+pub struct ClothBakeFrame {
+    pub tick: u64
+    pub positions: Vec<Vec3>
+    pub digest: u64
+    pub checkpoint: bool
+    priv snapshot: XpbdSnapshot
+}
+
+/// Bake of one cloth with full restart state per frame. Frames are
+/// stored for every tick; every `checkpoint_interval`-th tick is a
+/// checkpoint seek replays from.
+pub struct ClothBake {
+    priv cloth: Cloth
+    priv frames: Vec<ClothBakeFrame>
+    priv checkpoint_interval: u64
+    priv input_digest: u64
+    priv edits: u64
+    priv invalidated_total: u64
+}
+
+fn s2_record(mut bake: ClothBake) -> bool {
+    let positions = bake.cloth.positions()
+    let tick = bake.cloth.ticks()
+    bake.frames.push(ClothBakeFrame {
+        tick: tick
+        positions: positions.clone()
+        digest: sim_positions_digest(positions)
+        checkpoint: tick % bake.checkpoint_interval == 0
+        snapshot: bake.cloth.snapshot()
+    })
+    true
+}
+
+pub fn ClothBake.new(move cloth: Cloth, checkpoint_interval: u64) -> Option<ClothBake> {
+    if checkpoint_interval == 0 || checkpoint_interval > 1024 { return .None }
+    if cloth.particle_count() == 0 { return .None }
+    let bake = ClothBake {
+        cloth: move cloth
+        frames: []
+        checkpoint_interval: checkpoint_interval
+        input_digest: 0
+        edits: 0
+        invalidated_total: 0
+    }
+    bake.input_digest = sim_cloth_input_digest(bake.cloth)
+    if !s2_record(mut bake) { return .None }
+    .Some(move bake)
+}
+
+pub fn ClothBake.frame_count(bake: ClothBake) -> u64 { bake.frames.len() }
+pub fn ClothBake.ticks(bake: ClothBake) -> u64 { bake.cloth.ticks() }
+pub fn ClothBake.input_digest(bake: ClothBake) -> u64 { bake.input_digest }
+pub fn ClothBake.edits(bake: ClothBake) -> u64 { bake.edits }
+pub fn ClothBake.invalidated_total(bake: ClothBake) -> u64 { bake.invalidated_total }
+pub fn ClothBake.checkpoint_interval(bake: ClothBake) -> u64 { bake.checkpoint_interval }
+pub fn ClothBake.positions(bake: ClothBake) -> Vec<Vec3> { bake.cloth.positions() }
+pub fn ClothBake.dynamic_body(bake: ClothBake, id: u64) -> Option<SimDynamicBody> { bake.cloth.dynamic_body(id) }
+pub fn ClothBake.body_contact_count(bake: ClothBake) -> u64 { bake.cloth.body_contact_count() }
+pub fn ClothBake.max_penetration(bake: ClothBake) -> f64 { bake.cloth.max_penetration() }
+pub fn ClothBake.max_stretch(bake: ClothBake) -> f64 { bake.cloth.max_stretch() }
+pub fn ClothBake.momentum(bake: ClothBake) -> Vec3 { bake.cloth.momentum() }
+
+pub fn ClothBake.last_tick(bake: ClothBake) -> u64 {
+    if bake.frames.len() == 0 { return 0 }
+    bake.frames[bake.frames.len() - 1].tick
+}
+
+pub fn ClothBake.frame(bake: ClothBake, tick: u64) -> Option<ClothBakeFrame> {
+    for i in 0..bake.frames.len() {
+        if bake.frames[i].tick == tick {
+            return .Some(ClothBakeFrame {
+                tick: bake.frames[i].tick
+                positions: bake.frames[i].positions.clone()
+                digest: bake.frames[i].digest
+                checkpoint: bake.frames[i].checkpoint
+                snapshot: bake.frames[i].snapshot.clone()
+            })
+        }
+    }
+    .None
+}
+
+/// Advance and record one frame per fixed step. Rejects atomically
+/// (no partial bake) outside 1..100000 steps.
+pub fn ClothBake.bake(mut bake: ClothBake, steps: u64) -> bool {
+    if steps == 0 || steps > 100000 { return false }
+    for step in 0..steps {
+        if !bake.cloth.step() { return false }
+        if !s2_record(mut bake) { return false }
+    }
+    true
+}
+
+/// Restore the closest valid checkpoint at or before `tick` and
+/// replay intervening ticks. Returns the reproduced positions; the
+/// cloth is left at `tick`. Baked frames are not modified, so a
+/// later bake continues from the seek point only if the caller
+/// invalidates first — seeking past the last baked tick rejects.
+pub fn ClothBake.seek(mut bake: ClothBake, tick: u64) -> Option<Vec<Vec3>> {
+    if tick > bake.last_tick() { return .None }
+    let checkpoint: u64 = 0
+    let found = false
+    for i in 0..bake.frames.len() {
+        if bake.frames[i].checkpoint && bake.frames[i].tick <= tick {
+            checkpoint = i
+            found = true
+        }
+    }
+    if !found { return .None }
+    if !bake.cloth.restore(bake.frames[checkpoint].snapshot.clone()) { return .None }
+    let replay = tick - bake.frames[checkpoint].tick
+    if replay > 0 && !bake.cloth.step_n(replay) { return .None }
+    .Some(bake.cloth.positions())
+}
+
+/// Drop every frame at/after the earliest edited input tick and
+/// rewind the cloth to the last kept frame. Frame 0 (initial state)
+/// is always kept: an input edit cannot change it. Returns the
+/// number of frames removed, or None for a tick beyond the bake.
+pub fn ClothBake.invalidate(mut bake: ClothBake, from_tick: u64) -> Option<u64> {
+    if from_tick > bake.last_tick() + 1 { return .None }
+    let keep_from = if from_tick == 0 { 1 } else { from_tick }
+    let kept: Vec<ClothBakeFrame> = []
+    let removed: u64 = 0
+    for i in 0..bake.frames.len() {
+        if bake.frames[i].tick < keep_from {
+            kept.push(ClothBakeFrame {
+                tick: bake.frames[i].tick
+                positions: bake.frames[i].positions.clone()
+                digest: bake.frames[i].digest
+                checkpoint: bake.frames[i].checkpoint
+                snapshot: bake.frames[i].snapshot.clone()
+            })
+        } else {
+            removed += 1
+        }
+    }
+    if kept.len() == 0 { return .None }
+    bake.frames = move kept
+    let last = bake.frames.len() - 1
+    if !bake.cloth.restore(bake.frames[last].snapshot.clone()) { return .None }
+    bake.invalidated_total += removed
+    .Some(removed)
+}
+
+/// Edit a collider input at `from_tick`: invalidate the affected
+/// suffix, add the collider, refresh the input digest. Re-baking the
+/// same number of steps then reproduces a clean run that had the
+/// collider from that tick. Returns frames removed.
+pub fn ClothBake.edit_add_collider(mut bake: ClothBake, from_tick: u64, collider: SimCollider) -> Option<u64> {
+    if !collider.valid() { return .None }
+    if bake.invalidate(from_tick) is .Some(removed) {
+        if bake.cloth.add_collider(collider).is_none() { return .None }
+        bake.edits += 1
+        bake.input_digest = sim_cloth_input_digest(bake.cloth)
+        return .Some(removed)
+    }
+    .None
+}
+
+// ---------------------------------------------------------- shutter
+
+pub struct SimShutterReport {
+    pub samples: u64
+    pub shutter_fraction: f64
+    pub centroids: Vec<Vec3>
+    pub swept_min: Vec3
+    pub swept_max: Vec3
+    pub max_displacement: f64
+    pub mean_displacement: f64
+}
+
+/// Stratified subframe sampling between two tick states. Sample
+/// times are centred on the tick boundary: fraction f of the frame
+/// interval, samples at (i + 0.5) / samples across the open shutter.
+/// Linear interpolation between tick states is exact for constant
+/// velocity and the measured centroid/bounds are what a temporal
+/// renderer integrates. Rejects mismatched/empty states, samples
+/// outside 1..64 and shutter fractions outside (0, 1].
+pub fn sim_shutter_samples(before: Vec<Vec3>, after: Vec<Vec3>, samples: u64, shutter_fraction: f64) -> Option<SimShutterReport> {
+    if before.len() == 0 || before.len() != after.len() { return .None }
+    if samples == 0 || samples > 64 { return .None }
+    if !(shutter_fraction > 0.0 && shutter_fraction <= 1.0) { return .None }
+    let centroids: Vec<Vec3> = []
+    let swept_min = Vec3 { x: 1000000000.0, y: 1000000000.0, z: 1000000000.0 }
+    let swept_max = Vec3 { x: -1000000000.0, y: -1000000000.0, z: -1000000000.0 }
+    let max_displacement = 0.0
+    let total_displacement = 0.0
+    for i in 0..before.len() {
+        let displacement = s2_len(after[i].sub(before[i]))
+        total_displacement += displacement
+        if displacement > max_displacement { max_displacement = displacement }
+        let centroid = s2_zero()
+        for sample in 0..samples {
+            let phase = (sample.to_f64() + 0.5) / samples.to_f64()
+            let t = 0.5 + (phase - 0.5) * shutter_fraction
+            let position = before[i].add(after[i].sub(before[i]).scale(t))
+            centroid = centroid.add(position)
+            if position.x < swept_min.x { swept_min.x = position.x }
+            if position.y < swept_min.y { swept_min.y = position.y }
+            if position.z < swept_min.z { swept_min.z = position.z }
+            if position.x > swept_max.x { swept_max.x = position.x }
+            if position.y > swept_max.y { swept_max.y = position.y }
+            if position.z > swept_max.z { swept_max.z = position.z }
+        }
+        centroids.push(centroid.scale(1.0 / samples.to_f64()))
+    }
+    .Some(SimShutterReport {
+        samples: samples
+        shutter_fraction: shutter_fraction
+        centroids: move centroids
+        swept_min: swept_min
+        swept_max: swept_max
+        max_displacement: max_displacement
+        mean_displacement: total_displacement / before.len().to_f64()
+    })
+}
+
+/// Shutter report over the baked tick boundary `tick` -> `tick + 1`.
+pub fn ClothBake.shutter(bake: ClothBake, tick: u64, samples: u64, shutter_fraction: f64) -> Option<SimShutterReport> {
+    if bake.frame(tick) is .Some(before) {
+        if bake.frame(tick + 1) is .Some(after) {
+            return sim_shutter_samples(before.positions, after.positions, samples, shutter_fraction)
+        }
+    }
+    .None
+}
+
+// --------------------------------------------------------- validate
+
+pub struct SimValidateReport {
+    pub steps: u64
+    pub body_start_y: f64
+    pub body_end_y: f64
+    pub body_end_velocity_y: f64
+    pub cloth_min_y: f64
+    pub body_contacts: u64
+    pub max_penetration: f64
+    pub max_stretch: f64
+    pub momentum_y: f64
+    pub seek_error: f64
+    pub invalidated_frames: u64
+    pub suffix_error: f64
+    pub shutter_max_displacement: f64
+    pub shutter_centroid_error: f64
+    pub digest: u64
+}
+
+fn s2_fixture_cloth() -> Option<Cloth> {
+    if Cloth.grid(9, 9, Vec3 { x: -0.4, y: 1.0, z: -0.4 },
+        Vec3 { x: 0.1, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.1 },
+        0.1, 0.0, 0.0, 0.0, 0.016666666666666666,
+        Vec3 { x: 0.0, y: -10.0, z: 0.0 }) is .Some(cloth) {
+        // Pin the whole border so the sheet acts as a trampoline.
+        for col in 0..9 {
+            if cloth.index(col, 0) is .Some(id) { if !cloth.pin(id) { return .None } }
+            if cloth.index(col, 8) is .Some(id) { if !cloth.pin(id) { return .None } }
+        }
+        for row in 0..9 {
+            if cloth.index(0, row) is .Some(id) { if !cloth.pin(id) { return .None } }
+            if cloth.index(8, row) is .Some(id) { if !cloth.pin(id) { return .None } }
+        }
+        if !cloth.set_damping(0.02) { return .None }
+        return .Some(move cloth)
+    }
+    .None
+}
+
+fn s2_max_position_error(a: Vec<Vec3>, b: Vec<Vec3>) -> f64 {
+    if a.len() != b.len() { return 1000000000.0 }
+    let worst = 0.0
+    for i in 0..a.len() {
+        let error = s2_len(a[i].sub(b[i]))
+        if error > worst { worst = error }
+    }
+    worst
+}
+
+/// Self-contained two-way coupling + cache + shutter validation.
+/// A dynamic sphere drops onto a border-pinned cloth: the sphere
+/// must be slowed/stopped by the cloth (body pushed up relative to
+/// free fall) and the cloth must sag under it. The bake is seeked
+/// mid-run (restart equality), then a collider edit invalidates the
+/// suffix and the rebuilt suffix is compared with a clean run that
+/// applies the same edit at the same tick from scratch.
+pub fn sim_validate_two_way(steps: u64) -> Option<SimValidateReport> {
+    if steps < 30 || steps > 10000 { return .None }
+    if s2_fixture_cloth() is .Some(cloth) {
+        let body = SimDynamicBody.sphere(Vec3 { x: 0.0, y: 1.45, z: 0.0 }, 0.22, 2.0)
+        body.friction = 0.4
+        if cloth.add_dynamic_body(body).is_none() { return .None }
+        if ClothBake.new(move cloth, 10) is .Some(bake) {
+            if !bake.bake(steps) { return .None }
+            let end_positions = bake.positions()
+            let cloth_min_y = 1000000000.0
+            for i in 0..end_positions.len() {
+                if end_positions[i].y < cloth_min_y { cloth_min_y = end_positions[i].y }
+            }
+            let body_end_y = 0.0
+            let body_end_velocity_y = 0.0
+            if bake.dynamic_body(0) is .Some(end_body) {
+                body_end_y = end_body.center.y
+                body_end_velocity_y = end_body.velocity.y
+            } else { return .None }
+            let contacts = bake.body_contact_count()
+            let momentum_y = bake.momentum().y
+            let penetration = bake.max_penetration()
+            let stretch = bake.max_stretch()
+            // Shutter over a mid-run tick boundary.
+            let shutter_tick = steps / 2
+            let shutter_max = 0.0
+            let centroid_error = 0.0
+            if bake.shutter(shutter_tick, 8, 0.5) is .Some(report) {
+                shutter_max = report.max_displacement
+                if bake.frame(shutter_tick) is .Some(before) {
+                    if bake.frame(shutter_tick + 1) is .Some(after) {
+                        let expected: Vec<Vec3> = []
+                        for i in 0..before.positions.len() {
+                            expected.push(before.positions[i].add(after.positions[i]).scale(0.5))
+                        }
+                        centroid_error = s2_max_position_error(report.centroids, expected)
+                    }
+                }
+            } else { return .None }
+            // Seek/restart equality at a non-checkpoint tick.
+            let seek_tick = steps - 3
+            let seek_error = 1000000000.0
+            if bake.frame(seek_tick) is .Some(frame) {
+                if bake.seek(seek_tick) is .Some(replayed) {
+                    seek_error = s2_max_position_error(replayed, frame.positions)
+                } else { return .None }
+            } else { return .None }
+            // Collider edit at mid-run: invalidate + rebuild suffix.
+            let edit_tick = steps / 2
+            let collider = SimCollider.sphere(Vec3 { x: 0.0, y: 0.55, z: 0.0 }, 0.3)
+            collider.friction = 0.5
+            let invalidated: u64 = 0
+            if bake.edit_add_collider(edit_tick, collider) is .Some(removed) {
+                invalidated = removed
+            } else { return .None }
+            // Invalidate rewound to edit_tick - 1, so rebuild one extra step.
+            if !bake.bake(steps - edit_tick + 1) { return .None }
+            let rebuilt = bake.positions()
+            // Clean run: same fixture, edit applied at the same tick.
+            let suffix_error = 1000000000.0
+            if s2_fixture_cloth() is .Some(clean_cloth) {
+                let clean_body = SimDynamicBody.sphere(Vec3 { x: 0.0, y: 1.45, z: 0.0 }, 0.22, 2.0)
+                clean_body.friction = 0.4
+                if clean_cloth.add_dynamic_body(clean_body).is_none() { return .None }
+                if !clean_cloth.step_n(edit_tick) { return .None }
+                let clean_collider = SimCollider.sphere(Vec3 { x: 0.0, y: 0.55, z: 0.0 }, 0.3)
+                clean_collider.friction = 0.5
+                if clean_cloth.add_collider(clean_collider).is_none() { return .None }
+                if !clean_cloth.step_n(steps - edit_tick) { return .None }
+                suffix_error = s2_max_position_error(rebuilt, clean_cloth.positions())
+            } else { return .None }
+            return .Some(SimValidateReport {
+                steps: steps
+                body_start_y: 1.45
+                body_end_y: body_end_y
+                body_end_velocity_y: body_end_velocity_y
+                cloth_min_y: cloth_min_y
+                body_contacts: contacts
+                max_penetration: penetration
+                max_stretch: stretch
+                momentum_y: momentum_y
+                seek_error: seek_error
+                invalidated_frames: invalidated
+                suffix_error: suffix_error
+                shutter_max_displacement: shutter_max
+                shutter_centroid_error: centroid_error
+                digest: sim_positions_digest(rebuilt)
+            })
+        }
+    }
+    .None
+}
