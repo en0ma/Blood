@@ -58,4 +58,3 @@ through remeshing — rebinding is explicit and recorded.
   medial-axis measure.
 - No independent visual review or dedicated-hardware timing yet;
   no #400 acceptance checkbox is closed by this slice.
-
