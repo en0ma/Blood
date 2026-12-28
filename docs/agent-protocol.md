@@ -613,6 +613,27 @@ evaluated/subdivided geometry derived from cage channels without
 baking, with subdivision level, evaluated counts and a channel-set
 digest; cage channels stay editable while subdivided.
 
+### B16 external-agent benchmark baseline (#403)
+
+`tools/agent_benchmark.py` runs one scripted task through the
+public protocol — find the partially occluded object, compare
+apparent vs physical proportions, edit only that object, reject a
+stale replay, verify from a second camera, undo/redo, save and
+reopen in a fresh process, protected object unchanged — and
+reports exact calls, wire bytes, errors and correctness per
+phase. Native oracles, task spec, scoring and cost accounting
+live in `agent_benchmark.blood`; Python is transport/reporting
+only and no live model runs in CI. Baseline on main `3615238`:
+8/8 checks, 34 task calls, 366,319 task bytes, of which
+discovery schemas are 303,770 bytes; work excluding discovery is
+31 calls / 62,281 bytes. Published failures include
+`observe.mask` rejecting stored `camera_id`, no partial
+transform edit, and per-candidate masking with no bounded
+overview or pick. Full report, budgets and the
+`tools/character_short.py` engine-vs-choreography inventory:
+`docs/agent-benchmark.md`. #396–#399 repeat the identical task
+against bounded observations, deltas, previews/picking and
+surroundings measurement.
 ### B01 observation identity (observation.blood, #396)
 
 `blood-observation/1` pins one evaluated frame (M05) plus its
