@@ -149,12 +149,12 @@ reference persist in `blood-project/1` (digest verified on open;
 font-free documents stay byte-identical), and wording edits after
 reopen rebuild from the stored font/style/spline placement.
 
-Not supported: script itemisation and joining shaping beyond
-ccmp/mark/mkmk/ligatures, bidi bracket pairs (N0) and mirroring,
-bitmap colour strikes as geometry, composite/CFF hinting
-execution, point-matching composites, `gvar` composite-component
-deltas and phantom-point advance variation. Missing glyphs reject
-the whole operation; nothing is substituted.
+Not supported: Indic reordering and joining shaping beyond
+isol/init/medi/fina single substitution (no contextual GSUB),
+bitmap colour strikes as geometry, CFF hinting execution,
+`gvar` composite-component deltas and phantom-point advance
+variation. Missing glyphs reject the whole operation; nothing
+is substituted.
 
 ### Built-in stroke font
 
@@ -183,8 +183,10 @@ punctuation, space). Missing glyphs reject.
 ## Limitations
 
 - Outline fonts: glyf/CFF/CFF2 with collections, GPOS kerning,
-  complex shaping/bidi, COLR v0+v1 and variable axes; joining
-  shaping, bitmap strikes and composite hinting remain open.
+  complex shaping/bidi with bracket pairs and mirroring,
+  joining shaping, script itemisation, COLR v0+v1 and variable
+  axes; Indic reordering, bitmap strikes and CFF hinting
+  remain open.
   Stroke font remains
   ASCII-only with a small kerning table. Independent/human visual
   review of a production typeface title remains open for #161
@@ -196,4 +198,5 @@ punctuation, space). Missing glyphs reject.
   self-intersect, which is not detected.
 - Arc-length tables are sampled approximations; accuracy follows the
   segment count.
+
 
