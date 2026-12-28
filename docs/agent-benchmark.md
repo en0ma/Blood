@@ -84,9 +84,9 @@ a weaker task.
 - **Scripted, not a model.** No live model runs in CI. Model and
   client versions beyond `scripted-baseline/1`, token counts and
   reviewer judgment are reported as unavailable (`null`) in the
-  JSON report, never estimated. A separate unfamiliar brief
-  through the public interface, with model/prompt/attempts/
-  tokens/reviewer recorded, is still required by #403.
+  JSON report, never estimated. The separate unfamiliar-brief
+  run below records prompt/attempts with model/tokens/reviewer
+  still `null`; a real external-model run is still required.
 - **Small scene.** Four objects; describe/mask costs will grow
   with scene size until bounded observations land. The scripted
   client also knows the scene layout it built, so this measures
@@ -140,10 +140,60 @@ python3 tools/agent_benchmark.py --json --report report.json
 Exit code 0 only at 8/8. The alpha suite
 (`tools/test_agent_alpha.py`, `AgentBenchmarkB16`) runs the
 fixture against the real binary in CI and asserts the report
-schema, score, published failures and measured totals. No
-acceptance checkbox on #403 closes on this baseline alone: the
-unfamiliar-brief run, model/token/reviewer reporting and the
-#396–#399 comparison repeats remain open.
+schema, score, published failures and measured totals.
+
+## Unfamiliar brief (second run, separate scene)
+
+`tools/agent_unfamiliar_brief.py` delivers a different brief
+only as a saved `blood-project/1` document plus prompt text,
+through the public protocol: a 2.4 m gallery totem partly
+behind a screen at 10 m, a 1.0 m plinth at 3 m (physical ratio
+2.4, apparent 0.727 measured vs 0.72 expected), three decoys, a
+protected object, different cameras and 96×72 frames. The
+client selects the totem from mask state and the plinth from
+inspected heights, never setup IDs; the same eight checks score
+it. Measured on main `e9f39f0`:
+
+| Phase | Calls | Bytes |
+| --- | ---: | ---: |
+| discovery | 3 | 305,071 |
+| open document | 1 | 4,167 |
+| find occluded (describe + mask ×7) | 8 | 20,469 |
+| proportions (inspect ×7, project, cameras, composition) | 10 | 10,925 |
+| edit + protect all others | 9 | 3,648 |
+| second camera | 4 | 32,189 |
+| undo/redo | 4 | 1,292 |
+| save + fresh-process reopen | 6 | 38,170 |
+| **Task total** | **45** | **415,931** |
+| Work excluding discovery | 42 | 110,860 |
+
+8/8 checks, 2 expected errors (stale replay, mask `camera_id`),
+attempts 1, model/tokens/reviewer `null`. Against the merged
+#408 baseline that is +11 calls and +49,612 bytes (ratio
+1.135) at the same score — **not an improvement**, and not an
+identical task: seven objects instead of four makes
+per-candidate masking and inspect-everything proportions grow
+exactly as the baseline failure predicted, and discovery grew
+to 304,803 schema bytes as operations were added. That growth
+is the measurement #396 (bounded overview), #398 (picking) and
+#399 (surroundings) must reverse. Elapsed on the shared VM
+under parallel load was ~14.9 s; bytes/calls are the comparable
+numbers, elapsed is not a budget.
+
+`tools/agent_benchmark_compare.py` compares any two reports
+(or one against the pinned #408 baseline with `--baseline`)
+using the native `benchmark_compare` verdict: improvement
+requires at least the same score at strictly fewer bytes, and
+different briefs are labelled cost-at-equal-checks, never
+identical-task improvement. Native oracles for the unfamiliar
+spec, pinned baseline constants and comparison live in
+`agent_benchmark.blood` with tests in
+`agent_benchmark_tests.blood`.
+
+No acceptance checkbox on #403 closes on these runs alone: a
+real external-model unfamiliar-brief run with model/prompt/
+attempts/tokens/reviewer recorded, and the #396–#399
+identical-task comparison repeats, remain open.
 
 ## Progressive discovery comparison (B15 #115)
 
