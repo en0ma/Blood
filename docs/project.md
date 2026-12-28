@@ -59,6 +59,16 @@ below.
   rejects explicitly; nothing is guessed.
 - **Migration** — version 0 bare-payload documents (no manifest,
   digest, timebase or camera) migrate on open with defaults filled.
+  Schema-0 plugin records migrate to schema 1 (empty capabilities
+  and data); the open result reports `migrated` plus a named
+  diagnostic per record.
+- **Unsupported-record recovery** — strict open rejects unsupported
+  plugin records (future schema, unknown capability, malformed
+  evaluator) and unknown scene record collections atomically with
+  the record path in `diagnostics`. `project.open` with
+  `recovery: true` quarantines exactly those records (named
+  diagnostics, `quarantined` count) and loads the rest; structural
+  corruption still rejects in both modes. See `docs/plugins.md`.
 - **Unsupported authored records** — cloth/soft-body assets, scene
   image records, transmission/pattern/map/binding records and
   displacement are not yet persisted; save fails naming the record
@@ -152,5 +162,7 @@ documents that fit the request line.
 - `project_id` is content-derived until a persistent identity asset
   exists; identical authored state yields the identical ID.
 - Camera is a document setting, not yet a scene asset (M17).
-- Plugin records/sandboxing remain open for M13 closure; unknown
-  record types reject rather than evaluate.
+- Plugin evaluators are declarative and isolated (schema-validated,
+  fuel-bounded, capability-gated, dependency-tracked); no host code
+  execution, signing or external-process isolation yet. See
+  `docs/plugins.md`.

@@ -1,0 +1,382 @@
+namespace spatial
+
+// M13 acceptance depth (#116): plugin isolation, schema migration
+// and unsupported asset recovery. Declarative evaluator faults must
+// report structured errors without touching the live scene;
+// schema-0 plugin records migrate on open; unsupported plugin
+// records and unknown record collections reject in strict mode and
+// quarantine with named diagnostics in recovery mode.
+
+fn pe_register(mut s: Scene, name: str, capabilities: str, evaluator: str) -> str {
+    protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"plugin.register\",\"params\":{\"expected_revision\":${s.revision()},\"name\":\"${name}\",\"capabilities\":${capabilities},\"data\":{\"evaluator\":${evaluator}}}}")
+}
+
+fn pe_evaluator(body: str) -> str {
+    "{\"format\":\"blood-plugin-evaluator/1\",\"schema\":1,${body}}"
+}
+
+fn pe_scene_with_box() -> Scene {
+    let s = Scene.new()
+    if Mesh.box(1.0, 1.0, 1.0) is .Some(m) {
+        assert s.add(move m, Transform.translation(Vec3 { x: 0.0, y: 0.0, z: 0.0 }), .None).is_some()
+    } else { assert false }
+    s
+}
+
+// Save a scene carrying one good plugin, then hand-edit the payload
+// (recomputing the digest) to inject an unsupported record shape.
+fn pe_document_with_plugins(plugins_json: str, extra_scene: str) -> str {
+    let s = pe_scene_with_box()
+    let registered = pe_register(mut s, "good.plugin", "[\"read_scene\"]",
+        pe_evaluator("\"inputs\":{},\"outputs\":{\"count\":{\"type\":\"number\",\"expr\":{\"op\":\"scene\",\"field\":\"object_count\"}}}"))
+    assert !registered.contains("\"error\"")
+    let saved = s.project_save(.None, 1, 24)
+    assert saved.ok
+    if json_parse(saved.text.clone()) is .Some(document) {
+        if document.clone().field("payload") is .Some(payload) {
+            if payload.clone().field("scene") is .Some(scene) {
+                if json_parse(plugins_json) is .Some(plugins) {
+                    let fields: Vec<JsonField> = []
+                    match scene.clone() {
+                        .Object(existing) => {
+                            for field in move existing {
+                                if field.key != "plugins" && field.key != "future_assets" {
+                                    fields.push(field)
+                                }
+                            }
+                        }
+                        _ => assert false
+                    }
+                    fields.push(JsonField { key: "plugins", value: plugins })
+                    if extra_scene.len() > 0 {
+                        if json_parse(extra_scene) is .Some(extra) {
+                            fields.push(JsonField { key: "future_assets", value: extra })
+                        } else { assert false }
+                    }
+                    let scene_fields: Vec<JsonField> = []
+                    match payload.clone() {
+                        .Object(existing) => {
+                            for field in move existing {
+                                if field.key == "scene" {
+                                    scene_fields.push(JsonField {
+                                        key: "scene", value: Json.Object(fields.clone())
+                                    })
+                                } else {
+                                    scene_fields.push(field)
+                                }
+                            }
+                        }
+                        _ => assert false
+                    }
+                    let new_payload = Json.Object(scene_fields)
+                    let digest = project_digest(new_payload.clone().encode())
+                    return Json.Object([
+                        JsonField { key: "manifest", value: Json.Object([
+                            JsonField { key: "project_id", value: Json.Text("pe-fixture") }
+                            JsonField { key: "digest", value: Json.Text(digest) }
+                        ]) }
+                        JsonField { key: "payload", value: new_payload }
+                    ]).encode()
+                }
+            }
+        }
+    }
+    assert false
+    ""
+}
+
+test "plugin evaluator computes schema-checked outputs with dependencies" {
+    let s = pe_scene_with_box()
+    let registered = pe_register(mut s, "gain.plugin", "[\"read_scene\"]", pe_evaluator(
+        "\"inputs\":{\"gain\":{\"type\":\"number\",\"required\":true,\"min\":0,\"max\":4},\"mode\":{\"type\":\"string\",\"default\":\"flat\",\"enum\":[\"flat\",\"deep\"]},\"offset\":{\"type\":\"vec3\",\"default\":[0,1,0]}},\"outputs\":{\"scaled\":{\"type\":\"number\",\"min\":0,\"expr\":{\"op\":\"mul\",\"args\":[{\"op\":\"input\",\"name\":\"gain\"},{\"op\":\"scene\",\"field\":\"object_count\"}]}},\"lift\":{\"type\":\"number\",\"expr\":{\"op\":\"component\",\"index\":1,\"args\":[{\"op\":\"input\",\"name\":\"offset\"}]}},\"deep\":{\"type\":\"boolean\",\"expr\":{\"op\":\"eq\",\"args\":[{\"op\":\"input\",\"name\":\"mode\"},{\"op\":\"const\",\"value\":\"deep\"}]}}}"))
+    assert !registered.contains("\"error\"")
+    let validated = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"plugin.validate\",\"params\":{\"name\":\"gain.plugin\"}}")
+    assert validated.contains("\"ok\":true")
+    assert validated.contains("\"requires_read_scene\":true")
+    assert validated.contains("\"read_scene_granted\":true")
+    let revision_before = s.revision()
+    let evaluated = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"plugin.evaluate\",\"params\":{\"name\":\"gain.plugin\",\"inputs\":{\"gain\":2.5}}}")
+    assert evaluated.contains("\"ok\":true")
+    assert evaluated.contains("\"scaled\":2.5")
+    assert evaluated.contains("\"lift\":1")
+    assert evaluated.contains("\"deep\":false")
+    assert evaluated.contains("input.gain")
+    assert evaluated.contains("scene.object_count")
+    assert evaluated.contains("\"mutated_scene\":false")
+    assert s.revision() == revision_before
+    // Determinism: identical evaluation, identical digest.
+    let again = s.plugin_evaluate("gain.plugin",
+        json_parse("{\"gain\":2.5}") ?? Json.Object([]), 0)
+    assert again.ok && again.dependency_digest.len() > 0
+    let repeat = s.plugin_evaluate("gain.plugin",
+        json_parse("{\"gain\":2.5}") ?? Json.Object([]), 0)
+    assert repeat.dependency_digest == again.dependency_digest
+    assert repeat.outputs.encode() == again.outputs.encode()
+    // Dependency invalidation: a changed input changes the digest and
+    // expected_dependency_digest reports it.
+    let changed = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"plugin.evaluate\",\"params\":{\"name\":\"gain.plugin\",\"inputs\":{\"gain\":3},\"expected_dependency_digest\":\"${again.dependency_digest}\"}}")
+    assert changed.contains("\"dependencies_changed\":true")
+    let unchanged = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"plugin.evaluate\",\"params\":{\"name\":\"gain.plugin\",\"inputs\":{\"gain\":2.5},\"expected_dependency_digest\":\"${again.dependency_digest}\"}}")
+    assert unchanged.contains("\"dependencies_changed\":false")
+}
+
+test "plugin evaluator schema violations reject before evaluation" {
+    let s = pe_scene_with_box()
+    assert !pe_register(mut s, "schema.plugin", "[]", pe_evaluator(
+        "\"inputs\":{\"gain\":{\"type\":\"number\",\"required\":true,\"min\":0,\"max\":4},\"count\":{\"type\":\"integer\",\"default\":1}},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":{\"op\":\"input\",\"name\":\"gain\"}}}")).contains("\"error\"")
+    let cases: Vec<str> = [
+        "{\"count\":1}",                 // missing required
+        "{\"gain\":99}",                 // above max
+        "{\"gain\":-1}",                 // below min
+        "{\"gain\":\"loud\"}",           // wrong type
+        "{\"gain\":1,\"count\":1.5}",     // integer violation
+        "{\"gain\":1,\"surprise\":2}"     // unknown input
+    ]
+    for inputs in cases {
+        let result = s.plugin_evaluate("schema.plugin",
+            json_parse(inputs) ?? Json.Object([]), 0)
+        assert !result.ok
+        assert result.error_kind == "schema_violation"
+        assert result.steps == 0
+    }
+    // Output schema violation is also isolated and named.
+    assert !pe_register(mut s, "out.plugin", "[]", pe_evaluator(
+        "\"inputs\":{},\"outputs\":{\"out\":{\"type\":\"number\",\"max\":1,\"expr\":{\"op\":\"const\",\"value\":5}}}")).contains("\"error\"")
+    let out = s.plugin_evaluate("out.plugin", Json.Object([]), 0)
+    assert !out.ok && out.error_kind == "schema_violation"
+    assert out.error_path == "outputs.out"
+}
+
+test "plugin evaluator faults are isolated and never mutate the scene" {
+    let s = pe_scene_with_box()
+    let faults: Vec<(str, str)> = [
+        ("div.plugin", "{\"op\":\"div\",\"args\":[{\"op\":\"const\",\"value\":1},{\"op\":\"const\",\"value\":0}]}"),
+        ("sqrt.plugin", "{\"op\":\"sqrt\",\"args\":[{\"op\":\"const\",\"value\":-4}]}"),
+        ("type.plugin", "{\"op\":\"add\",\"args\":[{\"op\":\"const\",\"value\":\"x\"},{\"op\":\"const\",\"value\":1}]}"),
+        ("fail.plugin", "{\"op\":\"fail\",\"message\":\"boom\"}"),
+        ("overflow.plugin", "{\"op\":\"mul\",\"args\":[{\"op\":\"const\",\"value\":1e308},{\"op\":\"const\",\"value\":1e308}]}")
+    ]
+    for fault in faults {
+        assert !pe_register(mut s, fault.0.clone(), "[]", pe_evaluator(
+            "\"inputs\":{},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":${fault.1}}}")).contains("\"error\"")
+        let revision_before = s.revision()
+        let objects_before = s.object_count()
+        let result = s.plugin_evaluate(fault.0.clone(), Json.Object([]), 0)
+        assert !result.ok
+        assert result.error.len() > 0
+        assert result.error_path.contains("outputs.out")
+        assert s.revision() == revision_before
+        assert s.object_count() == objects_before
+    }
+    // The session keeps working after plugin faults.
+    let alive = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"plugin.list\",\"params\":{}}")
+    assert alive.contains("div.plugin")
+}
+
+test "plugin evaluator capability gate denies undeclared scene reads" {
+    let s = pe_scene_with_box()
+    assert !pe_register(mut s, "sneaky.plugin", "[]", pe_evaluator(
+        "\"inputs\":{},\"outputs\":{\"count\":{\"type\":\"number\",\"expr\":{\"op\":\"scene\",\"field\":\"object_count\"}}}")).contains("\"error\"")
+    let validated = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"plugin.validate\",\"params\":{\"name\":\"sneaky.plugin\"}}")
+    assert validated.contains("\"requires_read_scene\":true")
+    assert validated.contains("\"read_scene_granted\":false")
+    let result = s.plugin_evaluate("sneaky.plugin", Json.Object([]), 0)
+    assert !result.ok && result.error_kind == "capability_denied"
+    // Granting the capability on replace makes the same program run.
+    let replaced = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"plugin.register\",\"params\":{\"expected_revision\":${s.revision()},\"name\":\"sneaky.plugin\",\"replace\":true,\"capabilities\":[\"read_scene\"],\"data\":{\"evaluator\":${pe_evaluator("\"inputs\":{},\"outputs\":{\"count\":{\"type\":\"number\",\"expr\":{\"op\":\"scene\",\"field\":\"object_count\"}}}")}}}}")
+    assert !replaced.contains("\"error\"")
+    let granted = s.plugin_evaluate("sneaky.plugin", Json.Object([]), 0)
+    assert granted.ok
+}
+
+test "plugin evaluator fuel and depth bounds fail closed" {
+    let s = pe_scene_with_box()
+    // Wide program: 16-arg add nested three deep = 1 + 16 + 256 nodes.
+    let leaf = "{\"op\":\"const\",\"value\":1}"
+    let level1 = "{\"op\":\"add\",\"args\":[${leaf},${leaf},${leaf},${leaf},${leaf},${leaf},${leaf},${leaf},${leaf},${leaf},${leaf},${leaf},${leaf},${leaf},${leaf},${leaf}]}"
+    let level2 = "{\"op\":\"add\",\"args\":[${level1},${level1},${level1},${level1},${level1},${level1},${level1},${level1},${level1},${level1},${level1},${level1},${level1},${level1},${level1},${level1}]}"
+    assert !pe_register(mut s, "wide.plugin", "[]", pe_evaluator(
+        "\"inputs\":{},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":${level2}}}")).contains("\"error\"")
+    let starved = s.plugin_evaluate("wide.plugin", Json.Object([]), 10)
+    assert !starved.ok && starved.error_kind == "fuel_exhausted"
+    let fed = s.plugin_evaluate("wide.plugin", Json.Object([]), 100000)
+    assert fed.ok && fed.steps > 200
+    // Fuel above the hard bound rejects at the protocol layer.
+    let over = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"plugin.evaluate\",\"params\":{\"name\":\"wide.plugin\",\"fuel\":100001}}")
+    assert over.contains("\"error\"")
+    // Deep nesting beyond the depth bound never registers.
+    let deep = "{\"op\":\"const\",\"value\":1}"
+    let i: u64 = 0
+    while i < 80 {
+        deep = "{\"op\":\"neg\",\"args\":[${deep}]}"
+        i += 1
+    }
+    let rejected = pe_register(mut s, "deep.plugin", "[]", pe_evaluator(
+        "\"inputs\":{},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":${deep}}}"))
+    assert rejected.contains("\"error\"")
+    assert s.plugin_find("deep.plugin").is_none()
+}
+
+test "plugin evaluator registration validates the definition" {
+    let s = pe_scene_with_box()
+    let bad: Vec<str> = [
+        // unknown op
+        pe_evaluator("\"inputs\":{},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":{\"op\":\"exec\",\"args\":[]}}}"),
+        // undeclared input
+        pe_evaluator("\"inputs\":{},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":{\"op\":\"input\",\"name\":\"nope\"}}}"),
+        // unknown scene field
+        pe_evaluator("\"inputs\":{},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":{\"op\":\"scene\",\"field\":\"passwords\"}}}"),
+        // bad schema type
+        pe_evaluator("\"inputs\":{\"x\":{\"type\":\"function\"}},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":{\"op\":\"const\",\"value\":1}}}"),
+        // min above max
+        pe_evaluator("\"inputs\":{\"x\":{\"type\":\"number\",\"min\":5,\"max\":1}},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":{\"op\":\"const\",\"value\":1}}}"),
+        // invalid default
+        pe_evaluator("\"inputs\":{\"x\":{\"type\":\"number\",\"max\":1,\"default\":9}},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":{\"op\":\"const\",\"value\":1}}}"),
+        // wrong format
+        "{\"format\":\"blood-plugin-evaluator/99\",\"schema\":1,\"inputs\":{},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":{\"op\":\"const\",\"value\":1}}}}",
+        // future evaluator schema
+        "{\"format\":\"blood-plugin-evaluator/1\",\"schema\":99,\"inputs\":{},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":{\"op\":\"const\",\"value\":1}}}}",
+        // no outputs
+        pe_evaluator("\"inputs\":{},\"outputs\":{}")
+    ]
+    for i in 0..bad.len() {
+        let rejected = pe_register(mut s, "bad${i}.plugin", "[\"read_scene\"]", bad[i].clone())
+        assert rejected.contains("\"error\"")
+        assert s.plugin_find("bad${i}.plugin").is_none()
+    }
+    // plugin.data cannot smuggle an invalid evaluator in either.
+    assert !pe_register(mut s, "plain.plugin", "[]",
+        pe_evaluator("\"inputs\":{},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":{\"op\":\"const\",\"value\":1}}}")).contains("\"error\"")
+    let smuggled = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"plugin.data\",\"params\":{\"expected_revision\":${s.revision()},\"name\":\"plain.plugin\",\"key\":\"evaluator\",\"value\":{\"format\":\"nope\"}}}")
+    assert smuggled.contains("\"error\"")
+    let still = s.plugin_evaluate("plain.plugin", Json.Object([]), 0)
+    assert still.ok
+}
+
+test "plugin evaluator select reads only the taken branch" {
+    let s = pe_scene_with_box()
+    assert !pe_register(mut s, "branch.plugin", "[\"read_scene\"]", pe_evaluator(
+        "\"inputs\":{\"flag\":{\"type\":\"boolean\",\"required\":true}},\"outputs\":{\"out\":{\"type\":\"number\",\"expr\":{\"op\":\"select\",\"args\":[{\"op\":\"input\",\"name\":\"flag\"},{\"op\":\"const\",\"value\":1},{\"op\":\"fail\",\"message\":\"untaken\"}]}}}")).contains("\"error\"")
+    let taken = s.plugin_evaluate("branch.plugin",
+        json_parse("{\"flag\":true}") ?? Json.Object([]), 0)
+    assert taken.ok
+    let other = s.plugin_evaluate("branch.plugin",
+        json_parse("{\"flag\":false}") ?? Json.Object([]), 0)
+    assert !other.ok && other.error_kind == "plugin_failure"
+}
+
+test "plugin evaluator persists through authored project round trip" {
+    let s = pe_scene_with_box()
+    assert !pe_register(mut s, "persist.plugin", "[\"read_scene\"]", pe_evaluator(
+        "\"inputs\":{\"gain\":{\"type\":\"number\",\"required\":true}},\"outputs\":{\"scaled\":{\"type\":\"number\",\"expr\":{\"op\":\"mul\",\"args\":[{\"op\":\"input\",\"name\":\"gain\"},{\"op\":\"scene\",\"field\":\"object_count\"}]}}}")).contains("\"error\"")
+    let saved = s.project_save(.None, 1, 24)
+    assert saved.ok
+    let reopened = Scene.new()
+    let opened = reopened.project_open(0, saved.text.clone())
+    assert opened.ok && opened.quarantined == 0 && opened.migrated == 0
+    let result = reopened.plugin_evaluate("persist.plugin",
+        json_parse("{\"gain\":3}") ?? Json.Object([]), 0)
+    assert result.ok
+    assert result.outputs.encode().contains("\"scaled\":3")
+}
+
+test "schema zero plugin record migrates on open" {
+    let document = pe_document_with_plugins(
+        "[{\"type\":\"plugin\",\"schema\":1,\"id\":0,\"name\":\"legacy.plugin\",\"plugin_schema\":0}]", "")
+    let live = pe_scene_with_box()
+    let opened = live.project_open(live.revision(), document.clone())
+    assert opened.ok
+    assert opened.migrated == 1 && opened.quarantined == 0
+    assert opened.diagnostics.len() == 1
+    assert opened.diagnostics[0].contains("migrated from schema 0")
+    assert live.plugin_count() == 1
+    if live.plugin_find("legacy.plugin") is .Some(index) {
+        assert live.plugins[index].schema == 1
+        assert live.plugins[index].capabilities.len() == 0
+    } else { assert false }
+    // Migrated record re-saves as schema 1 and reopens clean.
+    let resaved = live.project_save(.None, 1, 24)
+    assert resaved.ok
+    let again = Scene.new()
+    let reopened = again.project_open(0, resaved.text)
+    assert reopened.ok && reopened.migrated == 0
+}
+
+test "unsupported plugin records reject strict and quarantine in recovery" {
+    let good = "{\"type\":\"plugin\",\"schema\":1,\"id\":0,\"name\":\"good.plugin\",\"version\":\"0.0.0\",\"plugin_schema\":1,\"capabilities\":[\"read_scene\"],\"data\":{\"evaluator\":{\"format\":\"blood-plugin-evaluator/1\",\"schema\":1,\"inputs\":{},\"outputs\":{\"count\":{\"type\":\"number\",\"expr\":{\"op\":\"scene\",\"field\":\"object_count\"}}}}}}"
+    let cases: Vec<str> = [
+        // future plugin schema
+        "{\"type\":\"plugin\",\"schema\":1,\"id\":1,\"name\":\"future.plugin\",\"version\":\"9.0\",\"plugin_schema\":99,\"capabilities\":[],\"data\":{}}",
+        // unknown capability
+        "{\"type\":\"plugin\",\"schema\":1,\"id\":1,\"name\":\"root.plugin\",\"version\":\"1.0\",\"plugin_schema\":1,\"capabilities\":[\"filesystem\"],\"data\":{}}",
+        // duplicate name
+        "{\"type\":\"plugin\",\"schema\":1,\"id\":1,\"name\":\"good.plugin\",\"version\":\"1.0\",\"plugin_schema\":1,\"capabilities\":[],\"data\":{}}",
+        // malformed evaluator
+        "{\"type\":\"plugin\",\"schema\":1,\"id\":1,\"name\":\"broken.plugin\",\"version\":\"1.0\",\"plugin_schema\":1,\"capabilities\":[],\"data\":{\"evaluator\":{\"format\":\"nope\"}}}"
+    ]
+    for bad in cases {
+        let document = pe_document_with_plugins("[${good},${bad}]", "")
+        // Strict: whole open rejects, live scene untouched.
+        let live = pe_scene_with_box()
+        let revision_before = live.revision()
+        let strict = live.project_open(live.revision(), document.clone())
+        assert !strict.ok
+        assert strict.diagnostics.len() == 1
+        assert strict.diagnostics[0].contains("scene.plugins[1]")
+        assert live.revision() == revision_before
+        assert live.plugin_count() == 0
+        // Recovery: good record loads, bad one quarantines by name.
+        let recovered = live.project_open_recovery(live.revision(), document.clone())
+        assert recovered.ok
+        assert recovered.quarantined == 1
+        assert recovered.diagnostics.len() == 1
+        assert recovered.diagnostics[0].contains("quarantined")
+        assert live.plugin_count() == 1
+        let result = live.plugin_evaluate("good.plugin", Json.Object([]), 0)
+        assert result.ok
+        // Protocol surface reports the same diagnostics.
+        let via_protocol = Scene.new()
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"project.open\",\"params\":{\"expected_revision\":0,\"recovery\":true,\"data\":${Json.Text(document.clone()).encode()}}}"
+        let response = protocol_dispatch(mut via_protocol, line)
+        assert !response.contains("\"error\"")
+        assert response.contains("\"quarantined\":1")
+        assert response.contains("quarantined unsupported plugin record")
+    }
+}
+
+test "unknown record collection rejects strict and quarantines in recovery" {
+    let document = pe_document_with_plugins("[]", "[{\"type\":\"future_asset\",\"id\":0}]")
+    let live = pe_scene_with_box()
+    let revision_before = live.revision()
+    let strict = live.project_open(live.revision(), document.clone())
+    assert !strict.ok
+    assert live.revision() == revision_before
+    let recovered = live.project_open_recovery(live.revision(), document.clone())
+    assert recovered.ok
+    assert recovered.quarantined == 1
+    assert recovered.diagnostics[0].contains("scene.future_assets")
+    assert live.object_count() == 1
+}
+
+test "recovery open still rejects structural corruption atomically" {
+    let document = pe_document_with_plugins(
+        "[{\"type\":\"plugin\",\"schema\":1,\"id\":0,\"name\":\"future.plugin\",\"version\":\"9.0\",\"plugin_schema\":99,\"capabilities\":[],\"data\":{}}]", "")
+    // Corrupt the payload without fixing the digest.
+    let corrupt = document.replace("\"objects\":[{", "\"objects\":[{\"broken\":")
+    let live = pe_scene_with_box()
+    let revision_before = live.revision()
+    let recovered = live.project_open_recovery(live.revision(), corrupt)
+    assert !recovered.ok
+    assert live.revision() == revision_before
+    assert live.plugin_count() == 0
+}
