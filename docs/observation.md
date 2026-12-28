@@ -110,3 +110,4 @@ per-pixel arrays are sent.
   #169 work.
 - No deltas or hierarchical lookup yet (#397), no surroundings or
   proportion measurement yet (#399).
+
