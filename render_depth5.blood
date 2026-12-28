@@ -1,0 +1,400 @@
+namespace spatial
+
+// M16 rendering depth slice 5 (issue #159): the named next step
+// is validating rolling shutter in GI and quantifying convergence
+// and flicker. Earlier slices built the mechanisms (per-row GI
+// readout in camera3.blood, variance/standard-error reporting in
+// gi.blood, bilateral denoising in render_depth3.blood, HDR
+// round-trips in gi.blood); this slice measures them together in
+// one deterministic report an agent can gate a delivery on:
+//
+// - Convergence ladder: GI path-sample counts measured against a
+//   fixed high-path reference (same scene/camera/lights/seed):
+//   RMSE/mean/max linear-RGB error, mean/max standard error,
+//   rays traced per point, a least-squares log-log convergence
+//   exponent (Monte Carlo error should fall near paths^-0.5)
+//   and the first-to-last standard-error ratio.
+// - Rolling-shutter GI validation: zero readout with identical
+//   start/end cameras must reproduce the global-shutter physical
+//   GI frame; row-band assembly (the job path) must reproduce
+//   the one-shot rolling frame; both are exactness checks, not
+//   tolerances. The authored readout/end camera is then measured
+//   against global shutter as skew evidence (identity-mismatch
+//   pixels and mean absolute radiance delta), which is expected
+//   to be nonzero exactly when the readout actually moves the
+//   capture. Flare is stripped for the band comparison because
+//   job bands apply flare once at assembly, by design.
+// - Flicker: consecutive frames differing only by sampling seed
+//   (the Monte Carlo component of temporal flicker on a static
+//   shot): adjacent-frame RMSE/max delta, exposure drift of the
+//   mean luminance, and the same quantities after denoising,
+//   plus raw and denoised bias (RMSE against the reference) so
+//   a flicker reduction bought with bias is visible as such.
+// - Delivery checks: component reconstruction error
+//   (diffuse+specular+emission+volume vs beauty), invalid
+//   radiance count, and Radiance .hdr / OpenEXR round-trip error
+//   of the reference frame.
+//
+// Pass is judged against RenderQualityTolerances.delivery();
+// every measured number is reported whether it passes or not.
+
+pub fn render_quality_version() -> str { "m16-render-quality/1" }
+
+@derive(Copy)
+pub struct RenderQualityTolerances {
+    /// RMSE of the largest ladder point vs the reference.
+    pub max_rmse: f64
+    /// Adjacent-frame (seed) flicker RMSE, raw.
+    pub max_flicker_rmse: f64
+    /// Relative mean-luminance drift across flicker frames.
+    pub max_exposure_drift: f64
+    /// Component reconstruction error ceiling.
+    pub max_reconstruction_error: f64
+    /// Radiance RGBE round-trip relative error ceiling
+    /// (8-bit shared-exponent mantissa is ~0.4% per step).
+    pub max_hdr_rel_error: f64
+    /// OpenEXR float round-trip relative error ceiling.
+    pub max_exr_rel_error: f64
+}
+
+pub fn RenderQualityTolerances.delivery() -> RenderQualityTolerances {
+    RenderQualityTolerances {
+        max_rmse: 0.05
+        max_flicker_rmse: 0.1
+        max_exposure_drift: 0.05
+        max_reconstruction_error: 0.000001
+        max_hdr_rel_error: 0.01
+        max_exr_rel_error: 0.000001
+    }
+}
+
+pub fn RenderQualityTolerances.valid(t: RenderQualityTolerances) -> bool {
+    t.max_rmse.is_finite() && t.max_rmse >= 0.0
+        && t.max_flicker_rmse.is_finite() && t.max_flicker_rmse >= 0.0
+        && t.max_exposure_drift.is_finite() && t.max_exposure_drift >= 0.0
+        && t.max_reconstruction_error.is_finite() && t.max_reconstruction_error >= 0.0
+        && t.max_hdr_rel_error.is_finite() && t.max_hdr_rel_error >= 0.0
+        && t.max_exr_rel_error.is_finite() && t.max_exr_rel_error >= 0.0
+}
+
+@derive(Copy)
+pub struct RenderQualityPoint {
+    pub path_samples: u64
+    pub mean_rgb: Vec3
+    pub mean_variance: f64
+    pub mean_standard_error: f64
+    pub max_standard_error: f64
+    pub rmse_vs_reference: f64
+    pub mean_abs_vs_reference: f64
+    pub max_abs_vs_reference: f64
+    pub rays_traced: u64
+}
+
+pub struct RenderQualityReport {
+    pub width: u64
+    pub height: u64
+    pub seed: u64
+    pub bounces: u64
+    pub reference_paths: u64
+    pub points: Vec<RenderQualityPoint>
+    /// Least-squares slope of log(RMSE) vs log(paths); Monte
+    /// Carlo convergence is near -0.5. 0 when fewer than two
+    /// ladder points have nonzero error (already exact).
+    pub convergence_exponent: f64
+    /// Mean standard error, first ladder point / last.
+    pub standard_error_ratio: f64
+    /// Rolling-shutter exactness: zero readout vs global shutter.
+    pub rolling_zero_max_error: f64
+    pub rolling_zero_identity_mismatches: u64
+    /// Row-band assembly vs one-shot rolling frame.
+    pub rolling_band_max_error: f64
+    pub rolling_band_identity_mismatches: u64
+    /// Authored readout/end camera vs global shutter (skew
+    /// evidence; nonzero when the readout moves the capture).
+    pub rolling_skew_pixels: u64
+    pub rolling_mean_abs_delta: f64
+    pub rolling_max_abs_delta: f64
+    /// Seed-flicker over consecutive static frames.
+    pub flicker_frames: u64
+    pub flicker_rmse: f64
+    pub flicker_max_abs: f64
+    pub exposure_drift: f64
+    pub denoised_flicker_rmse: f64
+    /// Bias bought by denoising: frame-0 RMSE vs the reference,
+    /// raw and denoised.
+    pub raw_bias_rmse: f64
+    pub denoised_bias_rmse: f64
+    pub denoise_mean_abs_change: f64
+    /// Delivery checks on the reference frame.
+    pub reconstruction_error: f64
+    pub invalid_pixels: u64
+    pub hdr_max_rel_error: f64
+    pub exr_max_rel_error: f64
+    pub reference_digest: u64
+    pub pass: bool
+}
+
+fn rq_luminance(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+fn rq_invalid(c: Vec3) -> bool {
+    !c.x.is_finite() || !c.y.is_finite() || !c.z.is_finite()
+        || c.x < 0.0 || c.y < 0.0 || c.z < 0.0
+}
+
+/// (rmse, mean_abs, max_abs, identity_mismatches) of beauty RGB
+/// between two same-shape GI images; .None on shape mismatch.
+pub fn gi_image_error(a: GiImage, b: GiImage) -> Option<(f64, f64, f64, u64)> {
+    if a.image.width != b.image.width || a.image.height != b.image.height
+        || a.image.pixels.len() != b.image.pixels.len() || a.image.pixels.len() == 0 {
+        return .None
+    }
+    let squared: f64 = 0.0
+    let absolute: f64 = 0.0
+    let maximum: f64 = 0.0
+    let identity: u64 = 0
+    for i in 0..a.image.pixels.len() {
+        let pa = a.image.pixels[i]
+        let pb = b.image.pixels[i]
+        if pa.valid != pb.valid || (pa.valid && pa.object != pb.object) {
+            identity += 1
+        }
+        let dx = (pa.rgb.x - pb.rgb.x).abs()
+        let dy = (pa.rgb.y - pb.rgb.y).abs()
+        let dz = (pa.rgb.z - pb.rgb.z).abs()
+        squared += dx * dx + dy * dy + dz * dz
+        absolute += dx + dy + dz
+        maximum = maximum.max(dx).max(dy).max(dz)
+    }
+    let channels = (a.image.pixels.len() * 3).to_f64()
+    .Some(((squared / channels).sqrt(), absolute / channels, maximum, identity))
+}
+
+fn rq_digest(image: GiImage) -> u64 {
+    let digest = 1469598103934665603u64
+    for i in 0..image.image.pixels.len() {
+        let p = image.image.pixels[i]
+        digest = (digest ^ (p.rgb.x * 1000000000.0).to_u64()).wrapping_mul(1099511628211u64)
+        digest = (digest ^ (p.rgb.y * 1000000000.0).to_u64()).wrapping_mul(1099511628211u64)
+        digest = (digest ^ (p.rgb.z * 1000000000.0).to_u64()).wrapping_mul(1099511628211u64)
+        digest = (digest ^ if p.valid { p.object + 1 } else { 0 }).wrapping_mul(1099511628211u64)
+    }
+    digest
+}
+
+fn rq_hdr_rel_error(image: GiImage, exr: bool) -> Option<f64> {
+    let bytes = if exr { image.image.exr_bytes() } else { image.image.hdr_bytes() } ?? return .None
+    let decoded = if exr { exr_decode(bytes) } else { hdr_decode(bytes) } ?? return .None
+    if decoded.width != image.image.width || decoded.height != image.image.height
+        || decoded.pixels.len() != image.image.pixels.len() {
+        return .None
+    }
+    let maximum: f64 = 0.0
+    for i in 0..decoded.pixels.len() {
+        let want = image.image.pixels[i].rgb
+        let got = decoded.pixels[i]
+        maximum = maximum.max((got.x - want.x).abs() / want.x.abs().max(1.0))
+        maximum = maximum.max((got.y - want.y).abs() / want.y.abs().max(1.0))
+        maximum = maximum.max((got.z - want.z).abs() / want.z.abs().max(1.0))
+    }
+    .Some(maximum)
+}
+
+/// Full M16 slice-5 quality measurement. `gi.path_samples` is
+/// replaced per ladder point / reference; flicker frames use the
+/// largest ladder count with seeds seed, seed+1, ...; rolling
+/// checks use that same count. Bounded by the caller: total work
+/// is roughly (reference + sum(ladder) + frames*largest +
+/// 4*largest) paths per pixel.
+pub fn Scene.render_quality(s: Scene, start: PhysicalCamera, end: PhysicalCamera, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, readout_s: f64, ladder: Vec<u64>, reference_paths: u64, flicker_frames: u64, denoise: DenoiseSettings, tolerances: RenderQualityTolerances) -> Option<RenderQualityReport> {
+    if !start.valid() || !end.valid() || !settings.valid() || !gi.valid() || !gi.enabled
+        || !denoise.valid() || !tolerances.valid() {
+        return .None
+    }
+    if !readout_s.is_finite() || readout_s < 0.0 || readout_s > 3600.0 { return .None }
+    if ladder.len() == 0 || ladder.len() > 8 { return .None }
+    for i in 0..ladder.len() {
+        if ladder[i] == 0 || ladder[i] > 256 { return .None }
+        if i > 0 && ladder[i] <= ladder[i - 1] { return .None }
+    }
+    let largest = ladder[ladder.len() - 1]
+    if reference_paths < largest || reference_paths > 1024 { return .None }
+    if flicker_frames < 2 || flicker_frames > 8 { return .None }
+    for i in 0..portals.len() {
+        if !portals[i].valid() { return .None }
+    }
+    let reference_gi = gi
+    reference_gi.path_samples = reference_paths
+    let reference = s.render_image_gi_physical(start, 1, lights, settings, reference_gi, portals) ?? return .None
+    // Convergence ladder.
+    let points: Vec<RenderQualityPoint> = []
+    for i in 0..ladder.len() {
+        let point_gi = gi
+        point_gi.path_samples = ladder[i]
+        let image = s.render_image_gi_physical(start, 1, lights, settings, point_gi, portals) ?? return .None
+        let error = gi_image_error(image, reference) ?? return .None
+        let stats = image.stats()
+        let max_se: f64 = 0.0
+        for j in 0..image.variance.len() {
+            let used = if j < image.sample_counts.len() && image.sample_counts[j] > 0 { image.sample_counts[j] } else { image.paths_per_pixel }
+            if used > 0 {
+                max_se = max_se.max((image.variance[j] / used.to_f64()).sqrt())
+            }
+        }
+        points.push(RenderQualityPoint {
+            path_samples: ladder[i]
+            mean_rgb: stats.mean_rgb
+            mean_variance: stats.mean_variance
+            mean_standard_error: stats.mean_standard_error
+            max_standard_error: max_se
+            rmse_vs_reference: error.0
+            mean_abs_vs_reference: error.1
+            max_abs_vs_reference: error.2
+            rays_traced: image.rays_traced
+        })
+    }
+    // Log-log convergence exponent (least squares, nonzero RMSE).
+    let exponent: f64 = 0.0
+    {
+        let n: f64 = 0.0
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let sxx: f64 = 0.0
+        let sxy: f64 = 0.0
+        for i in 0..points.len() {
+            if points[i].rmse_vs_reference > 0.0 {
+                let x = points[i].path_samples.to_f64().ln()
+                let y = points[i].rmse_vs_reference.ln()
+                n += 1.0
+                sx += x
+                sy += y
+                sxx += x * x
+                sxy += x * y
+            }
+        }
+        let denom = n * sxx - sx * sx
+        if n >= 2.0 && denom != 0.0 {
+            exponent = (n * sxy - sx * sy) / denom
+        }
+    }
+    let se_ratio = if points[points.len() - 1].mean_standard_error > 0.0 {
+        points[0].mean_standard_error / points[points.len() - 1].mean_standard_error
+    } else { 0.0 }
+    // Rolling-shutter GI validation at the largest ladder count.
+    let rolling_gi = gi
+    rolling_gi.path_samples = largest
+    let global = s.render_image_gi_physical(start, 1, lights, settings, rolling_gi, portals) ?? return .None
+    let zero = s.render_rolling_shutter_gi_animated(start, start, 0.0, 0.0, .None, [], [], 1, lights, settings, rolling_gi, portals) ?? return .None
+    let zero_error = gi_image_error(zero, global) ?? return .None
+    let rolling = s.render_rolling_shutter_gi_animated(start, end, 0.0, readout_s, .None, [], [], 1, lights, settings, rolling_gi, portals) ?? return .None
+    let skew = gi_image_error(rolling, global) ?? return .None
+    // Band assembly vs one-shot, flare stripped on both sides
+    // (bands apply flare once at assembly by design).
+    let plain_start = start
+    plain_start.flare_strength = 0.0
+    let plain_end = end
+    plain_end.flare_strength = 0.0
+    let plain_rolling = s.render_rolling_shutter_gi_animated(plain_start, plain_end, 0.0, readout_s, .None, [], [], 1, lights, settings, rolling_gi, portals) ?? return .None
+    let mid = settings.height / 2
+    let top = s.render_camera_output_gi_rows(plain_start, 6, 0.0, plain_start.focus_distance_m, plain_end, 0.0, readout_s, .None, [], [], 1, lights, settings, rolling_gi, portals, 0, mid) ?? return .None
+    let bottom = s.render_camera_output_gi_rows(plain_start, 6, 0.0, plain_start.focus_distance_m, plain_end, 0.0, readout_s, .None, [], [], 1, lights, settings, rolling_gi, portals, mid, settings.height) ?? return .None
+    let banded = compose_gi_vertical(top, bottom) ?? return .None
+    let band_error = gi_image_error(banded, plain_rolling) ?? return .None
+    // Seed flicker + denoised flicker/bias.
+    let flicker_squared: f64 = 0.0
+    let flicker_max: f64 = 0.0
+    let denoised_squared: f64 = 0.0
+    let pairs: u64 = 0
+    let mean_lum_min: f64 = 0.0
+    let mean_lum_max: f64 = 0.0
+    let mean_lum_sum: f64 = 0.0
+    let raw_bias: f64 = 0.0
+    let denoised_bias: f64 = 0.0
+    let denoise_change: f64 = 0.0
+    let previous: Option<GiImage> = .None
+    let previous_denoised: Option<GiImage> = .None
+    for frame in 0..flicker_frames {
+        let frame_settings = settings
+        frame_settings.seed = settings.seed + frame
+        let image = s.render_image_gi_physical(start, 1, lights, frame_settings, rolling_gi, portals) ?? return .None
+        let denoised = image.clone().denoise(denoise) ?? return .None
+        let mean_lum = rq_luminance(image.stats().mean_rgb)
+        if frame == 0 {
+            mean_lum_min = mean_lum
+            mean_lum_max = mean_lum
+            raw_bias = (gi_image_error(image, reference) ?? return .None).0
+            denoised_bias = (gi_image_error(denoised.gi, reference) ?? return .None).0
+            denoise_change = denoised.mean_abs_change
+        } else {
+            mean_lum_min = mean_lum_min.min(mean_lum)
+            mean_lum_max = mean_lum_max.max(mean_lum)
+        }
+        mean_lum_sum += mean_lum
+        if previous is .Some(prev) {
+            let delta = gi_image_error(image.clone(), prev) ?? return .None
+            flicker_squared += delta.0 * delta.0
+            flicker_max = flicker_max.max(delta.2)
+            pairs += 1
+        }
+        if previous_denoised is .Some(prev) {
+            let delta = gi_image_error(denoised.gi.clone(), prev) ?? return .None
+            denoised_squared += delta.0 * delta.0
+        }
+        previous = .Some(image)
+        previous_denoised = .Some(denoised.gi)
+    }
+    let flicker_rmse = if pairs > 0 { (flicker_squared / pairs.to_f64()).sqrt() } else { 0.0 }
+    let denoised_flicker_rmse = if pairs > 0 { (denoised_squared / pairs.to_f64()).sqrt() } else { 0.0 }
+    let mean_lum = mean_lum_sum / flicker_frames.to_f64()
+    let exposure_drift = if mean_lum > 0.0 { (mean_lum_max - mean_lum_min) / mean_lum } else { 0.0 }
+    // Delivery checks on the reference.
+    let invalid: u64 = 0
+    for i in 0..reference.image.pixels.len() {
+        if rq_invalid(reference.image.pixels[i].rgb) { invalid += 1 }
+    }
+    let reconstruction = reference.stats().reconstruction_error
+    let hdr_error = rq_hdr_rel_error(reference, false) ?? return .None
+    let exr_error = rq_hdr_rel_error(reference, true) ?? return .None
+    let last = points[points.len() - 1]
+    let pass = zero_error.2 <= 0.000000001 && zero_error.3 == 0
+        && band_error.2 <= 0.000000001 && band_error.3 == 0
+        && last.rmse_vs_reference <= tolerances.max_rmse
+        && flicker_rmse <= tolerances.max_flicker_rmse
+        && exposure_drift <= tolerances.max_exposure_drift
+        && reconstruction <= tolerances.max_reconstruction_error
+        && invalid == 0
+        && hdr_error <= tolerances.max_hdr_rel_error
+        && exr_error <= tolerances.max_exr_rel_error
+    .Some(RenderQualityReport {
+        width: settings.width
+        height: settings.height
+        seed: settings.seed
+        bounces: gi.bounces
+        reference_paths: reference_paths
+        points: points
+        convergence_exponent: exponent
+        standard_error_ratio: se_ratio
+        rolling_zero_max_error: zero_error.2
+        rolling_zero_identity_mismatches: zero_error.3
+        rolling_band_max_error: band_error.2
+        rolling_band_identity_mismatches: band_error.3
+        rolling_skew_pixels: skew.3
+        rolling_mean_abs_delta: skew.1
+        rolling_max_abs_delta: skew.2
+        flicker_frames: flicker_frames
+        flicker_rmse: flicker_rmse
+        flicker_max_abs: flicker_max
+        exposure_drift: exposure_drift
+        denoised_flicker_rmse: denoised_flicker_rmse
+        raw_bias_rmse: raw_bias
+        denoised_bias_rmse: denoised_bias
+        denoise_mean_abs_change: denoise_change
+        reconstruction_error: reconstruction
+        invalid_pixels: invalid
+        hdr_max_rel_error: hdr_error
+        exr_max_rel_error: exr_error
+        reference_digest: rq_digest(reference)
+        pass: pass
+    })
+}

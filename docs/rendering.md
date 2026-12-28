@@ -241,6 +241,54 @@ path), per-channel fault injection, invalid-radiance diagnosis and
 convergence monotonicity. Independent visual review and
 dedicated-hardware p95 / error-vs-elapsed benchmarks remain open.
 
+## Render quality measurement (M16 slice 5, #159)
+
+`render.quality` (native `Scene.render_quality`, format
+`m16-render-quality/1`) measures the mechanisms earlier slices
+built, in one deterministic read-only report:
+
+- **Convergence ladder**: GI path counts (default 4/16/64)
+  against a fixed high-path reference (default 256) at the same
+  scene/camera/lights/seed: RMSE/mean/max linear-RGB error,
+  mean/max standard error, rays traced, the log-log convergence
+  exponent (Monte Carlo error falls near paths^-0.5) and the
+  first-to-last standard-error ratio.
+- **Rolling-shutter GI validation**: zero readout with identical
+  start/end cameras must reproduce the global-shutter physical
+  GI frame exactly, and row-band assembly (the job path, flare
+  stripped on both sides because bands apply flare once at
+  assembly) must reproduce the one-shot rolling frame exactly.
+  The authored readout/end camera is measured against global
+  shutter as skew evidence (identity-mismatch pixels, mean/max
+  radiance delta), nonzero exactly when the readout moves the
+  capture.
+- **Flicker**: consecutive static frames differing only by
+  sampling seed quantify the Monte Carlo component of temporal
+  flicker: adjacent-frame RMSE/max delta, relative exposure
+  drift of mean luminance, denoised flicker, and raw vs denoised
+  bias against the reference, so flicker reduction bought with
+  bias stays visible.
+- **Delivery checks**: component reconstruction error
+  (diffuse+specular+emission+volume vs beauty), invalid-radiance
+  count, and Radiance .hdr / OpenEXR round-trip relative error
+  of the reference frame.
+
+`pass` gates on `RenderQualityTolerances.delivery()` (largest
+ladder RMSE <= 0.05, raw flicker RMSE <= 0.1, exposure drift
+<= 0.05, reconstruction <= 1e-6, no invalid pixels, .hdr
+<= 0.01, EXR <= 1e-6, rolling exactness); the first three are
+protocol-overridable. Every number is reported whether it
+passes or not. Protocol bounds: width/height 1..256, samples
+1..4, ladder strictly increasing 1..256 (max 8), reference at
+least the largest ladder count and <= 1024, flicker frames
+2..8, total path work
+width*height*samples*(reference + sum(ladder) +
+(flicker_frames+4)*largest) <= 8388608. Native callers may also
+pass GI portals; the protocol operation does not expose them
+yet. Seed flicker measures sampling noise on a static shot, not
+animated-content flicker; independent visual review and
+dedicated-hardware p95 remain open for #159 acceptance.
+
 ## Conventions
 
 - Right-handed, Y up, meters. Camera looks down its local −Z.
