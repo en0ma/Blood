@@ -1,0 +1,389 @@
+namespace spatial
+
+// B07 native previews and pixel-to-surface picking (#398).
+//
+// A preview is a rendered frame plus an explicit display mapping:
+// a source crop rectangle (in source-frame pixels) shown at a display
+// resolution. Picking inverts that mapping exactly, so a pixel in a
+// zoom crop or a resized preview resolves to the same chief ray as
+// the corresponding source-frame pixel. Distortion is handled by
+// generating the chief/sample rays through PhysicalCamera.ray, which
+// undistorts the lens model; the plain RenderCamera path covers
+// perspective and orthographic cameras.
+//
+// Attribution honesty: the chief ray (display-pixel center) decides
+// the reported hit. A stratified sample grid across the display
+// pixel footprint measures coverage and contributor spread. When
+// samples disagree (silhouette/antialiased edge, chief background
+// with positive coverage) or the chief surface transmits light, the
+// result is marked ambiguous and the contributors are reported
+// instead of pretending one surface owns the pixel. Chief-ray
+// identity is geometric; shading contributors (reflection, GI,
+// transmission paths) are not claimed.
+
+@derive(Copy)
+pub struct PreviewCrop {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+pub fn PreviewCrop.full(width: u64, height: u64) -> PreviewCrop {
+    PreviewCrop { x: 0, y: 0, width: width, height: height }
+}
+
+pub fn PreviewCrop.valid(crop: PreviewCrop, frame_width: u64, frame_height: u64) -> bool {
+    crop.width > 0 && crop.height > 0
+        && crop.x + crop.width <= frame_width
+        && crop.y + crop.height <= frame_height
+}
+
+/// Map a display pixel (integer indices; the pixel center is at
+/// index + 0.5 in corner-origin coordinates) to source-frame
+/// corner-origin coordinates through crop + resize.
+pub fn preview_display_to_source(crop: PreviewCrop, display_width: u64, display_height: u64, display_x: f64, display_y: f64) -> (f64, f64) {
+    let u = crop.x.to_f64() + (display_x + 0.5) * crop.width.to_f64() / display_width.to_f64()
+    let v = crop.y.to_f64() + (display_y + 0.5) * crop.height.to_f64() / display_height.to_f64()
+    (u, v)
+}
+
+/// Inverse of preview_display_to_source: source corner-origin
+/// coordinates to display pixel indices (fractional).
+pub fn preview_source_to_display(crop: PreviewCrop, display_width: u64, display_height: u64, source_u: f64, source_v: f64) -> (f64, f64) {
+    let x = (source_u - crop.x.to_f64()) * display_width.to_f64() / crop.width.to_f64() - 0.5
+    let y = (source_v - crop.y.to_f64()) * display_height.to_f64() / crop.height.to_f64() - 0.5
+    (x, y)
+}
+
+@derive(Copy)
+pub struct PickContributor {
+    /// Authored object ID, -1 for background samples.
+    pub object: i64
+    /// Evaluated face index, -1 for background samples.
+    pub face: i64
+    pub samples: u64
+    pub share: f64
+}
+
+pub struct PickResult {
+    /// 0 background, 1 hit, 2 ambiguous hit, 3 ambiguous background
+    /// (chief ray missed, samples hit geometry).
+    pub state: u64
+    pub ambiguous: bool
+    pub chief_hit: bool
+    pub object: i64
+    /// Linked-instance geometry source, -1 when the picked object
+    /// owns its geometry (or on background).
+    pub instance_source: i64
+    pub face: i64
+    pub material: i64
+    pub barycentric_u: f64
+    pub barycentric_v: f64
+    pub world_point: Vec3
+    pub local_point: Vec3
+    pub uv: Option<Uv>
+    pub normal: Vec3
+    pub geometric_normal: Vec3
+    /// Chief-ray distance in meters (0 on background).
+    pub distance: f64
+    /// Camera-axis depth in meters (0 on background).
+    pub axial_depth: f64
+    /// Fraction of footprint samples hitting geometry.
+    pub coverage: f64
+    pub sample_count: u64
+    pub hit_samples: u64
+    pub contributors: Vec<PickContributor>
+    /// Chief material transmits light: the pixel also shows what is
+    /// behind, reported separately, never merged into the chief hit.
+    pub transparent: bool
+    pub behind_object: i64
+    pub behind_face: i64
+    pub behind_distance: f64
+    /// Source-frame corner-origin coordinates of the chief ray and
+    /// the display pixel footprint in source pixels.
+    pub source_u: f64
+    pub source_v: f64
+    pub footprint_width: f64
+    pub footprint_height: f64
+}
+
+pub fn pick_state_background() -> u64 { 0 }
+pub fn pick_state_hit() -> u64 { 1 }
+pub fn pick_state_ambiguous_hit() -> u64 { 2 }
+pub fn pick_state_ambiguous_background() -> u64 { 3 }
+
+fn pick_empty(source_u: f64, source_v: f64, footprint_width: f64, footprint_height: f64) -> PickResult {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    PickResult {
+        state: 0, ambiguous: false, chief_hit: false,
+        object: -1, instance_source: -1, face: -1, material: -1,
+        barycentric_u: 0.0, barycentric_v: 0.0,
+        world_point: zero, local_point: zero, uv: .None,
+        normal: zero, geometric_normal: zero,
+        distance: 0.0, axial_depth: 0.0, coverage: 0.0,
+        sample_count: 0, hit_samples: 0, contributors: [],
+        transparent: false, behind_object: -1, behind_face: -1,
+        behind_distance: 0.0,
+        source_u: source_u, source_v: source_v,
+        footprint_width: footprint_width, footprint_height: footprint_height,
+    }
+}
+
+/// Shared pick core over pre-generated rays. rays[0] is the chief
+/// ray; the rest are footprint samples (chief included in coverage
+/// accounting by the caller passing it again is not needed: sample
+/// rays already cover the footprint, chief decides identity).
+fn pick_from_rays(s: Scene, chief: Ray, samples: Vec<Ray>, near: f64, far: f64, forward: Vec3, source_u: f64, source_v: f64, footprint_width: f64, footprint_height: f64) -> PickResult {
+    let result = pick_empty(source_u, source_v, footprint_width, footprint_height)
+    result.sample_count = samples.len()
+    // Footprint accounting + contributors.
+    for i in 0..samples.len() {
+        let object: i64 = -1
+        let face: i64 = -1
+        if s.trace_ray(samples[i], near, far) is .Some(hit) {
+            object = hit.object.to_i64()
+            face = hit.face.to_i64()
+            result.hit_samples += 1
+        }
+        let found = false
+        for j in 0..result.contributors.len() {
+            if result.contributors[j].object == object && result.contributors[j].face == face {
+                result.contributors[j].samples += 1
+                found = true
+            }
+        }
+        if !found {
+            result.contributors.push(PickContributor { object: object, face: face, samples: 1, share: 0.0 })
+        }
+    }
+    if result.sample_count > 0 {
+        result.coverage = result.hit_samples.to_f64() / result.sample_count.to_f64()
+        for j in 0..result.contributors.len() {
+            result.contributors[j].share = result.contributors[j].samples.to_f64() / result.sample_count.to_f64()
+        }
+    }
+    // Distinct geometric contributors (background excluded).
+    // Ambiguity is about which object owns the pixel: two faces of
+    // the same object (a triangle diagonal) are one owner.
+    let distinct: u64 = 0
+    for j in 0..result.contributors.len() {
+        if result.contributors[j].object >= 0 {
+            let seen = false
+            for k in 0..j {
+                if result.contributors[k].object == result.contributors[j].object {
+                    seen = true
+                }
+            }
+            if !seen { distinct += 1 }
+        }
+    }
+    if s.trace_ray(chief, near, far) is .Some(hit) {
+        result.chief_hit = true
+        result.object = hit.object.to_i64()
+        result.face = hit.face.to_i64()
+        result.barycentric_u = hit.hit.u
+        result.barycentric_v = hit.hit.v
+        result.world_point = hit.hit.point
+        result.distance = hit.hit.t
+        if forward.unit() is .Some(axis) {
+            result.axial_depth = hit.hit.point.sub(chief.origin).dot(axis)
+        }
+        if s.instance_source(hit.object) is .Some(source) {
+            result.instance_source = source.to_i64()
+        }
+        if s.face_material_id(hit.object, hit.face) is .Some(material) {
+            result.material = material.to_i64()
+            if s.transmission(material) is .Some(transmission) {
+                if transmission.amount > 0.0 { result.transparent = true }
+            }
+        }
+        if s.world(hit.object) is .Some(world) {
+            if world.inverse() is .Some(inverse) {
+                result.local_point = inverse.point(hit.hit.point)
+            }
+        }
+        if s.face_uv(hit.object, hit.face) is .Some(face_uv) {
+            let w = 1.0 - hit.hit.u - hit.hit.v
+            result.uv = .Some(Uv {
+                u: face_uv.a.u * w + face_uv.b.u * hit.hit.u + face_uv.c.u * hit.hit.v,
+                v: face_uv.a.v * w + face_uv.b.v * hit.hit.u + face_uv.c.v * hit.hit.v,
+            })
+        }
+        if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(normal) {
+            result.normal = normal
+        }
+        if s.geometric_normal(hit.object, hit.face) is .Some(normal) {
+            result.geometric_normal = normal
+            if result.normal.dot(result.normal) == 0.0 { result.normal = normal }
+        }
+        if result.transparent {
+            // What shows through: next surface past the chief hit.
+            if chief.direction.unit() is .Some(dir) {
+                // Skip the chief object's own far surfaces (glass
+                // back face): behind means the next other object.
+                let origin = hit.hit.point.add(dir.scale(0.000001))
+                let travelled = hit.hit.t + 0.000001
+                for _step in 0..8 {
+                    if s.trace_ray(Ray { origin: origin, direction: dir }, 0.0, far) is .Some(behind) {
+                        if behind.object != hit.object {
+                            result.behind_object = behind.object.to_i64()
+                            result.behind_face = behind.face.to_i64()
+                            result.behind_distance = travelled + behind.hit.t
+                            break
+                        }
+                        origin = behind.hit.point.add(dir.scale(0.000001))
+                        travelled += behind.hit.t + 0.000001
+                    } else { break }
+                }
+            }
+        }
+        result.ambiguous = distinct > 1 || result.coverage < 1.0 || result.transparent
+        result.state = if result.ambiguous { 2 } else { 1 }
+        return result
+    }
+    result.ambiguous = result.hit_samples > 0
+    result.state = if result.ambiguous { 3 } else { 0 }
+    result
+}
+
+fn pick_sample_offsets(grid: u64) -> Vec<(f64, f64)> {
+    // Stratified offsets in display-pixel units, centered on 0:
+    // grid 1 = pixel center only, grid 4 = 16 samples.
+    let out: Vec<(f64, f64)> = []
+    for gy in 0..grid {
+        for gx in 0..grid {
+            out.push(((gx.to_f64() + 0.5) / grid.to_f64() - 0.5,
+                      (gy.to_f64() + 0.5) / grid.to_f64() - 0.5))
+        }
+    }
+    out
+}
+
+fn pick_inputs_valid(frame_width: u64, frame_height: u64, crop: PreviewCrop, display_width: u64, display_height: u64, display_x: f64, display_y: f64, grid: u64) -> bool {
+    frame_width > 0 && frame_height > 0
+        && frame_width <= 4096 && frame_height <= 4096
+        && crop.valid(frame_width, frame_height)
+        && display_width > 0 && display_height > 0
+        && display_width <= 4096 && display_height <= 4096
+        && display_x.is_finite() && display_y.is_finite()
+        && display_x >= -0.5 && display_y >= -0.5
+        && display_x < display_width.to_f64() - 0.5
+        && display_y < display_height.to_f64() - 0.5
+        && grid >= 1 && grid <= 8
+}
+
+/// Pick through a plain perspective/orthographic camera preview.
+pub fn Scene.pick_preview(s: Scene, camera: RenderCamera, frame_width: u64, frame_height: u64, crop: PreviewCrop, display_width: u64, display_height: u64, display_x: f64, display_y: f64, grid: u64) -> Option<PickResult> {
+    if !camera.valid() || !pick_inputs_valid(frame_width, frame_height, crop, display_width, display_height, display_x, display_y, grid) {
+        return .None
+    }
+    let center = preview_display_to_source(crop, display_width, display_height, display_x, display_y)
+    let footprint_width = crop.width.to_f64() / display_width.to_f64()
+    let footprint_height = crop.height.to_f64() / display_height.to_f64()
+    if camera.ray(frame_width, frame_height, center.0, center.1) is .Some(chief) {
+        let rays: Vec<Ray> = []
+        for offset in pick_sample_offsets(grid) {
+            let u = center.0 + offset.0 * footprint_width
+            let v = center.1 + offset.1 * footprint_height
+            if camera.ray(frame_width, frame_height, u, v) is .Some(ray) {
+                rays.push(ray)
+            } else {
+                return .None
+            }
+        }
+        let forward = camera.target.sub(camera.eye)
+        return .Some(pick_from_rays(s, chief, rays, camera.near, camera.far, forward, center.0, center.1, footprint_width, footprint_height))
+    }
+    .None
+}
+
+/// Pick through a physical camera preview. Rays undistort the lens
+/// model, so a distorted display pixel resolves to the surface the
+/// rendered pixel actually shows.
+pub fn Scene.pick_preview_physical(s: Scene, camera: PhysicalCamera, frame_width: u64, frame_height: u64, crop: PreviewCrop, display_width: u64, display_height: u64, display_x: f64, display_y: f64, grid: u64) -> Option<PickResult> {
+    if !camera.valid() || !pick_inputs_valid(frame_width, frame_height, crop, display_width, display_height, display_x, display_y, grid) {
+        return .None
+    }
+    let center = preview_display_to_source(crop, display_width, display_height, display_x, display_y)
+    let footprint_width = crop.width.to_f64() / display_width.to_f64()
+    let footprint_height = crop.height.to_f64() / display_height.to_f64()
+    if camera.ray(frame_width, frame_height, center.0, center.1) is .Some(chief) {
+        let rays: Vec<Ray> = []
+        for offset in pick_sample_offsets(grid) {
+            let u = center.0 + offset.0 * footprint_width
+            let v = center.1 + offset.1 * footprint_height
+            if camera.ray(frame_width, frame_height, u, v) is .Some(ray) {
+                rays.push(ray)
+            } else {
+                return .None
+            }
+        }
+        let forward = camera.target.sub(camera.eye)
+        return .Some(pick_from_rays(s, chief, rays, camera.near, camera.far, forward, center.0, center.1, footprint_width, footprint_height))
+    }
+    .None
+}
+
+/// Crop + resize a rendered frame to display resolution
+/// (nearest-source-pixel resampling; AOV identity follows the same
+/// source pixel the display shows, coverage likewise). The result
+/// keeps the source revision/display transform; width/height become
+/// the display size.
+pub fn RenderImage.crop_resize(image: RenderImage, crop: PreviewCrop, display_width: u64, display_height: u64) -> Option<RenderImage> {
+    if !crop.valid(image.width, image.height) || display_width == 0 || display_height == 0
+        || display_width > 4096 || display_height > 4096
+        || image.pixels.len() != image.width * image.height {
+        return .None
+    }
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    for y in 0..display_height {
+        for x in 0..display_width {
+            let source = preview_display_to_source(crop, display_width, display_height, x.to_f64(), y.to_f64())
+            let sx = source.0.to_u64()
+            if sx >= image.width { sx = image.width - 1 }
+            let sy = source.1.to_u64()
+            if sy >= image.height { sy = image.height - 1 }
+            let index = sy * image.width + sx
+            pixels.push(image.pixels[index])
+            if index < image.coverage.len() {
+                coverage.push(image.coverage[index])
+            } else {
+                coverage.push(0.0)
+            }
+        }
+    }
+    .Some(RenderImage {
+        revision: image.revision, width: display_width, height: display_height,
+        samples: image.samples, seed: image.seed,
+        pixels: move pixels, coverage: move coverage, display: image.display,
+        particle_system_ids: [], particle_ids: [],
+        particle_coverage: [], particle_identity_alpha: [],
+    })
+}
+
+pub fn pick_version() -> str { "b07-preview-pick/1" }
+
+/// Production smoke (exit 228): native pick + crop mapping wired.
+pub fn pick_smoke() -> bool {
+    if pick_version() != "b07-preview-pick/1" { return false }
+    let scene = Scene.new()
+    if Mesh.box(2.0, 2.0, 2.0) is .Some(mesh) {
+        if scene.add(move mesh, Transform.translation(Vec3 { x: 0.0, y: 0.0, z: 0.0 }), .None).is_none() {
+            return false
+        }
+    } else { return false }
+    let camera = RenderCamera.perspective(
+        Vec3 { x: 0.0, y: 0.0, z: 7.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 35.0, 36.0, 0.1, 100.0)
+    if scene.pick_preview(camera, 64, 64, PreviewCrop.full(64, 64), 64, 64, 31.5, 31.5, 4) is .Some(result) {
+        if result.object != 0 || result.coverage != 1.0 { return false }
+        if (result.distance - 6.0).abs() > 0.01 { return false }
+    } else { return false }
+    let crop = PreviewCrop { x: 24, y: 24, width: 16, height: 16 }
+    if scene.pick_preview(camera, 64, 64, crop, 64, 64, 31.5, 31.5, 1) is .Some(result) {
+        if result.object != 0 || result.footprint_width != 0.25 { return false }
+    } else { return false }
+    true
+}
