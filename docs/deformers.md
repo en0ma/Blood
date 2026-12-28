@@ -174,3 +174,79 @@ adopted so only later source edits rebuild them.
 - Recipes rebuild whole output meshes; no partial/incremental
   update, and recipe outputs cannot themselves be subdivided while
   live.
+
+## Slice 3 (binding survival, vertex creases, UV replication)
+
+Issue next step — verify UV and source binding survival after
+stacked topology changes — is now measured and repaired instead of
+assumed:
+
+- `Scene.deform_binding_report` / `deform.bindings` (read-only):
+  valid/stale stack entries, sculpt/surface layer staleness (delta
+  and attachment counts, attachment face/barycentric validity),
+  crease and vertex-crease counts with stale creases (edge/vertex
+  no longer on the cage), subdivision level, source vs evaluated
+  vertex/face counts, UV currency and assigned coverage, and
+  evaluated bounds (`evaluated_ok` false, bounds zero, when a stale
+  binding makes evaluation fail closed).
+- `Scene.rebind_deform_bindings` / `deform.rebind`: drops creases
+  whose edge/vertex vanished (refreshing the refinement, rolling
+  back on failure), reprojects stale sculpt layers between
+  subdivision levels, and re-attaches surface layers from their
+  pre-entry evaluated positions to the target's current surface
+  (explicit rebind: identity at rate 1 until the target moves).
+  Layers that cannot be repaired this way stay stale and counted;
+  bindings are never invented by truncating or padding by index.
+  A no-change rebind succeeds without a revision bump.
+- Cross-level sculpt reprojection (`sculpt_delta_reproject`,
+  `Scene.reproject_sculpt_layer`, `deform.reproject`): refining
+  keeps original-vertex deltas and averages endpoint deltas onto
+  new edge points; coarsening keeps original vertices and drops
+  edge-point detail. Refine-then-coarsen is exact. The layer's
+  level is inferred from its delta count; a count matching no
+  level of the current cage rejects unchanged. Reprojecting also
+  moves the object to the target level so the layer evaluates.
+- Vertex creases: `a == b` in `deform.crease` / `Scene.set_crease`
+  pins that vertex through subdivision (fractional weights blend
+  toward pinned, weight decays by 1 per level like edge creases),
+  without creasing incident edges. They serialize in
+  `blood-project/1` in the existing crease list.
+- UV and face-material survival through generators: array and
+  symmetry replication now carry per-face UVs (mirrored faces swap
+  b/c UVs with their corners) and face materials, including from
+  subdivided sources (cage parent face = evaluated face / 4^level).
+  Welding filters per-face data by surviving face index instead of
+  desynchronizing and discarding it.
+- Live recipe outputs can be subdivided: rebuilding a recipe
+  re-refines the new cage at the output's level (creases included)
+  and subdivides replicated cage UVs, instead of rejecting.
+  Baking while subdivided keeps the refinement.
+
+Gate B stacked-product fixture (in `deformer3_tests.blood`): UV'd
+box with edge + vertex creases, subdivision, twist, multires
+sculpt and surface bind; authored reopen reproduces positions,
+UVs and binding report exactly; a cage edit after reopen
+(drop to cage, edit, re-refine) re-derives deterministically with
+UVs and bindings intact.
+
+### Remaining limitations (slice 3)
+
+- Surface/collision/shrinkwrap still evaluate in object local
+  space; world-space binding across differently transformed
+  objects is not modelled.
+- Jiggle is a single-mode spring per entry, not per-vertex
+  simulation with velocity inheritance from animation.
+- Crease blending is a single-level smooth/sharp blend, not full
+  semi-sharp Loop with crease-tagged vertex rules at every valence.
+- Sculpt reprojection is exact only between subdivision levels of
+  the same cage topology; a cage topology edit (bevel, collapse)
+  leaves delta counts matching no level, reported stale for manual
+  removal rather than transferred by proximity.
+- Volume-builder sign uses the closest face normal (exact for
+  convex sources, approximate in deep concavities); grids are dense
+  and bounded at 64^3 cells.
+- Recipes rebuild whole output meshes; no partial/incremental
+  update. Named attributes are not yet replicated through
+  array/symmetry generators (UVs and face materials are).
+- Independent visual review and dedicated-hardware p95 remain open
+  for acceptance.

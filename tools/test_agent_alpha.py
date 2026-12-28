@@ -198,6 +198,50 @@ class CliModes(unittest.TestCase):
         self.assertGreater(out[10]["result"]["faces"], 20)
         self.assertEqual(out[11]["result"]["creases"], [])
 
+    def test_deformer_slice3_ops(self):
+        # M19 slice 3 (#162): vertex crease, binding report, sculpt
+        # reprojection between levels, rebind repair.
+        def call(i, method, params=None):
+            return json.dumps({"jsonrpc": "2.0", "id": i,
+                               "method": method, "params": params or {}})
+        lines = [
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [2, 2, 2]}),
+            call(2, "deform.crease",
+                 {"expected_revision": 1, "object": 0, "a": 6, "b": 6,
+                  "weight": 2.0}),
+            call(3, "deform.sculpt",
+                 {"expected_revision": 2, "object": 0, "brush": "grab",
+                  "center": [1, 1, 1], "radius": 1.5, "strength": 0.5,
+                  "level": 1}),
+            call(4, "deform.bindings", {"object": 0}),
+            call(5, "deform.reproject",
+                 {"expected_revision": 4, "object": 0, "entry": 0,
+                  "level": 2}),
+            call(6, "deform.bindings", {"object": 0}),
+            call(7, "deform.rebind",
+                 {"expected_revision": 6, "object": 0}),
+            call(8, "protocol.discover", {"limit": 512}),
+        ]
+        proc = run_engine(["serve"], "\n".join(lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        for entry in out:
+            self.assertIn("result", entry, entry)
+        self.assertEqual(out[3]["result"]["vertex_creases"], 1)
+        self.assertEqual(out[3]["result"]["stale_entries"], 0)
+        self.assertTrue(out[3]["result"]["evaluated_ok"])
+        self.assertEqual(out[4]["result"]["level"], 2)
+        self.assertGreater(out[4]["result"]["deltas"],
+                           out[3]["result"]["evaluated_vertices"])
+        self.assertEqual(out[5]["result"]["subdivision"], 2)
+        self.assertEqual(out[5]["result"]["stale_sculpt"], 0)
+        self.assertEqual(out[6]["result"]["repaired_sculpt"], 0)
+        names = [op["name"] for op in out[7]["result"]["operations"]]
+        for name in ("deform.bindings", "deform.rebind",
+                     "deform.reproject"):
+            self.assertIn(name, names)
+
     def test_particle_slice2_ops(self):
         # M21 slice 2 (#164): sprite render mode, live source flag,
         # compressed cache diagnostics, temporal sequence with
@@ -1354,7 +1398,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 262)
+        self.assertEqual(data["evidence"]["operation_count"], 265)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -1978,7 +2022,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 262)
+        self.assertEqual(out[3]["result"]["operation_count"], 265)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2034,7 +2078,7 @@ class LightingDesign(unittest.TestCase):
         compare = out[2]["result"]
         self.assertTrue(compare["geometry_unchanged"])
         self.assertLess(compare["drift"][0]["drift_stops"], 0)
-        self.assertEqual(out[3]["result"]["operation_count"], 262)
+        self.assertEqual(out[3]["result"]["operation_count"], 265)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2149,7 +2193,7 @@ class Painterly(unittest.TestCase):
         self.assertEqual(len(report["histogram"]), 16)
         self.assertEqual(len(report["depth_layers"]), 4)
         self.assertEqual(len(report["palette_coverage"]), 1)
-        self.assertEqual(out[4]["result"]["operation_count"], 262)
+        self.assertEqual(out[4]["result"]["operation_count"], 265)
         self.assertTrue(out[4]["result"]["conforming"])
 
 
@@ -2212,7 +2256,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 262)
+        self.assertEqual(out[4]["result"]["operation_count"], 265)
 
 
 class ProductivityM39(unittest.TestCase):
@@ -2299,7 +2343,7 @@ class ProductivityM39(unittest.TestCase):
             merged["merged"]["lighting"]["intensity"], 1.2)
         self.assertEqual(
             merged["merged"]["framing"]["height"], 0.4)
-        self.assertEqual(out[6]["result"]["operation_count"], 262)
+        self.assertEqual(out[6]["result"]["operation_count"], 265)
 
 
 class IntentM41(unittest.TestCase):
@@ -2369,7 +2413,7 @@ class IntentM41(unittest.TestCase):
         self.assertEqual(out[3]["result"]["revision"], 4)
         self.assertEqual(
             out[4]["result"]["protected_changed"], [])
-        self.assertEqual(out[5]["result"]["operation_count"], 262)
+        self.assertEqual(out[5]["result"]["operation_count"], 265)
 
 
 class AttributesM03(unittest.TestCase):
@@ -2406,7 +2450,7 @@ class AttributesM03(unittest.TestCase):
         exported = json.dumps(out[3]["result"])
         self.assertIn("_WEAR", exported)
         self.assertIn("blood_attributes", exported)
-        self.assertEqual(out[4]["result"]["operation_count"], 262)
+        self.assertEqual(out[4]["result"]["operation_count"], 265)
 
 
 class McpAdapter(unittest.TestCase):
@@ -2847,7 +2891,7 @@ class CompositingM38(unittest.TestCase):
         self.assertEqual(out[1]["result"]["vertices"], 12)
         # Closed housing has no boundary loops to bridge.
         self.assertIn("error", out[2], out[2])
-        self.assertEqual(out[3]["result"]["total"], 262)
+        self.assertEqual(out[3]["result"]["total"], 265)
         names = [op["name"] for op in out[3]["result"]["operations"]]
         for name in ("modeling.bevel", "modeling.bridge",
                      "modeling.bridge_loops"):
@@ -2896,7 +2940,7 @@ class Foundation3(unittest.TestCase):
         self.assertTrue(out[4]["result"]["multi_shell_valid"])
         self.assertEqual(len(out[4]["result"]["shells"]), 2)
         self.assertIn("error", out[6], out[6])
-        self.assertEqual(out[7]["result"]["operation_count"], 262)
+        self.assertEqual(out[7]["result"]["operation_count"], 265)
         self.assertTrue(out[7]["result"]["conforming"])
 
 
@@ -2988,7 +3032,7 @@ class Animation3M06(unittest.TestCase):
         self.assertEqual(sequential["spring_pos"],
                          seeked["spring_pos"])
         self.assertEqual(sequential["residual"], seeked["residual"])
-        self.assertEqual(out[-1]["result"]["operation_count"], 262)
+        self.assertEqual(out[-1]["result"]["operation_count"], 265)
         self.assertTrue(out[-1]["result"]["conforming"])
 
 
@@ -3052,7 +3096,7 @@ class EvaluationM05(unittest.TestCase):
         self.assertGreater(agreement["valid_pixels"], 0)
         self.assertEqual(agreement["mismatches"], 0)
         self.assertEqual(out[8]["result"]["missing_producers"], 0)
-        self.assertEqual(out[9]["result"]["operation_count"], 262)
+        self.assertEqual(out[9]["result"]["operation_count"], 265)
         self.assertTrue(out[9]["result"]["conforming"])
 
 
@@ -3098,7 +3142,7 @@ class Softsim2M09(unittest.TestCase):
         self.assertLess(report["suffix_error"], 1e-9)
         self.assertEqual(report["invalidated_frames"], 61)
         self.assertGreater(report["shutter_max_displacement"], 0)
-        self.assertEqual(out[5]["result"]["operation_count"], 262)
+        self.assertEqual(out[5]["result"]["operation_count"], 265)
         self.assertTrue(out[5]["result"]["conforming"])
 
 
@@ -3335,7 +3379,7 @@ class PerceptionM11(unittest.TestCase):
         blocker = out[3]["result"]
         self.assertIn(blocker["state"], ("visible", "cropped"))
         self.assertIn("error", out[4])
-        self.assertEqual(out[5]["result"]["operation_count"], 262)
+        self.assertEqual(out[5]["result"]["operation_count"], 265)
         self.assertTrue(out[5]["result"]["conforming"])
 
 
@@ -3535,7 +3579,7 @@ class Materials3M15(unittest.TestCase):
         clear = out[1]["result"]
         self.assertGreater(clear["center_transmitted"][2], 0.8)
         self.assertIn("error", out[2])
-        self.assertEqual(out[3]["result"]["total"], 262)
+        self.assertEqual(out[3]["result"]["total"], 265)
 
 
 if __name__ == "__main__":
