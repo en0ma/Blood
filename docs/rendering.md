@@ -289,7 +289,8 @@ yet. Seed flicker measures sampling noise on a static shot, not
 animated-content flicker; independent visual review and
 dedicated-hardware p95 remain open for #159 acceptance.
 The report is deterministic for a fixed scene, camera set,
-lights and seed, so agents can diff it across revisions.
+lights and seed, so agents can diff it across revisions
+and gate delivery on the published tolerances.
 
 ## Conventions
 
