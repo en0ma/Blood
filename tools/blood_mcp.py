@@ -14,6 +14,12 @@ Mutating tools require expected_revision (optimistic concurrency). If
 the caller omits it, the adapter reads the current revision via
 scene.describe and fills it in — convenient for a single agent, and the
 engine still rejects if the scene moved in between.
+
+Progressive discovery (B15 #115): set BLOOD_MCP_DISCOVERY=compact to
+expose only blood_discover + blood_call (+ file tools) in tools/list
+instead of every operation schema. The agent then pays for categories,
+task-scoped compact schemas and exact schemas on demand. Default
+(full tool list) is unchanged for compatibility.
 """
 import json
 import os
@@ -124,10 +130,51 @@ FILE_TOOLS = [
 ]
 
 
+COMPACT_TOOLS = [
+    {
+        "name": "blood_discover",
+        "description": (
+            "Progressive discovery over the Blood operation registry. "
+            "Start detail=categories, then detail=compact with task or "
+            "namespace, then detail=full with names=[...] for exact "
+            "schemas. max_bytes bounds the response; next_offset "
+            "continues a truncated page."),
+        "inputSchema": {"type": "object", "properties": {
+            "detail": {"type": "string",
+                       "enum": ["categories", "names", "index",
+                                "compact", "full"]},
+            "task": {"type": "string"},
+            "namespace": {"type": "string"},
+            "names": {"type": "array", "items": {"type": "string"}},
+            "mutates": {"type": "boolean"},
+            "offset": {"type": "integer"},
+            "limit": {"type": "integer"},
+            "max_bytes": {"type": "integer"},
+        }, "required": []},
+    },
+    {
+        "name": "blood_call",
+        "description": (
+            "Call one Blood operation by registry name (from "
+            "blood_discover) with its params object. Mutations fill "
+            "expected_revision from the current revision when omitted."),
+        "inputSchema": {"type": "object", "properties": {
+            "operation": {"type": "string"},
+            "params": {"type": "object"},
+        }, "required": ["operation"]},
+    },
+]
+
+
 class McpServer:
-    def __init__(self, engine):
+    def __init__(self, engine, compact=None):
         self.engine = engine
         self.operations = {}  # tool name -> registry entry
+        if compact is None:
+            compact = os.environ.get(
+                "BLOOD_MCP_DISCOVERY", "").lower() == "compact"
+        self.compact = compact
+        self._op_cache = {}
 
     def discover(self):
         # Page through the whole registry: it outgrew one page, and a
@@ -146,6 +193,16 @@ class McpServer:
         return ops
 
     def tools(self):
+        if self.compact:
+            tools = [dict(t) for t in COMPACT_TOOLS]
+            for name, summary, props, required in FILE_TOOLS:
+                tools.append({
+                    "name": name, "description": summary,
+                    "inputSchema": {"type": "object",
+                                    "properties": props,
+                                    "required": required},
+                })
+            return tools
         if not self.operations:
             self.discover()
         tools = []
@@ -177,7 +234,43 @@ class McpServer:
             })
         return tools
 
+    def _result(self, resp):
+        if "error" in resp:
+            return {"content": [{"type": "text",
+                                  "text": json.dumps(resp["error"])}],
+                    "isError": True}
+        result = resp["result"]
+        return {"content": [{"type": "text",
+                              "text": json.dumps(result)}],
+                "structuredContent": result, "isError": False}
+
     def call_tool(self, name, arguments):
+        if self.compact and name == "blood_discover":
+            params = {k: v for k, v in (arguments or {}).items()
+                      if v is not None}
+            return self._result(
+                self.engine.call("protocol.discover", params))
+        if self.compact and name == "blood_call":
+            args = arguments or {}
+            operation = args.get("operation", "")
+            params = dict(args.get("params") or {})
+            if operation not in self._op_cache:
+                resp = self.engine.call(
+                    "protocol.discover",
+                    {"detail": "compact", "names": [operation]})
+                if "error" in resp:
+                    return self._result(resp)
+                ops = resp["result"]["operations"]
+                self._op_cache[operation] = ops[0] if ops else None
+            op = self._op_cache[operation]
+            if op and op.get("mutates") and any(
+                    p.startswith("expected_revision:")
+                    for p in op.get("params", [])) \
+                    and "expected_revision" not in params:
+                described = self.engine.call("scene.describe")
+                params["expected_revision"] = \
+                    described["result"]["revision"]
+            return self._result(self.engine.call(operation, params))
         if not self.operations:
             self.discover()
         if name in FILE_TOOL_METHODS:
