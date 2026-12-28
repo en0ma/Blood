@@ -194,3 +194,25 @@ No acceptance checkbox on #403 closes on these runs alone: a
 real external-model unfamiliar-brief run with model/prompt/
 attempts/tokens/reviewer recorded, and the #396–#399
 identical-task comparison repeats, remain open.
+
+## Progressive discovery comparison (B15 #115)
+
+The baseline discovery phase paid 303,770 schema bytes (3 calls)
+because the only discovery surface was full schemas for all
+operations. `protocol.discover` now supports categories -> names /
+index -> task-scoped compact -> exact full schemas, with byte
+budgets and continuation; full discovery remains the compatible
+default. Measured on the 282-operation registry (serialized JSON-RPC
+response, 1 call each): categories 3,056 B; names 5,251 B;
+index 67,771 B; compact 110,216 B; full 319,419 B;
+camera task-scoped compact under an 8,192 B budget 6,508 B
+(30 matched, 8 returned, continuation); one exact full schema
+1,832 B. A task agent starting categories -> camera compact ->
+two exact schemas pays roughly 3k + 6.5k + 3k instead of the
+303,770 B full-schema discovery in the baseline. Relative sizes
+are asserted in
+`protocol3_tests.blood` (categories < names < index < compact <
+full; camera-scoped compact under 1/8 of full; two exact schemas
+under 1/32 of full). The identical-task repeat with progressive
+discovery belongs to the #403 comparison run; scripted discovery
+alone does not close #403's unfamiliar-brief/model evidence.
