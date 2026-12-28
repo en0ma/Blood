@@ -1,0 +1,619 @@
+namespace spatial
+
+// M10 rendering acceptance depth (issue #113): the named next step
+// is comparing sampled and accelerated shading at delivery
+// resolution, and Gate B asks for the same evaluated frame through
+// the reference and accelerated paths compared for RGB, face IDs,
+// normals, depth, clipping and shadows, with published tolerances,
+// timing/work and peak-memory evidence.
+//
+// `Scene.render_compare` renders one scene state twice with
+// identical camera, lights, settings and seed — once through the
+// TLAS/BLAS accelerated path (`render_image`) and once through the
+// brute-force oracle (`render_image_reference`) — and reports the
+// difference as numbers an agent can gate on instead of a boolean:
+// exact identity counts (valid/object/material/face, lit/shadowed
+// shadow counts, coverage), depth and normal error extrema, linear
+// RGB max/mean/RMSE error, pixels over tolerance, the first
+// mismatching pixel with coordinates, invalid-radiance diagnosis
+// (non-finite or negative channels, named by pixel index), image
+// digests, deterministic work counters (primary/center/shadow ray
+// upper bounds, reference face-test upper bound, hierarchy size)
+// and a documented resident-memory estimate for the two images
+// plus hierarchy. Wall-clock timing is deliberately not measured
+// here (no clock in the engine; counters are reproducible), so
+// error-versus-elapsed evidence stays with the benchmark harness.
+//
+// Published delivery tolerances (`RenderCompareTolerances.delivery`):
+// identity, shadow counts and coverage exact; depth within
+// 1e-9 absolute + 1e-9 relative; shading/geometric normal dot at
+// least 1 - 1e-9; linear RGB within 0.05 per channel (one
+// environment-quadrature step: ulp hit differences on rotated or
+// scaled placements can flip a grazing hemisphere occlusion ray,
+// a discrete quadrature step, not a shading divergence — see
+// render_accel_tests.blood) with mean absolute error at most
+// 0.001. Direct-light-only renders are expected bit-exact; the
+// report's `exact` flag says so when they are.
+//
+// `Scene.render_convergence` covers the other half of the spec's
+// verification: increasing sample counts against a fixed
+// high-sample reference, reporting RGB error and work per count so
+// convergence is measured, not asserted.
+
+pub fn render_compare_version() -> str { "m10-render-compare/1" }
+
+@derive(Copy)
+pub struct RenderCompareTolerances {
+    /// Per-channel linear RGB absolute tolerance.
+    pub rgb_abs: f64
+    /// Mean per-channel absolute RGB error budget.
+    pub rgb_mean_abs: f64
+    /// Depth tolerance: abs + rel * reference depth.
+    pub depth_abs: f64
+    pub depth_rel: f64
+    /// Minimum shading/geometric normal dot product.
+    pub normal_min_dot: f64
+    /// Coverage fraction absolute tolerance.
+    pub coverage_abs: f64
+    /// Pixels allowed over any tolerance before the report fails.
+    pub max_over_tolerance: u64
+}
+
+pub fn RenderCompareTolerances.delivery() -> RenderCompareTolerances {
+    RenderCompareTolerances {
+        rgb_abs: 0.05
+        rgb_mean_abs: 0.001
+        depth_abs: 0.000000001
+        depth_rel: 0.000000001
+        normal_min_dot: 0.999999999
+        coverage_abs: 0.0
+        max_over_tolerance: 0
+    }
+}
+
+/// Bit-exact gate for direct-light-only comparisons.
+pub fn RenderCompareTolerances.exact() -> RenderCompareTolerances {
+    RenderCompareTolerances {
+        rgb_abs: 0.0
+        rgb_mean_abs: 0.0
+        depth_abs: 0.0
+        depth_rel: 0.0
+        normal_min_dot: 1.0
+        coverage_abs: 0.0
+        max_over_tolerance: 0
+    }
+}
+
+pub fn RenderCompareTolerances.valid(t: RenderCompareTolerances) -> bool {
+    t.rgb_abs.is_finite() && t.rgb_abs >= 0.0
+        && t.rgb_mean_abs.is_finite() && t.rgb_mean_abs >= 0.0
+        && t.depth_abs.is_finite() && t.depth_abs >= 0.0
+        && t.depth_rel.is_finite() && t.depth_rel >= 0.0
+        && t.normal_min_dot.is_finite()
+        && t.normal_min_dot >= -1.0 && t.normal_min_dot <= 1.0
+        && t.coverage_abs.is_finite() && t.coverage_abs >= 0.0
+}
+
+@derive(Copy)
+pub struct RenderCompareReport {
+    pub width: u64
+    pub height: u64
+    pub samples: u64
+    pub seed: u64
+    pub pixels: u64
+    pub valid_pixels: u64
+    /// Identity mismatches (center-ray AOVs).
+    pub valid_mismatches: u64
+    pub object_mismatches: u64
+    pub material_mismatches: u64
+    pub face_mismatches: u64
+    /// Shadow evidence: per-pixel lit/shadowed count mismatches.
+    pub lit_mismatches: u64
+    pub shadowed_mismatches: u64
+    pub coverage_mismatches: u64
+    pub max_coverage_error: f64
+    /// Depth error over pixels valid in both images.
+    pub max_depth_error: f64
+    pub max_depth_rel_error: f64
+    /// Minimum normal dot over pixels valid in both (1 = identical;
+    /// 1 also when no pixel is valid in both).
+    pub min_normal_dot: f64
+    pub min_geometric_normal_dot: f64
+    /// Linear RGB error over all pixels/channels.
+    pub max_rgb_error: f64
+    pub mean_rgb_error: f64
+    pub rmse_rgb_error: f64
+    /// Pixels over any tolerance, and the first one's index
+    /// (u64 max when none) with coordinates.
+    pub over_tolerance: u64
+    pub first_mismatch: u64
+    pub first_mismatch_x: u64
+    pub first_mismatch_y: u64
+    /// Invalid radiance diagnosis: pixels with a non-finite or
+    /// negative RGB channel in each image, first such index in the
+    /// accelerated image (u64 max when none).
+    pub accelerated_invalid: u64
+    pub reference_invalid: u64
+    pub first_invalid: u64
+    /// True when every compared quantity is bit-identical.
+    pub exact: bool
+    /// True when identity/shadow/coverage counts are zero, no
+    /// invalid radiance exists, mean RGB error is in budget and
+    /// over-tolerance pixels do not exceed the allowance.
+    pub pass: bool
+    pub accelerated_digest: u64
+    pub reference_digest: u64
+    /// Deterministic work counters. Ray counts are upper bounds:
+    /// every shading sample casts one primary ray, samples > 1 add
+    /// one center AOV ray per pixel, and each primary ray casts at
+    /// most one shadow ray per light stratum (area lights stratify
+    /// by the renderer's strata rule). The reference face-test
+    /// bound multiplies total rays by evaluated faces.
+    pub primary_rays: u64
+    pub center_rays: u64
+    pub shadow_ray_bound: u64
+    pub evaluated_faces: u64
+    pub reference_face_test_bound: u64
+    pub hierarchy_nodes: u64
+    pub hierarchy_accelerations: u64
+    /// Resident-memory estimate in bytes: two images (160 bytes
+    /// per pixel record + 8 coverage + particle AOV arrays when
+    /// present) plus hierarchy (64/node + 128/acceleration, the
+    /// evaluation2 accounting). An estimate, not a peak measure.
+    pub image_bytes_estimate: u64
+    pub hierarchy_bytes_estimate: u64
+}
+
+fn rc_mix(acc: u64, value: u64) -> u64 {
+    let mixed = acc ^ value.wrapping_add(11400714819323198485u64)
+    mixed.wrapping_mul(1099511628211u64)
+}
+
+fn rc_quantize(value: f64) -> u64 {
+    if !value.is_finite() { return 18446744073709551615u64 }
+    let scaled = (value.abs() * 1000000000.0 + 0.5)
+    if scaled >= 18000000000000000000.0 {
+        return 18000000000000000000u64
+    }
+    let magnitude = scaled.to_u64()
+    if value < 0.0 { return magnitude.wrapping_mul(2).wrapping_add(1) }
+    magnitude.wrapping_mul(2)
+}
+
+fn rc_image_digest(image: RenderImage) -> u64 {
+    let digest = rc_mix(1469598103934665603u64, image.width)
+    digest = rc_mix(digest, image.height)
+    digest = rc_mix(digest, image.samples)
+    digest = rc_mix(digest, image.seed)
+    for i in 0..image.pixels.len() {
+        let p = image.pixels[i]
+        digest = rc_mix(digest, if p.valid { 1 } else { 0 })
+        if p.valid {
+            digest = rc_mix(digest, p.object + 1)
+            digest = rc_mix(digest, p.face + 1)
+            if p.material is .Some(material) {
+                digest = rc_mix(digest, material + 1)
+            } else {
+                digest = rc_mix(digest, 0)
+            }
+            digest = rc_mix(digest, rc_quantize(p.depth))
+            digest = rc_mix(digest, rc_quantize(p.normal.x))
+            digest = rc_mix(digest, rc_quantize(p.normal.y))
+            digest = rc_mix(digest, rc_quantize(p.normal.z))
+        }
+        digest = rc_mix(digest, rc_quantize(p.rgb.x))
+        digest = rc_mix(digest, rc_quantize(p.rgb.y))
+        digest = rc_mix(digest, rc_quantize(p.rgb.z))
+        digest = rc_mix(digest, p.lit)
+        digest = rc_mix(digest, p.shadowed)
+        if i < image.coverage.len() {
+            digest = rc_mix(digest, rc_quantize(image.coverage[i]))
+        }
+    }
+    digest
+}
+
+fn rc_invalid_rgb(rgb: Vec3) -> bool {
+    !rgb.x.is_finite() || !rgb.y.is_finite() || !rgb.z.is_finite()
+        || rgb.x < 0.0 || rgb.y < 0.0 || rgb.z < 0.0
+}
+
+fn rc_image_bytes(image: RenderImage) -> u64 {
+    let pixels = image.pixels.len()
+    let bytes = pixels * 168
+    bytes += image.particle_system_ids.len() * 8
+    bytes += image.particle_ids.len() * 8
+    bytes += image.particle_coverage.len() * 8
+    bytes += image.particle_identity_alpha.len() * 8
+    bytes
+}
+
+/// Compare two renders of the same frame. `.None` on dimension,
+/// sample, seed or coverage-length mismatch and on invalid
+/// tolerances; radiance problems are reported, not rejected, so a
+/// broken image is diagnosed by pixel instead of hidden.
+pub fn render_compare_images(accelerated: RenderImage,
+                             reference: RenderImage,
+                             tolerances: RenderCompareTolerances)
+        -> Option<RenderCompareReport> {
+    if !tolerances.valid() { return .None }
+    if accelerated.width != reference.width
+        || accelerated.height != reference.height
+        || accelerated.samples != reference.samples
+        || accelerated.seed != reference.seed { return .None }
+    let count = accelerated.width * accelerated.height
+    if accelerated.pixels.len() != count
+        || reference.pixels.len() != count
+        || accelerated.coverage.len() != count
+        || reference.coverage.len() != count { return .None }
+    let valid_pixels: u64 = 0
+    let valid_mismatches: u64 = 0
+    let object_mismatches: u64 = 0
+    let material_mismatches: u64 = 0
+    let face_mismatches: u64 = 0
+    let lit_mismatches: u64 = 0
+    let shadowed_mismatches: u64 = 0
+    let coverage_mismatches: u64 = 0
+    let max_coverage_error = 0.0
+    let max_depth_error = 0.0
+    let max_depth_rel_error = 0.0
+    let min_normal_dot = 1.0
+    let min_geometric_normal_dot = 1.0
+    let max_rgb_error = 0.0
+    let rgb_error_sum = 0.0
+    let rgb_error_sq_sum = 0.0
+    let over_tolerance: u64 = 0
+    let first_mismatch = 18446744073709551615u64
+    let accelerated_invalid: u64 = 0
+    let reference_invalid: u64 = 0
+    let first_invalid = 18446744073709551615u64
+    let exact = true
+    for i in 0..count {
+        let a = accelerated.pixels[i]
+        let b = reference.pixels[i]
+        let over = false
+        if rc_invalid_rgb(a.rgb) {
+            accelerated_invalid += 1
+            if first_invalid == 18446744073709551615u64 {
+                first_invalid = i
+            }
+            over = true
+            exact = false
+        }
+        if rc_invalid_rgb(b.rgb) {
+            reference_invalid += 1
+            over = true
+            exact = false
+        }
+        if a.valid != b.valid {
+            valid_mismatches += 1
+            over = true
+            exact = false
+        }
+        if a.valid && b.valid {
+            valid_pixels += 1
+            if a.object != b.object {
+                object_mismatches += 1
+                over = true
+                exact = false
+            }
+            if a.face != b.face {
+                face_mismatches += 1
+                over = true
+                exact = false
+            }
+            let material_same = if a.material is .Some(x) {
+                if b.material is .Some(y) { x == y } else { false }
+            } else { b.material.is_none() }
+            if !material_same {
+                material_mismatches += 1
+                over = true
+                exact = false
+            }
+            let depth_error = (a.depth - b.depth).abs()
+            if depth_error > max_depth_error {
+                max_depth_error = depth_error
+            }
+            let rel = depth_error / (1.0 + b.depth.abs())
+            if rel > max_depth_rel_error { max_depth_rel_error = rel }
+            if depth_error > tolerances.depth_abs
+                + tolerances.depth_rel * b.depth.abs() {
+                over = true
+            }
+            if depth_error != 0.0 { exact = false }
+            let dot = if a.normal.x == b.normal.x
+                && a.normal.y == b.normal.y
+                && a.normal.z == b.normal.z { 1.0 }
+                else { a.normal.dot(b.normal) }
+            if dot < min_normal_dot { min_normal_dot = dot }
+            if dot < tolerances.normal_min_dot { over = true }
+            if dot != 1.0 { exact = false }
+            let geometric_dot = if a.geometric_normal.x
+                    == b.geometric_normal.x
+                && a.geometric_normal.y == b.geometric_normal.y
+                && a.geometric_normal.z == b.geometric_normal.z { 1.0 }
+                else { a.geometric_normal.dot(b.geometric_normal) }
+            if geometric_dot < min_geometric_normal_dot {
+                min_geometric_normal_dot = geometric_dot
+            }
+            if geometric_dot < tolerances.normal_min_dot {
+                over = true
+            }
+            if geometric_dot != 1.0 { exact = false }
+        }
+        if a.lit != b.lit {
+            lit_mismatches += 1
+            over = true
+            exact = false
+        }
+        if a.shadowed != b.shadowed {
+            shadowed_mismatches += 1
+            over = true
+            exact = false
+        }
+        let coverage_error =
+            (accelerated.coverage[i] - reference.coverage[i]).abs()
+        if coverage_error > max_coverage_error {
+            max_coverage_error = coverage_error
+        }
+        if coverage_error > tolerances.coverage_abs {
+            coverage_mismatches += 1
+            over = true
+        }
+        if coverage_error != 0.0 { exact = false }
+        let errors = [
+            (a.rgb.x - b.rgb.x).abs()
+            (a.rgb.y - b.rgb.y).abs()
+            (a.rgb.z - b.rgb.z).abs()
+        ]
+        for channel in 0..3 {
+            let error = errors[channel]
+            if error.is_finite() {
+                if error > max_rgb_error { max_rgb_error = error }
+                rgb_error_sum += error
+                rgb_error_sq_sum += error * error
+                if error > tolerances.rgb_abs { over = true }
+                if error != 0.0 { exact = false }
+            } else {
+                over = true
+                exact = false
+            }
+        }
+        if over {
+            over_tolerance += 1
+            if first_mismatch == 18446744073709551615u64 {
+                first_mismatch = i
+            }
+        }
+    }
+    let channels = (count * 3).to_f64()
+    let mean_rgb_error = if channels > 0.0 {
+        rgb_error_sum / channels
+    } else { 0.0 }
+    let rmse_rgb_error = if channels > 0.0 {
+        (rgb_error_sq_sum / channels).sqrt()
+    } else { 0.0 }
+    let pass = valid_mismatches == 0 && object_mismatches == 0
+        && material_mismatches == 0 && face_mismatches == 0
+        && lit_mismatches == 0 && shadowed_mismatches == 0
+        && coverage_mismatches == 0
+        && accelerated_invalid == 0 && reference_invalid == 0
+        && mean_rgb_error <= tolerances.rgb_mean_abs
+        && over_tolerance <= tolerances.max_over_tolerance
+    let first_x = if first_mismatch == 18446744073709551615u64
+        || accelerated.width == 0 { 0 }
+        else { first_mismatch % accelerated.width }
+    let first_y = if first_mismatch == 18446744073709551615u64
+        || accelerated.width == 0 { 0 }
+        else { first_mismatch / accelerated.width }
+    .Some(RenderCompareReport {
+        width: accelerated.width
+        height: accelerated.height
+        samples: accelerated.samples
+        seed: accelerated.seed
+        pixels: count
+        valid_pixels: valid_pixels
+        valid_mismatches: valid_mismatches
+        object_mismatches: object_mismatches
+        material_mismatches: material_mismatches
+        face_mismatches: face_mismatches
+        lit_mismatches: lit_mismatches
+        shadowed_mismatches: shadowed_mismatches
+        coverage_mismatches: coverage_mismatches
+        max_coverage_error: max_coverage_error
+        max_depth_error: max_depth_error
+        max_depth_rel_error: max_depth_rel_error
+        min_normal_dot: min_normal_dot
+        min_geometric_normal_dot: min_geometric_normal_dot
+        max_rgb_error: max_rgb_error
+        mean_rgb_error: mean_rgb_error
+        rmse_rgb_error: rmse_rgb_error
+        over_tolerance: over_tolerance
+        first_mismatch: first_mismatch
+        first_mismatch_x: first_x
+        first_mismatch_y: first_y
+        accelerated_invalid: accelerated_invalid
+        reference_invalid: reference_invalid
+        first_invalid: first_invalid
+        exact: exact
+        pass: pass
+        accelerated_digest: rc_image_digest(accelerated.clone())
+        reference_digest: rc_image_digest(reference.clone())
+        primary_rays: 0
+        center_rays: 0
+        shadow_ray_bound: 0
+        evaluated_faces: 0
+        reference_face_test_bound: 0
+        hierarchy_nodes: 0
+        hierarchy_accelerations: 0
+        image_bytes_estimate: rc_image_bytes(accelerated)
+            + rc_image_bytes(reference)
+        hierarchy_bytes_estimate: 0
+    })
+}
+
+/// Render the same evaluated frame through the accelerated and
+/// reference paths and compare them, filling the work and memory
+/// counters. Read-only: the scene revision never changes.
+pub fn Scene.render_compare(s: Scene, camera: RenderCamera,
+                            lights: Vec<RenderLight>,
+                            settings: RenderSettings,
+                            tolerances: RenderCompareTolerances)
+        -> Option<RenderCompareReport> {
+    if !camera.valid() || !settings.valid() || !tolerances.valid() {
+        return .None
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    let accelerated = s.render_image(camera, lights.clone(), settings)
+    let reference = s.render_image_reference(camera, lights.clone(), settings)
+    if accelerated is .Some(a) {
+        if reference is .Some(b) {
+            if render_compare_images(a, b, tolerances) is .Some(found) {
+                let report = found
+                let active = render_active_lights(s, lights)
+                let strata = if settings.samples >= 16 { 4 }
+                    else if settings.samples >= 4 { 2 } else { 1 }
+                let shadow_per_primary: u64 = 0
+                for i in 0..active.len() {
+                    if active[i].kind == 3 {
+                        shadow_per_primary += strata * strata
+                    } else {
+                        shadow_per_primary += 1
+                    }
+                }
+                let pixels = settings.width * settings.height
+                report.primary_rays = pixels * settings.samples
+                report.center_rays = if settings.samples > 1 {
+                    pixels
+                } else { 0 }
+                report.shadow_ray_bound =
+                    report.primary_rays * shadow_per_primary
+                let faces: u64 = 0
+                for object in 0..s.object_count() {
+                    if s.visible(object) {
+                        faces += s.evaluated_face_count(object)
+                    }
+                }
+                report.evaluated_faces = faces
+                let total_rays = report.primary_rays
+                    + report.center_rays + report.shadow_ray_bound
+                report.reference_face_test_bound = total_rays * faces
+                if s.object_hierarchy() is .Some(tree) {
+                    report.hierarchy_nodes = tree.node_count()
+                    report.hierarchy_accelerations =
+                        tree.acceleration_count()
+                }
+                report.hierarchy_bytes_estimate =
+                    report.hierarchy_nodes * 64
+                    + report.hierarchy_accelerations * 128
+                return .Some(report)
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct RenderConvergencePoint {
+    pub samples: u64
+    /// Linear RGB error against the fixed reference render.
+    pub max_rgb_error: f64
+    pub mean_rgb_error: f64
+    pub rmse_rgb_error: f64
+    pub valid_pixels: u64
+    pub mean_rgb: Vec3
+    /// Deterministic work: shading samples cast for this point.
+    pub primary_rays: u64
+}
+
+/// Sample-count convergence against a fixed high-sample accelerated
+/// reference (same camera/lights/seed; only `samples` varies, so
+/// the sample sets nest by the renderer's Halton rule). Counts
+/// must be strictly increasing, each 1..64, at most 8 points, and
+/// the reference count must be at least the largest point (equal
+/// gives an exact zero-error point). `.None` on any invalid input
+/// or a failed render; nothing is partially reported.
+pub fn Scene.render_convergence(s: Scene, camera: RenderCamera,
+                                lights: Vec<RenderLight>,
+                                settings: RenderSettings,
+                                sample_counts: Vec<u64>,
+                                reference_samples: u64)
+        -> Option<Vec<RenderConvergencePoint>> {
+    if !camera.valid() || !settings.valid() { return .None }
+    if sample_counts.len() == 0 || sample_counts.len() > 8 {
+        return .None
+    }
+    if reference_samples == 0 || reference_samples > 16 {
+        return .None
+    }
+    for i in 0..sample_counts.len() {
+        if sample_counts[i] == 0 || sample_counts[i] > 16 {
+            return .None
+        }
+        if i > 0 && sample_counts[i] <= sample_counts[i - 1] {
+            return .None
+        }
+    }
+    if reference_samples < sample_counts[sample_counts.len() - 1] {
+        return .None
+    }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    let reference_settings = settings
+    reference_settings.samples = reference_samples
+    if !reference_settings.valid() { return .None }
+    let empty = RenderImage {
+        revision: 0
+        width: 0
+        height: 0
+        samples: reference_samples
+        seed: settings.seed
+        pixels: []
+        coverage: []
+        display: DisplayTransform {
+            exposure: settings.exposure
+            curve: settings.curve
+            srgb: settings.srgb
+        }
+        particle_system_ids: []
+        particle_ids: []
+        particle_coverage: []
+        particle_identity_alpha: []
+    }
+    let reference_image = s.render_image(camera, lights.clone(),
+                                         reference_settings) ?? empty
+    if reference_image.pixels.len() == 0 { return .None }
+    let points: Vec<RenderConvergencePoint> = []
+    for i in 0..sample_counts.len() {
+        let point_settings = settings
+        point_settings.samples = sample_counts[i]
+        if !point_settings.valid() { return .None }
+        if s.render_image(camera, lights, point_settings)
+                is .Some(image) {
+            // Sample counts differ by design here; normalize the
+            // header so the image comparison measures radiance
+            // error only (identity AOVs are center-ray based).
+            image.samples = reference_samples
+            if render_compare_images(image,
+                                     reference_image,
+                                     RenderCompareTolerances.delivery())
+                    is .Some(report) {
+                let stats = image.stats()
+                points.push(RenderConvergencePoint {
+                    samples: sample_counts[i]
+                    max_rgb_error: report.max_rgb_error
+                    mean_rgb_error: report.mean_rgb_error
+                    rmse_rgb_error: report.rmse_rgb_error
+                    valid_pixels: report.valid_pixels
+                    mean_rgb: stats.mean_rgb
+                    primary_rays: settings.width * settings.height
+                        * sample_counts[i]
+                })
+            } else { return .None }
+        } else { return .None }
+    }
+    .Some(move points)
+}
