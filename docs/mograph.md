@@ -1,12 +1,14 @@
 # MoGraph cloners, effectors and fields (M04 + M20 depth)
 
 Implementation: `mograph.blood` (pure evaluation + scene assets, incl.
-multi-source arrays and survivor-keyed instance slots) and
-`mograph_depth2.blood` (fracture/glue, tracer, growth, delay-history
-buffer), protocol access via `mograph.*` operations in
-`protocol.blood`, tests in `mograph_tests.blood`,
-`mograph_depth_tests.blood`, `mograph_depth2_tests.blood` and
-`mograph_multisource_tests.blood`.
+multi-source arrays, survivor-keyed instance slots, object-edge
+distribution and SDF volume fields), `mograph_depth2.blood`
+(fracture/glue, tracer, growth, delay-history buffer) and
+`mograph3.blood` (animated fields, evaluation digest/compare,
+delayed-field seek comparison), protocol access via `mograph.*`
+operations in `protocol.blood`, tests in `mograph_tests.blood`,
+`mograph_depth_tests.blood`, `mograph_depth2_tests.blood`,
+`mograph_multisource_tests.blood` and `mograph3_tests.blood`.
 Issues: #107, #163.
 
 ## Model
@@ -63,6 +65,7 @@ stay byte-identical.
 | `fracture` | Voronoi seed points hashed inside box `center ± step` (count ≤ 512); origins are the seed points shared with fracture cell construction | index |
 | `volume` | seeded points filling box `center ± step`, or sphere of `radius` (cube-root radial profile) when radius > 0; raising count appends | index |
 | `inheritance` | evaluated transforms of another cloner asset (`object` = cloner ID), full basis | source clone ID |
+| `object_edges` | `count` samples evenly spaced by arc length along the unique edges of the anchor object's evaluated (triangulated) mesh, start offset fraction wraps; basis x = edge tangent | sample index |
 
 Clone count is capped at 10,000 (`mograph_max_clones`); effector stacks
 at 64 (`mograph_max_effectors`). Object distributions read the anchor
@@ -125,7 +128,23 @@ inside which weight is 1 and linear or smoothstep falloff to 0 at the
 boundary. Every field then passes a remap window
 `[remap_min, remap_max]` and gamma, with optional inversion last.
 Weight is always in [0, 1]; invalid definitions and samples outside
-the noise/shader lattice domain reject. Per-clone intermediate field
+the noise/shader lattice domain reject.
+
+**SDF volume fields** (slice 3): `sdf_box` / `sdf_sphere` sample the
+true signed distance to the surface — weight 1 at least `band`
+inside, 0.5 exactly on the surface, 0 at least `band` outside,
+curve-shaped between (box corners round by Euclidean distance,
+unlike the Chebyshev box falloff). Protocol: `sdf_box` takes
+`half_extents` + `radius` as band; `sdf_sphere` takes `radius` +
+`scale` as band.
+
+**Animated fields** (slice 3, `mograph3.blood`): `AnimatedMoField`
+moves a field center analytically in time (linear velocity + XZ
+orbit, Hz + phase in cycles) — no integrator state, so seeks are
+exact. `mograph3_animated_evaluate` drives one effector of a spec
+with it; `mograph3_animated_digests` returns per-frame digests for
+a Gate B sequence. The descriptor is caller-authored data, not yet
+persisted inside the cloner recipe. Per-clone intermediate field
 weights are recorded in stack order (`field_weights`, exposed by
 `mograph.inspect`) for diagnosis.
 
@@ -178,6 +197,24 @@ fraction/seeded value from the shade context, filled by surface
 shading for clone instances (`Scene.cloner_instance_identity`), with an
 authored fallback for non-clone surfaces.
 
+## Seek / restart comparison (slice 3)
+
+`mograph3_evaluation_digest` hashes clone IDs, sources, transforms,
+weights, colors, materials and intermediate field weights
+(1e-9 quantum); `mograph3_compare` breaks two evaluations down
+exactly (identity/material mismatches, origin/weight error extrema).
+`mograph3_seek_compare` (pure spec form and read-only
+`Scene.mograph3_seek_compare`) evaluates sequential frames at
+rational fps, then revisits every frame in reverse and
+stride-permuted order, comparing each revisit against its
+sequential digest (exact compare on boundary frames) and reporting
+mismatched frames plus total field-sample/compose counters. Only
+digests are retained between passes, so it runs at 10,000 clones.
+Verified in tests: delayed stack (time + spring + delay-history
+over an SDF field with layered noise) exact over 120 frames,
+10,000 clones × 12 frames exact, and save/open restart reproducing
+first/last digests with identity preserved after an effector edit.
+
 ## Protocol
 
 - `mograph.create_cloner` — source, optional `sources` list with
@@ -197,6 +234,10 @@ authored fallback for non-clone surfaces.
 - `mograph.tracer` — sample a cloner at `times`, build ribbon objects.
 - `mograph.growth` — reveal a spline cloner prefix by growth curve.
 - `mograph.evaluate` — re-evaluate at a time.
+- `mograph.seek_compare` — read-only delayed-field seek comparison
+  (`cloner`, `start`, `frames` 1..960 default 120, rational
+  `fps_num`/`fps_den`): equal/mismatched frames, error extrema,
+  counters, first/last digests; scene unchanged, reader role.
 - `mograph.inspect` — clone count, `sources`/`source_mode`, time,
   evaluation counters, and a sample (first 64) of per-clone
   ID/index/instance/source/origin/weight/color/material/intermediate
@@ -207,9 +248,11 @@ every other registry operation.
 
 ## Limitations / remaining gaps
 
-- No object-edge distribution, no sound effector (excluded by spec), no
-  volume (SDF-sampled) field kind — volume distribution exists, fields
-  remain analytic/noise/shader.
+- No sound effector (excluded by spec). Object-edge samples follow
+  triangulated mesh edges (face diagonals included); there is no
+  quad-edge preservation. SDF fields are analytic box/sphere only —
+  no mesh-SDF sampling. Animated-field descriptors are not yet
+  persisted in `blood-project/1`.
 - Fracture is box-domain Voronoi only (no arbitrary-mesh fracture, no
   inside/outside detail noise on cut faces); glue breaks are decided
   by `glue_step` over agent-supplied impulses, not solved as two-way
