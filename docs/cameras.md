@@ -220,3 +220,4 @@ travel along the dolly.
   per chunk. Equirect ignores vignette/distortion by design.
 - Camera takes are not serialized by interchange formats yet (M27;
   authored project documents do carry them).
+
