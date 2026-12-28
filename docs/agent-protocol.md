@@ -657,3 +657,9 @@ handles reject with `-32013`/`-32014` and structured recovery.
 Mutations carrying `observation: {"handle": …}` validate the
 binding against the live revision before applying. Full contract,
 example and limitations: `docs/observation.md`.
+
+Spatial measurement (#399, `blood-measure/1`): `measure.surroundings`
+(bounded nearest neighbours, exact clearance with witnesses, signed
+offsets/alignment, support and ground height) and `measure.ratio`
+(physical vs apparent proportions, perspective and orthographic,
+undefined ratios flagged). See `docs/measurement.md`.
