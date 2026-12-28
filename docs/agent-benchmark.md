@@ -1,0 +1,146 @@
+# External-agent usability benchmark (B16, #403)
+
+Baseline measured against main `3615238` (268 protocol operations)
+**before** bounded observation (#396), deltas/budgets (#397),
+native previews and pixel picking (#398) and surroundings
+measurement (#399). Those interfaces repeat the identical task
+and correctness checks; this page is the number they must beat.
+
+## The task
+
+One scripted client, public protocol only (`tools/agent_benchmark.py`):
+
+> Find the partially occluded object. Compare its apparent and
+> physical proportions against the nearer comparison object. Move
+> only the occluded object +0.25 m in x. Verify from a second
+> camera, undo and redo, then save and reopen. The protected
+> object must not change.
+
+The scene is built through public operations: a 1.8 m target 8 m
+from camera 1, half covered by an occluder; a 0.9 m comparison
+3.2 m from the camera, so the target is physically twice as tall
+yet projects smaller (apparent ratio 0.8 — screen size is not
+physical size); an unrelated protected object; a second stored
+camera. The client selects the target from `observe.mask` state
+(`partially_occluded`, visible fraction 0.5), not from setup IDs;
+the harness uses ground truth only to verify the choice.
+
+Eight correctness checks, matching the native scoring oracle:
+found occluded target, proportion correct (physical 2.0, apparent
+0.803 measured vs 0.8 expected), edited correct target, protected
+object unchanged, stale replay rejected, second camera verified
+(mask `visible`, 0 occluded pixels, render digest pinned),
+undo/redo exact, fresh-process reopen with stable IDs, both
+cameras and a byte-identical second-camera render.
+
+## Baseline cost (measured, exact wire bytes)
+
+| Phase | Calls | Bytes | Errors |
+| --- | ---: | ---: | ---: |
+| discovery (3 pages of schemas) | 3 | 304,038 | 0 |
+| find occluded (describe + mask ×4 + probe) | 6 | 12,219 | 1 expected |
+| proportions (inspect ×2, project, composition) | 4 | 8,239 | 0 |
+| edit + protect (incl. 2 rejected probes) | 7 | 2,957 | 2 expected |
+| second camera (incl. rejected `camera_id` mask) | 3 | 16,431 | 1 expected |
+| undo/redo | 4 | 1,251 | 0 |
+| save + fresh-process reopen | 7 | 21,184 | 0 |
+| **Task total** | **34** | **366,319** | **4 expected** |
+| Work excluding discovery | 31 | 62,281 | 4 expected |
+
+Setup (6 calls, 1,207 bytes) is excluded from task totals.
+Discovery schema responses alone are 303,770 bytes — 83% of the
+task byte cost — because the agent must page through all 268
+operation schemas to find the dozen it needs. The second-camera
+image is 9,332 bytes (64×48 PNG, base64 inside JSON); the saved
+`blood-project/1` document is 2,622 bytes and is paid twice
+(save response, reopen request). Elapsed was ~0.29 s on the
+shared development VM; that is a measurement, not a budget —
+dedicated-hardware timings remain open (#169/#279).
+
+Published budgets for the repeat runs: ≤48 task calls and
+≤400,000 task bytes, with identical correctness checks. Beating
+the baseline means fewer calls/bytes at the same 8/8 score, not
+a weaker task.
+
+## Failures and limitations (published, not hidden)
+
+- **No bounded overview or pick.** Finding the occluded object
+  costs one `scene.describe` plus one `observe.mask` per
+  candidate. That is linear in scene size and is exactly what
+  #396 (bounded inspection) and #398 (pixel picking) must cut.
+- **`observe.mask` rejects stored camera IDs.** Passing
+  `camera_id` fails (`-32602`, plain-camera still only); the
+  agent must resend the plain eye/target/focal description and
+  loses the link to the stored take. `render.image` and
+  `composition.inspect` accept `camera_id`; masks do not.
+- **No partial transform edit.** `object.set_transform` with
+  only `origin` is rejected; the agent must first
+  `object.inspect` and resend the full x/y/z/origin basis.
+- **Unknown-object probes cost a full call** (`observe.mask` on
+  a missing ID, `-32002`) with no cheaper existence check.
+- **Stale replay is correctly rejected** (`-32001`,
+  `stale_revision`, structured recovery) and applies nothing —
+  the one failure here that is the system working as designed.
+- **Scripted, not a model.** No live model runs in CI. Model and
+  client versions beyond `scripted-baseline/1`, token counts and
+  reviewer judgment are reported as unavailable (`null`) in the
+  JSON report, never estimated. A separate unfamiliar brief
+  through the public interface, with model/prompt/attempts/
+  tokens/reviewer recorded, is still required by #403.
+- **Small scene.** Four objects; describe/mask costs will grow
+  with scene size until bounded observations land. The scripted
+  client also knows the scene layout it built, so this measures
+  interface cost and correctness, not creative judgment.
+
+## Native vs Python split
+
+Native Blood owns the oracles: `agent_benchmark.blood` holds the
+canonical task spec, projected-size and apparent-vs-physical
+proportion math, the occlusion-share interval oracle, attempt
+scoring (8 checks) and cost/budget accounting, all covered by
+`agent_benchmark_tests.blood` (analytical values, inversion,
+property sweeps, rejection matrix) and wired into the app smoke
+(exit 226). Python is transport and report assembly only:
+subprocess JSON-RPC, exact byte metering, fresh-process replay.
+It never recomputes engine geometry to decide correctness;
+expected values mirror the native spec and are pinned by the
+native tests.
+
+### `tools/character_short.py` inventory
+
+Separating reusable engine behaviour from example choreography,
+as #403 requires:
+
+| Engine behaviour (native, reusable) | Example choreography (Python, this fixture only) |
+| --- | --- |
+| Rig creation, dual-quaternion skinning, blend shapes, point constraint, IK/FK blend (`rig.*`) | Segmented-box humanoid OBJ generation and per-vertex weights (`body_obj`) |
+| Garment cloth + mesh collider, hair dynamics (`garment.*`, `hair.*`) | 17-joint layout, walk-cycle pose curves, smile ramp timing (`pose_walk`) |
+| Layered/driver/clip camera animation (`animate.*`) | Camera arc keyframes, material palette, stage layout |
+| Render + object-ID/depth AOVs, defect inspection (`render.*`, `observe.buffers`, `inspect.defects`) | Hiding the hair as the injected defect; manifest assembly and thresholds |
+| Branch preview/commit repair, authored save/fresh-process reopen (`branch.*`, `project.*`) | Per-frame orchestration loop: pose → step cloth/hair → evaluate → render, 48 times |
+
+The last row is the measurable choreography cost: joint poses are
+not animation channels, so the external agent supplies roughly
+fifteen `rig.pose` calls per frame plus stepping and rendering —
+hundreds of calls for two seconds of walk. That is client
+choreography compensating for missing engine surface, and it is
+the kind of cost this benchmark exists to make visible. The
+JSON-RPC client, revision tracking, phase timing and digest
+comparison patterns are shared harness code across fixtures;
+they are transport, and stay in Python.
+
+## Reproduce
+
+```sh
+blood build
+python3 tools/agent_benchmark.py --commit "$(git rev-parse --short HEAD)"
+python3 tools/agent_benchmark.py --json --report report.json
+```
+
+Exit code 0 only at 8/8. The alpha suite
+(`tools/test_agent_alpha.py`, `AgentBenchmarkB16`) runs the
+fixture against the real binary in CI and asserts the report
+schema, score, published failures and measured totals. No
+acceptance checkbox on #403 closes on this baseline alone: the
+unfamiliar-brief run, model/token/reviewer reporting and the
+#396–#399 comparison repeats remain open.

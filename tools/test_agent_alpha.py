@@ -3808,6 +3808,49 @@ class RenderQualityM16(unittest.TestCase):
         self.assertEqual(out[10]["result"]["total"], 268)
 
 
+class AgentBenchmarkB16(unittest.TestCase):
+    """B16 (#403): scripted external-agent baseline fixture.
+
+    Runs tools/agent_benchmark.py against the real binary: the
+    occluded-target task must pass all eight correctness checks,
+    publish its failures, and report measured calls/bytes with no
+    live model or token claim."""
+
+    def test_baseline_task_report(self):
+        proc = subprocess.run(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "agent_benchmark.py"),
+             "--engine", ENGINE, "--json"],
+            text=True, capture_output=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["schema"], "blood-agent-benchmark/1")
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["score"]["passed"], 8)
+        self.assertTrue(report["score"]["complete"])
+        self.assertIsNone(report["client"]["model"])
+        self.assertIsNone(report["client"]["tokens"])
+        self.assertIsNone(report["reviewer_judgment"])
+        task = report["task_totals"]
+        self.assertGreater(task["calls"], 0)
+        self.assertGreater(task["total_bytes"], 0)
+        self.assertEqual(task["errors"], task["expected_errors"])
+        self.assertGreater(report["schema_bytes"], 0)
+        self.assertGreater(report["image_bytes"], 0)
+        work = report["work_totals_excluding_discovery"]
+        self.assertLess(work["total_bytes"], task["total_bytes"])
+        for phase in ("discovery", "find_occluded", "proportions",
+                      "edit_and_protect", "second_camera",
+                      "undo_redo", "save_reopen"):
+            self.assertIn(phase, report["phases"])
+            self.assertGreater(report["phases"][phase]["calls"], 0)
+        failures = " ".join(f["detail"] for f in report["failures"])
+        self.assertIn("stale edit replay", failures)
+        self.assertIn("observe.mask camera_id", failures)
+        evidence = report["evidence"]
+        self.assertTrue(evidence["proportions"]["inversion"])
+        self.assertTrue(evidence["reopened"]["render_digest_matches"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
