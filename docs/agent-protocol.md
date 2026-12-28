@@ -608,4 +608,3 @@ protocol version 0.2:
 evaluated/subdivided geometry derived from cage channels without
 baking, with subdivision level, evaluated counts and a channel-set
 digest; cage channels stay editable while subdivided.
-
