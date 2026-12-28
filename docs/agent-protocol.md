@@ -631,6 +631,11 @@ discovery schemas are 303,770 bytes; work excluding discovery is
 transform edit, and per-candidate masking with no bounded
 overview or pick. Full report, budgets and the
 `tools/character_short.py` engine-vs-choreography inventory:
-`docs/agent-benchmark.md`. #396–#399 repeat the identical task
+`docs/agent-benchmark.md`. A separate unfamiliar brief
+(`tools/agent_unfamiliar_brief.py`, gallery totem/plinth, seven
+objects, document-plus-prompt input) measured 8/8 at 45 calls /
+415,931 bytes — cost growth with scene size, not improvement;
+`tools/agent_benchmark_compare.py` compares reports against the
+pinned baseline. #396–#399 repeat the identical baseline task
 against bounded observations, deltas, previews/picking and
 surroundings measurement.
