@@ -1,0 +1,1118 @@
+namespace spatial
+
+// M13 acceptance depth (#116): plugin isolation, schema validation
+// and dependency tracking for external plugin evaluators.
+//
+// A plugin record may carry a declarative evaluator in its bounded
+// data under the reserved "evaluator" key:
+//
+//   {"format": "blood-plugin-evaluator/1", "schema": 1,
+//    "inputs":  {"name": {"type": "number|integer|boolean|string|vec3",
+//                          "required": true, "default": ...,
+//                          "min": ..., "max": ..., "enum": [...]}},
+//    "outputs": {"name": {"type": ..., "min": ..., "max": ...,
+//                          "expr": {...}}}}
+//
+// Expressions are a bounded JSON AST (const/input/scene, arithmetic,
+// comparison, logic, select, vec3/component/length, fail). There is
+// no host code execution, no IO, no recursion construct and no scene
+// mutation: evaluation is a pure function of the declared inputs and
+// the scene fields it reads, and scene reads require the record's
+// declared read_scene capability. Fuel, depth and node bounds make
+// runaway programs fail closed; every fault (type error, division by
+// zero, non-finite result, schema violation, capability denial,
+// unsupported schema, explicit fail) is reported as a structured
+// isolated error with the expression path, and the live scene --
+// revision included -- is never touched, so one bad plugin cannot
+// take down the session or corrupt authored state.
+//
+// Dependency tracking: evaluation reports exactly which inputs and
+// scene fields were read, plus a digest over their resolved values.
+// Re-evaluating with expected_dependency_digest reports whether the
+// dependencies changed since the caller's last evaluation, which is
+// the invalidation signal an external agent needs before trusting a
+// cached plugin output.
+
+pub fn plugin_evaluator_format() -> str { "blood-plugin-evaluator/1" }
+pub fn plugin_supported_schema() -> u64 { 1 }
+pub fn plugin_eval_max_fuel() -> u64 { 100000 }
+pub fn plugin_eval_default_fuel() -> u64 { 10000 }
+pub fn plugin_eval_max_depth() -> u64 { 64 }
+pub fn plugin_eval_max_nodes() -> u64 { 4096 }
+pub fn plugin_eval_max_fields() -> u64 { 64 }
+
+pub enum PluginValue {
+    Number(f64)
+    Bool(bool)
+    Text(str)
+    Vec(Vec3)
+}
+
+pub struct PluginEvalResult {
+    pub ok: bool
+    pub error_kind: str
+    pub error_path: str
+    pub error: str
+    pub outputs: Json
+    pub dependencies: Vec<str>
+    pub dependency_digest: str
+    pub steps: u64
+    pub fuel: u64
+}
+
+pub struct PluginValidateResult {
+    pub ok: bool
+    pub error_kind: str
+    pub error_path: str
+    pub error: str
+    pub inputs: u64
+    pub outputs: u64
+    pub nodes: u64
+    pub requires_read_scene: bool
+    pub scene_fields: Vec<str>
+}
+
+fn plugin_eval_fail(kind: str, path: str, error: str, steps: u64, fuel: u64) -> PluginEvalResult {
+    PluginEvalResult {
+        ok: false, error_kind: kind.clone(), error_path: path.clone(),
+        error: error.clone(), outputs: Json.Object([]), dependencies: [],
+        dependency_digest: "", steps: steps, fuel: fuel
+    }
+}
+
+fn plugin_validate_fail(kind: str, path: str, error: str) -> PluginValidateResult {
+    PluginValidateResult {
+        ok: false, error_kind: kind.clone(), error_path: path.clone(),
+        error: error.clone(), inputs: 0, outputs: 0, nodes: 0,
+        requires_read_scene: false, scene_fields: []
+    }
+}
+
+fn plugin_scene_fields() -> Vec<str> {
+    ["object_count", "material_count", "light_count", "cloner_count",
+     "animation_count", "camera_count", "rig_count", "plugin_count", "revision"]
+}
+
+fn plugin_scene_field_known(field: str) -> bool {
+    for known in plugin_scene_fields() {
+        if known == field { return true }
+    }
+    false
+}
+
+fn plugin_scene_field_value(s: Scene, field: str) -> f64 {
+    if field == "object_count" { return s.object_count().to_f64() }
+    if field == "material_count" { return s.material_count().to_f64() }
+    if field == "light_count" { return s.light_count().to_f64() }
+    if field == "cloner_count" { return s.cloner_count().to_f64() }
+    if field == "animation_count" { return s.animation_count().to_f64() }
+    if field == "camera_count" { return s.camera_count().to_f64() }
+    if field == "rig_count" { return s.rig_count().to_f64() }
+    if field == "plugin_count" { return s.plugin_count().to_f64() }
+    s.revision().to_f64()
+}
+
+fn plugin_value_json(value: PluginValue) -> Json {
+    match value {
+        .Number(n) => Json.Number(n)
+        .Bool(b) => Json.Bool(b)
+        .Text(t) => Json.Text(t.clone())
+        .Vec(v) => json_vec3(v)
+    }
+}
+
+fn plugin_value_type(value: PluginValue) -> str {
+    match value {
+        .Number(_) => "number"
+        .Bool(_) => "boolean"
+        .Text(_) => "string"
+        .Vec(_) => "vec3"
+    }
+}
+
+fn plugin_json_value(value: Json) -> Option<PluginValue> {
+    match value.clone() {
+        .Number(n) => {
+            if n.is_finite() { return .Some(PluginValue.Number(n)) }
+            .None
+        }
+        .Bool(b) => .Some(PluginValue.Bool(b))
+        .Text(t) => .Some(PluginValue.Text(t.clone()))
+        .Array(items) => {
+            if items.len() != 3 { return .None }
+            let x = items[0].clone().as_f64() ?? return .None
+            let y = items[1].clone().as_f64() ?? return .None
+            let z = items[2].clone().as_f64() ?? return .None
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() { return .None }
+            .Some(PluginValue.Vec(Vec3 { x: x, y: y, z: z }))
+        }
+        _ => .None
+    }
+}
+
+fn plugin_schema_type_known(kind: str) -> bool {
+    kind == "number" || kind == "integer" || kind == "boolean" ||
+        kind == "string" || kind == "vec3"
+}
+
+// Validate one value against a field schema. Returns "" when valid,
+// otherwise the rejection reason (without the field path).
+fn plugin_check_value(spec: Json, value: PluginValue) -> str {
+    let kind = ""
+    if spec.clone().field("type") is .Some(v) {
+        if v.as_text() is .Some(text) { kind = text }
+    }
+    if !plugin_schema_type_known(kind.clone()) {
+        return "schema type must be number|integer|boolean|string|vec3"
+    }
+    if kind == "number" || kind == "integer" {
+        match value.clone() {
+            .Number(n) => {
+                if !n.is_finite() { return "value must be finite" }
+                if kind == "integer" && n != n.trunc() { return "value must be an integer" }
+                if spec.clone().field("min") is .Some(v) {
+                    if v.as_f64() is .Some(lo) {
+                        if n < lo { return "value ${n} is below schema min ${lo}" }
+                    } else { return "schema min must be a number" }
+                }
+                if spec.clone().field("max") is .Some(v) {
+                    if v.as_f64() is .Some(hi) {
+                        if n > hi { return "value ${n} is above schema max ${hi}" }
+                    } else { return "schema max must be a number" }
+                }
+                return ""
+            }
+            _ => return "value must be a ${kind}, got ${plugin_value_type(value)}"
+        }
+    }
+    if kind == "boolean" {
+        match value.clone() {
+            .Bool(_) => return ""
+            _ => return "value must be a boolean, got ${plugin_value_type(value)}"
+        }
+    }
+    if kind == "string" {
+        match value.clone() {
+            .Text(t) => {
+                let max_len: u64 = 4096
+                if spec.clone().field("max_len") is .Some(v) {
+                    if v.as_u64() is .Some(n) { max_len = n } else {
+                        return "schema max_len must be a non-negative integer"
+                    }
+                }
+                if t.len() > max_len { return "string exceeds schema max_len ${max_len}" }
+                if spec.clone().field("enum") is .Some(v) {
+                    if v.as_array() is .Some(items) {
+                        for item in move items {
+                            if item.as_text() is .Some(choice) {
+                                if choice == t { return "" }
+                            }
+                        }
+                        return "string is not one of the schema enum values"
+                    }
+                    return "schema enum must be an array of strings"
+                }
+                return ""
+            }
+            _ => return "value must be a string, got ${plugin_value_type(value)}"
+        }
+    }
+    match value.clone() {
+        .Vec(v) => {
+            if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+                return "vec3 components must be finite"
+            }
+            ""
+        }
+        _ => "value must be a vec3, got ${plugin_value_type(value)}"
+    }
+}
+
+// Validate a field-schema object itself (shape, bounds, default).
+fn plugin_check_spec(spec: Json, is_input: bool) -> str {
+    match spec.clone() {
+        .Object(_) => {}
+        _ => return "field schema must be an object"
+    }
+    let kind = ""
+    if spec.clone().field("type") is .Some(v) {
+        if v.as_text() is .Some(text) { kind = text }
+    }
+    if !plugin_schema_type_known(kind.clone()) {
+        return "schema type must be number|integer|boolean|string|vec3"
+    }
+    let lo: Option<f64> = .None
+    let hi: Option<f64> = .None
+    if spec.clone().field("min") is .Some(v) {
+        if v.as_f64() is .Some(n) {
+            if !n.is_finite() { return "schema min must be finite" }
+            lo = .Some(n)
+        } else { return "schema min must be a number" }
+    }
+    if spec.clone().field("max") is .Some(v) {
+        if v.as_f64() is .Some(n) {
+            if !n.is_finite() { return "schema max must be finite" }
+            hi = .Some(n)
+        } else { return "schema max must be a number" }
+    }
+    if lo is .Some(a) {
+        if hi is .Some(b) {
+            if a > b { return "schema min exceeds schema max" }
+        }
+    }
+    if (lo.is_some() || hi.is_some()) && kind != "number" && kind != "integer" {
+        return "schema min/max apply only to number|integer fields"
+    }
+    if spec.clone().field("enum") is .Some(v) {
+        if kind != "string" { return "schema enum applies only to string fields" }
+        if v.as_array() is .Some(items) {
+            if items.len() == 0 || items.len() > 64 {
+                return "schema enum must hold 1..64 values"
+            }
+            for item in move items {
+                if item.as_text().is_none() { return "schema enum must be strings" }
+            }
+        } else { return "schema enum must be an array of strings" }
+    }
+    if is_input {
+        if spec.clone().field("required") is .Some(v) {
+            if v.as_bool().is_none() { return "schema required must be a boolean" }
+        }
+        if spec.clone().field("default") is .Some(v) {
+            if plugin_json_value(v) is .Some(value) {
+                let reason = plugin_check_value(spec.clone(), value)
+                if reason.len() > 0 { return "schema default is invalid: ${reason}" }
+            } else { return "schema default must be a number|boolean|string|vec3 value" }
+        }
+    }
+    ""
+}
+
+struct PluginWalk {
+    priv nodes: u64
+    priv error_kind: str
+    priv error_path: str
+    priv error: str
+    priv scene_fields: Vec<str>
+}
+
+fn plugin_walk_fail(mut walk: PluginWalk, kind: str, path: str, error: str) {
+    if walk.error.len() == 0 {
+        walk.error_kind = kind.clone()
+        walk.error_path = path.clone()
+        walk.error = error.clone()
+    }
+}
+
+fn plugin_op_arity(op: str) -> Option<(u64, u64)> {
+    // (min args, max args); const/input/scene/fail carry no args array.
+    if op == "add" || op == "mul" || op == "min" || op == "max" ||
+        op == "and" || op == "or" { return .Some((1, 16)) }
+    if op == "sub" || op == "div" || op == "pow" || op == "lt" || op == "le" ||
+        op == "gt" || op == "ge" || op == "eq" || op == "ne" { return .Some((2, 2)) }
+    if op == "neg" || op == "abs" || op == "sqrt" || op == "floor" ||
+        op == "ceil" || op == "not" || op == "length" || op == "component" {
+        return .Some((1, 1))
+    }
+    if op == "clamp" || op == "select" || op == "vec3" { return .Some((3, 3)) }
+    .None
+}
+
+// Static validation walk: known ops, arity, declared inputs, known
+// scene fields, finite constants, node/depth bounds. Collects the
+// scene fields the program may read (capability requirement).
+fn plugin_walk_expr(mut walk: PluginWalk, expr: Json, input_names: Vec<str>, depth: u64, path: str) {
+    if walk.error.len() > 0 { return }
+    walk.nodes += 1
+    if walk.nodes > plugin_eval_max_nodes() {
+        plugin_walk_fail(mut walk, "resource_limit", path.clone(),
+            "evaluator exceeds the ${plugin_eval_max_nodes()} node bound")
+        return
+    }
+    if depth > plugin_eval_max_depth() {
+        plugin_walk_fail(mut walk, "resource_limit", path.clone(),
+            "evaluator exceeds the ${plugin_eval_max_depth()} depth bound")
+        return
+    }
+    match expr.clone() {
+        .Object(_) => {}
+        _ => {
+            plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+                "expression node must be an object")
+            return
+        }
+    }
+    let op = ""
+    if expr.clone().field("op") is .Some(v) {
+        if v.as_text() is .Some(text) { op = text }
+    }
+    if op.len() == 0 {
+        plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+            "expression node requires an op string")
+        return
+    }
+    if op == "const" {
+        if expr.clone().field("value") is .Some(v) {
+            if plugin_json_value(v).is_none() {
+                plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+                    "const value must be a finite number|boolean|string|vec3")
+            }
+        } else {
+            plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+                "const node requires a value")
+        }
+        return
+    }
+    if op == "input" {
+        let name = ""
+        if expr.clone().field("name") is .Some(v) {
+            if v.as_text() is .Some(text) { name = text }
+        }
+        let declared = false
+        for known in input_names {
+            if known == name { declared = true }
+        }
+        if !declared {
+            plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+                "input node references undeclared input ${name}")
+        }
+        return
+    }
+    if op == "scene" {
+        let field = ""
+        if expr.clone().field("field") is .Some(v) {
+            if v.as_text() is .Some(text) { field = text }
+        }
+        if !plugin_scene_field_known(field.clone()) {
+            plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+                "scene node references unknown field ${field}")
+            return
+        }
+        let seen = false
+        for known in walk.scene_fields {
+            if known == field { seen = true }
+        }
+        if !seen { walk.scene_fields.push(field) }
+        return
+    }
+    if op == "fail" {
+        if expr.clone().field("message") is .Some(v) {
+            if v.as_text() is .Some(text) {
+                if text.len() > 256 {
+                    plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+                        "fail message exceeds 256 chars")
+                }
+            } else {
+                plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+                    "fail message must be a string")
+            }
+        }
+        return
+    }
+    if plugin_op_arity(op.clone()) is .Some(arity) {
+        if expr.clone().field("args") is .Some(v) {
+            if v.as_array() is .Some(args) {
+                if args.len() < arity.0 || args.len() > arity.1 {
+                    plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+                        "op ${op} takes ${arity.0}..${arity.1} args, got ${args.len()}")
+                    return
+                }
+                if op == "component" {
+                    let index_ok = false
+                    if expr.clone().field("index") is .Some(iv) {
+                        if iv.as_u64() is .Some(index) {
+                            if index <= 2 { index_ok = true }
+                        }
+                    }
+                    if !index_ok {
+                        plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+                            "component node requires index 0..2")
+                        return
+                    }
+                }
+                for i in 0..args.len() {
+                    plugin_walk_expr(mut walk, args[i].clone(), input_names,
+                        depth + 1, "${path}.args[${i}]")
+                    if walk.error.len() > 0 { return }
+                }
+                return
+            }
+        }
+        plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+            "op ${op} requires an args array")
+        return
+    }
+    plugin_walk_fail(mut walk, "invalid_evaluator", path.clone(),
+        "unknown evaluator op ${op}")
+}
+
+// Extract and validate the evaluator definition from a plugin record.
+// Shared by registration, plugin.validate and plugin.evaluate so a
+// definition that registers is exactly the definition that runs.
+pub fn plugin_validate_evaluator(record: PluginRecord) -> PluginValidateResult {
+    if record.schema != plugin_supported_schema() {
+        return plugin_validate_fail("unsupported_schema", "plugin.schema",
+            "plugin ${record.name} declares schema ${record.schema}; this reader supports schema ${plugin_supported_schema()} (open with recovery to quarantine it)")
+    }
+    let evaluator = record.data.clone().field("evaluator") ?? return plugin_validate_fail("no_evaluator", "data.evaluator",
+            "plugin ${record.name} carries no evaluator definition")
+    match evaluator.clone() {
+        .Object(_) => {}
+        _ => return plugin_validate_fail("invalid_evaluator", "data.evaluator",
+            "evaluator definition must be an object")
+    }
+    let format = ""
+    if evaluator.clone().field("format") is .Some(v) {
+        if v.as_text() is .Some(text) { format = text }
+    }
+    if format != plugin_evaluator_format() {
+        return plugin_validate_fail("unsupported_schema", "data.evaluator.format",
+            "unsupported evaluator format ${format}; expected ${plugin_evaluator_format()}")
+    }
+    let schema: u64 = 0
+    if evaluator.clone().field("schema") is .Some(v) {
+        if v.as_u64() is .Some(n) { schema = n }
+    }
+    if schema != plugin_supported_schema() {
+        return plugin_validate_fail("unsupported_schema", "data.evaluator.schema",
+            "evaluator schema ${schema} is not supported by this reader (schema ${plugin_supported_schema()})")
+    }
+    let inputs = evaluator.clone().field("inputs") ?? Json.Object([])
+    let outputs = evaluator.clone().field("outputs") ?? return plugin_validate_fail("invalid_evaluator", "data.evaluator.outputs",
+            "evaluator requires an outputs object")
+    match inputs.clone() {
+        .Object(_) => {}
+        _ => return plugin_validate_fail("invalid_evaluator", "data.evaluator.inputs",
+            "evaluator inputs must be an object")
+    }
+    match outputs.clone() {
+        .Object(_) => {}
+        _ => return plugin_validate_fail("invalid_evaluator", "data.evaluator.outputs",
+            "evaluator outputs must be an object")
+    }
+    let input_names = inputs.clone().keys()
+    let output_names = outputs.clone().keys()
+    if input_names.len() > plugin_eval_max_fields() ||
+        output_names.len() == 0 || output_names.len() > plugin_eval_max_fields() {
+        return plugin_validate_fail("invalid_evaluator", "data.evaluator",
+            "evaluator field counts must be inputs 0..${plugin_eval_max_fields()}, outputs 1..${plugin_eval_max_fields()}")
+    }
+    for name in input_names.clone() {
+        if !valid_plugin_name(name.clone()) {
+            return plugin_validate_fail("invalid_evaluator", "data.evaluator.inputs.${name}",
+                "input name must be 1-64 chars of [A-Za-z0-9_.-]")
+        }
+        let spec = inputs.clone().field(name.clone()) ?? Json.Null
+        let reason = plugin_check_spec(spec, true)
+        if reason.len() > 0 {
+            return plugin_validate_fail("invalid_evaluator",
+                "data.evaluator.inputs.${name}", reason)
+        }
+    }
+    let walk = PluginWalk { nodes: 0, error_kind: "", error_path: "", error: "", scene_fields: [] }
+    for name in output_names.clone() {
+        if !valid_plugin_name(name.clone()) {
+            return plugin_validate_fail("invalid_evaluator", "data.evaluator.outputs.${name}",
+                "output name must be 1-64 chars of [A-Za-z0-9_.-]")
+        }
+        let spec = outputs.clone().field(name.clone()) ?? Json.Null
+        let reason = plugin_check_spec(spec.clone(), false)
+        if reason.len() > 0 {
+            return plugin_validate_fail("invalid_evaluator",
+                "data.evaluator.outputs.${name}", reason)
+        }
+        let expr = spec.field("expr") ?? return plugin_validate_fail("invalid_evaluator",
+                "data.evaluator.outputs.${name}.expr", "output requires an expr")
+        plugin_walk_expr(mut walk, expr, input_names, 0,
+            "data.evaluator.outputs.${name}.expr")
+        if walk.error.len() > 0 {
+            return plugin_validate_fail(walk.error_kind.clone(),
+                walk.error_path.clone(), walk.error.clone())
+        }
+    }
+    PluginValidateResult {
+        ok: true, error_kind: "", error_path: "", error: "",
+        inputs: input_names.len(), outputs: output_names.len(),
+        nodes: walk.nodes,
+        requires_read_scene: walk.scene_fields.len() > 0,
+        scene_fields: walk.scene_fields.clone()
+    }
+}
+
+struct PluginEvalCtx {
+    priv scene: Scene
+    priv capabilities: Vec<str>
+    priv inputs: Vec<JsonField>
+    priv fuel: u64
+    priv steps: u64
+    priv error_kind: str
+    priv error_path: str
+    priv error: str
+    priv dependencies: Vec<str>
+    priv dependency_values: Vec<JsonField>
+}
+
+fn plugin_ctx_fail(mut ctx: PluginEvalCtx, kind: str, path: str, error: str) {
+    if ctx.error.len() == 0 {
+        ctx.error_kind = kind.clone()
+        ctx.error_path = path.clone()
+        ctx.error = error.clone()
+    }
+}
+
+fn plugin_ctx_depend(mut ctx: PluginEvalCtx, key: str, value: Json) {
+    for field in ctx.dependency_values {
+        if field.key == key { return }
+    }
+    ctx.dependencies.push(key.clone())
+    ctx.dependency_values.push(JsonField { key: key.clone(), value: value.clone() })
+}
+
+fn plugin_ctx_number(mut ctx: PluginEvalCtx, value: PluginValue, path: str, op: str) -> Option<f64> {
+    match value.clone() {
+        .Number(n) => .Some(n)
+        _ => {
+            plugin_ctx_fail(mut ctx, "type_error", path.clone(),
+                "op ${op} requires number operands, got ${plugin_value_type(value)}")
+            .None
+        }
+    }
+}
+
+fn plugin_ctx_bool(mut ctx: PluginEvalCtx, value: PluginValue, path: str, op: str) -> Option<bool> {
+    match value.clone() {
+        .Bool(b) => .Some(b)
+        _ => {
+            plugin_ctx_fail(mut ctx, "type_error", path.clone(),
+                "op ${op} requires boolean operands, got ${plugin_value_type(value)}")
+            .None
+        }
+    }
+}
+
+fn plugin_finite(mut ctx: PluginEvalCtx, n: f64, path: str, op: str) -> Option<PluginValue> {
+    if n.is_finite() { return .Some(PluginValue.Number(n)) }
+    plugin_ctx_fail(mut ctx, "non_finite", path.clone(),
+        "op ${op} produced a non-finite result")
+    .None
+}
+
+fn plugin_eval_expr(mut ctx: PluginEvalCtx, expr: Json, depth: u64, path: str) -> Option<PluginValue> {
+    if ctx.error.len() > 0 { return .None }
+    ctx.steps += 1
+    if ctx.steps > ctx.fuel {
+        plugin_ctx_fail(mut ctx, "fuel_exhausted", path.clone(),
+            "plugin evaluation exhausted its fuel budget of ${ctx.fuel} steps")
+        return .None
+    }
+    if depth > plugin_eval_max_depth() {
+        plugin_ctx_fail(mut ctx, "resource_limit", path.clone(),
+            "evaluator exceeds the ${plugin_eval_max_depth()} depth bound")
+        return .None
+    }
+    let op = ""
+    if expr.clone().field("op") is .Some(v) {
+        if v.as_text() is .Some(text) { op = text }
+    }
+    if op == "const" {
+        let raw = expr.clone().field("value") ?? Json.Null
+        if plugin_json_value(raw) is .Some(value) { return .Some(value) }
+        plugin_ctx_fail(mut ctx, "invalid_evaluator", path.clone(),
+            "const value must be a finite number|boolean|string|vec3")
+        return .None
+    }
+    if op == "input" {
+        let name = ""
+        if expr.clone().field("name") is .Some(v) {
+            if v.as_text() is .Some(text) { name = text }
+        }
+        for field in ctx.inputs {
+            if field.key == name {
+                if plugin_json_value(field.value.clone()) is .Some(value) {
+                    plugin_ctx_depend(mut ctx, "input.${name}", field.value.clone())
+                    return .Some(value)
+                }
+            }
+        }
+        plugin_ctx_fail(mut ctx, "missing_input", path.clone(),
+            "input ${name} has no resolved value")
+        return .None
+    }
+    if op == "scene" {
+        let field = ""
+        if expr.clone().field("field") is .Some(v) {
+            if v.as_text() is .Some(text) { field = text }
+        }
+        let granted = false
+        for capability in ctx.capabilities {
+            if capability == "read_scene" { granted = true }
+        }
+        if !granted {
+            plugin_ctx_fail(mut ctx, "capability_denied", path.clone(),
+                "scene.${field} requires the read_scene capability, which this plugin did not declare")
+            return .None
+        }
+        if !plugin_scene_field_known(field.clone()) {
+            plugin_ctx_fail(mut ctx, "invalid_evaluator", path.clone(),
+                "scene node references unknown field ${field}")
+            return .None
+        }
+        let value = plugin_scene_field_value(ctx.scene, field.clone())
+        plugin_ctx_depend(mut ctx, "scene.${field}", Json.Number(value))
+        return .Some(PluginValue.Number(value))
+    }
+    if op == "fail" {
+        let message = "plugin evaluator failed explicitly"
+        if expr.clone().field("message") is .Some(v) {
+            if v.as_text() is .Some(text) {
+                if text.len() > 0 { message = text }
+            }
+        }
+        plugin_ctx_fail(mut ctx, "plugin_failure", path.clone(), message)
+        return .None
+    }
+    let args: Vec<Json> = []
+    if expr.clone().field("args") is .Some(v) {
+        if v.as_array() is .Some(items) { args = items }
+    }
+    // select evaluates only the taken branch, so an untaken failing
+    // branch cannot fault the evaluation (dependency set reflects
+    // the branch actually read).
+    if op == "select" {
+        if args.len() != 3 {
+            plugin_ctx_fail(mut ctx, "invalid_evaluator", path.clone(),
+                "op select takes 3 args")
+            return .None
+        }
+        let cond_value = plugin_eval_expr(mut ctx, args[0].clone(), depth + 1,
+            "${path}.args[0]") ?? return .None
+        let cond = plugin_ctx_bool(mut ctx, cond_value, path.clone(), op.clone()) ?? return .None
+        let taken: u64 = if cond { 1 } else { 2 }
+        return plugin_eval_expr(mut ctx, args[taken].clone(), depth + 1,
+            "${path}.args[${taken}]")
+    }
+    let values: Vec<PluginValue> = []
+    for i in 0..args.len() {
+        let value = plugin_eval_expr(mut ctx, args[i].clone(), depth + 1,
+            "${path}.args[${i}]") ?? return .None
+        values.push(value)
+    }
+    if op == "add" || op == "mul" || op == "min" || op == "max" {
+        if values.len() == 0 {
+            plugin_ctx_fail(mut ctx, "invalid_evaluator", path.clone(),
+                "op ${op} requires at least one arg")
+            return .None
+        }
+        let acc = plugin_ctx_number(mut ctx, values[0].clone(), path.clone(), op.clone()) ?? return .None
+        for i in 1..values.len() {
+            let n = plugin_ctx_number(mut ctx, values[i].clone(), path, op) ?? return .None
+            if op == "add" { acc += n }
+            if op == "mul" { acc *= n }
+            if op == "min" && n < acc { acc = n }
+            if op == "max" && n > acc { acc = n }
+        }
+        return plugin_finite(mut ctx, acc, path.clone(), op.clone())
+    }
+    if op == "and" || op == "or" {
+        if values.len() == 0 {
+            plugin_ctx_fail(mut ctx, "invalid_evaluator", path.clone(),
+                "op ${op} requires at least one arg")
+            return .None
+        }
+        let acc = plugin_ctx_bool(mut ctx, values[0].clone(), path.clone(), op.clone()) ?? return .None
+        for i in 1..values.len() {
+            let b = plugin_ctx_bool(mut ctx, values[i].clone(), path, op) ?? return .None
+            if op == "and" { acc = acc && b } else { acc = acc || b }
+        }
+        return .Some(PluginValue.Bool(acc))
+    }
+    if values.len() == 1 {
+        if op == "not" {
+            let b = plugin_ctx_bool(mut ctx, values[0].clone(), path.clone(), op.clone()) ?? return .None
+            return .Some(PluginValue.Bool(!b))
+        }
+        if op == "length" {
+            match values[0].clone() {
+                .Vec(v) => return plugin_finite(mut ctx,
+                    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt(), path.clone(), op.clone())
+                _ => {
+                    plugin_ctx_fail(mut ctx, "type_error", path.clone(),
+                        "op length requires a vec3 operand")
+                    return .None
+                }
+            }
+        }
+        if op == "component" {
+            let index: u64 = 0
+            if expr.clone().field("index") is .Some(v) {
+                if v.as_u64() is .Some(n) { index = n }
+            }
+            match values[0].clone() {
+                .Vec(v) => {
+                    if index == 0 { return .Some(PluginValue.Number(v.x)) }
+                    if index == 1 { return .Some(PluginValue.Number(v.y)) }
+                    if index == 2 { return .Some(PluginValue.Number(v.z)) }
+                    plugin_ctx_fail(mut ctx, "invalid_evaluator", path.clone(),
+                        "component index must be 0..2")
+                    return .None
+                }
+                _ => {
+                    plugin_ctx_fail(mut ctx, "type_error", path.clone(),
+                        "op component requires a vec3 operand")
+                    return .None
+                }
+            }
+        }
+        let n = plugin_ctx_number(mut ctx, values[0].clone(), path.clone(), op.clone()) ?? return .None
+        if op == "neg" { return plugin_finite(mut ctx, -n, path.clone(), op.clone()) }
+        if op == "abs" { return plugin_finite(mut ctx, n.abs(), path.clone(), op.clone()) }
+        if op == "floor" { return plugin_finite(mut ctx, n.floor(), path.clone(), op.clone()) }
+        if op == "ceil" { return plugin_finite(mut ctx, n.ceil(), path.clone(), op.clone()) }
+        if op == "sqrt" {
+            if n < 0.0 {
+                plugin_ctx_fail(mut ctx, "domain_error", path.clone(),
+                    "sqrt of a negative value")
+                return .None
+            }
+            return plugin_finite(mut ctx, n.sqrt(), path.clone(), op.clone())
+        }
+    }
+    if values.len() == 2 {
+        if op == "eq" || op == "ne" {
+            let equal = plugin_value_json(values[0].clone()).encode() ==
+                plugin_value_json(values[1].clone()).encode()
+            return .Some(PluginValue.Bool(if op == "eq" { equal } else { !equal }))
+        }
+        let a = plugin_ctx_number(mut ctx, values[0].clone(), path.clone(), op.clone()) ?? return .None
+        let b = plugin_ctx_number(mut ctx, values[1].clone(), path.clone(), op.clone()) ?? return .None
+        if op == "sub" { return plugin_finite(mut ctx, a - b, path.clone(), op.clone()) }
+        if op == "div" {
+            if b == 0.0 {
+                plugin_ctx_fail(mut ctx, "domain_error", path.clone(),
+                    "division by zero in plugin evaluator")
+                return .None
+            }
+            return plugin_finite(mut ctx, a / b, path.clone(), op.clone())
+        }
+        if op == "pow" {
+            return plugin_finite(mut ctx, a.pow(b), path.clone(), op.clone())
+        }
+        if op == "lt" { return .Some(PluginValue.Bool(a < b)) }
+        if op == "le" { return .Some(PluginValue.Bool(a <= b)) }
+        if op == "gt" { return .Some(PluginValue.Bool(a > b)) }
+        if op == "ge" { return .Some(PluginValue.Bool(a >= b)) }
+    }
+    if values.len() == 3 {
+        if op == "clamp" {
+            let x = plugin_ctx_number(mut ctx, values[0].clone(), path.clone(), op.clone()) ?? return .None
+            let lo = plugin_ctx_number(mut ctx, values[1].clone(), path.clone(), op.clone()) ?? return .None
+            let hi = plugin_ctx_number(mut ctx, values[2].clone(), path.clone(), op.clone()) ?? return .None
+            if lo > hi {
+                plugin_ctx_fail(mut ctx, "domain_error", path.clone(),
+                    "clamp lower bound exceeds upper bound")
+                return .None
+            }
+            return plugin_finite(mut ctx, x.max(lo).min(hi), path.clone(), op.clone())
+        }
+        if op == "vec3" {
+            let x = plugin_ctx_number(mut ctx, values[0].clone(), path.clone(), op.clone()) ?? return .None
+            let y = plugin_ctx_number(mut ctx, values[1].clone(), path.clone(), op.clone()) ?? return .None
+            let z = plugin_ctx_number(mut ctx, values[2].clone(), path.clone(), op.clone()) ?? return .None
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                plugin_ctx_fail(mut ctx, "non_finite", path.clone(),
+                    "vec3 components must be finite")
+                return .None
+            }
+            return .Some(PluginValue.Vec(Vec3 { x: x, y: y, z: z }))
+        }
+    }
+    plugin_ctx_fail(mut ctx, "invalid_evaluator", path.clone(),
+        "unknown or misapplied evaluator op ${op}")
+    .None
+}
+
+fn plugin_dependency_digest(values: Vec<JsonField>) -> str {
+    // Canonical order: sort by key so the digest does not depend on
+    // expression traversal order.
+    let sorted = values.clone()
+    let a: u64 = 0
+    while a < sorted.len() {
+        let b: u64 = 0
+        while b + 1 < sorted.len() - a {
+            if sorted[b].key > sorted[b + 1].key {
+                let tmp = sorted[b].clone()
+                sorted[b] = sorted[b + 1].clone()
+                sorted[b + 1] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    let text = ""
+    for field in sorted {
+        text.push(field.key.clone())
+        text.push("=")
+        text.push(field.value.clone().encode())
+        text.push(";")
+    }
+    project_digest(text)
+}
+
+// Evaluate a plugin's declarative evaluator against caller inputs.
+// Pure and isolated: never mutates the scene, faults return as
+// structured results instead of trapping the session.
+pub fn Scene.plugin_evaluate(s: Scene, name: str, inputs: Json, fuel: u64) -> PluginEvalResult {
+    let budget = fuel
+    if budget == 0 { budget = plugin_eval_default_fuel() }
+    if budget > plugin_eval_max_fuel() {
+        return plugin_eval_fail("resource_limit", "fuel",
+            "fuel must be 1..${plugin_eval_max_fuel()}", 0, budget)
+    }
+    let index = s.plugin_find(name.clone()) ?? return plugin_eval_fail("unknown_plugin", "name",
+            "no plugin record named ${name}", 0, budget)
+    let record = s.plugins[index].clone()
+    let validated = plugin_validate_evaluator(record.clone())
+    if !validated.ok {
+        return plugin_eval_fail(validated.error_kind.clone(),
+            validated.error_path.clone(), validated.error.clone(), 0, budget)
+    }
+    match inputs.clone() {
+        .Object(_) => {}
+        _ => return plugin_eval_fail("schema_violation", "inputs",
+            "inputs must be an object", 0, budget)
+    }
+    let evaluator = record.data.clone().field("evaluator") ?? Json.Object([])
+    let input_specs = evaluator.clone().field("inputs") ?? Json.Object([])
+    let output_specs = evaluator.clone().field("outputs") ?? Json.Object([])
+    // Resolve inputs: unknown keys reject, required must be present,
+    // defaults fill, every value schema-checked before any evaluation.
+    for key in inputs.clone().keys() {
+        if !input_specs.has_field(key.clone()) {
+            return plugin_eval_fail("schema_violation", "inputs.${key}",
+                "unknown input ${key} (not declared in the evaluator schema)", 0, budget)
+        }
+    }
+    let resolved: Vec<JsonField> = []
+    for field_name in input_specs.clone().keys() {
+        let spec = input_specs.clone().field(field_name.clone()) ?? Json.Object([])
+        let raw: Option<Json> = inputs.clone().field(field_name.clone())
+        if raw is .None {
+            if spec.clone().field("default") is .Some(fallback) {
+                raw = .Some(fallback)
+            } else {
+                let required = false
+                if spec.clone().field("required") is .Some(v) {
+                    if v.as_bool() is .Some(flag) { required = flag }
+                }
+                if required {
+                    return plugin_eval_fail("schema_violation", "inputs.${field_name}",
+                        "required input ${field_name} is missing", 0, budget)
+                }
+                continue
+            }
+        }
+        let raw_value = raw ?? Json.Null
+        if plugin_json_value(raw_value.clone()) is .Some(value) {
+            let reason = plugin_check_value(spec.clone(), value)
+            if reason.len() > 0 {
+                return plugin_eval_fail("schema_violation", "inputs.${field_name}",
+                    reason, 0, budget)
+            }
+            resolved.push(JsonField { key: field_name.clone(), value: raw_value })
+        } else {
+            return plugin_eval_fail("schema_violation", "inputs.${field_name}",
+                "input value must be a finite number|boolean|string|vec3", 0, budget)
+        }
+    }
+    let ctx = PluginEvalCtx {
+        scene: s.clone(), capabilities: record.capabilities.clone(),
+        inputs: resolved, fuel: budget, steps: 0,
+        error_kind: "", error_path: "", error: "",
+        dependencies: [], dependency_values: []
+    }
+    let output_fields: Vec<JsonField> = []
+    for field_name in output_specs.clone().keys() {
+        let spec = output_specs.clone().field(field_name.clone()) ?? Json.Object([])
+        let expr = spec.clone().field("expr") ?? Json.Object([])
+        if plugin_eval_expr(mut ctx, expr, 0,
+            "outputs.${field_name}.expr") is .Some(value) {
+            let reason = plugin_check_value(spec.clone(), value.clone())
+            if reason.len() > 0 {
+                return plugin_eval_fail("schema_violation", "outputs.${field_name}",
+                    reason, ctx.steps, budget)
+            }
+            output_fields.push(JsonField {
+                key: field_name.clone(), value: plugin_value_json(value)
+            })
+        } else {
+            return plugin_eval_fail(ctx.error_kind.clone(), ctx.error_path.clone(),
+                ctx.error.clone(), ctx.steps, budget)
+        }
+    }
+    let dependencies = ctx.dependencies.clone()
+    let a: u64 = 0
+    while a < dependencies.len() {
+        let b: u64 = 0
+        while b + 1 < dependencies.len() - a {
+            if dependencies[b] > dependencies[b + 1] {
+                let tmp = dependencies[b].clone()
+                dependencies[b] = dependencies[b + 1].clone()
+                dependencies[b + 1] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    PluginEvalResult {
+        ok: true, error_kind: "", error_path: "", error: "",
+        outputs: Json.Object(output_fields), dependencies: dependencies,
+        dependency_digest: plugin_dependency_digest(ctx.dependency_values.clone()),
+        steps: ctx.steps, fuel: budget
+    }
+}
+
+fn plugin_eval_result_json(name: str, result: PluginEvalResult, expected_digest: str) -> Json {
+    let dependencies: Vec<Json> = []
+    for dependency in result.dependencies {
+        dependencies.push(Json.Text(dependency.clone()))
+    }
+    let fields: Vec<JsonField> = [
+        JsonField { key: "plugin", value: Json.Text(name.clone()) }
+        JsonField { key: "ok", value: Json.Bool(result.ok) }
+        JsonField { key: "steps", value: json_number(result.steps) }
+        JsonField { key: "fuel", value: json_number(result.fuel) }
+        JsonField { key: "dependencies", value: Json.Array(dependencies) }
+        JsonField { key: "dependency_digest", value: Json.Text(result.dependency_digest.clone()) }
+        JsonField { key: "isolated", value: Json.Bool(true) }
+        JsonField { key: "mutated_scene", value: Json.Bool(false) }
+    ]
+    if result.ok {
+        fields.push(JsonField { key: "outputs", value: result.outputs.clone() })
+        if expected_digest.len() > 0 {
+            fields.push(JsonField {
+                key: "dependencies_changed",
+                value: Json.Bool(expected_digest != result.dependency_digest)
+            })
+        }
+    } else {
+        fields.push(JsonField { key: "error", value: Json.Object([
+            JsonField { key: "kind", value: Json.Text(result.error_kind.clone()) }
+            JsonField { key: "path", value: Json.Text(result.error_path.clone()) }
+            JsonField { key: "message", value: Json.Text(result.error.clone()) }
+        ]) })
+    }
+    Json.Object(fields)
+}
+
+fn execute_plugin_validate(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "name"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let named = plugin_name_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let name = named.0 ?? return (.None, .Some(invalid_params("name is required")))
+    if s.plugin_find(name.clone()) is .Some(index) {
+        let record = s.plugins[index].clone()
+        let validated = plugin_validate_evaluator(record.clone())
+        let scene_fields: Vec<Json> = []
+        for field in validated.scene_fields {
+            scene_fields.push(Json.Text(field.clone()))
+        }
+        let granted = false
+        for capability in record.capabilities {
+            if capability == "read_scene" { granted = true }
+        }
+        let fields: Vec<JsonField> = [
+            JsonField { key: "plugin", value: Json.Text(name.clone()) }
+            JsonField { key: "ok", value: Json.Bool(validated.ok) }
+            JsonField { key: "inputs", value: json_number(validated.inputs) }
+            JsonField { key: "outputs", value: json_number(validated.outputs) }
+            JsonField { key: "nodes", value: json_number(validated.nodes) }
+            JsonField { key: "requires_read_scene", value: Json.Bool(validated.requires_read_scene) }
+            JsonField { key: "read_scene_granted", value: Json.Bool(granted) }
+            JsonField { key: "scene_fields", value: Json.Array(scene_fields) }
+        ]
+        if !validated.ok {
+            fields.push(JsonField { key: "error", value: Json.Object([
+                JsonField { key: "kind", value: Json.Text(validated.error_kind.clone()) }
+                JsonField { key: "path", value: Json.Text(validated.error_path.clone()) }
+                JsonField { key: "message", value: Json.Text(validated.error.clone()) }
+            ]) })
+        }
+        return (.Some(result_with_revision(s, fields)), .None)
+    }
+    (.None, .Some(rejected("no plugin record named ${name}")))
+}
+
+fn execute_plugin_evaluate(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(),
+        ["expected_revision", "name", "inputs", "fuel", "expected_dependency_digest"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let named = plugin_name_param(params.clone())
+    if named.1 is .Some(e) { return (.None, .Some(e)) }
+    let name = named.0 ?? return (.None, .Some(invalid_params("name is required")))
+    if s.plugin_find(name.clone()).is_none() {
+        return (.None, .Some(rejected("no plugin record named ${name}")))
+    }
+    let inputs = params.clone().field("inputs") ?? Json.Object([])
+    match inputs.clone() {
+        .Object(_) => {}
+        _ => return (.None, .Some(invalid_params("inputs must be an object")))
+    }
+    let fuel: u64 = 0
+    if params.clone().field("fuel") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n == 0 || n > plugin_eval_max_fuel() {
+                return (.None, .Some(invalid_params(
+                    "fuel must be 1..${plugin_eval_max_fuel()}")))
+            }
+            fuel = n
+        } else {
+            return (.None, .Some(invalid_params("fuel must be a non-negative integer")))
+        }
+    }
+    let expected_digest = ""
+    if params.clone().field("expected_dependency_digest") is .Some(v) {
+        if v.as_text() is .Some(text) {
+            if text.len() > 128 {
+                return (.None, .Some(invalid_params(
+                    "expected_dependency_digest exceeds 128 chars")))
+            }
+            expected_digest = text
+        } else {
+            return (.None, .Some(invalid_params(
+                "expected_dependency_digest must be a string")))
+        }
+    }
+    let result = s.plugin_evaluate(name.clone(), inputs, fuel)
+    (.Some(result_with_revision(s, [
+        JsonField { key: "evaluation", value: plugin_eval_result_json(name, result, expected_digest) }
+    ])), .None)
+}
+
+pub fn plugin_eval_smoke() -> bool {
+    let s = Scene.new()
+    let register = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"plugin.register\",\"params\":{\"expected_revision\":0,\"name\":\"smoke.plugin\",\"capabilities\":[\"read_scene\"],\"data\":{\"evaluator\":{\"format\":\"blood-plugin-evaluator/1\",\"schema\":1,\"inputs\":{\"gain\":{\"type\":\"number\",\"required\":true,\"min\":0,\"max\":4}},\"outputs\":{\"scaled\":{\"type\":\"number\",\"expr\":{\"op\":\"mul\",\"args\":[{\"op\":\"input\",\"name\":\"gain\"},{\"op\":\"scene\",\"field\":\"object_count\"}]}},\"label\":{\"type\":\"string\",\"expr\":{\"op\":\"const\",\"value\":\"ok\"}}}}}}}"
+    let registered = protocol_dispatch(mut s, register)
+    if registered.contains("\"error\"") { return false }
+    let validated = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"plugin.validate\",\"params\":{\"name\":\"smoke.plugin\"}}")
+    if !validated.contains("\"ok\":true") || !validated.contains("\"requires_read_scene\":true") {
+        return false
+    }
+    let evaluated = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"plugin.evaluate\",\"params\":{\"name\":\"smoke.plugin\",\"inputs\":{\"gain\":2}}}")
+    if !evaluated.contains("\"ok\":true") || !evaluated.contains("\"scaled\":0") {
+        return false
+    }
+    if !evaluated.contains("scene.object_count") { return false }
+    // Fault isolation: a schema violation reports, never mutates.
+    let revision_before = s.revision()
+    let faulted = protocol_dispatch(mut s,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"plugin.evaluate\",\"params\":{\"name\":\"smoke.plugin\",\"inputs\":{\"gain\":99}}}")
+    if !faulted.contains("\"ok\":false") || !faulted.contains("schema_violation") {
+        return false
+    }
+    s.revision() == revision_before
+}

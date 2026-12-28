@@ -63,10 +63,17 @@ pub struct ProjectResult {
     pub rigs: u64
     pub active_camera: Option<u64>
     pub camera: Option<RenderCamera>
+    // Recovery/migration report (M13 #116): diagnostics names every
+    // quarantined unsupported record and every migrated record with
+    // its document path; counts mirror the diagnostic kinds. Strict
+    // opens and saves leave all three empty/zero.
+    pub diagnostics: Vec<str>
+    pub quarantined: u64
+    pub migrated: u64
 }
 
 fn project_fail(error: str) -> ProjectResult {
-    ProjectResult { ok: false, error: error.clone(), text: "", project_id: "", digest: "", source_revision: 0, revision: 0, objects: 0, materials: 0, lights: 0, cloners: 0, animations: 0, cameras: 0, rigs: 0, active_camera: .None, camera: .None }
+    ProjectResult { ok: false, error: error.clone(), text: "", project_id: "", digest: "", source_revision: 0, revision: 0, objects: 0, materials: 0, lights: 0, cloners: 0, animations: 0, cameras: 0, rigs: 0, active_camera: .None, camera: .None, diagnostics: [], quarantined: 0, migrated: 0 }
 }
 
 fn jf(key: str, move value: Json) -> JsonField { JsonField { key: key.clone(), value: move value } }
@@ -2596,7 +2603,8 @@ pub fn Scene.project_save(s: Scene, camera: Option<RenderCamera>, timebase_num: 
         source_revision: s.revision, revision: s.revision,
         objects: s.objects.len(), materials: s.materials.len(), lights: s.lights.len(),
         cloners: s.cloners.len(), animations: s.animations.len(),
-        cameras: s.cameras.len(), rigs: s.rigs.len(), active_camera: s.active_camera, camera: camera
+        cameras: s.cameras.len(), rigs: s.rigs.len(), active_camera: s.active_camera, camera: camera,
+        diagnostics: [], quarantined: 0, migrated: 0
     }
 }
 
@@ -3516,16 +3524,133 @@ fn drig(value: Json, id: u64, object_count: u64) -> Option<RigAsset> {
     })
 }
 
+// Strict decode used by session restore and package import: any
+// unsupported record rejects the whole document.
 fn project_decode_scene(payload: Json) -> Option<Scene> {
-    let scene_json = pget(payload, "scene") ?? return .None
+    project_decode_scene_mode(payload, false).0
+}
+
+fn project_known_scene_keys() -> Vec<str> {
+    ["materials", "lights", "environment", "objects", "cloners",
+     "animations", "splines", "generators", "generator_links",
+     "compositions", "texts", "fonts", "cameras", "active_camera",
+     "particles", "rigs", "smoke", "liquid", "garments",
+     "physics_worlds", "hair_grooms", "deform_recipes", "plugins",
+     "baked_caches"]
+}
+
+// Decode one plugin record. Returns (record, reason, migrated):
+// reason is "" on success. Schema-0 records (pre-capability shape:
+// no capabilities/data/version) migrate to schema 1 with empty
+// capabilities and data; anything else malformed or unsupported
+// names its reason so strict open can reject and recovery open can
+// quarantine exactly this record.
+fn dplugin(item: Json, id: u64, existing: Vec<PluginRecord>) -> (Option<PluginRecord>, str, bool) {
+    if pstr(item.clone(), "type") is .Some(kind) {
+        if kind != "plugin" { return (.None, "record type is ${kind}, expected plugin", false) }
+    } else { return (.None, "missing record type", false) }
+    if pu64(item.clone(), "id") is .Some(found) {
+        if found != id { return (.None, "record id ${found} is not sequential (expected ${id})", false) }
+    } else { return (.None, "missing record id", false) }
+    let name = pstr(item.clone(), "name") ?? return (.None, "missing plugin name", false)
+    if !valid_plugin_name(name.clone()) {
+        return (.None, "invalid plugin name ${name}", false)
+    }
+    for prior in existing {
+        if prior.name == name {
+            return (.None, "duplicate plugin name ${name}", false)
+        }
+    }
+    let plugin_schema = pu64(item.clone(), "plugin_schema") ?? return (.None, "missing plugin_schema", false)
+    if plugin_schema == 0 {
+        // Migration fixture: schema 0 predates capabilities/data.
+        let version = pstr(item.clone(), "version") ?? "0.0.0"
+        if version.len() == 0 || version.len() > 64 {
+            return (.None, "invalid plugin version", false)
+        }
+        return (.Some(PluginRecord {
+            name: name, version: version, schema: plugin_supported_schema(),
+            capabilities: [], data: Json.Object([])
+        }), "", true)
+    }
+    if plugin_schema > plugin_supported_schema() {
+        return (.None, "plugin ${name} declares schema ${plugin_schema}; this reader supports schema ${plugin_supported_schema()}", false)
+    }
+    let version = pstr(item.clone(), "version") ?? return (.None, "missing plugin version", false)
+    if version.len() == 0 || version.len() > 64 {
+        return (.None, "invalid plugin version", false)
+    }
+    let capabilities: Vec<str> = []
+    let raw_capabilities = parr(item.clone(), "capabilities") ?? return (.None, "missing plugin capabilities", false)
+    if raw_capabilities.len() > 16 {
+        return (.None, "plugin capabilities exceed the 16 entry bound", false)
+    }
+    for raw_capability in raw_capabilities {
+        let capability = raw_capability.clone().as_text() ?? return (.None, "plugin capability must be a string", false)
+        if !plugin_capability_known(capability.clone()) {
+            return (.None, "unknown plugin capability ${capability} (sandbox grants read_scene|mutate_scene|render|observe|io_export|io_import|jobs|stream)", false)
+        }
+        for existing_capability in capabilities {
+            if existing_capability == capability {
+                return (.None, "duplicate plugin capability ${capability}", false)
+            }
+        }
+        capabilities.push(capability)
+    }
+    let data = pget(item.clone(), "data") ?? return (.None, "missing plugin data", false)
+    match data.clone() {
+        .Object(_) => {}
+        _ => return (.None, "plugin data must be an object", false)
+    }
+    if data.clone().encode().len() > plugin_max_data_bytes() {
+        return (.None, "plugin data exceeds the 64 KiB bound", false)
+    }
+    let record = PluginRecord {
+        name: name, version: version, schema: plugin_schema,
+        capabilities: capabilities, data: data
+    }
+    // A carried evaluator must validate at open exactly as it would
+    // at registration; a malformed one is an unsupported record.
+    if record.data.clone().has_field("evaluator") {
+        let validated = plugin_validate_evaluator(record.clone())
+        if !validated.ok {
+            return (.None, "invalid plugin evaluator at ${validated.error_path}: ${validated.error}", false)
+        }
+    }
+    (.Some(record), "", false)
+}
+
+// Staged decode. In recovery mode, unsupported plugin records and
+// unknown scene record collections are quarantined (skipped with a
+// named diagnostic) instead of rejecting the whole document, so a
+// project written by a newer/plugin-extended build still opens with
+// everything this reader understands; strict mode rejects them.
+// Structural corruption (geometry, references, digest) rejects in
+// both modes. Returns (scene, diagnostics, quarantined, migrated).
+fn project_decode_scene_mode(payload: Json, recovery: bool) -> (Option<Scene>, Vec<str>, u64, u64) {
+    let diagnostics: Vec<str> = []
+    let quarantined: u64 = 0
+    let migrated: u64 = 0
+    let scene_json = pget(payload, "scene") ?? return (.None, diagnostics, quarantined, migrated)
+    for key in scene_json.clone().keys() {
+        let known = false
+        for candidate in project_known_scene_keys() {
+            if candidate == key { known = true }
+        }
+        if !known {
+            if !recovery { return (.None, diagnostics, quarantined, migrated) }
+            diagnostics.push("scene.${key}: unsupported record collection quarantined (not loaded)")
+            quarantined += 1
+        }
+    }
     let staged = Scene.new()
     // Materials and graphs.
-    let raw_materials = parr(scene_json, "materials") ?? return .None
+    let raw_materials = parr(scene_json, "materials") ?? return (.None, diagnostics, quarantined, migrated)
     for i in 0..raw_materials.len() {
         let item = raw_materials[i].clone()
-        if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
-        let material_json = pget(item.clone(), "material") ?? return .None
-        let material = dmaterial(material_json) ?? return .None
+        if pu64(item.clone(), "id") is .Some(found) { if found != i { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+        let material_json = pget(item.clone(), "material") ?? return (.None, diagnostics, quarantined, migrated)
+        let material = dmaterial(material_json) ?? return (.None, diagnostics, quarantined, migrated)
         staged.materials.push(material)
         staged.transmissions.push(.None)
         staged.patterns.push(.None)
@@ -3533,55 +3658,55 @@ fn project_decode_scene(payload: Json) -> Option<Scene> {
         staged.pattern_modes.push(0)
         staged.material_maps.push(MaterialMaps { roughness: .None, metallic: .None, emission: .None, lod: 0.0, trilinear: false })
         staged.normal_maps.push(NormalMaps { normal: .None, height: .None, normal_strength: 1.0, height_strength: 0.0, step: 0.001 })
-        let graph_json = pget(item, "graph") ?? return .None
+        let graph_json = pget(item, "graph") ?? return (.None, diagnostics, quarantined, migrated)
         if graph_json.clone().is_null() {
             staged.material_graphs.push(.None)
         } else {
-            let graph = dgraph(graph_json) ?? return .None
+            let graph = dgraph(graph_json) ?? return (.None, diagnostics, quarantined, migrated)
             if graph.compile() is .Some(compiled) {
                 staged.material_graphs.push(.Some(compiled))
-            } else { return .None }
+            } else { return (.None, diagnostics, quarantined, migrated) }
         }
     }
     // Lights and environment.
-    let raw_lights = parr(scene_json, "lights") ?? return .None
+    let raw_lights = parr(scene_json, "lights") ?? return (.None, diagnostics, quarantined, migrated)
     for i in 0..raw_lights.len() {
         let item = raw_lights[i].clone()
-        if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
+        if pu64(item.clone(), "id") is .Some(found) { if found != i { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
         let light = Light {
-            point: pbool(item.clone(), "point") ?? return .None,
-            vector: pvec3(item.clone(), "vector") ?? return .None,
-            color: pvec3(item.clone(), "color") ?? return .None,
-            intensity: pf64(item, "intensity") ?? return .None
+            point: pbool(item.clone(), "point") ?? return (.None, diagnostics, quarantined, migrated),
+            vector: pvec3(item.clone(), "vector") ?? return (.None, diagnostics, quarantined, migrated),
+            color: pvec3(item.clone(), "color") ?? return (.None, diagnostics, quarantined, migrated),
+            intensity: pf64(item, "intensity") ?? return (.None, diagnostics, quarantined, migrated)
         }
-        if !light.valid() { return .None }
+        if !light.valid() { return (.None, diagnostics, quarantined, migrated) }
         staged.lights.push(light)
     }
-    let environment_json = pget(scene_json, "environment") ?? return .None
+    let environment_json = pget(scene_json, "environment") ?? return (.None, diagnostics, quarantined, migrated)
     if !environment_json.clone().is_null() {
         let env = Environment {
-            zenith: pvec3(environment_json.clone(), "zenith") ?? return .None,
-            horizon: pvec3(environment_json.clone(), "horizon") ?? return .None,
-            ground: pvec3(environment_json.clone(), "ground") ?? return .None,
-            intensity: pf64(environment_json, "intensity") ?? return .None
+            zenith: pvec3(environment_json.clone(), "zenith") ?? return (.None, diagnostics, quarantined, migrated),
+            horizon: pvec3(environment_json.clone(), "horizon") ?? return (.None, diagnostics, quarantined, migrated),
+            ground: pvec3(environment_json.clone(), "ground") ?? return (.None, diagnostics, quarantined, migrated),
+            intensity: pf64(environment_json, "intensity") ?? return (.None, diagnostics, quarantined, migrated)
         }
-        if !env.valid() { return .None }
+        if !env.valid() { return (.None, diagnostics, quarantined, migrated) }
         staged.environment = .Some(env)
     }
     // Objects (IDs are positions; duplicates/gaps reject by sequence).
-    let raw_objects = parr(scene_json, "objects") ?? return .None
-    if raw_objects.len() > project_max_objects() { return .None }
+    let raw_objects = parr(scene_json, "objects") ?? return (.None, diagnostics, quarantined, migrated)
+    if raw_objects.len() > project_max_objects() { return (.None, diagnostics, quarantined, migrated) }
     for i in 0..raw_objects.len() {
-        let object = dobject(raw_objects[i], i, staged.materials.len()) ?? return .None
+        let object = dobject(raw_objects[i], i, staged.materials.len()) ?? return (.None, diagnostics, quarantined, migrated)
         staged.objects.push(object)
     }
     // Cloners, animations, splines, generators, links, compositions.
-    let raw_cloners = parr(scene_json, "cloners") ?? return .None
+    let raw_cloners = parr(scene_json, "cloners") ?? return (.None, diagnostics, quarantined, migrated)
     for i in 0..raw_cloners.len() {
-        let asset = dcloner(raw_cloners[i].clone(), i, staged.objects.len(), staged.materials.len()) ?? return .None
+        let asset = dcloner(raw_cloners[i].clone(), i, staged.objects.len(), staged.materials.len()) ?? return (.None, diagnostics, quarantined, migrated)
         staged.cloners.push(asset)
     }
-    let raw_animations = parr(scene_json, "animations") ?? return .None
+    let raw_animations = parr(scene_json, "animations") ?? return (.None, diagnostics, quarantined, migrated)
     let camera_records: u64 = 0
     if parr(scene_json, "cameras") is .Some(raw_camera_records) {
         camera_records = raw_camera_records.len()
@@ -3591,188 +3716,188 @@ fn project_decode_scene(payload: Json) -> Option<Scene> {
         rig_records = raw_rig_records.len()
     }
     for i in 0..raw_animations.len() {
-        let asset = danimation(raw_animations[i].clone(), i, staged.objects.len(), staged.materials.len(), staged.lights.len(), camera_records, rig_records) ?? return .None
+        let asset = danimation(raw_animations[i].clone(), i, staged.objects.len(), staged.materials.len(), staged.lights.len(), camera_records, rig_records) ?? return (.None, diagnostics, quarantined, migrated)
         staged.animations.push(asset)
     }
-    let raw_splines = parr(scene_json, "splines") ?? return .None
+    let raw_splines = parr(scene_json, "splines") ?? return (.None, diagnostics, quarantined, migrated)
     for i in 0..raw_splines.len() {
         let item = raw_splines[i].clone()
-        if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
-        let flat = dflat_f64(parr(item.clone(), "points") ?? return .None) ?? return .None
-        if flat.len() % 3 != 0 { return .None }
+        if pu64(item.clone(), "id") is .Some(found) { if found != i { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+        let flat = dflat_f64(parr(item.clone(), "points") ?? return (.None, diagnostics, quarantined, migrated)) ?? return (.None, diagnostics, quarantined, migrated)
+        if flat.len() % 3 != 0 { return (.None, diagnostics, quarantined, migrated) }
         let points: Vec<Vec3> = []
         let p: u64 = 0
         while p < flat.len() {
             points.push(Vec3 { x: flat[p], y: flat[p + 1], z: flat[p + 2] })
             p += 3
         }
-        let kind = pu64(item.clone(), "kind") ?? return .None
-        let closed = pbool(item.clone(), "closed") ?? return .None
-        let revision = pu64(item, "revision") ?? return .None
+        let kind = pu64(item.clone(), "kind") ?? return (.None, diagnostics, quarantined, migrated)
+        let closed = pbool(item.clone(), "closed") ?? return (.None, diagnostics, quarantined, migrated)
+        let revision = pu64(item, "revision") ?? return (.None, diagnostics, quarantined, migrated)
         if Spline.new(points, kind, closed) is .Some(curve) {
             staged.splines.push(SplineAsset { curve: move curve, revision: revision })
-        } else { return .None }
+        } else { return (.None, diagnostics, quarantined, migrated) }
     }
     for i in 0..staged.cloners.len() {
         let dist = staged.cloners[i].spec.distribution
-        if dist.kind == 5 && dist.object >= staged.splines.len() { return .None }
-        if dist.kind == 10 && (dist.object >= staged.cloners.len() || dist.object == i) { return .None }
+        if dist.kind == 5 && dist.object >= staged.splines.len() { return (.None, diagnostics, quarantined, migrated) }
+        if dist.kind == 10 && (dist.object >= staged.cloners.len() || dist.object == i) { return (.None, diagnostics, quarantined, migrated) }
         for e in 0..staged.cloners[i].spec.effectors.len() {
             if staged.cloners[i].spec.effectors[e].inherit_from is .Some(source) {
-                if source >= staged.cloners.len() || source == i { return .None }
+                if source >= staged.cloners.len() || source == i { return (.None, diagnostics, quarantined, migrated) }
             }
         }
-        if !staged.cloners[i].spec.valid() { return .None }
+        if !staged.cloners[i].spec.valid() { return (.None, diagnostics, quarantined, migrated) }
     }
-    let raw_generators = parr(scene_json, "generators") ?? return .None
+    let raw_generators = parr(scene_json, "generators") ?? return (.None, diagnostics, quarantined, migrated)
     for i in 0..raw_generators.len() {
         let item = raw_generators[i].clone()
-        if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
-        let object = pu64(item.clone(), "object") ?? return .None
-        if object >= staged.objects.len() { return .None }
-        let sources = dflat_u64(parr(item.clone(), "sources") ?? return .None) ?? return .None
-        for src in 0..sources.len() { if sources[src] >= staged.objects.len() { return .None } }
-        let flat_profile = dflat_f64(parr(item.clone(), "profile") ?? return .None) ?? return .None
-        if flat_profile.len() % 3 != 0 { return .None }
+        if pu64(item.clone(), "id") is .Some(found) { if found != i { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+        let object = pu64(item.clone(), "object") ?? return (.None, diagnostics, quarantined, migrated)
+        if object >= staged.objects.len() { return (.None, diagnostics, quarantined, migrated) }
+        let sources = dflat_u64(parr(item.clone(), "sources") ?? return (.None, diagnostics, quarantined, migrated)) ?? return (.None, diagnostics, quarantined, migrated)
+        for src in 0..sources.len() { if sources[src] >= staged.objects.len() { return (.None, diagnostics, quarantined, migrated) } }
+        let flat_profile = dflat_f64(parr(item.clone(), "profile") ?? return (.None, diagnostics, quarantined, migrated)) ?? return (.None, diagnostics, quarantined, migrated)
+        if flat_profile.len() % 3 != 0 { return (.None, diagnostics, quarantined, migrated) }
         let profile: Vec<Vec3> = []
         let p: u64 = 0
         while p < flat_profile.len() {
             profile.push(Vec3 { x: flat_profile[p], y: flat_profile[p + 1], z: flat_profile[p + 2] })
             p += 3
         }
-        let material_source = popt(item.clone(), "material_source") ?? return .None
-        if material_source is .Some(m) { if m >= staged.materials.len() { return .None } }
+        let material_source = popt(item.clone(), "material_source") ?? return (.None, diagnostics, quarantined, migrated)
+        if material_source is .Some(m) { if m >= staged.materials.len() { return (.None, diagnostics, quarantined, migrated) } }
         staged.generators.push(GeneratorAsset {
             object: object,
             spec: GeneratorSpec {
-                kind: pu64(item.clone(), "kind") ?? return .None,
+                kind: pu64(item.clone(), "kind") ?? return (.None, diagnostics, quarantined, migrated),
                 sources: sources, profile: profile,
-                radii: dflat_f64(parr(item.clone(), "radii") ?? return .None) ?? return .None,
-                resolution: pu64(item.clone(), "resolution") ?? return .None,
-                taper: pf64(item.clone(), "taper") ?? return .None,
-                twist: pf64(item.clone(), "twist") ?? return .None,
-                offset: pvec3(item.clone(), "offset") ?? return .None,
-                up: pvec3(item.clone(), "up") ?? return .None,
-                caps: pbool(item.clone(), "caps") ?? return .None,
-                closed: pbool(item.clone(), "closed") ?? return .None,
-                angle: pf64(item.clone(), "angle") ?? return .None,
+                radii: dflat_f64(parr(item.clone(), "radii") ?? return (.None, diagnostics, quarantined, migrated)) ?? return (.None, diagnostics, quarantined, migrated),
+                resolution: pu64(item.clone(), "resolution") ?? return (.None, diagnostics, quarantined, migrated),
+                taper: pf64(item.clone(), "taper") ?? return (.None, diagnostics, quarantined, migrated),
+                twist: pf64(item.clone(), "twist") ?? return (.None, diagnostics, quarantined, migrated),
+                offset: pvec3(item.clone(), "offset") ?? return (.None, diagnostics, quarantined, migrated),
+                up: pvec3(item.clone(), "up") ?? return (.None, diagnostics, quarantined, migrated),
+                caps: pbool(item.clone(), "caps") ?? return (.None, diagnostics, quarantined, migrated),
+                closed: pbool(item.clone(), "closed") ?? return (.None, diagnostics, quarantined, migrated),
+                angle: pf64(item.clone(), "angle") ?? return (.None, diagnostics, quarantined, migrated),
                 material_source: material_source
             },
-            stamps: [], active: pbool(item, "active") ?? return .None, evaluations: 0
+            stamps: [], active: pbool(item, "active") ?? return (.None, diagnostics, quarantined, migrated), evaluations: 0
         })
     }
-    let raw_links = parr(scene_json, "generator_links") ?? return .None
+    let raw_links = parr(scene_json, "generator_links") ?? return (.None, diagnostics, quarantined, migrated)
     for i in 0..raw_links.len() {
         let item = raw_links[i].clone()
         let link = GeneratorLink {
-            source: pu64(item.clone(), "source") ?? return .None,
-            target: pu64(item.clone(), "target") ?? return .None,
-            channel: pu64(item.clone(), "channel") ?? return .None,
-            metric: pu64(item.clone(), "metric") ?? return .None,
-            scale: pf64(item.clone(), "scale") ?? return .None,
-            bias: pf64(item, "bias") ?? return .None
+            source: pu64(item.clone(), "source") ?? return (.None, diagnostics, quarantined, migrated),
+            target: pu64(item.clone(), "target") ?? return (.None, diagnostics, quarantined, migrated),
+            channel: pu64(item.clone(), "channel") ?? return (.None, diagnostics, quarantined, migrated),
+            metric: pu64(item.clone(), "metric") ?? return (.None, diagnostics, quarantined, migrated),
+            scale: pf64(item.clone(), "scale") ?? return (.None, diagnostics, quarantined, migrated),
+            bias: pf64(item, "bias") ?? return (.None, diagnostics, quarantined, migrated)
         }
-        if link.source >= staged.generators.len() || link.target >= staged.generators.len() { return .None }
+        if link.source >= staged.generators.len() || link.target >= staged.generators.len() { return (.None, diagnostics, quarantined, migrated) }
         staged.procedural_links.push(link)
     }
     // Outline font assets (M18 #161): optional for pre-font
     // documents. Digest verifies before parsing; a corrupt or
     // invalid font rejects the whole staged open.
     if parr(scene_json, "fonts") is .Some(raw_fonts) {
-        if raw_fonts.len() > 64 { return .None }
+        if raw_fonts.len() > 64 { return (.None, diagnostics, quarantined, migrated) }
         for i in 0..raw_fonts.len() {
             let item = raw_fonts[i].clone()
-            if pstr(item.clone(), "type") is .Some(kind) { if kind != "font" { return .None } } else { return .None }
-            if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
-            let digest = pstr(item.clone(), "digest") ?? return .None
+            if pstr(item.clone(), "type") is .Some(kind) { if kind != "font" { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+            if pu64(item.clone(), "id") is .Some(found) { if found != i { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+            let digest = pstr(item.clone(), "digest") ?? return (.None, diagnostics, quarantined, migrated)
             let face_index = pu64(item.clone(), "face_index") ?? 0
-            let encoded = pstr(item.clone(), "data_base64") ?? return .None
-            let bytes = base64_decode(encoded) ?? return .None
-            if font_data_digest(bytes.clone()) != digest { return .None }
+            let encoded = pstr(item.clone(), "data_base64") ?? return (.None, diagnostics, quarantined, migrated)
+            let bytes = base64_decode(encoded) ?? return (.None, diagnostics, quarantined, migrated)
+            if font_data_digest(bytes.clone()) != digest { return (.None, diagnostics, quarantined, migrated) }
             if font_parse_face(bytes, face_index) is .Some(parsed) {
-                if parsed.digest() != digest { return .None }
+                if parsed.digest() != digest { return (.None, diagnostics, quarantined, migrated) }
                 if parr(item, "variation") is .Some(raw_coords) {
                     let coords: Vec<f64> = []
                     for raw in raw_coords {
-                        if raw.clone().as_f64() is .Some(n) { coords.push(n) } else { return .None }
+                        if raw.clone().as_f64() is .Some(n) { coords.push(n) } else { return (.None, diagnostics, quarantined, migrated) }
                     }
                     if parsed.with_variation(coords) is .Some(varied) {
                         staged.fonts.push(move varied)
-                    } else { return .None }
+                    } else { return (.None, diagnostics, quarantined, migrated) }
                 } else {
                     staged.fonts.push(move parsed)
                 }
-            } else { return .None }
+            } else { return (.None, diagnostics, quarantined, migrated) }
         }
     }
     // Authored text records (M25): optional for pre-text documents.
     if parr(scene_json, "texts") is .Some(raw_texts) {
         for i in 0..raw_texts.len() {
             let item = raw_texts[i].clone()
-            if pstr(item.clone(), "type") is .Some(kind) { if kind != "text" { return .None } } else { return .None }
-            if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
-            let object = pu64(item.clone(), "object") ?? return .None
-            if object >= staged.objects.len() { return .None }
+            if pstr(item.clone(), "type") is .Some(kind) { if kind != "text" { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+            if pu64(item.clone(), "id") is .Some(found) { if found != i { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+            let object = pu64(item.clone(), "object") ?? return (.None, diagnostics, quarantined, migrated)
+            if object >= staged.objects.len() { return (.None, diagnostics, quarantined, migrated) }
             for prior in 0..staged.texts.len() {
-                if staged.texts[prior].object == object { return .None }
+                if staged.texts[prior].object == object { return (.None, diagnostics, quarantined, migrated) }
             }
-            let spline = popt(item.clone(), "spline") ?? return .None
-            if spline is .Some(spline_id) { if spline_id >= staged.splines.len() { return .None } }
+            let spline = popt(item.clone(), "spline") ?? return (.None, diagnostics, quarantined, migrated)
+            if spline is .Some(spline_id) { if spline_id >= staged.splines.len() { return (.None, diagnostics, quarantined, migrated) } }
             let style = TextStyle {
-                size: pf64(item.clone(), "size") ?? return .None,
-                depth: pf64(item.clone(), "depth") ?? return .None,
-                stroke: pf64(item.clone(), "stroke") ?? return .None,
-                tracking: pf64(item.clone(), "tracking") ?? return .None,
-                leading: pf64(item.clone(), "leading") ?? return .None,
-                max_width: pf64(item.clone(), "max_width") ?? return .None,
-                align: pu64(item.clone(), "align") ?? return .None,
-                bevel: pf64(item.clone(), "bevel") ?? return .None
+                size: pf64(item.clone(), "size") ?? return (.None, diagnostics, quarantined, migrated),
+                depth: pf64(item.clone(), "depth") ?? return (.None, diagnostics, quarantined, migrated),
+                stroke: pf64(item.clone(), "stroke") ?? return (.None, diagnostics, quarantined, migrated),
+                tracking: pf64(item.clone(), "tracking") ?? return (.None, diagnostics, quarantined, migrated),
+                leading: pf64(item.clone(), "leading") ?? return (.None, diagnostics, quarantined, migrated),
+                max_width: pf64(item.clone(), "max_width") ?? return (.None, diagnostics, quarantined, migrated),
+                align: pu64(item.clone(), "align") ?? return (.None, diagnostics, quarantined, migrated),
+                bevel: pf64(item.clone(), "bevel") ?? return (.None, diagnostics, quarantined, migrated)
             }
-            let wording = pstr(item.clone(), "text") ?? return .None
+            let wording = pstr(item.clone(), "text") ?? return (.None, diagnostics, quarantined, migrated)
             let font: Option<u64> = .None
             if pget(item.clone(), "font") is .Some(font_json) {
                 if font_json.as_u64() is .Some(font_id) {
-                    if font_id >= staged.fonts.len() { return .None }
+                    if font_id >= staged.fonts.len() { return (.None, diagnostics, quarantined, migrated) }
                     font = .Some(font_id)
-                } else { return .None }
+                } else { return (.None, diagnostics, quarantined, migrated) }
             }
             if font is .Some(font_id) {
-                if staged.fonts[font_id].clone().measure(wording.clone(), style).is_none() { return .None }
-            } else if text_measure(wording.clone(), style).is_none() { return .None }
+                if staged.fonts[font_id].clone().measure(wording.clone(), style).is_none() { return (.None, diagnostics, quarantined, migrated) }
+            } else if text_measure(wording.clone(), style).is_none() { return (.None, diagnostics, quarantined, migrated) }
             let glyph_index: Option<u64> = .None
             let glyph_center = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
             if pget(item.clone(), "glyph_index") is .Some(index_json) {
                 if index_json.as_u64() is .Some(index) {
                     glyph_index = .Some(index)
-                    glyph_center = pvec3(item.clone(), "glyph_center") ?? return .None
-                } else { return .None }
+                    glyph_center = pvec3(item.clone(), "glyph_center") ?? return (.None, diagnostics, quarantined, migrated)
+                } else { return (.None, diagnostics, quarantined, migrated) }
             }
             staged.texts.push(TextAsset {
                 object: object, text: wording, style: style, spline: spline,
-                segments: pu64(item.clone(), "segments") ?? return .None,
-                twist: pf64(item.clone(), "twist") ?? return .None,
-                start: pf64(item.clone(), "start") ?? return .None,
-                up: pvec3(item, "up") ?? return .None,
+                segments: pu64(item.clone(), "segments") ?? return (.None, diagnostics, quarantined, migrated),
+                twist: pf64(item.clone(), "twist") ?? return (.None, diagnostics, quarantined, migrated),
+                start: pf64(item.clone(), "start") ?? return (.None, diagnostics, quarantined, migrated),
+                up: pvec3(item, "up") ?? return (.None, diagnostics, quarantined, migrated),
                 font: font, glyph_index: glyph_index, glyph_center: glyph_center
             })
         }
     }
-    let raw_compositions = parr(scene_json, "compositions") ?? return .None
+    let raw_compositions = parr(scene_json, "compositions") ?? return (.None, diagnostics, quarantined, migrated)
     for i in 0..raw_compositions.len() {
         let item = raw_compositions[i].clone()
-        if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
-        let object = pu64(item.clone(), "object") ?? return .None
-        if object >= staged.objects.len() { return .None }
-        let sources = dflat_u64(parr(item.clone(), "sources") ?? return .None) ?? return .None
-        for src in 0..sources.len() { if sources[src] >= staged.objects.len() { return .None } }
+        if pu64(item.clone(), "id") is .Some(found) { if found != i { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+        let object = pu64(item.clone(), "object") ?? return (.None, diagnostics, quarantined, migrated)
+        if object >= staged.objects.len() { return (.None, diagnostics, quarantined, migrated) }
+        let sources = dflat_u64(parr(item.clone(), "sources") ?? return (.None, diagnostics, quarantined, migrated)) ?? return (.None, diagnostics, quarantined, migrated)
+        for src in 0..sources.len() { if sources[src] >= staged.objects.len() { return (.None, diagnostics, quarantined, migrated) } }
         let poses: Vec<Transform> = []
-        let raw_poses = parr(item.clone(), "poses") ?? return .None
+        let raw_poses = parr(item.clone(), "poses") ?? return (.None, diagnostics, quarantined, migrated)
         for pose_json in raw_poses {
-            let pose = dtransform(pose_json.clone()) ?? return .None
+            let pose = dtransform(pose_json.clone()) ?? return (.None, diagnostics, quarantined, migrated)
             poses.push(pose)
         }
-        if poses.len() != sources.len() { return .None }
-        let spec = CompositionSpec { sources: sources, poses: poses, world_space: pbool(item.clone(), "world_space") ?? return .None }
+        if poses.len() != sources.len() { return (.None, diagnostics, quarantined, migrated) }
+        let spec = CompositionSpec { sources: sources, poses: poses, world_space: pbool(item.clone(), "world_space") ?? return (.None, diagnostics, quarantined, migrated) }
         // Sentinel stamps force a derived-packet rebuild on open.
         let stamps: Vec<u64> = []
         for _ in 0..spec.sources.len() { stamps.push(18446744073709551615u64) }
@@ -3781,48 +3906,48 @@ fn project_decode_scene(payload: Json) -> Option<Scene> {
         staged.compositions.push(CompositionAsset {
             object: object, spec: spec,
             packet: GeometryPacket.new(), stamps: stamps, worlds: worlds, materials: comp_materials,
-            evaluations: 0, active: pbool(item, "active") ?? return .None
+            evaluations: 0, active: pbool(item, "active") ?? return (.None, diagnostics, quarantined, migrated)
         })
     }
     // Garment cloth + hair groom assets (M22 #165): optional for
     // pre-M22 documents; invalid records reject the staged open.
     if parr(scene_json, "garments") is .Some(raw_garments) {
-        if raw_garments.len() > 256 { return .None }
+        if raw_garments.len() > 256 { return (.None, diagnostics, quarantined, migrated) }
         for i in 0..raw_garments.len() {
-            let asset = dgarment(raw_garments[i].clone(), i, staged.objects.len()) ?? return .None
+            let asset = dgarment(raw_garments[i].clone(), i, staged.objects.len()) ?? return (.None, diagnostics, quarantined, migrated)
             staged.garments.push(move asset)
         }
     }
     if parr(scene_json, "hair_grooms") is .Some(raw_hair) {
-        if raw_hair.len() > 256 { return .None }
+        if raw_hair.len() > 256 { return (.None, diagnostics, quarantined, migrated) }
         for i in 0..raw_hair.len() {
-            let asset = dhair(raw_hair[i].clone(), i, staged.objects.len(), staged.materials.len()) ?? return .None
+            let asset = dhair(raw_hair[i].clone(), i, staged.objects.len(), staged.materials.len()) ?? return (.None, diagnostics, quarantined, migrated)
             staged.hair_grooms.push(move asset)
         }
     }
     // Physics worlds (M29 #172): optional for earlier documents;
     // invalid records reject the staged open.
     if parr(scene_json, "physics_worlds") is .Some(raw_worlds) {
-        if raw_worlds.len() > 256 { return .None }
+        if raw_worlds.len() > 256 { return (.None, diagnostics, quarantined, migrated) }
         for i in 0..raw_worlds.len() {
-            let world = dphysics_world(raw_worlds[i].clone(), i, staged.objects.len()) ?? return .None
+            let world = dphysics_world(raw_worlds[i].clone(), i, staged.objects.len()) ?? return (.None, diagnostics, quarantined, migrated)
             staged.physics_worlds.push(move world)
         }
     }
     // Physical camera assets (M17). Documents written before camera
     // assets omit both fields and reopen with no cameras.
     if parr(scene_json, "cameras") is .Some(raw_cameras) {
-        if raw_cameras.len() > camera_max_cameras() { return .None }
+        if raw_cameras.len() > camera_max_cameras() { return (.None, diagnostics, quarantined, migrated) }
         for i in 0..raw_cameras.len() {
-            let camera = dphysical_camera(raw_cameras[i].clone(), i) ?? return .None
+            let camera = dphysical_camera(raw_cameras[i].clone(), i) ?? return (.None, diagnostics, quarantined, migrated)
             staged.cameras.push(camera)
         }
         if pget(scene_json, "active_camera") is .Some(active_json) {
             if !active_json.clone().is_null() {
                 if active_json.as_u64() is .Some(active) {
-                    if active >= staged.cameras.len() { return .None }
+                    if active >= staged.cameras.len() { return (.None, diagnostics, quarantined, migrated) }
                     staged.active_camera = .Some(active)
-                } else { return .None }
+                } else { return (.None, diagnostics, quarantined, migrated) }
             }
         }
         if staged.cameras.len() > 0 && staged.active_camera.is_none() {
@@ -3832,9 +3957,9 @@ fn project_decode_scene(payload: Json) -> Option<Scene> {
     // Particle systems (M21): authored config + full restart state.
     // Documents written before M21 omit the field.
     if parr(scene_json, "particles") is .Some(raw_particles) {
-        if raw_particles.len() > 4096 { return .None }
+        if raw_particles.len() > 4096 { return (.None, diagnostics, quarantined, migrated) }
         for i in 0..raw_particles.len() {
-            let asset = dparticle(raw_particles[i].clone(), i, staged.objects.len(), staged.splines.len()) ?? return .None
+            let asset = dparticle(raw_particles[i].clone(), i, staged.objects.len(), staged.splines.len()) ?? return (.None, diagnostics, quarantined, migrated)
             staged.particle_systems.push(asset)
         }
     }
@@ -3842,12 +3967,12 @@ fn project_decode_scene(payload: Json) -> Option<Scene> {
     // mesh topology must match the bind vertex count; deformed
     // vertices are rebuilt below after derived-state evaluation.
     if parr(scene_json, "rigs") is .Some(raw_rigs) {
-        if raw_rigs.len() > 1024 { return .None }
+        if raw_rigs.len() > 1024 { return (.None, diagnostics, quarantined, migrated) }
         for i in 0..raw_rigs.len() {
-            let asset = drig(raw_rigs[i].clone(), i, staged.objects.len()) ?? return .None
-            if staged.objects[asset.output].mesh.vertex_count() != asset.bind_vertices.len() { return .None }
+            let asset = drig(raw_rigs[i].clone(), i, staged.objects.len()) ?? return (.None, diagnostics, quarantined, migrated)
+            if staged.objects[asset.output].mesh.vertex_count() != asset.bind_vertices.len() { return (.None, diagnostics, quarantined, migrated) }
             for prior in 0..staged.rigs.len() {
-                if staged.rigs[prior].output == asset.output { return .None }
+                if staged.rigs[prior].output == asset.output { return (.None, diagnostics, quarantined, migrated) }
             }
             staged.rigs.push(asset)
         }
@@ -3855,107 +3980,92 @@ fn project_decode_scene(payload: Json) -> Option<Scene> {
     // Fluids (M23): full solver restart state. Documents written
     // before M23 omit both fields.
     if parr(scene_json, "smoke") is .Some(raw_smoke) {
-        if raw_smoke.len() > 4096 { return .None }
+        if raw_smoke.len() > 4096 { return (.None, diagnostics, quarantined, migrated) }
         for item in raw_smoke {
-            staged.smoke_grids.push(move dsmoke(item) ?? return .None)
+            staged.smoke_grids.push(move dsmoke(item) ?? return (.None, diagnostics, quarantined, migrated))
         }
     }
     if parr(scene_json, "liquid") is .Some(raw_liquid) {
-        if raw_liquid.len() > 4096 { return .None }
+        if raw_liquid.len() > 4096 { return (.None, diagnostics, quarantined, migrated) }
         for item in raw_liquid {
-            staged.liquid_sims.push(move dliquid(item, staged.objects.len()) ?? return .None)
+            staged.liquid_sims.push(move dliquid(item, staged.objects.len()) ?? return (.None, diagnostics, quarantined, migrated))
         }
         for i in 0..staged.liquid_sims.len() {
             fl_sync_liquid_surface(mut staged, i)
         }
     }
-    // Plugin records (M28 #171): data-only; every capability must be
-    // one the sandbox grants, names unique, data bounded. Documents
-    // written before M28 omit the field.
+    // Plugin records (M28 #171, M13 #116): capability-allowlisted,
+    // evaluator-validated. Schema-0 records migrate; unsupported
+    // records reject in strict mode and quarantine in recovery mode.
+    // Documents written before M28 omit the field.
     if parr(scene_json, "plugins") is .Some(raw_plugins) {
-        if raw_plugins.len() > plugin_max_records() { return .None }
+        if raw_plugins.len() > plugin_max_records() {
+            return (.None, diagnostics, quarantined, migrated)
+        }
         for i in 0..raw_plugins.len() {
-            let item = raw_plugins[i].clone()
-            if pstr(item.clone(), "type") is .Some(kind) { if kind != "plugin" { return .None } } else { return .None }
-            if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
-            let name = pstr(item.clone(), "name") ?? return .None
-            if !valid_plugin_name(name.clone()) { return .None }
-            for prior in staged.plugins {
-                if prior.name == name { return .None }
-            }
-            let version = pstr(item.clone(), "version") ?? return .None
-            if version.len() == 0 || version.len() > 64 { return .None }
-            let plugin_schema = pu64(item.clone(), "plugin_schema") ?? return .None
-            if plugin_schema == 0 || plugin_schema > 1000000 { return .None }
-            let capabilities: Vec<str> = []
-            let raw_capabilities = parr(item.clone(), "capabilities") ?? return .None
-            if raw_capabilities.len() > 16 { return .None }
-            for raw_capability in raw_capabilities {
-                let capability = raw_capability.clone().as_text() ?? return .None
-                if !plugin_capability_known(capability.clone()) { return .None }
-                for existing in capabilities {
-                    if existing == capability { return .None }
+            let decoded = dplugin(raw_plugins[i].clone(), i, staged.plugins.clone())
+            if decoded.0 is .Some(record) {
+                if decoded.2 {
+                    diagnostics.push("scene.plugins[${i}]: plugin ${record.name} migrated from schema 0 to schema ${plugin_supported_schema()} (empty capabilities and data)")
+                    migrated += 1
                 }
-                capabilities.push(capability)
+                staged.plugins.push(record)
+            } else {
+                if !recovery {
+                    diagnostics.push("scene.plugins[${i}]: ${decoded.1}")
+                    return (.None, diagnostics, quarantined, migrated)
+                }
+                diagnostics.push("scene.plugins[${i}]: quarantined unsupported plugin record: ${decoded.1}")
+                quarantined += 1
             }
-            let data = pget(item.clone(), "data") ?? return .None
-            match data.clone() {
-                .Object(_) => {}
-                _ => { return .None }
-            }
-            if data.clone().encode().len() > plugin_max_data_bytes() { return .None }
-            staged.plugins.push(PluginRecord {
-                name: name, version: version, schema: plugin_schema,
-                capabilities: capabilities, data: data
-            })
         }
     }
     // Live deform recipes (M19 slice 2): optional for older docs.
     if parr(scene_json, "deform_recipes") is .Some(raw_recipes) {
-        if raw_recipes.len() > 4096 { return .None }
+        if raw_recipes.len() > 4096 { return (.None, diagnostics, quarantined, migrated) }
         for i in 0..raw_recipes.len() {
             let item = raw_recipes[i].clone()
-            if pstr(item.clone(), "type") is .Some(kind) { if kind != "deform_recipe" { return .None } } else { return .None }
-            if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
-            let object = pu64(item.clone(), "object") ?? return .None
-            let source = pu64(item.clone(), "source") ?? return .None
-            let kind = pu64(item.clone(), "kind") ?? return .None
-            if object >= staged.objects.len() || source >= staged.objects.len() || object == source || kind > 1 { return .None }
-            let weld = pf64(item.clone(), "weld") ?? return .None
-            if !weld.is_finite() || weld < 0.0 { return .None }
+            if pstr(item.clone(), "type") is .Some(kind) { if kind != "deform_recipe" { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+            if pu64(item.clone(), "id") is .Some(found) { if found != i { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+            let object = pu64(item.clone(), "object") ?? return (.None, diagnostics, quarantined, migrated)
+            let source = pu64(item.clone(), "source") ?? return (.None, diagnostics, quarantined, migrated)
+            let kind = pu64(item.clone(), "kind") ?? return (.None, diagnostics, quarantined, migrated)
+            if object >= staged.objects.len() || source >= staged.objects.len() || object == source || kind > 1 { return (.None, diagnostics, quarantined, migrated) }
+            let weld = pf64(item.clone(), "weld") ?? return (.None, diagnostics, quarantined, migrated)
+            if !weld.is_finite() || weld < 0.0 { return (.None, diagnostics, quarantined, migrated) }
             staged.deform_recipes.push(DeformRecipe {
                 object: object, source: source, kind: kind,
-                nx: pu64(item.clone(), "nx") ?? return .None,
-                ny: pu64(item.clone(), "ny") ?? return .None,
-                nz: pu64(item.clone(), "nz") ?? return .None,
-                step: pvec3(item.clone(), "step") ?? return .None,
-                plane_origin: pvec3(item.clone(), "plane_origin") ?? return .None,
-                plane_normal: pvec3(item.clone(), "plane_normal") ?? return .None,
+                nx: pu64(item.clone(), "nx") ?? return (.None, diagnostics, quarantined, migrated),
+                ny: pu64(item.clone(), "ny") ?? return (.None, diagnostics, quarantined, migrated),
+                nz: pu64(item.clone(), "nz") ?? return (.None, diagnostics, quarantined, migrated),
+                step: pvec3(item.clone(), "step") ?? return (.None, diagnostics, quarantined, migrated),
+                plane_origin: pvec3(item.clone(), "plane_origin") ?? return (.None, diagnostics, quarantined, migrated),
+                plane_normal: pvec3(item.clone(), "plane_normal") ?? return (.None, diagnostics, quarantined, migrated),
                 weld: weld, stamp: 0,
-                active: pbool(item.clone(), "active") ?? return .None,
-                evaluations: pu64(item, "evaluations") ?? return .None
+                active: pbool(item.clone(), "active") ?? return (.None, diagnostics, quarantined, migrated),
+                evaluations: pu64(item, "evaluations") ?? return (.None, diagnostics, quarantined, migrated)
             })
         }
     }
     // Baked cache assets (M27 slice 2): optional for older docs;
     // digest and cache shape revalidated on staged open.
     if parr(scene_json.clone(), "baked_caches") is .Some(raw_caches) {
-        if raw_caches.len() > cache_asset_max() { return .None }
+        if raw_caches.len() > cache_asset_max() { return (.None, diagnostics, quarantined, migrated) }
         for i in 0..raw_caches.len() {
             let item = raw_caches[i].clone()
-            if pstr(item.clone(), "type") is .Some(kind) { if kind != "baked_cache" { return .None } } else { return .None }
-            if pu64(item.clone(), "id") is .Some(found) { if found != i { return .None } } else { return .None }
-            let name = pstr(item.clone(), "name") ?? return .None
-            if !asset_name_safe(name.clone()) { return .None }
+            if pstr(item.clone(), "type") is .Some(kind) { if kind != "baked_cache" { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+            if pu64(item.clone(), "id") is .Some(found) { if found != i { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+            let name = pstr(item.clone(), "name") ?? return (.None, diagnostics, quarantined, migrated)
+            if !asset_name_safe(name.clone()) { return (.None, diagnostics, quarantined, migrated) }
             for prior in staged.baked_caches {
-                if prior.name == name { return .None }
+                if prior.name == name { return (.None, diagnostics, quarantined, migrated) }
             }
-            let cache_text = pstr(item.clone(), "cache") ?? return .None
-            let digest = pstr(item.clone(), "digest") ?? return .None
-            if asset_digest(std.bytes.of_str(cache_text.clone())) != digest { return .None }
-            let shape = ix2_cache_validate(cache_text.clone()) ?? return .None
-            if pu64(item.clone(), "frames") is .Some(found) { if found != shape.0 { return .None } } else { return .None }
-            if pu64(item, "objects") is .Some(found) { if found != shape.1 { return .None } } else { return .None }
+            let cache_text = pstr(item.clone(), "cache") ?? return (.None, diagnostics, quarantined, migrated)
+            let digest = pstr(item.clone(), "digest") ?? return (.None, diagnostics, quarantined, migrated)
+            if asset_digest(std.bytes.of_str(cache_text.clone())) != digest { return (.None, diagnostics, quarantined, migrated) }
+            let shape = ix2_cache_validate(cache_text.clone()) ?? return (.None, diagnostics, quarantined, migrated)
+            if pu64(item.clone(), "frames") is .Some(found) { if found != shape.0 { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
+            if pu64(item, "objects") is .Some(found) { if found != shape.1 { return (.None, diagnostics, quarantined, migrated) } } else { return (.None, diagnostics, quarantined, migrated) }
             staged.baked_caches.push(BakedCacheAsset {
                 name: name, digest: digest, frames: shape.0, objects: shape.1, text: cache_text
             })
@@ -3973,7 +4083,7 @@ fn project_decode_scene(payload: Json) -> Option<Scene> {
             // them after the rebuild instead of the re-derived set.
             let saved_uv = staged.objects[i].uv.clone()
             staged.objects[i].subdivision = 0
-            if !staged.set_subdivision_level(staged.revision, i, level) { return .None }
+            if !staged.set_subdivision_level(staged.revision, i, level) { return (.None, diagnostics, quarantined, migrated) }
             if saved_uv.len() > 0 && saved_uv.len() == staged.evaluated_face_count(i) {
                 staged.objects[i].uv = saved_uv
                 staged.objects[i].uv_revision = staged.objects[i].mesh_revision
@@ -3981,31 +4091,31 @@ fn project_decode_scene(payload: Json) -> Option<Scene> {
         }
     }
     if staged.generators.len() > 0 {
-        if !staged.evaluate_generator_graph(staged.revision) { return .None }
+        if !staged.evaluate_generator_graph(staged.revision) { return (.None, diagnostics, quarantined, migrated) }
     }
     if staged.compositions.len() > 0 {
-        if !staged.evaluate_compositions(staged.revision) { return .None }
+        if !staged.evaluate_compositions(staged.revision) { return (.None, diagnostics, quarantined, migrated) }
     }
     for i in 0..staged.cloners.len() {
         let time = staged.cloners[i].time
-        if !staged.evaluate_cloner(staged.revision, i, time) { return .None }
+        if !staged.evaluate_cloner(staged.revision, i, time) { return (.None, diagnostics, quarantined, migrated) }
     }
     let cloner_times: Vec<f64> = []
     for i in 0..staged.cloners.len() { cloner_times.push(staged.cloners[i].time) }
     // Staged scene is private and discarded on failure, so the
     // transactional clone inside evaluate_scene would be a wasted
     // full scene copy at 100k objects (M26 slice 3, #169).
-    if staged.evaluate_scene_in_place(staged.revision, 0.0, true).is_none() { return .None }
+    if staged.evaluate_scene_in_place(staged.revision, 0.0, true).is_none() { return (.None, diagnostics, quarantined, migrated) }
     // evaluate_scene rebuilds derived state at t=0; restore cloner
     // placement and per-instance attributes at their stored times.
     for i in 0..staged.cloners.len() {
-        if !staged.evaluate_cloner(staged.revision, i, cloner_times[i]) { return .None }
+        if !staged.evaluate_cloner(staged.revision, i, cloner_times[i]) { return (.None, diagnostics, quarantined, migrated) }
     }
     // Rig output vertices are derived: rebuild from authored bind
     // vertices, shapes, pose and constraints exactly as saved.
     for i in 0..staged.rigs.len() {
         let asset = staged.rigs[i].clone()
-        if !rig_refresh_output(mut staged, asset) { return .None }
+        if !rig_refresh_output(mut staged, asset) { return (.None, diagnostics, quarantined, migrated) }
     }
     // Recipe outputs are authored meshes in the document; adopt the
     // reopened source stamp so only later source edits rebuild them.
@@ -4013,18 +4123,35 @@ fn project_decode_scene(payload: Json) -> Option<Scene> {
         let source = staged.deform_recipes[i].source
         staged.deform_recipes[i].stamp = staged.recipe_source_stamp(source)
     }
-    .Some(staged)
+    (.Some(staged), diagnostics, quarantined, migrated)
 }
 
 // Staged open: decode and evaluate a fresh scene, then swap it in
 // under the expected live revision. Failure leaves `s` untouched.
 pub fn Scene.project_open(mut s: Scene, expected: u64, text: str) -> ProjectResult {
+    s.project_open_mode(expected, text, false)
+}
+
+// Recovery open (M13 #116): unsupported plugin records and unknown
+// scene record collections quarantine with named diagnostics
+// instead of rejecting the whole document; schema-0 plugin records
+// migrate. Structural corruption still rejects atomically, and the
+// result reports exactly what was quarantined/migrated so nothing
+// is silently dropped. A later save writes only what loaded, so
+// recovery is a one-way salvage the caller opts into explicitly.
+pub fn Scene.project_open_recovery(mut s: Scene, expected: u64, text: str) -> ProjectResult {
+    s.project_open_mode(expected, text, true)
+}
+
+fn Scene.project_open_mode(mut s: Scene, expected: u64, text: str, recovery: bool) -> ProjectResult {
     if expected != s.revision {
         return project_fail("stale expected_revision: project open rejected without mutation")
     }
     let parsed = project_parse(text)
     if parsed.0 is .Some(payload) {
-        if project_decode_scene(payload) is .Some(staged) {
+        let decoded = project_decode_scene_mode(payload.clone(), recovery)
+        if decoded.0 is .Some(found_staged) {
+            let staged = found_staged
             let generation = s.checkpoint_generation
             let history_generation = s.history_generation
             staged.revision = expected + 1
@@ -4051,14 +4178,21 @@ pub fn Scene.project_open(mut s: Scene, expected: u64, text: str) -> ProjectResu
             info.lights = counts.2
             info.cloners = counts.3
             info.animations = counts.4
-        info.cameras = counts.5
+            info.cameras = counts.5
             info.rigs = counts.6
             info.revision = staged.revision
             info.active_camera = staged.active_camera
+            info.diagnostics = decoded.1.clone()
+            info.quarantined = decoded.2
+            info.migrated = decoded.3
             s = move staged
             return info
         }
-        return project_fail("project document failed staged validation/evaluation; live scene unchanged")
+        let failed = project_fail("project document failed staged validation/evaluation; live scene unchanged")
+        failed.diagnostics = decoded.1.clone()
+        failed.quarantined = decoded.2
+        failed.migrated = decoded.3
+        return failed
     }
     parsed.1
 }
