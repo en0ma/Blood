@@ -1,0 +1,480 @@
+namespace spatial
+
+// B13 bounded queries / live deltas / reference transport matrix
+// (#397): engine-side pin/read added/changed/deleted, move/edit/
+// delete/rollback, expired bases (TTL, generation, release,
+// eviction), cross-branch/cross-scene rejection, snapshot cursor
+// paging + cross-revision/field/kind cursor rejection, field
+// selection and omissions, byte-budget truncation and
+// budget-too-small, aggregation, incremental-vs-full-rescan
+// equivalence, reference-only geometry, tokenizer honesty, registry
+// and stateless rejection, determinism, and a native 10k-object
+// bounded-delta proof.
+
+fn dt_params(text: str) -> Json {
+    if json_parse(text.clone()) is .Some(v) { return v }
+    Json.Object([])
+}
+
+fn dt_exec(mut session: ProtocolSession, method: str, params: str) -> (Json, i64) {
+    let outcome = session.execute(method.clone(), dt_params(params.clone()))
+    if outcome.clone().1 is .Some(e) { return (Json.Null, e.code) }
+    if outcome.0 is .Some(result) { return (result, 0) }
+    (Json.Null, -1)
+}
+
+fn dt_u64(value: Json, key: str) -> u64 {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    999999
+}
+
+fn dt_text(value: Json, key: str) -> str {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_text() is .Some(text) { return text }
+    }
+    ""
+}
+
+fn dt_bool(value: Json, key: str) -> bool {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_bool() is .Some(flag) { return flag }
+    }
+    false
+}
+
+fn dt_entries(value: Json) -> Vec<Json> {
+    if value.clone().field("entries") is .Some(v) {
+        if v.as_array() is .Some(items) { return items }
+    }
+    []
+}
+
+fn dt_count(value: Json, key: str) -> u64 {
+    if value.clone().field("counts") is .Some(counts) {
+        return dt_u64(counts, key.clone())
+    }
+    999999
+}
+
+// Session with three boxes at revision 3 (ids 0,1,2).
+fn dt_session() -> ProtocolSession {
+    let session = ProtocolSession.new()
+    let a = dt_exec(mut session, "object.create_box", r#"{"expected_revision":0,"size":[1,1,1]}"#)
+    assert a.1 == 0
+    let b = dt_exec(mut session, "object.create_box", r#"{"expected_revision":1,"size":[2,1,1],"origin":[3,0,0]}"#)
+    assert b.1 == 0
+    let c = dt_exec(mut session, "object.create_box", r#"{"expected_revision":2,"size":[1,2,1],"origin":[0,3,0]}"#)
+    assert c.1 == 0
+    session
+}
+
+fn dt_pin(mut session: ProtocolSession) -> u64 {
+    let pinned = dt_exec(mut session, "delta.pin", "{}")
+    assert pinned.1 == 0
+    dt_u64(pinned.0, "handle")
+}
+
+test "delta pin reports identity aggregate and exact response bytes" {
+    let session = dt_session()
+    let pinned = dt_exec(mut session, "delta.pin", "{}")
+    assert pinned.1 == 0
+    assert dt_text(pinned.0.clone(), "format") == "blood-delta/1"
+    assert dt_u64(pinned.0.clone(), "base_revision") == 3
+    assert dt_u64(pinned.0.clone(), "entities") == 3
+    assert dt_u64(pinned.0.clone(), "response_bytes") == pinned.0.clone().encode().len()
+    if pinned.0.clone().field("token_estimate") is .Some(v) {
+        assert v.clone().is_null()
+    } else { assert false }
+    if pinned.0.clone().field("aggregate") is .Some(agg) {
+        assert dt_u64(agg.clone(), "live") == 3
+        assert dt_u64(agg.clone(), "deleted") == 0
+        assert dt_u64(agg.clone(), "faces") == 36
+        assert dt_u64(agg.clone(), "vertices") == 24
+    } else { assert false }
+    let listed = dt_exec(mut session, "delta.list", "{}")
+    assert listed.1 == 0
+    assert dt_u64(listed.0.clone(), "bases") == 1
+    assert dt_entries(listed.0.clone()).len() == 1
+}
+
+test "delta read classifies added changed deleted and unchanged" {
+    let session = dt_session()
+    let handle = dt_pin(mut session)
+    let moved = dt_exec(mut session, "object.set_transform",
+        r#"{"expected_revision":3,"object":0,"transform":{"x":[1,0,0],"y":[0,1,0],"z":[0,0,1],"origin":[5,0,0]}}"#)
+    assert moved.1 == 0
+    let hidden = dt_exec(mut session, "object.set_visible",
+        r#"{"expected_revision":4,"object":1,"visible":false}"#)
+    assert hidden.1 == 0
+    let deleted = dt_exec(mut session, "object.delete",
+        r#"{"expected_revision":5,"object":2}"#)
+    assert deleted.1 == 0
+    let added = dt_exec(mut session, "object.create_box",
+        r#"{"expected_revision":6,"size":[1,1,2],"origin":[0,0,4]}"#)
+    assert added.1 == 0
+    let read = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"fields\":[\"visible\",\"deleted\",\"origin\",\"digest\"]}")
+    assert read.1 == 0
+    assert dt_count(read.0.clone(), "added") == 1
+    assert dt_count(read.0.clone(), "changed") == 2
+    assert dt_count(read.0.clone(), "deleted") == 1
+    assert dt_count(read.0.clone(), "unchanged") == 0
+    assert dt_u64(read.0.clone(), "returned") == 4
+    assert dt_u64(read.0.clone(), "base_revision") == 3
+    assert dt_u64(read.0.clone(), "revision") == 7
+    assert dt_u64(read.0.clone(), "response_bytes") == read.0.clone().encode().len()
+    let entries = dt_entries(read.0.clone())
+    assert dt_text(entries[0].clone(), "kind") == "changed"
+    assert dt_u64(entries[0].clone(), "object") == 0
+    if entries[0].clone().field("changed_fields") is .Some(v) {
+        let encoded = v.encode()
+        assert encoded.contains("origin")
+        assert encoded.contains("bounds")
+    } else { assert false }
+    assert dt_text(entries[2].clone(), "kind") == "deleted"
+    assert dt_bool(entries[2].clone(), "deleted")
+    assert dt_text(entries[3].clone(), "kind") == "added"
+    assert dt_text(entries[3].clone(), "ref") == "blood-ref/1:object/3@7"
+    // Kind filter narrows entries but counts stay complete.
+    let only_deleted = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"kinds\":[\"deleted\"]}")
+    assert only_deleted.1 == 0
+    assert dt_u64(only_deleted.0.clone(), "returned") == 1
+    assert dt_count(only_deleted.0.clone(), "changed") == 2
+    assert dt_count(only_deleted.0.clone(), "matched") == 1
+}
+
+test "delta read after undo rollback reports the restored state" {
+    let session = dt_session()
+    let handle = dt_pin(mut session)
+    let hidden = dt_exec(mut session, "object.set_visible",
+        r#"{"expected_revision":3,"object":0,"visible":false}"#)
+    assert hidden.1 == 0
+    let undone = dt_exec(mut session, "scene.undo", r#"{"expected_revision":4}"#)
+    assert undone.1 == 0
+    let read = dt_exec(mut session, "delta.read", "{\"handle\":${handle}}")
+    assert read.1 == 0
+    assert dt_count(read.0.clone(), "changed") == 0
+    assert dt_count(read.0.clone(), "unchanged") == 3
+    assert dt_u64(read.0.clone(), "returned") == 0
+    assert !dt_bool(read.0.clone(), "truncated")
+}
+
+test "delta bases expire by ttl release eviction and unknown handle" {
+    let session = dt_session()
+    let pinned = dt_exec(mut session, "delta.pin", r#"{"ttl_ops":2}"#)
+    assert pinned.1 == 0
+    let handle = dt_u64(pinned.0.clone(), "handle")
+    for i in 0..3 {
+        let listed = dt_exec(mut session, "delta.list", "{}")
+        assert listed.1 == 0
+    }
+    let expired = dt_exec(mut session, "delta.read", "{\"handle\":${handle}}")
+    assert expired.1 == rpc_delta_base_expired()
+    let unknown = dt_exec(mut session, "delta.read", r#"{"handle":4242}"#)
+    assert unknown.1 == rpc_delta_base_expired()
+    let live = dt_pin(mut session)
+    let released = dt_exec(mut session, "delta.release", "{\"handle\":${live}}")
+    assert released.1 == 0
+    let after = dt_exec(mut session, "delta.read", "{\"handle\":${live}}")
+    assert after.1 == rpc_delta_base_expired()
+    // Eviction: pinning past the cap evicts the oldest and reports it.
+    let first = dt_pin(mut session)
+    let last_pinned = Json.Null
+    for i in 0..delta_max_bases() {
+        let p = dt_exec(mut session, "delta.pin", "{}")
+        assert p.1 == 0
+        last_pinned = p.0.clone()
+    }
+    if last_pinned.clone().field("evicted") is .Some(v) {
+        assert v.encode().contains("${first}")
+    } else { assert false }
+    let evicted_read = dt_exec(mut session, "delta.read", "{\"handle\":${first}}")
+    assert evicted_read.1 == rpc_delta_base_expired()
+    let listed = dt_exec(mut session, "delta.list", "{}")
+    assert dt_u64(listed.0.clone(), "bases") == delta_max_bases()
+}
+
+test "delta read rejects cross branch and cross scene routing" {
+    let session = dt_session()
+    let branch = dt_exec(mut session, "branch.create", r#"{"name":"preview"}"#)
+    assert branch.1 == 0
+    let pinned = dt_exec(mut session, "delta.pin", r#"{"branch":"preview"}"#)
+    assert pinned.1 == 0
+    let handle = dt_u64(pinned.0.clone(), "handle")
+    assert dt_text(pinned.0.clone(), "branch") == "preview"
+    let mainline = dt_exec(mut session, "delta.read", "{\"handle\":${handle}}")
+    assert mainline.1 == rpc_delta_base_expired()
+    let on_branch = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"branch\":\"preview\"}")
+    assert on_branch.1 == 0
+    let scene = dt_exec(mut session, "scene.create", r#"{"name":"other"}"#)
+    assert scene.1 == 0
+    let cross_scene = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"scene\":\"other\",\"branch\":\"preview\"}")
+    assert cross_scene.1 != 0
+}
+
+test "delta cursor paging is deterministic and snapshot bound" {
+    let session = ProtocolSession.new()
+    for i in 0..10 {
+        let created = dt_exec(mut session, "object.create_box",
+            "{\"expected_revision\":${i},\"size\":[1,1,1],\"origin\":[${i},0,0]}")
+        assert created.1 == 0
+    }
+    let handle = dt_pin(mut session)
+    for i in 0..10 {
+        let hidden = dt_exec(mut session, "object.set_visible",
+            "{\"expected_revision\":${10 + i},\"object\":${i},\"visible\":false}")
+        assert hidden.1 == 0
+    }
+    let seen: Vec<u64> = []
+    let cursor = ""
+    let pages: u64 = 0
+    loop {
+        let params = "{\"handle\":${handle},\"limit\":3,\"fields\":[\"visible\"]}"
+        if cursor.len() > 0 {
+            params = "{\"handle\":${handle},\"limit\":3,\"fields\":[\"visible\"],\"cursor\":\"${cursor}\"}"
+        }
+        let read = dt_exec(mut session, "delta.read", params.clone())
+        assert read.1 == 0
+        for entry in dt_entries(read.0.clone()) {
+            seen.push(dt_u64(entry.clone(), "object"))
+        }
+        pages += 1
+        if !dt_bool(read.0.clone(), "truncated") { break }
+        cursor = dt_text(read.0.clone(), "next_cursor")
+        assert cursor.len() > 0
+        assert pages < 10
+    }
+    assert seen.len() == 10
+    for i in 0..10 { assert seen[i] == i }
+    // Cursor reuse after the head moved rejects.
+    let first = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"limit\":3,\"fields\":[\"visible\"]}")
+    assert first.1 == 0
+    let stale_cursor = dt_text(first.0.clone(), "next_cursor")
+    let shown = dt_exec(mut session, "object.set_visible",
+        r#"{"expected_revision":20,"object":0,"visible":true}"#)
+    assert shown.1 == 0
+    let stale = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"limit\":3,\"fields\":[\"visible\"],\"cursor\":\"${stale_cursor}\"}")
+    assert stale.1 == rpc_delta_base_expired()
+    // Cursor with a different field selection rejects as invalid.
+    let fresh = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"limit\":3,\"fields\":[\"visible\"]}")
+    assert fresh.1 == 0
+    let fresh_cursor = dt_text(fresh.0.clone(), "next_cursor")
+    let mismatched = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"limit\":3,\"fields\":[\"origin\"],\"cursor\":\"${fresh_cursor}\"}")
+    assert mismatched.1 == -32602
+    let garbage = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"cursor\":\"nope\"}")
+    assert garbage.1 == -32602
+}
+
+test "delta byte budget truncates explicitly and rejects too small" {
+    let session = ProtocolSession.new()
+    for i in 0..40 {
+        let created = dt_exec(mut session, "object.create_box",
+            "{\"expected_revision\":${i},\"size\":[1,1,1],\"origin\":[${i},0,0]}")
+        assert created.1 == 0
+    }
+    let handle = dt_pin(mut session)
+    for i in 0..40 {
+        let hidden = dt_exec(mut session, "object.set_visible",
+            "{\"expected_revision\":${40 + i},\"object\":${i},\"visible\":false}")
+        assert hidden.1 == 0
+    }
+    let read = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"limit\":512,\"max_bytes\":2048}")
+    assert read.1 == 0
+    assert dt_bool(read.0.clone(), "truncated")
+    assert read.0.clone().encode().len() <= 2048
+    assert dt_u64(read.0.clone(), "response_bytes") == read.0.clone().encode().len()
+    assert dt_u64(read.0.clone(), "returned") > 0
+    assert dt_u64(read.0.clone(), "returned") < 40
+    let too_small = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"max_bytes\":512,\"fields\":[\"parent\",\"visible\",\"deleted\",\"material\",\"counts\",\"origin\",\"bounds\",\"digest\",\"geometry\"]}")
+    assert too_small.1 == rpc_budget_too_small()
+    let below_floor = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"max_bytes\":100}")
+    assert below_floor.1 == -32602
+}
+
+test "field selection omissions geometry reference and tokenizer honesty" {
+    let session = dt_session()
+    let queried = dt_exec(mut session, "query.entities",
+        r#"{"fields":["geometry","counts"],"state":"all"}"#)
+    assert queried.1 == 0
+    let entries = dt_entries(queried.0.clone())
+    assert entries.len() == 3
+    assert dt_text(entries[0].clone(), "geometry_ref") == "blood-ref/1:geometry/0@3"
+    assert dt_u64(entries[0].clone(), "faces") == 12
+    let encoded = queried.0.clone().encode()
+    assert !encoded.contains("vertices\":[")
+    assert !encoded.contains("\"origin\"")
+    if queried.0.clone().field("omitted_fields") is .Some(v) {
+        assert v.encode().contains("origin")
+        assert v.encode().contains("digest")
+    } else { assert false }
+    let unknown_field = dt_exec(mut session, "query.entities",
+        r#"{"fields":["vertices"]}"#)
+    assert unknown_field.1 == -32602
+    let duplicate = dt_exec(mut session, "query.entities",
+        r#"{"fields":["origin","origin"]}"#)
+    assert duplicate.1 == -32602
+    let tokenizer = dt_exec(mut session, "query.entities",
+        r#"{"tokenizer":"cl100k_base"}"#)
+    assert tokenizer.1 == -32602
+    if queried.0.clone().field("token_estimate") is .Some(v) {
+        assert v.clone().is_null()
+    } else { assert false }
+}
+
+test "query entities filters aggregate and cursor bound to revision" {
+    let session = dt_session()
+    let hidden = dt_exec(mut session, "object.set_visible",
+        r#"{"expected_revision":3,"object":1,"visible":false}"#)
+    assert hidden.1 == 0
+    let deleted = dt_exec(mut session, "object.delete",
+        r#"{"expected_revision":4,"object":2}"#)
+    assert deleted.1 == 0
+    let live = dt_exec(mut session, "query.entities", "{}")
+    assert live.1 == 0
+    assert dt_u64(live.0.clone(), "matched") == 2
+    if live.0.clone().field("aggregate") is .Some(agg) {
+        assert dt_u64(agg.clone(), "live") == 2
+        assert dt_u64(agg.clone(), "hidden") == 1
+        assert dt_u64(agg.clone(), "faces") == 24
+    } else { assert false }
+    let hidden_only = dt_exec(mut session, "query.entities", r#"{"state":"hidden"}"#)
+    assert dt_u64(hidden_only.0.clone(), "matched") == 1
+    let deleted_only = dt_exec(mut session, "query.entities", r#"{"state":"deleted"}"#)
+    assert dt_u64(deleted_only.0.clone(), "matched") == 1
+    let roots = dt_exec(mut session, "query.entities", r#"{"state":"all","parent":null}"#)
+    assert dt_u64(roots.0.clone(), "matched") == 3
+    let children = dt_exec(mut session, "query.entities", r#"{"state":"all","parent":0}"#)
+    assert dt_u64(children.0.clone(), "matched") == 0
+    let no_material = dt_exec(mut session, "query.entities", r#"{"state":"all","material":null}"#)
+    assert dt_u64(no_material.0.clone(), "matched") == 3
+    let page = dt_exec(mut session, "query.entities",
+        r#"{"state":"all","limit":2,"fields":["visible"]}"#)
+    assert page.1 == 0
+    assert dt_bool(page.0.clone(), "truncated")
+    let cursor = dt_text(page.0.clone(), "next_cursor")
+    let rest = dt_exec(mut session, "query.entities",
+        "{\"state\":\"all\",\"limit\":2,\"fields\":[\"visible\"],\"cursor\":\"${cursor}\"}")
+    assert rest.1 == 0
+    assert dt_u64(rest.0.clone(), "returned") == 1
+    assert !dt_bool(rest.0.clone(), "truncated")
+    let shown = dt_exec(mut session, "object.set_visible",
+        r#"{"expected_revision":5,"object":1,"visible":true}"#)
+    assert shown.1 == 0
+    let stale = dt_exec(mut session, "query.entities",
+        "{\"state\":\"all\",\"limit\":2,\"fields\":[\"visible\"],\"cursor\":\"${cursor}\"}")
+    assert stale.1 == rpc_delta_base_expired()
+}
+
+test "incremental delta equals full rescan classification" {
+    let session = dt_session()
+    let handle = dt_pin(mut session)
+    let base_records = delta_records(session.slots[session.active].main.scene.clone())
+    let moved = dt_exec(mut session, "object.set_transform",
+        r#"{"expected_revision":3,"object":1,"transform":{"x":[1,0,0],"y":[0,1,0],"z":[0,0,1],"origin":[9,9,0]}}"#)
+    assert moved.1 == 0
+    let deleted = dt_exec(mut session, "object.delete",
+        r#"{"expected_revision":4,"object":0}"#)
+    assert deleted.1 == 0
+    let added = dt_exec(mut session, "object.create_box",
+        r#"{"expected_revision":5,"size":[3,1,1]}"#)
+    assert added.1 == 0
+    let current_records = delta_records(session.slots[session.active].main.scene.clone())
+    let expected_changed: u64 = 0
+    let expected_deleted: u64 = 0
+    let expected_added: u64 = 0
+    for id in 0..current_records.len() {
+        if id >= base_records.len() {
+            if current_records[id].deleted { expected_deleted += 1 }
+            else { expected_added += 1 }
+        } else if base_records[id].digest != current_records[id].digest {
+            if current_records[id].deleted && !base_records[id].deleted {
+                expected_deleted += 1
+            } else { expected_changed += 1 }
+        }
+    }
+    let read = dt_exec(mut session, "delta.read", "{\"handle\":${handle}}")
+    assert read.1 == 0
+    assert dt_count(read.0.clone(), "added") == expected_added
+    assert dt_count(read.0.clone(), "changed") == expected_changed
+    assert dt_count(read.0.clone(), "deleted") == expected_deleted
+    // Determinism: a second read is byte-identical.
+    let again = dt_exec(mut session, "delta.read", "{\"handle\":${handle}}")
+    assert again.1 == 0
+    assert again.0.clone().encode() == read.0.clone().encode()
+}
+
+test "delta ops are registered and stateless dispatch rejects session ops" {
+    let names: Vec<str> = []
+    for spec in operation_registry() { names.push(spec.name.clone()) }
+    for wanted in ["delta.pin", "delta.read", "delta.release", "delta.list", "query.entities"] {
+        assert delta_contains(names.clone(), wanted.clone())
+    }
+    assert operation_mutates("delta.pin") == .Some(true)
+    assert operation_mutates("delta.read") == .Some(false)
+    assert operation_mutates("delta.release") == .Some(true)
+    assert operation_mutates("delta.list") == .Some(false)
+    assert operation_mutates("query.entities") == .Some(false)
+    assert error_kind(rpc_delta_base_expired()) == "delta_base_expired"
+    assert error_kind(rpc_budget_too_small()) == "budget_too_small"
+    let recovery = protocol_error_recovery(rpc_delta_base_expired())
+    assert dt_text(recovery.clone(), "action") == "repin_delta_base"
+    let scene = Scene.new()
+    let stateless = dispatch_operation(mut scene, "delta.pin", Json.Object([]), false)
+    assert stateless.1.is_some()
+    let queried = dispatch_operation(mut scene, "query.entities", Json.Object([]), false)
+    assert queried.1.is_none()
+}
+
+test "native ten thousand object scene keeps delta and overview bounded" {
+    let scene = Scene.new()
+    for i in 0..10000 {
+        let mesh = Mesh.box(1.0, 1.0, 1.0) ?? Mesh.new()
+        let added = scene.add(move mesh,
+            identity_transform(Vec3 { x: i.to_f64(), y: 0.0, z: 0.0 }), .None)
+        assert added.is_some()
+    }
+    assert scene.object_count() == 10000
+    let session = ProtocolSession.new()
+    session.slots[session.active].main.scene = scene.clone()
+    let pinned = dt_exec(mut session, "delta.pin", "{}")
+    assert pinned.1 == 0
+    assert dt_u64(pinned.0.clone(), "entities") == 10000
+    if pinned.0.clone().field("aggregate") is .Some(agg) {
+        assert dt_u64(agg.clone(), "live") == 10000
+        assert dt_u64(agg.clone(), "faces") == 120000
+    } else { assert false }
+    // Overview (pin aggregate) stays inside the 250-500 token target
+    // band measured in bytes: well under 2000 bytes for 10k entities.
+    assert pinned.0.clone().encode().len() < 2000
+    let handle = dt_u64(pinned.0.clone(), "handle")
+    let revision = scene.revision()
+    let hidden = dt_exec(mut session, "object.set_visible",
+        "{\"expected_revision\":${revision},\"object\":5000,\"visible\":false}")
+    assert hidden.1 == 0
+    let read = dt_exec(mut session, "delta.read",
+        "{\"handle\":${handle},\"max_bytes\":4096}")
+    assert read.1 == 0
+    assert dt_count(read.0.clone(), "changed") == 1
+    assert dt_count(read.0.clone(), "unchanged") == 9999
+    assert dt_u64(read.0.clone(), "returned") == 1
+    assert read.0.clone().encode().len() <= 4096
+    assert read.0.clone().encode().len() < 2000
+    let queried = dt_exec(mut session, "query.entities",
+        r#"{"state":"hidden","fields":["visible"],"max_bytes":4096}"#)
+    assert queried.1 == 0
+    assert dt_u64(queried.0.clone(), "matched") == 1
+    assert queried.0.clone().encode().len() < 2000
+}

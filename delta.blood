@@ -1,0 +1,941 @@
+namespace spatial
+
+// B13 bounded queries, live deltas and reference transport (#397).
+//
+// Change tracking lives in the engine, not in caller-supplied records
+// (the pre-#397 iterate.summary consumed a change list the agent had
+// to build itself). delta.pin records one compact digest record per
+// entity in the session, bound to scene slot, branch, project
+// generation and revision; delta.read diffs the live scene against
+// that pinned base and returns only added/changed/deleted entries,
+// paged by a snapshot-bound cursor under an explicit serialized-byte
+// budget. query.entities is the stateless bounded counterpart:
+// field-selected entity pages with deterministic cursor paging,
+// aggregation and the same byte budget. Raw geometry never travels:
+// the "geometry" field returns a scoped blood-ref/1 reference plus
+// counts, and every entry carries its entity reference.
+//
+// Budgets are enforced on the exact encoded result bytes. A budget
+// too small for the envelope plus one entry is an explicit
+// budget-too-small error (-32016), never a silently truncated page.
+// Token estimates are reported only for a named tokenizer; no
+// tokenizer is bundled, so token_estimate is null and naming an
+// unavailable tokenizer rejects instead of inventing a number.
+// Computation is bounded separately from bytes: scans stop at
+// delta_max_scan() entities and report the bound when hit.
+
+pub fn delta_version() -> str { "blood-delta/1" }
+pub fn delta_max_bases() -> u64 { 8 }
+pub fn delta_max_page() -> u64 { 512 }
+pub fn delta_default_page() -> u64 { 64 }
+pub fn delta_max_scan() -> u64 { 65536 }
+pub fn delta_default_max_bytes() -> u64 { 16384 }
+pub fn delta_min_max_bytes() -> u64 { 512 }
+pub fn delta_max_max_bytes() -> u64 { 262144 }
+pub fn delta_default_ttl_ops() -> u64 { 1024 }
+pub fn delta_max_ttl_ops() -> u64 { 65536 }
+pub fn rpc_delta_base_expired() -> i64 { -32015 }
+pub fn rpc_budget_too_small() -> i64 { -32016 }
+
+pub fn delta_all_fields() -> Vec<str> {
+    ["parent", "visible", "deleted", "material", "counts", "origin",
+     "bounds", "digest", "geometry"]
+}
+
+fn is_delta_op(method: str) -> bool {
+    method == "delta.pin" || method == "delta.read" ||
+    method == "delta.release" || method == "delta.list"
+}
+
+// One compact per-entity record. The digest covers every reported
+// field, so an unchanged digest means an unchanged entry; the stored
+// fields let a delta name exactly which fields changed and report
+// the last known state of a deleted entity.
+struct DeltaRecord {
+    priv id: u64
+    priv digest: str
+    priv parent: Option<u64>
+    priv visible: bool
+    priv deleted: bool
+    priv material: Option<u64>
+    priv faces: u64
+    priv vertices: u64
+    priv modifiers: u64
+    priv origin: Vec3
+    priv has_bounds: bool
+    priv bounds_min: Vec3
+    priv bounds_max: Vec3
+}
+
+struct DeltaBase {
+    priv handle: u64
+    priv slot_uid: u64
+    priv scene_name: str
+    priv branch: Option<str>
+    priv generation: u64
+    priv revision: u64
+    priv geometry_revision: u64
+    priv placement_revision: u64
+    priv records: Vec<DeltaRecord>
+    priv pinned_op: u64
+    priv ttl_ops: u64
+    priv estimated_bytes: u64
+}
+
+fn delta_record(s: Scene, id: u64) -> DeltaRecord {
+    let origin = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if s.world(id) is .Some(t) { origin = t.origin }
+    let has_bounds = false
+    let bmin = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let bmax = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if s.bounds(id) is .Some(b) {
+        has_bounds = true
+        bmin = b.min
+        bmax = b.max
+    }
+    let parent = s.parent(id)
+    let material = s.material_id(id)
+    let parent_text = "root"
+    if parent is .Some(p) { parent_text = "${p}" }
+    let material_text = "none"
+    if material is .Some(m) { material_text = "${m}" }
+    let local_text = "none"
+    if s.local(id) is .Some(t) {
+        local_text = "${t.x.x},${t.x.y},${t.x.z}|${t.y.x},${t.y.y},${t.y.z}|${t.z.x},${t.z.y},${t.z.z}|${t.origin.x},${t.origin.y},${t.origin.z}"
+    }
+    let faces = s.evaluated_face_count(id)
+    let vertices = s.evaluated_vertex_count(id)
+    let modifiers = s.modifier_count(id)
+    let digest = project_digest(
+        "delta1|${id}|${parent_text}|${s.visible(id)}|${s.object_deleted(id)}|${material_text}|${faces}|${vertices}|${modifiers}|${local_text}|${origin.x},${origin.y},${origin.z}|${has_bounds}|${bmin.x},${bmin.y},${bmin.z}|${bmax.x},${bmax.y},${bmax.z}")
+    DeltaRecord {
+        id: id, digest: digest, parent: parent,
+        visible: s.visible(id), deleted: s.object_deleted(id),
+        material: material, faces: faces, vertices: vertices,
+        modifiers: modifiers, origin: origin, has_bounds: has_bounds,
+        bounds_min: bmin, bounds_max: bmax
+    }
+}
+
+fn delta_records(s: Scene) -> Vec<DeltaRecord> {
+    let out: Vec<DeltaRecord> = []
+    let total = s.object_count()
+    let scanned = total
+    if scanned > delta_max_scan() { scanned = delta_max_scan() }
+    for id in 0..scanned { out.push(delta_record(s, id)) }
+    out
+}
+
+fn delta_changed_fields(base: DeltaRecord, now: DeltaRecord) -> Vec<str> {
+    let out: Vec<str> = []
+    if base.parent != now.parent { out.push("parent") }
+    if base.visible != now.visible { out.push("visible") }
+    if base.deleted != now.deleted { out.push("deleted") }
+    if base.material != now.material { out.push("material") }
+    if base.faces != now.faces || base.vertices != now.vertices ||
+        base.modifiers != now.modifiers { out.push("counts") }
+    if base.origin.x != now.origin.x || base.origin.y != now.origin.y ||
+        base.origin.z != now.origin.z { out.push("origin") }
+    if base.has_bounds != now.has_bounds ||
+        base.bounds_min.x != now.bounds_min.x ||
+        base.bounds_min.y != now.bounds_min.y ||
+        base.bounds_min.z != now.bounds_min.z ||
+        base.bounds_max.x != now.bounds_max.x ||
+        base.bounds_max.y != now.bounds_max.y ||
+        base.bounds_max.z != now.bounds_max.z { out.push("bounds") }
+    if out.len() == 0 && base.digest != now.digest { out.push("transform") }
+    out
+}
+
+fn delta_texts_json(list: Vec<str>) -> Json {
+    let out: Vec<Json> = []
+    for entry in list { out.push(Json.Text(entry.clone())) }
+    Json.Array(out)
+}
+
+fn delta_contains(list: Vec<str>, name: str) -> bool {
+    for entry in list {
+        if entry == name { return true }
+    }
+    false
+}
+
+// Field selection: absent means the compact default set. Unknown or
+// duplicated fields reject; the canonical order is delta_all_fields
+// order regardless of request order, so cursors stay deterministic.
+fn delta_parse_fields(params: Json) -> (Option<Vec<str>>, Option<ProtocolError>) {
+    if params.clone().field("fields") is .Some(v) {
+        let items = v.as_array() ?? return (.None, .Some(invalid_params("fields must be an array of field names")))
+        if items.len() == 0 || items.len() > delta_all_fields().len() {
+            return (.None, .Some(invalid_params("fields must contain 1..9 field names")))
+        }
+        let wanted: Vec<str> = []
+        for item in items {
+            let name = item.clone().as_text() ?? return (.None, .Some(invalid_params("fields entries must be strings")))
+            if !delta_contains(delta_all_fields(), name.clone()) {
+                return (.None, .Some(invalid_params("unknown field: ${name} (parent|visible|deleted|material|counts|origin|bounds|digest|geometry)")))
+            }
+            if delta_contains(wanted.clone(), name.clone()) {
+                return (.None, .Some(invalid_params("duplicate field: ${name}")))
+            }
+            wanted.push(name)
+        }
+        let ordered: Vec<str> = []
+        for name in delta_all_fields() {
+            if delta_contains(wanted.clone(), name.clone()) { ordered.push(name.clone()) }
+        }
+        return (.Some(ordered), .None)
+    }
+    (.Some(["parent", "visible", "deleted", "material", "counts", "origin"]), .None)
+}
+
+fn delta_omitted_fields(fields: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in delta_all_fields() {
+        if !delta_contains(fields.clone(), name.clone()) { out.push(name.clone()) }
+    }
+    out
+}
+
+fn delta_fields_key(fields: Vec<str>) -> str {
+    let joined = ""
+    for name in fields {
+        if joined.len() > 0 { joined.push(",") }
+        joined.push(name.clone())
+    }
+    project_digest(joined)
+}
+
+fn delta_entry_json(record: DeltaRecord, revision: u64, fields: Vec<str>) -> Json {
+    let out: Vec<JsonField> = [
+        JsonField { key: "object", value: json_number(record.id) }
+        JsonField { key: "ref", value: Json.Text("blood-ref/1:object/${record.id}@${revision}") }
+    ]
+    for name in fields {
+        if name == "parent" {
+            let parent = Json.Null
+            if record.parent is .Some(p) { parent = json_number(p) }
+            out.push(JsonField { key: "parent", value: parent })
+        } else if name == "visible" {
+            out.push(JsonField { key: "visible", value: Json.Bool(record.visible) })
+        } else if name == "deleted" {
+            out.push(JsonField { key: "deleted", value: Json.Bool(record.deleted) })
+        } else if name == "material" {
+            let material = Json.Null
+            if record.material is .Some(m) { material = json_number(m) }
+            out.push(JsonField { key: "material", value: material })
+        } else if name == "counts" {
+            out.push(JsonField { key: "faces", value: json_number(record.faces) })
+            out.push(JsonField { key: "vertices", value: json_number(record.vertices) })
+            out.push(JsonField { key: "modifiers", value: json_number(record.modifiers) })
+        } else if name == "origin" {
+            out.push(JsonField { key: "origin", value: json_vec3(record.origin) })
+        } else if name == "bounds" {
+            let bounds = Json.Null
+            if record.has_bounds {
+                bounds = Json.Object([
+                    JsonField { key: "min", value: json_vec3(record.bounds_min) }
+                    JsonField { key: "max", value: json_vec3(record.bounds_max) }
+                ])
+            }
+            out.push(JsonField { key: "bounds", value: bounds })
+        } else if name == "digest" {
+            out.push(JsonField { key: "digest", value: Json.Text(record.digest.clone()) })
+        } else if name == "geometry" {
+            // Reference transport: raw geometry stays in the engine.
+            out.push(JsonField { key: "geometry_ref", value: Json.Text("blood-ref/1:geometry/${record.id}@${revision}") })
+            out.push(JsonField { key: "geometry_faces", value: json_number(record.faces) })
+            out.push(JsonField { key: "geometry_vertices", value: json_number(record.vertices) })
+        }
+    }
+    Json.Object(out)
+}
+
+fn delta_aggregate_json(records: Vec<DeltaRecord>) -> Json {
+    let live: u64 = 0
+    let deleted: u64 = 0
+    let hidden: u64 = 0
+    let faces: u64 = 0
+    let vertices: u64 = 0
+    let has_bounds = false
+    let bmin = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let bmax = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for record in records {
+        if record.deleted { deleted += 1 } else {
+            live += 1
+            if !record.visible { hidden += 1 }
+            faces += record.faces
+            vertices += record.vertices
+            if record.has_bounds {
+                if !has_bounds {
+                    has_bounds = true
+                    bmin = record.bounds_min
+                    bmax = record.bounds_max
+                } else {
+                    if record.bounds_min.x < bmin.x { bmin.x = record.bounds_min.x }
+                    if record.bounds_min.y < bmin.y { bmin.y = record.bounds_min.y }
+                    if record.bounds_min.z < bmin.z { bmin.z = record.bounds_min.z }
+                    if record.bounds_max.x > bmax.x { bmax.x = record.bounds_max.x }
+                    if record.bounds_max.y > bmax.y { bmax.y = record.bounds_max.y }
+                    if record.bounds_max.z > bmax.z { bmax.z = record.bounds_max.z }
+                }
+            }
+        }
+    }
+    let bounds = Json.Null
+    if has_bounds {
+        bounds = Json.Object([
+            JsonField { key: "min", value: json_vec3(bmin) }
+            JsonField { key: "max", value: json_vec3(bmax) }
+        ])
+    }
+    Json.Object([
+        JsonField { key: "objects", value: json_number(records.len()) }
+        JsonField { key: "live", value: json_number(live) }
+        JsonField { key: "deleted", value: json_number(deleted) }
+        JsonField { key: "hidden", value: json_number(hidden) }
+        JsonField { key: "faces", value: json_number(faces) }
+        JsonField { key: "vertices", value: json_number(vertices) }
+        JsonField { key: "bounds", value: bounds }
+    ])
+}
+
+// Shared bounded-page parameters: limit, max_bytes, tokenizer.
+fn delta_page_params(params: Json) -> (u64, u64, Option<ProtocolError>) {
+    let limit = delta_default_page()
+    if params.clone().field("limit") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n == 0 || n > delta_max_page() {
+                return (0, 0, .Some(invalid_params("limit must be 1..512")))
+            }
+            limit = n
+        } else { return (0, 0, .Some(invalid_params("limit must be a non-negative integer"))) }
+    }
+    let max_bytes = delta_default_max_bytes()
+    if params.clone().field("max_bytes") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n < delta_min_max_bytes() || n > delta_max_max_bytes() {
+                return (0, 0, .Some(invalid_params("max_bytes must be 512..262144")))
+            }
+            max_bytes = n
+        } else { return (0, 0, .Some(invalid_params("max_bytes must be a non-negative integer"))) }
+    }
+    if params.clone().field("tokenizer") is .Some(v) {
+        if v.as_text() is .Some(name) {
+            return (0, 0, .Some(invalid_params(
+                "tokenizer ${name} is not available in this build; serialized bytes are reported and token_estimate stays null")))
+        }
+        return (0, 0, .Some(invalid_params("tokenizer must be a string")))
+    }
+    (limit, max_bytes, .None)
+}
+
+fn delta_parse_u64(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 19 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    .Some(value)
+}
+
+// Assemble one bounded page: envelope fields (caller-built, without
+// entries/returned/truncated/next_cursor/response_bytes/
+// token_estimate) plus as many entries as fit the byte budget.
+// response_bytes is the exact encoded result length, iterated to a
+// fixpoint so the reported number includes its own digits.
+struct DeltaPage {
+    priv result: Json
+    priv returned: u64
+    priv truncated: bool
+    priv bytes: u64
+    priv fits: bool
+    priv minimum_bytes: u64
+}
+
+fn delta_assemble(fields: Vec<JsonField>, entries: Vec<Json>,
+    truncated: bool, next_cursor: Option<str>) -> (Json, u64) {
+    let response_bytes: u64 = 0
+    let result = Json.Null
+    let round: u64 = 0
+    while round < 4 {
+        let all = fields.clone()
+        all.push(JsonField { key: "entries", value: Json.Array(entries.clone()) })
+        all.push(JsonField { key: "returned", value: json_number(entries.len()) })
+        all.push(JsonField { key: "truncated", value: Json.Bool(truncated) })
+        let cursor = Json.Null
+        if next_cursor is .Some(text) { cursor = Json.Text(text.clone()) }
+        all.push(JsonField { key: "next_cursor", value: cursor })
+        all.push(JsonField { key: "response_bytes", value: json_number(response_bytes) })
+        all.push(JsonField { key: "token_estimate", value: Json.Null })
+        result = Json.Object(all)
+        let measured = result.clone().encode().len()
+        if measured == response_bytes { break }
+        response_bytes = measured
+        round += 1
+    }
+    (result, response_bytes)
+}
+
+fn delta_fit_page(fields: Vec<JsonField>, all_entries: Vec<Json>,
+    offset: u64, limit: u64, max_bytes: u64,
+    cursor_prefix: str, cursor_suffix: str) -> DeltaPage {
+    let total = all_entries.len()
+    let remaining: u64 = 0
+    if offset < total { remaining = total - offset }
+    let want = remaining
+    if want > limit { want = limit }
+    let take: u64 = 0
+    let minimum: u64 = 0
+    while take < want {
+        let trial: Vec<Json> = []
+        for i in 0..take + 1 { trial.push(all_entries[offset + i].clone()) }
+        let truncated = offset + take + 1 < total
+        let cursor: Option<str> = .None
+        if truncated {
+            cursor = .Some("${cursor_prefix}${offset + take + 1}${cursor_suffix}")
+        }
+        let assembled = delta_assemble(fields.clone(), trial, truncated, cursor)
+        if take == 0 { minimum = assembled.1 }
+        if assembled.1 > max_bytes { break }
+        take += 1
+    }
+    if want > 0 && take == 0 {
+        return DeltaPage {
+            result: Json.Null, returned: 0, truncated: true,
+            bytes: 0, fits: false, minimum_bytes: minimum
+        }
+    }
+    let entries: Vec<Json> = []
+    for i in 0..take { entries.push(all_entries[offset + i].clone()) }
+    let truncated = offset + take < total
+    let cursor: Option<str> = .None
+    if truncated {
+        cursor = .Some("${cursor_prefix}${offset + take}${cursor_suffix}")
+    }
+    let assembled = delta_assemble(fields, entries, truncated, cursor)
+    DeltaPage {
+        result: assembled.0, returned: take, truncated: truncated,
+        bytes: assembled.1, fits: true, minimum_bytes: minimum
+    }
+}
+
+fn delta_budget_error(max_bytes: u64, minimum: u64) -> ProtocolError {
+    protocol_error(rpc_budget_too_small(), "Budget too small",
+        "max_bytes ${max_bytes} cannot hold the response envelope plus one entry (minimum ${minimum} bytes); raise max_bytes or request fewer fields")
+}
+
+fn delta_base_expired_error(reason: str) -> ProtocolError {
+    protocol_error(rpc_delta_base_expired(), "Delta base expired", reason)
+}
+
+// --- query.entities (stateless bounded entity query) ------------------
+
+fn execute_query_entities(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "fields", "state", "parent", "material",
+        "limit", "cursor", "max_bytes", "tokenizer"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let parsed_fields = delta_parse_fields(params.clone())
+    if parsed_fields.1 is .Some(e) { return (.None, .Some(e)) }
+    let fields = parsed_fields.0 ?? delta_all_fields()
+    let page = delta_page_params(params.clone())
+    if page.2 is .Some(e) { return (.None, .Some(e)) }
+    let state = "live"
+    if params.clone().field("state") is .Some(v) {
+        if v.as_text() is .Some(name) {
+            if name != "live" && name != "deleted" && name != "hidden" &&
+                name != "all" {
+                return (.None, .Some(invalid_params("state must be live|deleted|hidden|all")))
+            }
+            state = name
+        } else { return (.None, .Some(invalid_params("state must be a string"))) }
+    }
+    let parent_filter: Option<Option<u64>> = .None
+    if params.clone().field("parent") is .Some(v) {
+        if v.clone().is_null() {
+            parent_filter = .Some(.None)
+        } else if v.as_u64() is .Some(p) {
+            parent_filter = .Some(.Some(p))
+        } else {
+            return (.None, .Some(invalid_params("parent must be an object ID or null")))
+        }
+    }
+    let material_filter: Option<Option<u64>> = .None
+    if params.clone().field("material") is .Some(v) {
+        if v.clone().is_null() {
+            material_filter = .Some(.None)
+        } else if v.as_u64() is .Some(m) {
+            material_filter = .Some(.Some(m))
+        } else {
+            return (.None, .Some(invalid_params("material must be a material ID or null")))
+        }
+    }
+    let offset: u64 = 0
+    if params.clone().field("cursor") is .Some(v) {
+        let text = v.as_text() ?? return (.None, .Some(invalid_params("cursor must be a string")))
+        let parts = text.split(".")
+        if parts.len() != 5 || parts[0] != "q1" {
+            return (.None, .Some(invalid_params("cursor is not a query.entities cursor")))
+        }
+        let cursor_revision = delta_parse_u64(parts[1].clone()) ?? return (.None, .Some(invalid_params("cursor is malformed")))
+        let cursor_objects = delta_parse_u64(parts[2].clone()) ?? return (.None, .Some(invalid_params("cursor is malformed")))
+        if cursor_revision != s.revision() || cursor_objects != s.object_count() {
+            return (.None, .Some(delta_base_expired_error(
+                "cursor was issued at revision ${cursor_revision} with ${cursor_objects} objects; current revision is ${s.revision()} with ${s.object_count()} objects. Re-issue the query without a cursor.")))
+        }
+        if parts[4] != delta_fields_key(fields.clone()) {
+            return (.None, .Some(invalid_params(
+                "cursor was issued for a different field selection; re-issue without a cursor or with the same fields")))
+        }
+        offset = delta_parse_u64(parts[3].clone()) ?? return (.None, .Some(invalid_params("cursor is malformed")))
+    }
+    let records = delta_records(s)
+    let scan_truncated = s.object_count() > delta_max_scan()
+    let matched: Vec<DeltaRecord> = []
+    for record in records.clone() {
+        let keep = true
+        if state == "live" && record.deleted { keep = false }
+        if state == "deleted" && !record.deleted { keep = false }
+        if state == "hidden" && (record.deleted || record.visible) { keep = false }
+        if parent_filter is .Some(wanted) {
+            if record.parent != wanted { keep = false }
+        }
+        if material_filter is .Some(wanted) {
+            if record.material != wanted { keep = false }
+        }
+        if keep { matched.push(record.clone()) }
+    }
+    if offset > matched.len() {
+        return (.None, .Some(invalid_params(
+            "cursor offset ${offset} is beyond the ${matched.len()} matched entities")))
+    }
+    let entries: Vec<Json> = []
+    for record in matched.clone() {
+        entries.push(delta_entry_json(record, s.revision(), fields.clone()))
+    }
+    let warnings: Vec<Json> = []
+    if scan_truncated {
+        warnings.push(Json.Text(
+            "scan bound reached: only the first ${delta_max_scan()} of ${s.object_count()} objects were examined"))
+    }
+    let envelope: Vec<JsonField> = [
+        JsonField { key: "format", value: Json.Text(delta_version()) }
+        JsonField { key: "revision", value: json_number(s.revision()) }
+        JsonField { key: "geometry_revision", value: json_number(s.geometry_revision()) }
+        JsonField { key: "placement_revision", value: json_number(s.placement_revision()) }
+        JsonField { key: "state", value: Json.Text(state.clone()) }
+        JsonField { key: "fields", value: delta_texts_json(fields.clone()) }
+        JsonField { key: "omitted_fields", value: delta_texts_json(delta_omitted_fields(fields.clone())) }
+        JsonField { key: "matched", value: json_number(matched.len()) }
+        JsonField { key: "offset", value: json_number(offset) }
+        JsonField { key: "aggregate", value: delta_aggregate_json(matched.clone()) }
+        JsonField { key: "scan_truncated", value: Json.Bool(scan_truncated) }
+        JsonField { key: "warnings", value: Json.Array(warnings) }
+        JsonField { key: "max_bytes", value: json_number(page.1) }
+    ]
+    let prefix = "q1.${s.revision()}.${s.object_count()}."
+    let suffix = ".${delta_fields_key(fields.clone())}"
+    let fitted = delta_fit_page(envelope, entries, offset, page.0, page.1,
+        prefix, suffix)
+    if !fitted.fits {
+        return (.None, .Some(delta_budget_error(page.1, fitted.minimum_bytes)))
+    }
+    (.Some(fitted.result), .None)
+}
+
+// --- delta.pin / delta.read / delta.release / delta.list ------------
+// Session operations: bases live in the ProtocolSession, bound to the
+// routed scene slot and branch. Branch routing follows stream.open:
+// an explicit branch param (or the checked-out branch) selects the
+// target; a base pinned on one branch never reads against another.
+
+fn delta_branch_json(branch: Option<str>) -> Json {
+    if branch is .Some(name) { return Json.Text(name.clone()) }
+    Json.Null
+}
+
+fn delta_prune_expired(mut session: ProtocolSession) -> Vec<u64> {
+    let pruned: Vec<u64> = []
+    let kept: Vec<DeltaBase> = []
+    for base in session.delta_bases {
+        if session.cost.operations - base.pinned_op > base.ttl_ops {
+            pruned.push(base.handle)
+        } else {
+            kept.push(base.clone())
+        }
+    }
+    session.delta_bases = move kept
+    pruned
+}
+
+fn execute_delta_op(mut session: ProtocolSession, slot_at: u64,
+    branch_at: Option<u64>, method: str, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    let slot = session.slots[slot_at].clone()
+    let scene = slot.main.scene.clone()
+    let branch_name: Option<str> = .None
+    if branch_at is .Some(index) {
+        scene = slot.branches[index].state.scene.clone()
+        branch_name = .Some(slot.branches[index].name.clone())
+    }
+    if method == "delta.pin" {
+        if check_known_fields(params.clone(), ["expected_revision", "ttl_ops"]) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        if revision_guard(scene, params.clone(), false) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        let ttl = delta_default_ttl_ops()
+        if params.clone().field("ttl_ops") is .Some(v) {
+            if v.as_u64() is .Some(n) {
+                if n == 0 || n > delta_max_ttl_ops() {
+                    return (.None, .Some(invalid_params("ttl_ops must be 1..65536")))
+                }
+                ttl = n
+            } else {
+                return (.None, .Some(invalid_params("ttl_ops must be a non-negative integer")))
+            }
+        }
+        let pruned = delta_prune_expired(mut session)
+        let evicted: Vec<Json> = []
+        while session.delta_bases.len() >= delta_max_bases() {
+            evicted.push(json_number(session.delta_bases[0].handle))
+            let kept: Vec<DeltaBase> = []
+            for i in 1..session.delta_bases.len() {
+                kept.push(session.delta_bases[i].clone())
+            }
+            session.delta_bases = move kept
+        }
+        let records = delta_records(scene)
+        let handle = session.next_delta_handle
+        session.next_delta_handle += 1
+        let estimated = records.len() * 192 + 1024
+        session.delta_bases.push(DeltaBase {
+            handle: handle, slot_uid: slot.uid,
+            scene_name: slot.name.clone(), branch: branch_name.clone(),
+            generation: slot.generation, revision: scene.revision(),
+            geometry_revision: scene.geometry_revision(),
+            placement_revision: scene.placement_revision(),
+            records: records.clone(), pinned_op: session.cost.operations,
+            ttl_ops: ttl, estimated_bytes: estimated
+        })
+        let pruned_json: Vec<Json> = []
+        for handle_id in pruned { pruned_json.push(json_number(handle_id)) }
+        let warnings: Vec<Json> = []
+        if scene.object_count() > delta_max_scan() {
+            warnings.push(Json.Text(
+                "scan bound reached: base covers the first ${delta_max_scan()} of ${scene.object_count()} objects"))
+        }
+        let envelope: Vec<JsonField> = [
+            JsonField { key: "format", value: Json.Text(delta_version()) }
+            JsonField { key: "handle", value: json_number(handle) }
+            JsonField { key: "ref", value: Json.Text("blood-ref/1:delta-base/${handle}@${scene.revision()}") }
+            JsonField { key: "scene", value: Json.Text(slot.name.clone()) }
+            JsonField { key: "branch", value: delta_branch_json(branch_name.clone()) }
+            JsonField { key: "generation", value: json_number(slot.generation) }
+            JsonField { key: "base_revision", value: json_number(scene.revision()) }
+            JsonField { key: "revision", value: json_number(scene.revision()) }
+            JsonField { key: "geometry_revision", value: json_number(scene.geometry_revision()) }
+            JsonField { key: "placement_revision", value: json_number(scene.placement_revision()) }
+            JsonField { key: "entities", value: json_number(records.len()) }
+            JsonField { key: "estimated_bytes", value: json_number(estimated) }
+            JsonField { key: "ttl_ops", value: json_number(ttl) }
+            JsonField { key: "evicted", value: Json.Array(evicted) }
+            JsonField { key: "expired_pruned", value: Json.Array(pruned_json) }
+            JsonField { key: "aggregate", value: delta_aggregate_json(records.clone()) }
+            JsonField { key: "warnings", value: Json.Array(warnings) }
+        ]
+        let assembled = delta_assemble(envelope, [], false, .None)
+        return (.Some(assembled.0), .None)
+    }
+    if method == "delta.list" {
+        if check_known_fields(params.clone(), []) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        let entries: Vec<Json> = []
+        for base in session.delta_bases {
+            entries.push(Json.Object([
+                JsonField { key: "handle", value: json_number(base.handle) }
+                JsonField { key: "scene", value: Json.Text(base.scene_name.clone()) }
+                JsonField { key: "branch", value: delta_branch_json(base.branch.clone()) }
+                JsonField { key: "generation", value: json_number(base.generation) }
+                JsonField { key: "base_revision", value: json_number(base.revision) }
+                JsonField { key: "entities", value: json_number(base.records.len()) }
+                JsonField { key: "estimated_bytes", value: json_number(base.estimated_bytes) }
+                JsonField { key: "age_ops", value: json_number(session.cost.operations - base.pinned_op) }
+                JsonField { key: "ttl_ops", value: json_number(base.ttl_ops) }
+                JsonField { key: "expired", value: Json.Bool(session.cost.operations - base.pinned_op > base.ttl_ops) }
+            ]))
+        }
+        let envelope: Vec<JsonField> = [
+            JsonField { key: "format", value: Json.Text(delta_version()) }
+            JsonField { key: "bases", value: json_number(entries.len()) }
+            JsonField { key: "max_bases", value: json_number(delta_max_bases()) }
+            JsonField { key: "revision", value: json_number(scene.revision()) }
+        ]
+        let assembled = delta_assemble(envelope, entries, false, .None)
+        return (.Some(assembled.0), .None)
+    }
+    // delta.read and delta.release both name a base handle.
+    let handle: u64 = 0
+    if params.clone().field("handle") is .Some(v) {
+        if v.as_u64() is .Some(n) { handle = n } else {
+            return (.None, .Some(invalid_params("handle must be a non-negative integer")))
+        }
+    } else {
+        return (.None, .Some(invalid_params("handle is required")))
+    }
+    let base_at: Option<u64> = .None
+    for i in 0..session.delta_bases.len() {
+        if session.delta_bases[i].handle == handle { base_at = .Some(i) }
+    }
+    let index = base_at ?? return (.None, .Some(delta_base_expired_error(
+        "delta base ${handle} does not exist in this session (released, evicted, expired or never pinned); pin a fresh base with delta.pin")))
+    if method == "delta.release" {
+        if check_known_fields(params.clone(), ["handle"]) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        let kept: Vec<DeltaBase> = []
+        for i in 0..session.delta_bases.len() {
+            if i != index { kept.push(session.delta_bases[i].clone()) }
+        }
+        session.delta_bases = move kept
+        let envelope: Vec<JsonField> = [
+            JsonField { key: "format", value: Json.Text(delta_version()) }
+            JsonField { key: "released", value: json_number(handle) }
+            JsonField { key: "bases", value: json_number(session.delta_bases.len()) }
+            JsonField { key: "revision", value: json_number(scene.revision()) }
+        ]
+        let assembled = delta_assemble(envelope, [], false, .None)
+        return (.Some(assembled.0), .None)
+    }
+    // delta.read
+    if check_known_fields(params.clone(), [
+        "handle", "cursor", "limit", "fields", "kinds", "max_bytes",
+        "tokenizer", "expected_revision"
+    ]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(scene, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let base = session.delta_bases[index].clone()
+    if base.slot_uid != slot.uid || base.branch != branch_name {
+        return (.None, .Some(delta_base_expired_error(
+            "delta base ${handle} was pinned on scene ${base.scene_name} branch ${delta_branch_json(base.branch).encode()}; route delta.read to the same scene/branch or pin a fresh base")))
+    }
+    if base.generation != slot.generation {
+        return (.None, .Some(delta_base_expired_error(
+            "delta base ${handle} predates the current project generation ${slot.generation} (save/reopen); pin a fresh base")))
+    }
+    if session.cost.operations - base.pinned_op > base.ttl_ops {
+        let kept: Vec<DeltaBase> = []
+        for i in 0..session.delta_bases.len() {
+            if i != index { kept.push(session.delta_bases[i].clone()) }
+        }
+        session.delta_bases = move kept
+        return (.None, .Some(delta_base_expired_error(
+            "delta base ${handle} expired after ${base.ttl_ops} session operations; pin a fresh base")))
+    }
+    let parsed_fields = delta_parse_fields(params.clone())
+    if parsed_fields.1 is .Some(e) { return (.None, .Some(e)) }
+    let fields = parsed_fields.0 ?? delta_all_fields()
+    let page = delta_page_params(params.clone())
+    if page.2 is .Some(e) { return (.None, .Some(e)) }
+    let kinds: Vec<str> = ["added", "changed", "deleted"]
+    if params.clone().field("kinds") is .Some(v) {
+        let items = v.as_array() ?? return (.None, .Some(invalid_params("kinds must be an array")))
+        if items.len() == 0 || items.len() > 3 {
+            return (.None, .Some(invalid_params("kinds must contain 1..3 of added|changed|deleted")))
+        }
+        let wanted: Vec<str> = []
+        for item in items {
+            let name = item.clone().as_text() ?? return (.None, .Some(invalid_params("kinds entries must be strings")))
+            if name != "added" && name != "changed" && name != "deleted" {
+                return (.None, .Some(invalid_params("unknown kind: ${name}")))
+            }
+            if delta_contains(wanted.clone(), name.clone()) {
+                return (.None, .Some(invalid_params("duplicate kind: ${name}")))
+            }
+            wanted.push(name)
+        }
+        kinds = []
+        for name in ["added", "changed", "deleted"] {
+            if delta_contains(wanted.clone(), name.clone()) { kinds.push(name.clone()) }
+        }
+    }
+    let kinds_key = delta_fields_key(kinds.clone())
+    let offset: u64 = 0
+    if params.clone().field("cursor") is .Some(v) {
+        let text = v.as_text() ?? return (.None, .Some(invalid_params("cursor must be a string")))
+        let parts = text.split(".")
+        if parts.len() != 7 || parts[0] != "d1" {
+            return (.None, .Some(invalid_params("cursor is not a delta.read cursor")))
+        }
+        let cursor_handle = delta_parse_u64(parts[1].clone()) ?? return (.None, .Some(invalid_params("cursor is malformed")))
+        let cursor_base = delta_parse_u64(parts[2].clone()) ?? return (.None, .Some(invalid_params("cursor is malformed")))
+        let cursor_head = delta_parse_u64(parts[3].clone()) ?? return (.None, .Some(invalid_params("cursor is malformed")))
+        if cursor_handle != handle || cursor_base != base.revision {
+            return (.None, .Some(invalid_params(
+                "cursor was issued for a different delta base; re-issue delta.read without a cursor")))
+        }
+        if cursor_head != scene.revision() {
+            return (.None, .Some(delta_base_expired_error(
+                "cursor was issued at head revision ${cursor_head}; current revision is ${scene.revision()}. The scene moved mid-page: re-issue delta.read without a cursor against the same base.")))
+        }
+        if parts[5] != delta_fields_key(fields.clone()) || parts[6] != kinds_key {
+            return (.None, .Some(invalid_params(
+                "cursor was issued for a different field/kind selection; re-issue without a cursor or with the same selection")))
+        }
+        offset = delta_parse_u64(parts[4].clone()) ?? return (.None, .Some(invalid_params("cursor is malformed")))
+    }
+    let current = delta_records(scene)
+    let scan_truncated = scene.object_count() > delta_max_scan()
+    let added: u64 = 0
+    let changed: u64 = 0
+    let deleted: u64 = 0
+    let unchanged: u64 = 0
+    let entries: Vec<Json> = []
+    let total = base.records.len()
+    if current.len() > total { total = current.len() }
+    for id in 0..total {
+        let kind = ""
+        let changed_fields: Vec<str> = []
+        let record: Option<DeltaRecord> = .None
+        if id >= base.records.len() {
+            kind = "added"
+            record = .Some(current[id].clone())
+            if current[id].deleted { kind = "deleted" }
+        } else if id >= current.len() {
+            kind = "deleted"
+            record = .Some(base.records[id].clone())
+        } else if base.records[id].digest != current[id].digest {
+            record = .Some(current[id].clone())
+            changed_fields = delta_changed_fields(base.records[id].clone(), current[id].clone())
+            if current[id].deleted && !base.records[id].deleted {
+                kind = "deleted"
+            } else {
+                kind = "changed"
+            }
+        } else {
+            unchanged += 1
+        }
+        if kind == "added" { added += 1 }
+        if kind == "changed" { changed += 1 }
+        if kind == "deleted" { deleted += 1 }
+        if kind.len() > 0 && delta_contains(kinds.clone(), kind.clone()) {
+            if record is .Some(found) {
+                let entry = delta_entry_json(found, scene.revision(), fields.clone())
+                let merged: Vec<JsonField> = [
+                    JsonField { key: "kind", value: Json.Text(kind.clone()) }
+                    JsonField { key: "changed_fields", value: delta_texts_json(changed_fields.clone()) }
+                ]
+                match entry {
+                    .Object(entry_fields) => {
+                        for field in entry_fields { merged.push(field.clone()) }
+                    }
+                    _ => {}
+                }
+                entries.push(Json.Object(merged))
+            }
+        }
+    }
+    if offset > entries.len() {
+        return (.None, .Some(invalid_params(
+            "cursor offset ${offset} is beyond the ${entries.len()} delta entries")))
+    }
+    let warnings: Vec<Json> = []
+    if scan_truncated {
+        warnings.push(Json.Text(
+            "scan bound reached: only the first ${delta_max_scan()} of ${scene.object_count()} objects were examined"))
+    }
+    let envelope: Vec<JsonField> = [
+        JsonField { key: "format", value: Json.Text(delta_version()) }
+        JsonField { key: "handle", value: json_number(handle) }
+        JsonField { key: "scene", value: Json.Text(slot.name.clone()) }
+        JsonField { key: "branch", value: delta_branch_json(branch_name.clone()) }
+        JsonField { key: "generation", value: json_number(slot.generation) }
+        JsonField { key: "base_revision", value: json_number(base.revision) }
+        JsonField { key: "revision", value: json_number(scene.revision()) }
+        JsonField { key: "fields", value: delta_texts_json(fields.clone()) }
+        JsonField { key: "omitted_fields", value: delta_texts_json(delta_omitted_fields(fields.clone())) }
+        JsonField { key: "kinds", value: delta_texts_json(kinds.clone()) }
+        JsonField { key: "counts", value: Json.Object([
+            JsonField { key: "added", value: json_number(added) }
+            JsonField { key: "changed", value: json_number(changed) }
+            JsonField { key: "deleted", value: json_number(deleted) }
+            JsonField { key: "unchanged", value: json_number(unchanged) }
+            JsonField { key: "matched", value: json_number(entries.len()) }
+        ]) }
+        JsonField { key: "offset", value: json_number(offset) }
+        JsonField { key: "aggregate", value: delta_aggregate_json(current.clone()) }
+        JsonField { key: "scan_truncated", value: Json.Bool(scan_truncated) }
+        JsonField { key: "warnings", value: Json.Array(warnings) }
+        JsonField { key: "max_bytes", value: json_number(page.1) }
+    ]
+    let prefix = "d1.${handle}.${base.revision}.${scene.revision()}."
+    let suffix = ".${delta_fields_key(fields.clone())}.${kinds_key}"
+    let fitted = delta_fit_page(envelope, entries, offset, page.0, page.1,
+        prefix, suffix)
+    if !fitted.fits {
+        return (.None, .Some(delta_budget_error(page.1, fitted.minimum_bytes)))
+    }
+    (.Some(fitted.result), .None)
+}
+
+pub fn delta_smoke() -> bool {
+    if delta_version() != "blood-delta/1" { return false }
+    let session = ProtocolSession.new()
+    let created = session.execute("object.create_box", Json.Object([
+        JsonField { key: "expected_revision", value: json_number(0) }
+        JsonField { key: "size", value: Json.Array([Json.Number(1.0), Json.Number(1.0), Json.Number(1.0)]) }
+    ]))
+    if created.1.is_some() { return false }
+    let pinned = session.execute("delta.pin", Json.Object([]))
+    if pinned.1.is_some() { return false }
+    let handle: u64 = 0
+    if pinned.0 is .Some(result) {
+        if result.clone().field("handle") is .Some(v) {
+            if v.as_u64() is .Some(n) { handle = n }
+        }
+        if result.clone().field("response_bytes") is .Some(v) {
+            if v.as_u64() is .Some(n) {
+                if n != result.clone().encode().len() { return false }
+            } else { return false }
+        } else { return false }
+    } else { return false }
+    if handle == 0 { return false }
+    let moved = session.execute("object.set_visible", Json.Object([
+        JsonField { key: "expected_revision", value: json_number(1) }
+        JsonField { key: "object", value: json_number(0) }
+        JsonField { key: "visible", value: Json.Bool(false) }
+    ]))
+    if moved.1.is_some() { return false }
+    let read = session.execute("delta.read", Json.Object([
+        JsonField { key: "handle", value: json_number(handle) }
+        JsonField { key: "max_bytes", value: json_number(4096) }
+    ]))
+    if read.1.is_some() { return false }
+    if read.0 is .Some(result) {
+        if result.clone().field("returned") is .Some(v) {
+            if v.as_u64() != .Some(1) { return false }
+        } else { return false }
+        if result.clone().encode().len() > 4096 { return false }
+    } else { return false }
+    let queried = session.execute("query.entities", Json.Object([
+        JsonField { key: "state", value: Json.Text("hidden") }
+        JsonField { key: "fields", value: Json.Array([Json.Text("visible")]) }
+    ]))
+    if queried.1.is_some() { return false }
+    if queried.0 is .Some(result) {
+        if result.clone().field("matched") is .Some(v) {
+            if v.as_u64() != .Some(1) { return false }
+        } else { return false }
+    } else { return false }
+    true
+}
