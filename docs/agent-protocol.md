@@ -657,3 +657,27 @@ handles reject with `-32013`/`-32014` and structured recovery.
 Mutations carrying `observation: {"handle": …}` validate the
 binding against the live revision before applying. Full contract,
 example and limitations: `docs/observation.md`.
+
+### B13 bounded queries and live deltas (delta.blood, #397)
+
+Engine-side change tracking replaces caller-supplied change lists:
+`delta.pin` records compact per-entity digest records bound to scene
+slot, branch, project generation and revision (max 8 bases, TTL in
+session operations, eviction reported) and returns an aggregate
+overview; `delta.read` diffs the live scene against the base and
+returns only added/changed/deleted entries with exact
+`changed_fields`, field selection with named `omitted_fields`,
+deterministic snapshot-bound cursor paging (cross-revision,
+cross-selection and cross-base cursors reject), and a serialized-byte
+budget enforced on the exact encoded result (`response_bytes`), with
+explicit budget-too-small `-32016` instead of silent truncation.
+Expired/released/evicted/cross-scene/cross-branch/cross-generation
+bases reject `-32015` with `repin_delta_base` recovery.
+`query.entities` is the stateless bounded counterpart
+(state/parent/material filters, aggregation, same paging/budget).
+Geometry travels by reference only (`blood-ref/1:object/…`,
+`blood-ref/1:geometry/…` plus counts); `token_estimate` stays null
+until a named tokenizer ships. Native matrix `delta_tests.blood`
+(incl. a 10,000-object bounded proof), wire measurement
+`tools/delta_benchmark.py` against the #403 baseline, full contract
+and published limitations: `docs/delta.md`.
