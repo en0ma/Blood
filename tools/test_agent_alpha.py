@@ -3947,7 +3947,7 @@ class MoGraph3M20(unittest.TestCase):
         self.assertEqual(report["revision"], 75)
         self.assertIn("error", out[5])
         document = out[6]["result"]["document"]
-        self.assertEqual(out[7]["result"]["total"], 269)
+        self.assertEqual(out[7]["result"]["total"], 275)
         # Restart: fresh process, reopen, delayed state identical.
         lines = [
             call(1, "project.open",
