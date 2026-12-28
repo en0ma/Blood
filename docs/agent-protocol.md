@@ -650,3 +650,21 @@ while protecting eye/lip landmarks exactly. See
 `docs/character-head.md`. Independent visual review on an
 unfamiliar brief remains open; scripted evidence alone does not
 establish original character creation.
+### B01 observation identity (observation.blood, #396)
+
+`blood-observation/1` pins one evaluated frame (M05) plus its
+authored scene in the session, bound to project generation, scene
+slot, branch, revision, evaluation time, camera, resolution, crop,
+samples and seed. `observation.snapshot` returns a bounded overview
+(paginated, truncation reported) and optionally one entity;
+`observation.overview`/`observation.entity`/`observation.point`
+read the same pinned state (authored vs evaluated records separate,
+crop-relative pixels, center-ray method, pixel-footprint
+uncertainty, measured request/response bytes). At most 8 snapshots
+and 64 MiB estimated pinned bytes per session with oldest-first
+eviction reported; TTL in session operations; expired, released,
+evicted, cross-scene/branch and generation-stale (save/reopen)
+handles reject with `-32013`/`-32014` and structured recovery.
+Mutations carrying `observation: {"handle": …}` validate the
+binding against the live revision before applying. Full contract,
+example and limitations: `docs/observation.md`.
