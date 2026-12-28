@@ -180,6 +180,40 @@ against world size, and the 10m giant / 1.8m human / 0.9m goat
 fixture (world and projected scale, ground contact, occlusion,
 mask-centroid motion).
 
+## Visibility witnesses and surface picks (M11 slice 3)
+
+`perception3.blood` gives #398/#399 witnesses from one evaluated
+state, through `observe.witnesses` and `observe.pick` (plain camera;
+reader-role allowed):
+
+- **Occluder witnesses** attribute every occluded subject pixel to
+  the object provably in front of it: pixel count, fractions of the
+  isolated silhouette and of all occluded pixels, occluder depth
+  range, and a witness pixel (largest depth gap) with both depths.
+  The list is bounded (`limit` 1..256, most pixels first) with
+  `occluder_total`, `occluded_pixels` and `attributed_pixels` exact
+  under truncation. Ambiguous coverage is counted, never attributed.
+- **Surface pick** resolves one pixel center through the cached BVH
+  index: chief-ray hit with object/face/source/material/point/
+  normal/UV/barycentric, ray and axial depth, plus the bounded
+  surfaces behind it on the same ray (`behind_total` exact).
+  Background is explicit. Hits are filtered to the camera near/far
+  axial range.
+- **Correspondence** (`pick_correspondence`) checks a pick against a
+  rendered observation: agree (same revision, object, face, depth
+  within tolerance), disagree (including stale revision), ambiguous
+  (center miss, positive sample coverage) or background.
+- **Index reuse** is measured (`Scene.index_reuse_report`): builds,
+  cache hits, triangle tests versus brute-force faces × rays. Picks
+  report cache counters and BVH stats per call.
+
+Validated in `perception3_tests.blood`: single/two occluders with
+ordering and truncation, unoccluded/fully-occluded, pick chief +
+behind surfaces, background/bounds, correspondence agree/stale/
+wrong-identity/background/ambiguous-edge, index reuse over 36 boxes
+(one build, then pure cache hits), determinism, orthographic depth
+gap against world geometry.
+
 ## Limitations
 
 - The protocol rebuilds the query index per call; `refit` is an
