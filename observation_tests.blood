@@ -1,0 +1,472 @@
+namespace spatial
+
+// B01 matrix (#396): blood-observation/1 snapshot identity,
+// bounded overview + one entity on the same evaluated state,
+// visible-point round-trip through camera and query paths, wrong
+// camera/branch/time/scene rejection, save/reopen invalidation,
+// deleted object, concurrent revision, expiry/eviction/release,
+// mutation guard, truncation and measured bytes.
+
+fn obs1_session() -> ProtocolSession {
+    let session = ProtocolSession.new()
+    let hero = aw_exec(mut session, "object.create_box",
+        r#"{"expected_revision":0,"size":[2,2,2],"origin":[0,0,0]}"#)
+    assert hero.1 == 0 && aw_u64(hero.0.clone(), "object") == 0
+    let side = aw_exec(mut session, "object.create_box",
+        r#"{"expected_revision":1,"size":[1,1,1],"origin":[2.5,0,-1]}"#)
+    assert side.1 == 0 && aw_u64(side.0.clone(), "object") == 1
+    session
+}
+
+fn obs1_snapshot(mut session: ProtocolSession) -> (Json, i64) {
+    aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":2,"width":64,"height":48,"samples":4,"seed":7,"time":0.5,"time_num":1,"time_den":2,"object":0}"#)
+}
+
+fn obs1_handle(result: Json) -> str { aw_text(result.clone(), "handle") }
+
+fn obs1_field(value: Json, key: str) -> Json {
+    if value.clone().field(key) is .Some(found) { return found }
+    Json.Null
+}
+
+fn obs1_num(value: Json, key: str) -> f64 {
+    if value.clone().field(key) is .Some(found) {
+        if found.as_f64() is .Some(n) { return n }
+    }
+    -999999.0
+}
+
+test "observation snapshot binds identity and returns overview plus entity" {
+    let session = obs1_session()
+    let snap = obs1_snapshot(mut session)
+    assert snap.1 == 0
+    assert aw_text(snap.0.clone(), "format") == "blood-observation/1"
+    let handle = obs1_handle(snap.0.clone())
+    assert handle.starts_with("obs-1-")
+    let identity = obs1_field(snap.0.clone(), "identity")
+    assert aw_u64(identity.clone(), "generation") == 1
+    assert aw_u64(identity.clone(), "revision") == 2
+    assert aw_u64(identity.clone(), "width") == 64
+    assert aw_u64(identity.clone(), "height") == 48
+    assert aw_u64(identity.clone(), "samples") == 4
+    assert aw_u64(identity.clone(), "seed") == 7
+    assert obs1_num(identity.clone(), "time") == 0.5
+    assert aw_u64(identity.clone(), "time_num") == 1
+    assert aw_u64(identity.clone(), "time_den") == 2
+    assert aw_text(identity.clone(), "scene") == "default"
+    let conventions = obs1_field(snap.0.clone(), "conventions")
+    assert aw_text(conventions.clone(), "units") == "meters"
+    assert aw_text(conventions.clone(), "method") == "center_ray"
+    let overview = obs1_field(snap.0.clone(), "overview")
+    assert aw_u64(overview.clone(), "total_entities") == 2
+    assert aw_u64(overview.clone(), "returned") == 2
+    assert !aw_bool(overview.clone(), "truncated")
+    let entity = obs1_field(snap.0.clone(), "entity")
+    assert aw_u64(entity.clone(), "object") == 0
+    assert aw_text(entity.clone(), "state") == "visible_center"
+    // Authored and evaluated data are separate records.
+    let authored = obs1_field(entity.clone(), "authored")
+    let evaluated = obs1_field(entity.clone(), "evaluated")
+    assert !aw_bool(authored.clone(), "deleted")
+    assert aw_u64(evaluated.clone(), "faces") == 12
+    assert aw_u64(evaluated.clone(), "vertices") == 8
+    // Measured bytes are exact: response_bytes is the encoded
+    // length of the result object itself.
+    assert aw_u64(snap.0.clone(), "response_bytes") == snap.0.clone().encode().len()
+    assert aw_u64(snap.0.clone(), "request_bytes") > 0
+    assert aw_u64(snap.0.clone(), "pinned_snapshots") == 1
+    // Pinning did not mutate the live scene.
+    assert session.revision() == 2
+    assert session.observation_count() == 1
+}
+
+test "visible point round-trips through projection and point query" {
+    let session = obs1_session()
+    let snap = obs1_snapshot(mut session)
+    assert snap.1 == 0
+    let handle = obs1_handle(snap.0.clone())
+    let entity = obs1_field(snap.0.clone(), "entity")
+    let projection = obs1_field(entity.clone(), "projection")
+    assert aw_text(projection.clone(), "state") == "in_crop"
+    let center = obs1_field(projection.clone(), "center_pixel")
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    if center.clone().as_array() is .Some(items) {
+        if items[0].clone().as_f64() is .Some(n) { cx = n }
+        if items[1].clone().as_f64() is .Some(n) { cy = n }
+    }
+    assert (cx - 32.0).abs() < 0.001 && (cy - 24.0).abs() < 0.001
+    assert obs1_num(projection.clone(), "pixel_footprint_m") > 0.0
+    // Pick the pixel containing the projected center.
+    let px = cx.floor().to_u64()
+    let py = cy.floor().to_u64()
+    let point = aw_exec(mut session, "observation.point",
+        "{\"handle\":\"${handle}\",\"pixel\":[${px},${py}]}")
+    assert point.1 == 0
+    let hit = obs1_field(point.0.clone(), "hit")
+    assert aw_u64(hit.clone(), "object") == 0
+    assert obs1_num(hit.clone(), "distance_m") > 3.9
+    assert obs1_num(hit.clone(), "distance_m") < 4.1
+    let residual = obs1_field(hit.clone(), "reproject_residual_px")
+    if residual.clone().as_array() is .Some(items) {
+        if items[0].clone().as_f64() is .Some(n) { assert n.abs() < 0.001 }
+        if items[1].clone().as_f64() is .Some(n) { assert n.abs() < 0.001 }
+    } else { assert false }
+    // Background pixel returns hit null, not an error.
+    let background = aw_exec(mut session, "observation.point",
+        "{\"handle\":\"${handle}\",\"pixel\":[0,0]}")
+    assert background.1 == 0
+    assert obs1_field(background.0.clone(), "hit").is_null()
+    // Out-of-crop pixel rejects.
+    let outside = aw_exec(mut session, "observation.point",
+        "{\"handle\":\"${handle}\",\"pixel\":[64,0]}")
+    assert outside.1 == rpc_invalid_params()
+}
+
+test "crop binds identity and pixels are crop relative" {
+    let session = obs1_session()
+    let snap = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":2,"width":64,"height":48,"crop":{"x":16,"y":12,"width":32,"height":24},"object":0}"#)
+    assert snap.1 == 0
+    let identity = obs1_field(snap.0.clone(), "identity")
+    let crop = obs1_field(identity.clone(), "crop")
+    assert aw_u64(crop.clone(), "x") == 16 && aw_u64(crop.clone(), "width") == 32
+    let entity = obs1_field(snap.0.clone(), "entity")
+    let projection = obs1_field(entity.clone(), "projection")
+    let center = obs1_field(projection.clone(), "center_pixel")
+    if center.clone().as_array() is .Some(items) {
+        if items[0].clone().as_f64() is .Some(n) { assert (n - 16.0).abs() < 0.001 }
+        if items[1].clone().as_f64() is .Some(n) { assert (n - 12.0).abs() < 0.001 }
+    } else { assert false }
+    let handle = obs1_handle(snap.0.clone())
+    let point = aw_exec(mut session, "observation.point",
+        "{\"handle\":\"${handle}\",\"pixel\":[16,12]}")
+    assert point.1 == 0
+    assert aw_u64(obs1_field(point.0.clone(), "hit"), "object") == 0
+    // Crop outside the frame rejects.
+    let bad = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":2,"width":64,"height":48,"crop":{"x":40,"y":0,"width":32,"height":24}}"#)
+    assert bad.1 == rpc_invalid_params()
+}
+
+test "overview paginates with truncation and next offset" {
+    let session = obs1_session()
+    let snap = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":2,"limit":1}"#)
+    assert snap.1 == 0
+    let overview = obs1_field(snap.0.clone(), "overview")
+    assert aw_u64(overview.clone(), "total_entities") == 2
+    assert aw_u64(overview.clone(), "returned") == 1
+    assert aw_bool(overview.clone(), "truncated")
+    assert aw_u64(overview.clone(), "next_offset") == 1
+    let handle = obs1_handle(snap.0.clone())
+    let page = aw_exec(mut session, "observation.overview",
+        "{\"handle\":\"${handle}\",\"limit\":1,\"offset\":1}")
+    assert page.1 == 0
+    let page_overview = obs1_field(page.0.clone(), "overview")
+    assert aw_u64(page_overview.clone(), "returned") == 1
+    assert !aw_bool(page_overview.clone(), "truncated")
+    let entities = obs1_field(page_overview.clone(), "entities")
+    if entities.clone().as_array() is .Some(items) {
+        assert aw_u64(items[0].clone(), "object") == 1
+    } else { assert false }
+    let bad_limit = aw_exec(mut session, "observation.overview",
+        "{\"handle\":\"${handle}\",\"limit\":129}")
+    assert bad_limit.1 == rpc_invalid_params()
+}
+
+test "wrong camera time and revision expectations reject" {
+    let session = obs1_session()
+    let snap = obs1_snapshot(mut session)
+    let handle = obs1_handle(snap.0.clone())
+    let wrong_camera = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${handle}\",\"object\":0,\"camera\":{\"eye\":[3,0,5],\"target\":[0,0,0]}}")
+    assert wrong_camera.1 == rpc_observation_conflict()
+    let right_camera = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${handle}\",\"object\":0,\"camera\":{\"eye\":[0,0,5],\"target\":[0,0,0],\"up\":[0,1,0],\"focal_mm\":35,\"sensor_width_mm\":36,\"near\":0.1,\"far\":1000}}")
+    assert right_camera.1 == 0
+    let wrong_time = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${handle}\",\"object\":0,\"time\":1.5}")
+    assert wrong_time.1 == rpc_observation_conflict()
+    let wrong_revision = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${handle}\",\"object\":0,\"expected_revision\":9}")
+    assert wrong_revision.1 == rpc_observation_conflict()
+    // Recovery guidance names the re-observe path.
+    let recovery = protocol_error_recovery(rpc_observation_conflict())
+    assert aw_text(recovery.clone(), "action") == "reobserve_then_retry"
+    assert aw_bool(recovery.clone(), "retryable")
+}
+
+test "snapshot reads pinned state after live edit and mutation guard rejects stale" {
+    let session = obs1_session()
+    let snap = obs1_snapshot(mut session)
+    let handle = obs1_handle(snap.0.clone())
+    // Concurrent revision: snapshot creation against a stale
+    // expected revision rejects without pinning.
+    let stale_create = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":0}"#)
+    assert stale_create.1 == rpc_stale_revision()
+    assert session.observation_count() == 1
+    // Live edit moves the scene; the pinned entity still answers
+    // from the snapshot and reports the drift.
+    let moved = aw_exec(mut session, "object.set_transform",
+        r#"{"expected_revision":2,"object":0,"transform":{"x":[1,0,0],"y":[0,1,0],"z":[0,0,1],"origin":[5,0,0]}}"#)
+    assert moved.1 == 0
+    let entity = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${handle}\",\"object\":0}")
+    assert entity.1 == 0
+    let live = obs1_field(entity.0.clone(), "live")
+    assert aw_bool(live.clone(), "stale_vs_live")
+    assert aw_u64(live.clone(), "live_revision") == 3
+    let evaluated = obs1_field(obs1_field(entity.0.clone(), "entity"), "evaluated")
+    let origin = obs1_field(evaluated.clone(), "origin_m")
+    if origin.clone().as_array() is .Some(items) {
+        if items[0].clone().as_f64() is .Some(n) { assert n.abs() < 0.001 }
+    } else { assert false }
+    // A mutation carrying the stale handle rejects before applying.
+    let guarded = aw_exec(mut session, "object.set_visible",
+        "{\"expected_revision\":3,\"object\":0,\"visible\":false,\"observation\":{\"handle\":\"${handle}\"}}")
+    assert guarded.1 == rpc_observation_conflict()
+    assert session.revision() == 3
+    // A fresh snapshot at the live revision guards cleanly.
+    let fresh = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":3}"#)
+    assert fresh.1 == 0
+    let fresh_handle = obs1_handle(fresh.0.clone())
+    let applied = aw_exec(mut session, "object.set_visible",
+        "{\"expected_revision\":3,\"object\":0,\"visible\":false,\"observation\":{\"handle\":\"${fresh_handle}\"}}")
+    assert applied.1 == 0
+    assert session.revision() == 4
+}
+
+test "deleted object reads as deleted and pre-delete snapshot survives" {
+    let session = obs1_session()
+    let before = obs1_snapshot(mut session)
+    let before_handle = obs1_handle(before.0.clone())
+    let deleted = aw_exec(mut session, "object.delete",
+        r#"{"expected_revision":2,"object":1}"#)
+    assert deleted.1 == 0
+    // Pre-delete snapshot still reads the entity as it was.
+    let old_read = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${before_handle}\",\"object\":1}")
+    assert old_read.1 == 0
+    assert aw_text(obs1_field(old_read.0.clone(), "entity"), "state") != "deleted"
+    // Post-delete snapshot reads it as deleted, never absent.
+    let after = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":3,"object":1}"#)
+    assert after.1 == 0
+    assert aw_text(obs1_field(after.0.clone(), "entity"), "state") == "deleted"
+    let overview = obs1_field(after.0.clone(), "overview")
+    assert aw_u64(overview.clone(), "deleted_entities") == 1
+    // An object created after the snapshot is not in it.
+    let created = aw_exec(mut session, "object.create_box",
+        r#"{"expected_revision":3,"size":[1,1,1],"origin":[0,3,0]}"#)
+    assert created.1 == 0
+    let after_handle = obs1_handle(after.0.clone())
+    let missing = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${after_handle}\",\"object\":2}")
+    assert missing.1 == rpc_invalid_params()
+}
+
+test "cross branch and cross scene reads reject" {
+    let session = obs1_session()
+    let branch = aw_exec(mut session, "branch.create", r#"{"name":"preview"}"#)
+    assert branch.1 == 0
+    let main_snap = obs1_snapshot(mut session)
+    let main_handle = obs1_handle(main_snap.0.clone())
+    let cross = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${main_handle}\",\"object\":0,\"branch\":\"preview\"}")
+    assert cross.1 == rpc_observation_conflict()
+    // Snapshot on the branch binds the branch.
+    let branch_snap = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":2,"branch":"preview"}"#)
+    assert branch_snap.1 == 0
+    let identity = obs1_field(branch_snap.0.clone(), "identity")
+    assert aw_text(identity.clone(), "branch") == "preview"
+    let branch_handle = obs1_handle(branch_snap.0.clone())
+    let routed = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${branch_handle}\",\"object\":0,\"branch\":\"preview\"}")
+    assert routed.1 == 0
+    let mainline = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${branch_handle}\",\"object\":0,\"branch\":null}")
+    assert mainline.1 == rpc_observation_conflict()
+    // Cross-scene routing rejects too.
+    let other = aw_exec(mut session, "scene.create", r#"{"name":"other"}"#)
+    assert other.1 == 0
+    let cross_scene = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${main_handle}\",\"object\":0,\"scene\":\"other\"}")
+    assert cross_scene.1 == rpc_observation_conflict()
+}
+
+test "save reopen invalidates handles by generation" {
+    let session = obs1_session()
+    let snap = obs1_snapshot(mut session)
+    let handle = obs1_handle(snap.0.clone())
+    let saved = aw_exec(mut session, "project.save", "{}")
+    assert saved.1 == 0
+    let document = obs1_field(saved.0.clone(), "document")
+    let open_params = Json.Object([
+        JsonField { key: "expected_revision", value: json_number(2) }
+        JsonField { key: "data", value: document }
+    ])
+    let outcome = session.execute("project.open", open_params)
+    assert outcome.1.is_none()
+    let read = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${handle}\",\"object\":0}")
+    assert read.1 == rpc_observation_conflict()
+    // The invalidated handle is freed, not left pinned.
+    assert session.observation_count() == 0
+    // A fresh snapshot binds the new generation.
+    let fresh = aw_exec(mut session, "observation.snapshot",
+        "{\"expected_revision\":${session.revision()}}")
+    assert fresh.1 == 0
+    assert aw_u64(obs1_field(fresh.0.clone(), "identity"), "generation") == 2
+}
+
+test "expiry eviction release and list bound pinned snapshots" {
+    let session = obs1_session()
+    let short = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":2,"ttl_ops":1}"#)
+    assert short.1 == 0
+    let short_handle = obs1_handle(short.0.clone())
+    // Burn operations past the TTL.
+    for i in 0..3 {
+        let listed = aw_exec(mut session, "observation.list", "{}")
+        assert listed.1 == 0
+    }
+    let expired = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${short_handle}\",\"object\":0}")
+    assert expired.1 == rpc_observation_not_found()
+    // Fill past the snapshot cap: oldest evicts and is reported.
+    let first_handle = ""
+    for i in 0..9 {
+        let snap = aw_exec(mut session, "observation.snapshot",
+            r#"{"expected_revision":2}"#)
+        assert snap.1 == 0
+        if i == 0 { first_handle = obs1_handle(snap.0.clone()) }
+        if i == 8 {
+            let evicted = obs1_field(snap.0.clone(), "evicted")
+            if evicted.clone().as_array() is .Some(items) {
+                assert items.len() >= 1
+            } else { assert false }
+        }
+    }
+    assert session.observation_count() == observation_max_snapshots()
+    let evicted_read = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${first_handle}\",\"object\":0}")
+    assert evicted_read.1 == rpc_observation_not_found()
+    let listed = aw_exec(mut session, "observation.list", "{}")
+    assert listed.1 == 0
+    assert aw_u64(listed.0.clone(), "pinned_snapshots") == observation_max_snapshots()
+    assert aw_u64(listed.0.clone(), "max_snapshots") == 8
+    // Release frees one; rereading it rejects as not found.
+    let snapshots = obs1_field(listed.0.clone(), "snapshots")
+    let live_handle = ""
+    if snapshots.clone().as_array() is .Some(items) {
+        live_handle = aw_text(items[0].clone(), "handle")
+    }
+    let released = aw_exec(mut session, "observation.release",
+        "{\"handle\":\"${live_handle}\"}")
+    assert released.1 == 0 && aw_bool(released.0.clone(), "released")
+    let gone = aw_exec(mut session, "observation.entity",
+        "{\"handle\":\"${live_handle}\",\"object\":0}")
+    assert gone.1 == rpc_observation_not_found()
+    let unknown = aw_exec(mut session, "observation.entity",
+        r#"{"handle":"obs-999-nope","object":0}"#)
+    assert unknown.1 == rpc_observation_not_found()
+}
+
+test "stored camera binds by id and orthographic projection works" {
+    let session = obs1_session()
+    let camera = aw_exec(mut session, "camera.add",
+        r#"{"expected_revision":2,"camera":{"eye":[0,0,6],"target":[0,0,0],"focal_mm":50,"aperture_fstop":8,"focus_distance_m":6}}"#)
+    assert camera.1 == 0
+    let snap = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":3,"camera_id":0,"object":0}"#)
+    assert snap.1 == 0
+    let identity = obs1_field(snap.0.clone(), "identity")
+    let bound = obs1_field(identity.clone(), "camera")
+    assert aw_u64(bound.clone(), "camera_id") == 0
+    assert obs1_num(bound.clone(), "focal_mm") == 50.0
+    let both = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":3,"camera_id":0,"camera":{"eye":[0,0,5],"target":[0,0,0]}}"#)
+    assert both.1 == rpc_invalid_params()
+    let ortho = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":3,"camera":{"projection":"orthographic","eye":[0,0,5],"target":[0,0,0],"ortho_width":8},"object":0}"#)
+    assert ortho.1 == 0
+    let projection = obs1_field(obs1_field(ortho.0.clone(), "entity"), "projection")
+    assert aw_text(projection.clone(), "state") == "in_crop"
+    assert (obs1_num(projection.clone(), "pixel_footprint_m") - 0.125).abs() < 0.001
+}
+
+test "hidden and occluded entities report honest states" {
+    let session = ProtocolSession.new()
+    let subject = aw_exec(mut session, "object.create_box",
+        r#"{"expected_revision":0,"size":[1,1,1],"origin":[0,0,-2]}"#)
+    assert subject.1 == 0
+    let wall = aw_exec(mut session, "object.create_box",
+        r#"{"expected_revision":1,"size":[4,4,0.5],"origin":[0,0,1]}"#)
+    assert wall.1 == 0
+    let snap = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":2,"object":0}"#)
+    assert snap.1 == 0
+    let entity = obs1_field(snap.0.clone(), "entity")
+    assert aw_text(entity.clone(), "state") == "center_occluded"
+    assert aw_u64(entity.clone(), "center_hit_object") == 1
+    let hidden = aw_exec(mut session, "object.set_visible",
+        r#"{"expected_revision":2,"object":0,"visible":false}"#)
+    assert hidden.1 == 0
+    let snap2 = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":3,"object":0}"#)
+    assert snap2.1 == 0
+    assert aw_text(obs1_field(snap2.0.clone(), "entity"), "state") == "hidden"
+}
+
+test "observation registry roles and stateless rejection" {
+    assert observation_format() == "blood-observation/1"
+    assert is_observation_op("observation.snapshot")
+    assert !is_observation_op("observe.buffers")
+    if operation_lookup("observation.snapshot") is .Some(spec) {
+        assert spec.mutates
+    } else { assert false }
+    if operation_lookup("observation.entity") is .Some(spec) {
+        assert !spec.mutates
+    } else { assert false }
+    assert http_role_allows("reader", "observation.entity")
+    assert http_role_allows("reader", "observation.point")
+    assert !http_role_allows("reader", "observation.snapshot")
+    assert http_role_allows("editor", "observation.snapshot")
+    assert http_role_allows("editor", "observation.release")
+    // Stateless dispatch rejects session observation ops explicitly.
+    let scene = Scene.new()
+    let outcome = operation_execute(mut scene, "observation.snapshot",
+        aw_params(r#"{"expected_revision":0}"#))
+    assert outcome.1.is_some()
+    // Invalid snapshot parameters reject without pinning.
+    let session = obs1_session()
+    let bad_width = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":2,"width":0}"#)
+    assert bad_width.1 == rpc_invalid_params()
+    let bad_ttl = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":2,"ttl_ops":0}"#)
+    assert bad_ttl.1 == rpc_invalid_params()
+    let unknown_field = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":2,"surprise":true}"#)
+    assert unknown_field.1 == rpc_invalid_params()
+    assert session.observation_count() == 0
+}
+
+test "identical snapshots are deterministic in identity digest" {
+    let session = obs1_session()
+    let first = obs1_snapshot(mut session)
+    let second = obs1_snapshot(mut session)
+    assert first.1 == 0 && second.1 == 0
+    let first_identity = obs1_field(first.0.clone(), "identity")
+    let second_identity = obs1_field(second.0.clone(), "identity")
+    assert aw_text(first_identity.clone(), "frame_digest")
+        == aw_text(second_identity.clone(), "frame_digest")
+    assert aw_text(first_identity.clone(), "digest")
+        != aw_text(second_identity.clone(), "digest")
+    assert obs1_handle(first.0.clone()) != obs1_handle(second.0.clone())
+}

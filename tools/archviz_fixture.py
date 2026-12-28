@@ -139,7 +139,7 @@ class Fixture:
         return oid
 
     def build(self, e):
-        discovered = e.call("protocol.discover", limit=256)
+        discovered = e.call("protocol.discover", limit=512)
         names = {op["name"] for op in discovered["operations"]}
         self.check(REQUIRED_OPS <= names,
                    f"discovery missing {REQUIRED_OPS - names}")
