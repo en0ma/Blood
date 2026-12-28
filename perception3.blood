@@ -1,0 +1,356 @@
+namespace spatial
+
+// M11 perception depth slice 3 (#114, B04): visibility witnesses,
+// precise pixel surface picks, evaluated correspondence and measured
+// query-index reuse — the evidence #398 (pixel picking) and #399
+// (measurement) consume from one evaluated state.
+//
+// - Occluder witnesses attribute every occluded subject pixel to the
+//   object provably in front of it, with a concrete witness pixel,
+//   both depths and the depth gap, bounded and deterministically
+//   ordered. Ambiguous coverage stays ambiguous: it is counted,
+//   never attributed to an occluder or to the subject.
+// - A surface pick resolves one pixel center through the cached BVH
+//   query index to the chief-ray surface (object/face/source/
+//   material/point/normal/UV/barycentric, ray and axial depth) plus
+//   the bounded surfaces behind it along the same ray, so an agent
+//   can see what a pick hides. Background is explicit; a center
+//   miss is never dressed up as a hit.
+// - Correspondence checks a pick against a rendered observation of
+//   the same revision: agree / disagree / ambiguous / background.
+//   A pick from another revision disagrees by construction.
+// - Index reuse is measured, not asserted: builds, cache hits,
+//   triangle tests versus the brute-force face count.
+
+pub fn perception3_slice() -> u64 { 3 }
+
+pub fn pick_state_hit() -> u64 { 0 }
+pub fn pick_state_background() -> u64 { 1 }
+pub fn pick_state_ambiguous() -> u64 { 2 }
+
+pub fn pick_state_name(state: u64) -> str {
+    if state == pick_state_hit() { return "hit" }
+    if state == pick_state_background() { return "background" }
+    if state == pick_state_ambiguous() { return "ambiguous" }
+    "unknown"
+}
+
+pub fn correspondence_agree() -> u64 { 0 }
+pub fn correspondence_disagree() -> u64 { 1 }
+pub fn correspondence_ambiguous() -> u64 { 2 }
+pub fn correspondence_background() -> u64 { 3 }
+
+pub fn correspondence_name(state: u64) -> str {
+    if state == correspondence_agree() { return "agree" }
+    if state == correspondence_disagree() { return "disagree" }
+    if state == correspondence_ambiguous() { return "ambiguous" }
+    if state == correspondence_background() { return "background" }
+    "unknown"
+}
+
+/// One object provably in front of the subject, with the pixel that
+/// proves it most strongly (largest depth gap; ties resolve to the
+/// first such pixel in row-major order).
+@derive(Copy)
+pub struct OccluderWitness {
+    pub object: u64
+    pub pixels: u64
+    pub fraction_of_isolated: f64
+    pub fraction_of_occluded: f64
+    pub nearest_depth: f64
+    pub farthest_depth: f64
+    pub witness_x: u64
+    pub witness_y: u64
+    /// Occluder center-ray depth at the witness pixel, ray meters.
+    pub witness_depth: f64
+    /// Subject center-ray depth at the same pixel in the isolated
+    /// render, ray meters. Always behind witness_depth.
+    pub subject_depth: f64
+    pub depth_gap: f64
+}
+
+pub struct VisibilityWitnessReport {
+    pub object: u64
+    pub revision: u64
+    pub width: u64
+    pub height: u64
+    /// mask_state_* classification, as in perception2.
+    pub state: u64
+    pub visible_pixels: u64
+    pub isolated_pixels: u64
+    pub occluded_pixels: u64
+    pub ambiguous_pixels: u64
+    pub unattributed_coverage_pixels: u64
+    pub visible_fraction_of_isolated: f64
+    /// Bounded occluder list, most pixels first, ties by object ID.
+    pub occluders: Vec<OccluderWitness>
+    /// Distinct occluding objects before bounding.
+    pub occluder_total: u64
+    pub truncated: bool
+    /// Sum of occluders[].pixels over the returned list; equals
+    /// occluded_pixels when not truncated.
+    pub attributed_pixels: u64
+}
+
+fn witness_from_images(full: RenderImage, isolated: RenderImage, mask: SubjectMask, limit: u64) -> VisibilityWitnessReport {
+    let found: Vec<OccluderWitness> = []
+    for y in 0..full.height {
+        for x in 0..full.width {
+            let i = y * full.width + x
+            let f = full.pixels[i]
+            let iso = isolated.pixels[i]
+            if iso.valid && iso.object == mask.object && f.valid && f.object != mask.object {
+                let gap = iso.depth - f.depth
+                let at = found.len()
+                for k in 0..found.len() {
+                    if found[k].object == f.object { at = k }
+                }
+                if at == found.len() {
+                    found.push(OccluderWitness {
+                        object: f.object
+                        pixels: 0
+                        fraction_of_isolated: 0.0
+                        fraction_of_occluded: 0.0
+                        nearest_depth: f.depth
+                        farthest_depth: f.depth
+                        witness_x: x
+                        witness_y: y
+                        witness_depth: f.depth
+                        subject_depth: iso.depth
+                        depth_gap: gap
+                    })
+                }
+                found[at].pixels += 1
+                if f.depth < found[at].nearest_depth { found[at].nearest_depth = f.depth }
+                if f.depth > found[at].farthest_depth { found[at].farthest_depth = f.depth }
+                if gap > found[at].depth_gap {
+                    found[at].witness_x = x
+                    found[at].witness_y = y
+                    found[at].witness_depth = f.depth
+                    found[at].subject_depth = iso.depth
+                    found[at].depth_gap = gap
+                }
+            }
+        }
+    }
+    for k in 0..found.len() {
+        if mask.isolated_pixels > 0 {
+            found[k].fraction_of_isolated = found[k].pixels.to_f64() / mask.isolated_pixels.to_f64()
+        }
+        if mask.occluded_pixels > 0 {
+            found[k].fraction_of_occluded = found[k].pixels.to_f64() / mask.occluded_pixels.to_f64()
+        }
+    }
+    // Deterministic order: pixels descending, object ID ascending.
+    for a in 0..found.len() {
+        for b in a + 1..found.len() {
+            let swap = found[b].pixels > found[a].pixels
+                || (found[b].pixels == found[a].pixels && found[b].object < found[a].object)
+            if swap {
+                let held = found[a]
+                found[a] = found[b]
+                found[b] = held
+            }
+        }
+    }
+    let total = found.len()
+    let kept: Vec<OccluderWitness> = []
+    let attributed: u64 = 0
+    for k in 0..found.len() {
+        if k >= limit { break }
+        attributed += found[k].pixels
+        kept.push(found[k])
+    }
+    VisibilityWitnessReport {
+        object: mask.object
+        revision: full.revision
+        width: mask.width
+        height: mask.height
+        state: mask.state
+        visible_pixels: mask.visible_pixels
+        isolated_pixels: mask.isolated_pixels
+        occluded_pixels: mask.occluded_pixels
+        ambiguous_pixels: mask.ambiguous_pixels
+        unattributed_coverage_pixels: mask.unattributed_coverage_pixels
+        visible_fraction_of_isolated: mask.visible_fraction_of_isolated
+        occluders: move kept
+        occluder_total: total
+        truncated: total > limit
+        attributed_pixels: attributed
+    }
+}
+
+/// Visibility witnesses for one subject from the same full/isolated
+/// render pair as Scene.subject_mask. `limit` bounds the occluder
+/// list (1..256); attribution totals stay exact under truncation.
+pub fn Scene.visibility_witnesses(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, object: u64, limit: u64) -> Option<VisibilityWitnessReport> {
+    if limit == 0 || limit > 256 { return .None }
+    if s.subject_mask(camera, lights, settings, object) is .Some(result) {
+        return .Some(witness_from_images(result.1, result.2, result.0, limit))
+    }
+    .None
+}
+
+/// Precise surface pick for one pixel center. `hit` is the chief-ray
+/// surface; `behind` lists further surfaces along the same ray
+/// (occluded geometry an agent may need to reason about), bounded
+/// by the caller's limit with `behind_total` exact.
+pub struct SurfacePick {
+    pub revision: u64
+    pub index_revision: u64
+    pub width: u64
+    pub height: u64
+    pub x: u64
+    pub y: u64
+    /// pick_state_*; ambiguous only via correspondence with a
+    /// sampled observation (see pick_correspondence).
+    pub state: u64
+    pub ray_origin: Vec3
+    pub ray_direction: Vec3
+    pub hit: Option<QueryHit>
+    /// Camera-axis depth of the hit, meters (0 on background).
+    pub axial_depth: f64
+    pub behind: Vec<QueryHit>
+    pub behind_total: u64
+    pub truncated: bool
+    pub stats: QueryStats
+    pub cache_builds: u64
+    pub cache_hits: u64
+}
+
+/// Resolve pixel (x, y) through the scene's cached query index.
+/// Hits are filtered to the camera near/far axial range, so a pick
+/// never reports geometry the observation camera could not see.
+/// Mutating only the index cache; authored state is untouched.
+pub fn Scene.surface_pick(mut s: Scene, camera: RenderCamera, width: u64, height: u64, x: u64, y: u64, behind_limit: u64) -> Option<SurfacePick> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 { return .None }
+    if x >= width || y >= height || behind_limit > 256 { return .None }
+    if !camera.valid() { return .None }
+    let ray = camera.ray(width, height, x.to_f64() + 0.5, y.to_f64() + 0.5) ?? return .None
+    let index = s.query_index_cached() ?? return .None
+    let report = index.raycast_all(ray, 0.0, 1000000.0) ?? return .None
+    let kept: Vec<QueryHit> = []
+    for hit in report.hits {
+        if camera.project_point(width, height, hit.point) is .Some(projected) {
+            kept.push(hit)
+        }
+    }
+    let behind: Vec<QueryHit> = []
+    for i in 1..kept.len() {
+        if behind.len() >= behind_limit { break }
+        behind.push(kept[i])
+    }
+    let axial = 0.0
+    if kept.len() > 0 {
+        if camera.project_point(width, height, kept[0].point) is .Some(projected) {
+            axial = projected.axial_depth
+        }
+    }
+    .Some(SurfacePick {
+        revision: s.revision()
+        index_revision: index.revision
+        width: width
+        height: height
+        x: x
+        y: y
+        state: if kept.len() > 0 { pick_state_hit() } else { pick_state_background() }
+        ray_origin: ray.origin
+        ray_direction: ray.direction
+        hit: if kept.len() > 0 { .Some(kept[0]) } else { .None }
+        axial_depth: axial
+        behind: move behind
+        behind_total: if kept.len() > 0 { kept.len() - 1 } else { 0 }
+        truncated: report.truncated || kept.len() > behind_limit + 1
+        stats: report.stats
+        cache_builds: s.query_cache_builds()
+        cache_hits: s.query_cache_hits()
+    })
+}
+
+/// Check a pick against a rendered observation. Agree requires the
+/// same revision, same object+face at the pixel and depth agreement
+/// within `tolerance` ray meters. A center miss with positive
+/// sample coverage is ambiguous (samples hit something the center
+/// ray cannot attribute); a center miss with zero coverage and no
+/// pick hit is background. Everything else disagrees — including a
+/// pick whose revision differs from the image, which is exactly the
+/// stale-pick case #398 must reject.
+pub fn pick_correspondence(pick: SurfacePick, image: RenderImage, tolerance: f64) -> Option<u64> {
+    if !tolerance.is_finite() || tolerance < 0.0 { return .None }
+    if pick.width != image.width || pick.height != image.height { return .None }
+    if pick.x >= image.width || pick.y >= image.height { return .None }
+    let total = image.width * image.height
+    if image.pixels.len() != total || image.coverage.len() != total { return .None }
+    if pick.revision != image.revision { return .Some(correspondence_disagree()) }
+    let i = pick.y * image.width + pick.x
+    let pixel = image.pixels[i]
+    if pick.hit is .Some(hit) {
+        if pixel.valid && pixel.object == hit.object && pixel.face == hit.face
+            && (pixel.depth - hit.distance).abs() <= tolerance {
+            return .Some(correspondence_agree())
+        }
+        if !pixel.valid && image.coverage[i] > 0.0 {
+            return .Some(correspondence_ambiguous())
+        }
+        return .Some(correspondence_disagree())
+    }
+    if pixel.valid { return .Some(correspondence_disagree()) }
+    if image.coverage[i] > 0.0 { return .Some(correspondence_ambiguous()) }
+    .Some(correspondence_background())
+}
+
+/// Measured query-index reuse over a batch of rays: how many index
+/// builds the batch cost, how many cache hits it served, and the
+/// triangle-test saving against brute force (faces × rays).
+pub struct IndexReuseReport {
+    pub revision: u64
+    pub faces_indexed: u64
+    pub nodes: u64
+    pub rays: u64
+    pub hits: u64
+    pub builds_before: u64
+    pub builds_after: u64
+    pub cache_hits_before: u64
+    pub cache_hits_after: u64
+    pub triangle_tests: u64
+    pub brute_force_tests: u64
+    pub nodes_visited: u64
+}
+
+pub fn Scene.index_reuse_report(mut s: Scene, rays: Vec<Ray>) -> Option<IndexReuseReport> {
+    if rays.len() == 0 || rays.len() > 4096 { return .None }
+    let builds_before = s.query_cache_builds()
+    let hits_before = s.query_cache_hits()
+    let faces: u64 = 0
+    let nodes: u64 = 0
+    let hit_count: u64 = 0
+    let triangle_tests: u64 = 0
+    let nodes_visited: u64 = 0
+    for ray in rays {
+        if !(ray.direction.dot(ray.direction) > 0.0) { return .None }
+        let index = s.query_index_cached() ?? return .None
+        faces = index.face_count()
+        nodes = index.node_count()
+        if index.raycast_nearest(ray, 0.0, 1000000.0) is .Some(report) {
+            hit_count += report.hits.len()
+            triangle_tests += report.stats.triangle_tests
+            nodes_visited += report.stats.nodes_visited
+        } else {
+            return .None
+        }
+    }
+    .Some(IndexReuseReport {
+        revision: s.revision()
+        faces_indexed: faces
+        nodes: nodes
+        rays: rays.len()
+        hits: hit_count
+        builds_before: builds_before
+        builds_after: s.query_cache_builds()
+        cache_hits_before: hits_before
+        cache_hits_after: s.query_cache_hits()
+        triangle_tests: triangle_tests
+        brute_force_tests: faces * rays.len()
+        nodes_visited: nodes_visited
+    })
+}
