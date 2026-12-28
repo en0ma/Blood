@@ -592,9 +592,15 @@ pub fn operation_registry() -> Vec<OperationSpec> {
         spec("protocol.conformance", false, "Machine-readable conformance self-check of the typed registry, dispatch parity, discovery pagination, error codes and workflow surface, with a registry digest for evidence pinning", [
             revision_param(false)
         ])
-        spec("protocol.discover", false, "List operations with parameter schemas, protocol version and limits", [
-            param("offset", "integer", false, "First operation index to return (default 0)")
-            param("limit", "integer", false, "Maximum operations to return (default all)")
+        spec("protocol.discover", false, "Progressive discovery: full schemas by default (compatible); detail categories|names|index|compact, task/namespace/names/mutates filters and max_bytes budget return bounded task-scoped schemas", [
+            param("offset", "integer", false, "First matched operation index to return (default 0)")
+            param("limit", "integer", false, "Maximum operations to return (default all matched)")
+            param("detail", "string", false, "full (default, compatible) | compact | index | names | categories")
+            param("task", "string", false, "Space/comma separated terms; every term must match name, namespace or summary (synonyms: animation, sculpt, simulate, measure, save)")
+            param("namespace", "string", false, "Operation namespace prefix, e.g. camera or render")
+            param("names", "array", false, "Exact operation names for per-operation schema retrieval (max 64); unknown names reject with suggestions")
+            param("mutates", "boolean", false, "Only mutating (true) or only read-only (false) operations")
+            param("max_bytes", "integer", false, "Serialized response budget 256..1048576; truncation reports next_offset continuation")
         ])
         spec("scene.describe", false, "Scene revision, object count and per-object summary", [
             revision_param(false)
@@ -3174,11 +3180,148 @@ fn object_summary(s: Scene, id: u64) -> Json {
 // (result, error) with exactly one present. Callers wrap mutations in a
 // checkpoint, so any error path may assume the scene will be restored.
 
+
+// --- Progressive discovery (B15 #115) -----------------------------------
+// Full discovery is the compatible default. Compact levels let an agent
+// pay for categories -> names/index -> task-scoped compact schemas ->
+// exact full schemas, instead of every schema up front (#403 baseline:
+// discovery was 303,770 of 366,319 task bytes).
+
+fn discover_lower(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push("abcdefghijklmnopqrstuvwxyz"[b - 65..b - 64])
+        } else {
+            out.push(text[i..i + 1])
+        }
+    }
+    out
+}
+
+fn discover_namespace(name: str) -> str {
+    for i in 0..name.len() {
+        if name.byte(i) == 46 { return name[0..i] }
+    }
+    name.clone()
+}
+
+fn discover_synonym(term: str) -> str {
+    if term == "animation" || term == "animating" { return "animate" }
+    if term == "sculpt" || term == "sculpting" { return "deform" }
+    if term == "simulate" || term == "simulation" { return "sim" }
+    if term == "measure" || term == "measurement" { return "query" }
+    if term == "save" || term == "load" || term == "open" { return "project" }
+    if term == "light" || term == "lights" { return "lighting" }
+    if term == "model" || term == "modeling" || term == "modelling" { return "modeling" }
+    if term == "character" { return "rig" }
+    if term == "type" || term == "typography" { return "text" }
+    term.clone()
+}
+
+fn discover_task_matches(entry: OperationSpec, task: str) -> bool {
+    let haystack = discover_lower("${entry.name} ${discover_namespace(entry.name.clone())} ${entry.summary}")
+    let term = ""
+    let lowered = discover_lower(task)
+    for i in 0..lowered.len() + 1 {
+        let boundary = i == lowered.len()
+        if !boundary {
+            let b = lowered.byte(i)
+            if b == 32 || b == 44 || b == 9 { boundary = true }
+        }
+        if boundary {
+            if term.len() > 0 {
+                if !haystack.contains(discover_synonym(term)) { return false }
+                term = ""
+            }
+        } else {
+            term.push(lowered[i..i + 1])
+        }
+    }
+    true
+}
+
+fn discover_compact_spec(entry: OperationSpec) -> Json {
+    let params: Vec<Json> = []
+    for p in entry.params {
+        let mark = if p.required { "!" } else { "?" }
+        params.push(Json.Text("${p.name}:${p.kind}${mark}"))
+    }
+    Json.Object([
+        JsonField { key: "name", value: Json.Text(entry.name.clone()) }
+        JsonField { key: "mutates", value: Json.Bool(entry.mutates) }
+        JsonField { key: "summary", value: Json.Text(entry.summary.clone()) }
+        JsonField { key: "params", value: Json.Array(params) }
+    ])
+}
+
+fn discover_index_spec(entry: OperationSpec) -> Json {
+    Json.Object([
+        JsonField { key: "name", value: Json.Text(entry.name.clone()) }
+        JsonField { key: "mutates", value: Json.Bool(entry.mutates) }
+        JsonField { key: "summary", value: Json.Text(entry.summary.clone()) }
+    ])
+}
+
+pub fn registry_pin() -> str {
+    // FNV-1a over names, mutates flags and param signatures: a compact
+    // pin an agent can compare across sessions instead of rediscovering.
+    let hash: u64 = 1469598103934665603
+    for entry in operation_registry() {
+        let text = "${entry.name}|${entry.mutates}|"
+        for p in entry.params {
+            text.push("${p.name}:${p.kind}:${p.required};")
+        }
+        for i in 0..text.len() {
+            hash = (hash ^ text.byte(i).to_u64()) * 1099511628211
+        }
+    }
+    "fnv1a64:${hash}"
+}
+
+pub fn discovery_smoke() -> bool {
+    let categories = execute_discover(Json.Object([
+        JsonField { key: "detail", value: Json.Text("categories") }
+    ]))
+    if categories.1.is_some() { return false }
+    if categories.0 is .Some(result) {
+        if !result.clone().encode().contains("\"namespaces\"") { return false }
+        if result.clone().encode().len() > 8192 { return false }
+    } else { return false }
+    let compact = execute_discover(Json.Object([
+        JsonField { key: "detail", value: Json.Text("compact") }
+        JsonField { key: "task", value: Json.Text("camera") }
+        JsonField { key: "max_bytes", value: json_number(8192) }
+    ]))
+    if compact.1.is_some() { return false }
+    if compact.0 is .Some(result) {
+        let encoded = result.encode()
+        if encoded.len() > 8192 { return false }
+        if !encoded.contains("camera.") { return false }
+    } else { return false }
+    let exact = execute_discover(Json.Object([
+        JsonField { key: "names", value: Json.Array([Json.Text("object.create_box")]) }
+    ]))
+    if exact.1.is_some() { return false }
+    if exact.0 is .Some(result) {
+        if !result.encode().contains("\"summary\":\"Width, height, depth") { return false }
+    } else { return false }
+    true
+}
+
 fn execute_discover(params: Json) -> (Option<Json>, Option<ProtocolError>) {
-    if check_known_fields(params, ["offset", "limit"]) is .Some(e) { return (.None, .Some(e)) }
+    if check_known_fields(params, ["offset", "limit", "detail", "task", "namespace", "names", "mutates", "max_bytes"]) is .Some(e) { return (.None, .Some(e)) }
     let offset: u64 = 0
     let limit: u64 = 0
     let has_limit = false
+    let detail = "full"
+    let task = ""
+    let ns_filter = ""
+    let wanted: Vec<str> = []
+    let has_names = false
+    let mutates_filter: Option<bool> = .None
+    let max_bytes: u64 = 0
     if params.clone().field("offset") is .Some(v) {
         if v.as_u64() is .Some(n) { offset = n } else { return (.None, .Some(invalid_params("offset must be a non-negative integer"))) }
     }
@@ -3188,23 +3331,193 @@ fn execute_discover(params: Json) -> (Option<Json>, Option<ProtocolError>) {
             has_limit = true
         } else { return (.None, .Some(invalid_params("limit must be a non-negative integer"))) }
     }
+    if params.clone().field("detail") is .Some(v) {
+        if v.as_text() is .Some(text) {
+            if text != "full" && text != "compact" && text != "index"
+                && text != "names" && text != "categories" {
+                return (.None, .Some(invalid_params("detail must be full|compact|index|names|categories")))
+            }
+            detail = text
+        } else { return (.None, .Some(invalid_params("detail must be a string"))) }
+    }
+    if params.clone().field("task") is .Some(v) {
+        if v.as_text() is .Some(text) {
+            if text.len() > 256 { return (.None, .Some(invalid_params("task must be at most 256 bytes"))) }
+            task = text
+        } else { return (.None, .Some(invalid_params("task must be a string"))) }
+    }
+    if params.clone().field("namespace") is .Some(v) {
+        if v.as_text() is .Some(text) {
+            if text.len() == 0 || text.len() > 64 {
+                return (.None, .Some(invalid_params("namespace must be 1..64 bytes")))
+            }
+            ns_filter = discover_lower(text)
+        } else { return (.None, .Some(invalid_params("namespace must be a string"))) }
+    }
+    if params.clone().field("names") is .Some(v) {
+        has_names = true
+        if v.as_array() is .Some(items) {
+            if items.len() == 0 || items.len() > 64 {
+                return (.None, .Some(invalid_params("names must contain 1..64 operation names")))
+            }
+            for item in items {
+                if item.clone().as_text() is .Some(name) {
+                    for seen in wanted {
+                        if seen == name {
+                            return (.None, .Some(invalid_params("duplicate operation name: ${name}")))
+                        }
+                    }
+                    wanted.push(name.clone())
+                } else { return (.None, .Some(invalid_params("names entries must be strings"))) }
+            }
+        } else { return (.None, .Some(invalid_params("names must be an array of operation names"))) }
+    }
+    if params.clone().field("mutates") is .Some(v) {
+        if v.as_bool() is .Some(flag) { mutates_filter = .Some(flag) }
+        else { return (.None, .Some(invalid_params("mutates must be a boolean"))) }
+    }
+    if params.clone().field("max_bytes") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n < 256 || n > 1048576 {
+                return (.None, .Some(invalid_params("max_bytes must be 256..1048576")))
+            }
+            max_bytes = n
+        } else { return (.None, .Some(invalid_params("max_bytes must be a non-negative integer"))) }
+    }
     let registry = operation_registry()
     let total = registry.len()
-    let operations: Vec<Json> = []
-    for i in 0..total {
-        if i < offset { continue }
-        if has_limit && operations.len() >= limit { break }
-        operations.push(spec_json(registry[i].clone()))
+    // Unknown exact names reject with nearest suggestions, so recovery
+    // is one corrected call, not a full rediscovery.
+    if has_names {
+        for name in wanted {
+            let found = false
+            for entry in registry {
+                if entry.name == name { found = true }
+            }
+            if !found {
+                let suggestions = ""
+                let lowered = discover_lower(name.clone())
+                for entry in registry {
+                    if suggestions.len() < 160
+                        && (entry.name.contains(lowered)
+                            || lowered.contains(discover_namespace(entry.name.clone()))) {
+                        if suggestions.len() > 0 { suggestions.push(", ") }
+                        suggestions.push(entry.name.clone())
+                    }
+                }
+                let hint = if suggestions.len() > 0 {
+                    "; did you mean: ${suggestions}"
+                } else { "; use detail=categories then task/namespace filters" }
+                return (.None, .Some(invalid_params("unknown operation name: ${name}${hint}")))
+            }
+        }
     }
-    (.Some(Json.Object([
+    let matched: Vec<OperationSpec> = []
+    for entry in registry {
+        if has_names {
+            let listed = false
+            for name in wanted {
+                if entry.name == name { listed = true }
+            }
+            if !listed { continue }
+        }
+        if ns_filter.len() > 0
+            && discover_namespace(entry.name.clone()) != ns_filter { continue }
+        if task.len() > 0 && !discover_task_matches(entry.clone(), task.clone()) { continue }
+        if mutates_filter is .Some(flag) {
+            if entry.mutates != flag { continue }
+        }
+        matched.push(entry.clone())
+    }
+    // Categories: namespace counts only, the cheapest first step.
+    let namespaces: Vec<Json> = []
+    if detail == "categories" {
+        let seen: Vec<str> = []
+        for entry in matched.clone() {
+            let ns = discover_namespace(entry.name.clone())
+            let known = false
+            for item in seen {
+                if item == ns { known = true }
+            }
+            if !known { seen.push(ns.clone()) }
+        }
+        for ns in seen {
+            let count: u64 = 0
+            let mutating: u64 = 0
+            for entry in matched.clone() {
+                if discover_namespace(entry.name.clone()) == ns {
+                    count += 1
+                    if entry.mutates { mutating += 1 }
+                }
+            }
+            namespaces.push(Json.Object([
+                JsonField { key: "namespace", value: Json.Text(ns.clone()) }
+                JsonField { key: "operations", value: json_number(count) }
+                JsonField { key: "mutating", value: json_number(mutating) }
+            ]))
+        }
+    }
+    let operations: Vec<Json> = []
+    let returned: u64 = 0
+    let truncated = false
+    // Fixed envelope allowance for budget accounting; the encoded
+    // result is verified against max_bytes before returning.
+    let spent: u64 = 512
+    if detail != "categories" {
+        for i in 0..matched.len() {
+            if i < offset { continue }
+            if has_limit && returned >= limit { truncated = true; break }
+            let entry = matched[i].clone()
+            let item = if detail == "names" {
+                Json.Text(entry.name.clone())
+            } else if detail == "index" {
+                discover_index_spec(entry)
+            } else if detail == "compact" {
+                discover_compact_spec(entry)
+            } else {
+                spec_json(entry)
+            }
+            let cost = item.clone().encode().len() + 1
+            if max_bytes > 0 && spent + cost > max_bytes {
+                if returned == 0 {
+                    return (.None, .Some(invalid_params(
+                        "max_bytes ${max_bytes} too small for one ${detail} operation; minimum about ${spent + cost}, or use a cheaper detail")))
+                }
+                truncated = true
+                break
+            }
+            spent += cost
+            operations.push(item)
+            returned += 1
+        }
+        if offset + returned < matched.len() { truncated = true }
+    }
+    let next_offset = if truncated {
+        json_number(offset + returned)
+    } else { Json.Null }
+    let fields: Vec<JsonField> = [
         JsonField { key: "protocol", value: Json.Text("blood-agent") }
         JsonField { key: "version", value: Json.Text("0.2") }
         JsonField { key: "units", value: Json.Text("meters") }
         JsonField { key: "coordinates", value: Json.Text("right-handed, Y up") }
+        JsonField { key: "detail", value: Json.Text(detail.clone()) }
+        JsonField { key: "registry_pin", value: Json.Text(registry_pin()) }
         JsonField { key: "total", value: json_number(total) }
+        JsonField { key: "matched", value: json_number(matched.len()) }
+        JsonField { key: "returned", value: json_number(returned) }
         JsonField { key: "offset", value: json_number(offset) }
-        JsonField { key: "operations", value: Json.Array(operations) }
-        JsonField { key: "session", value: Json.Object([
+        JsonField { key: "truncated", value: Json.Bool(truncated) }
+        JsonField { key: "next_offset", value: next_offset }
+    ]
+    if detail == "compact" {
+        fields.push(JsonField { key: "param_format", value: Json.Text("name:type! required, name:type? optional; full summaries via detail=full with names=[...]") })
+    }
+    if detail == "categories" {
+        fields.push(JsonField { key: "namespaces", value: Json.Array(namespaces) })
+    }
+    fields.push(JsonField { key: "operations", value: Json.Array(operations) })
+    if detail == "full" {
+        fields.push(JsonField { key: "session", value: Json.Object([
             JsonField { key: "routing_params", value: Json.Array([Json.Text("scene"), Json.Text("branch"), Json.Text("idempotency_key")]) }
             JsonField { key: "branches", value: Json.Bool(true) }
             JsonField { key: "project_generation", value: Json.Bool(true) }
@@ -3221,15 +3534,24 @@ fn execute_discover(params: Json) -> (Option<Json>, Option<ProtocolError>) {
             JsonField { key: "protocol_conformance", value: Json.Bool(true) }
             JsonField { key: "camera_candidates", value: Json.Bool(true) }
             JsonField { key: "journal_streams_undo", value: Json.Bool(true) }
-        ]) }
-        JsonField { key: "limits", value: Json.Object([
+            JsonField { key: "progressive_discovery", value: Json.Bool(true) }
+        ]) })
+        fields.push(JsonField { key: "limits", value: Json.Object([
             JsonField { key: "max_input_bytes", value: json_number(json_max_input_bytes()) }
             JsonField { key: "max_depth", value: json_number(json_max_depth()) }
             JsonField { key: "max_nodes", value: json_number(json_max_nodes()) }
             JsonField { key: "max_active_jobs", value: json_number(job_max_jobs()) }
             JsonField { key: "max_chunks_per_poll", value: json_number(job_max_chunks_per_poll()) }
-        ]) }
-    ])), .None)
+        ]) })
+    }
+    let result = Json.Object(fields)
+    if max_bytes > 0 && result.clone().encode().len() > max_bytes && returned > 0 {
+        // Envelope estimate was short; fail explicit rather than
+        // silently exceeding the caller's budget.
+        return (.None, .Some(invalid_params(
+            "max_bytes ${max_bytes} exceeded by discovery envelope; retry with larger max_bytes or smaller limit")))
+    }
+    (.Some(result), .None)
 }
 
 fn execute_describe(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
@@ -8684,7 +9006,7 @@ fn render_result_json(s: Scene, image: RenderImage, camera: RenderCamera, params
                             if name != "object_ids" && name != "material_ids" && name != "face_ids" && name != "depths" && name != "axial_depths" && name != "normals" && name != "coverage" && name != "visibility" && name != "rgb" && name != "motion_vectors" && name != "diffuse" && name != "specular" && name != "emission" && name != "volume" && name != "indirect" && name != "variance" && name != "sample_counts" && name != "cryptomatte_object_ids" && name != "cryptomatte_object_coverage" && name != "cryptomatte_material_ids" && name != "cryptomatte_material_coverage" && name != "cryptomatte_secondary_object_ids" && name != "cryptomatte_secondary_object_coverage" && name != "cryptomatte_secondary_material_ids" && name != "cryptomatte_secondary_material_coverage" && name != "particle_ids" && name != "particle_system_ids" && name != "particle_coverage" {
                                 return (.None, .Some(invalid_params("buffers entries must be object_ids|material_ids|face_ids|depths|axial_depths|normals|coverage|visibility|rgb|motion_vectors|diffuse|specular|emission|volume|indirect|variance|sample_counts|cryptomatte_object_ids|cryptomatte_object_coverage|cryptomatte_material_ids|cryptomatte_material_coverage|cryptomatte_secondary_object_ids|cryptomatte_secondary_object_coverage|cryptomatte_secondary_material_ids|cryptomatte_secondary_material_coverage")))
                             }
-                            wanted.push(name)
+                            wanted.push(name.clone())
                         } else { return (.None, .Some(invalid_params("buffers must be an array of strings"))) }
                     }
                 } else { return (.None, .Some(invalid_params("buffers must be an array"))) }

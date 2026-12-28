@@ -144,3 +144,18 @@ schema, score, published failures and measured totals. No
 acceptance checkbox on #403 closes on this baseline alone: the
 unfamiliar-brief run, model/token/reviewer reporting and the
 #396–#399 comparison repeats remain open.
+
+## Progressive discovery comparison (B15 #115)
+
+The baseline discovery phase paid 303,770 schema bytes (3 calls)
+because the only discovery surface was full schemas for all
+operations. `protocol.discover` now supports categories -> names /
+index -> task-scoped compact -> exact full schemas, with byte
+budgets and continuation; full discovery remains the compatible
+default. Exact measured sizes for the current registry are
+recorded in the #115 PR/issue evidence and asserted relatively in
+`protocol3_tests.blood` (categories < names < index < compact <
+full; camera-scoped compact under 1/8 of full; two exact schemas
+under 1/32 of full). The identical-task repeat with progressive
+discovery belongs to the #403 comparison run; scripted discovery
+alone does not close #403's unfamiliar-brief/model evidence.
