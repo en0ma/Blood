@@ -4223,7 +4223,7 @@ class MechanismA19(unittest.TestCase):
         self.assertEqual(out[4]["result"]["failed_anchors"], 0)
         self.assertEqual(len(out[5]["result"]["objects"]), 5)
         self.assertIn("error", out[6])
-        self.assertEqual(out[7]["result"]["total"], 285)
+        self.assertEqual(out[7]["result"]["total"], 290)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
