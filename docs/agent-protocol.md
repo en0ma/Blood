@@ -27,6 +27,27 @@ adapters can wrap it without re-implementing semantics.
   (meters), coordinates (right-handed, Y up), limits and every
   operation with typed parameter schemas, paginated by offset/limit.
   Discovery serializes the same table dispatch validates against.
+- Progressive discovery (B15 #115): the full listing above remains
+  the compatible default. Cheaper levels compose with filters so an
+  agent pays only for the schemas its task needs:
+  `detail=categories` (namespace counts), `detail=names`,
+  `detail=index` (name/mutates/summary), `detail=compact`
+  (summary plus `name:type!`/`name:type?` params), then
+  `detail=full` with `names=[...]` for exact per-operation schemas.
+  Filters: `task` (every term must match name/namespace/summary;
+  synonyms animation/sculpt/simulate/measure/save), `namespace`,
+  `names` (max 64 exact; unknown names reject with suggestions),
+  `mutates`, plus `offset`/`limit` over the matched set and
+  `max_bytes` (256..1MiB) bounding the serialized response with
+  `truncated`/`next_offset` continuation. Every level reports
+  `total`, `matched`, `returned` and a deterministic
+  `registry_pin` pin. CLI: `blood-engine discover --categories`,
+  `--compact --task camera --max-bytes 4096`,
+  `--name object.create_box,scene.describe`. MCP:
+  `BLOOD_MCP_DISCOVERY=compact` exposes only `blood_discover` +
+  `blood_call` (+ file tools) in `tools/list`; default MCP tool
+  listing is unchanged. Measured sizes are recorded with the #403
+  comparison in `docs/agent-benchmark.md`.
 - Example operations include `scene.describe`, `object.create_box`,
   `object.create_plane`, `object.duplicate`, `object.set_transform`,
   `object.set_visible`, `object.reparent`, `object.inspect`,
