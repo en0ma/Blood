@@ -1,0 +1,458 @@
+namespace spatial
+
+// B02/B03 semantic world (#281): the intent asset becomes live
+// authored scene state. intent.store pins the normalized asset on
+// the Scene (persisted in blood-project/1, omitted when empty so
+// older documents stay byte-identical); intent.navigate walks
+// world -> region(scope) -> entity -> component(roles/relationships)
+// and intent.resolve ranks candidates, both from the stored index
+// without the caller resending the asset. Responses are bounded by
+// limit/offset paging and an explicit max_bytes budget with measured
+// response_bytes; entity liveness is reported against the scene
+// (live/deleted/missing/unbound) so stale semantic links surface
+// instead of silently resolving.
+
+pub fn intent2_version() -> str { "b02-semantic-world/1" }
+pub fn intent_navigate_default_limit() -> u64 { 32 }
+pub fn intent_navigate_max_limit() -> u64 { 256 }
+pub fn intent_default_max_bytes() -> u64 { 4096 }
+pub fn intent_min_max_bytes() -> u64 { 512 }
+pub fn intent_max_max_bytes() -> u64 { 65536 }
+
+pub fn Scene.intent_stored(s: Scene) -> bool {
+    s.intent_asset.clone().keys().len() > 0
+}
+pub fn Scene.intent_digest_stored(s: Scene) -> str {
+    s.intent_digest.clone()
+}
+pub fn Scene.intent_revision_stored(s: Scene) -> u64 {
+    if !s.intent_stored() { return 0 }
+    intent_num(s.intent_asset, "revision", 0.0).to_u64()
+}
+
+// Store a validated, normalized asset. Returns digest, or "" when
+// the asset is invalid (nothing mutated).
+pub fn Scene.intent_store_asset(mut s: Scene, asset: Json) -> str {
+    if intent_validate(asset) is .Some(_) { return "" }
+    let normalized = intent_normalized(asset)
+    s.intent_asset = normalized.clone()
+    s.intent_digest = intent_digest(normalized.encode())
+    s.revision += 1
+    s.intent_digest.clone()
+}
+
+fn intent_stored_asset(s: Scene) -> (Json, Option<ProtocolError>) {
+    if !s.intent_stored() {
+        return (Json.Null, .Some(rejected(
+            "no intent asset stored; call intent.store first (or pass asset explicitly)")))
+    }
+    (s.intent_asset.clone(), .None)
+}
+
+// Asset from params when supplied, else the stored live asset.
+fn intent_asset_param_or_stored(s: Scene, params: Json)
+    -> (Json, Option<ProtocolError>) {
+    if params.has_field("asset") {
+        return intent_asset_param(params, "asset")
+    }
+    intent_stored_asset(s)
+}
+
+fn intent_entity_status(s: Scene, entity: Json) -> str {
+    let scene_id = intent_field(entity, "scene_id")
+    if scene_id.clone().as_u64() is .Some(id) {
+        if id >= s.object_count() { return "missing" }
+        if s.object_deleted(id) { return "deleted" }
+        return "live"
+    }
+    "unbound"
+}
+
+fn intent_compact_entity(s: Scene, asset: Json, entity: Json) -> Json {
+    let id = intent_text(entity, "id")
+    Json.Object([
+        JsonField { key: "id", value: Json.Text(id.clone()) }
+        JsonField { key: "name", value: Json.Text(
+            intent_text(entity, "name")) }
+        JsonField { key: "scope", value: Json.Text(
+            intent_text(entity, "scope")) }
+        JsonField { key: "scene_id", value: intent_field(
+            entity, "scene_id") }
+        JsonField { key: "status", value: Json.Text(
+            intent_entity_status(s, entity)) }
+        JsonField { key: "roles", value: intent_texts_json(
+            intent_entity_roles(asset, id)) }
+    ])
+}
+
+fn intent_page_params(params: Json) -> (u64, u64, u64, Option<ProtocolError>) {
+    let limit = intent_navigate_default_limit()
+    if params.has_field("limit") {
+        if intent_field(params, "limit").as_u64() is .Some(value) {
+            limit = value
+        } else {
+            return (0, 0, 0, .Some(invalid_params("limit must be an integer")))
+        }
+        if limit == 0 || limit > intent_navigate_max_limit() {
+            return (0, 0, 0, .Some(invalid_params(
+                "limit must be 1..${intent_navigate_max_limit()}")))
+        }
+    }
+    let offset: u64 = 0
+    if params.has_field("offset") {
+        if intent_field(params, "offset").as_u64() is .Some(value) {
+            offset = value
+        } else {
+            return (0, 0, 0, .Some(invalid_params("offset must be an integer")))
+        }
+    }
+    let max_bytes = intent_default_max_bytes()
+    if params.has_field("max_bytes") {
+        if intent_field(params, "max_bytes").as_u64() is .Some(value) {
+            max_bytes = value
+        } else {
+            return (0, 0, 0, .Some(invalid_params("max_bytes must be an integer")))
+        }
+        if max_bytes < intent_min_max_bytes() ||
+            max_bytes > intent_max_max_bytes() {
+            return (0, 0, 0, .Some(invalid_params(
+                "max_bytes must be ${intent_min_max_bytes()}..${intent_max_max_bytes()}")))
+        }
+    }
+    (limit, offset, max_bytes, .None)
+}
+
+// Trim trailing page entries until the encoded response fits the
+// byte budget; returns (page, trimmed_count). The caller rebuilds
+// the response with the trimmed page and re-measures, so the
+// reported response_bytes is the actual serialized size.
+fn intent_trim_to_budget(page: Vec<Json>, overhead: u64, max_bytes: u64)
+    -> (Vec<Json>, u64) {
+    let out = page
+    let trimmed: u64 = 0
+    while out.len() > 0 {
+        let size = overhead + Json.Array(out.clone()).encode().len()
+        if size <= max_bytes { break }
+        let kept: Vec<Json> = []
+        for i in 0..out.len() - 1 { kept.push(out[i].clone()) }
+        out = move kept
+        trimmed += 1
+    }
+    (move out, trimmed)
+}
+
+fn execute_intent_store(mut s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params,
+        ["expected_revision", "asset", "expected_digest"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    if revision_guard(s, params, true) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let expected_digest = intent_text(params, "expected_digest")
+    if expected_digest.len() > 0 &&
+        expected_digest != s.intent_digest {
+        return (.None, .Some(rejected(
+            "stale intent digest: stored ${s.intent_digest}, expected ${expected_digest}; re-read via intent.navigate before storing")))
+    }
+    let checked = intent_asset_param(params, "asset")
+    if checked.1 is .Some(e) { return (.None, .Some(e)) }
+    let asset = checked.0
+    let digest = s.intent_store_asset(asset.clone())
+    if digest.len() == 0 {
+        return (.None, .Some(rejected("intent asset failed validation")))
+    }
+    (.Some(result_with_revision(s, [
+        JsonField { key: "format", value: Json.Text("blood-intent-store/1") }
+        JsonField { key: "version", value: Json.Text(intent2_version()) }
+        JsonField { key: "digest", value: Json.Text(digest) }
+        JsonField { key: "asset_revision", value: Json.Number(
+            intent_num(asset, "revision", 0.0)) }
+        JsonField { key: "index", value: intent_index(asset.clone()) }
+        JsonField { key: "unresolved", value: Json.Array(
+            intent_unresolved(asset)) }
+        JsonField { key: "persisted", value: Json.Text("blood-project/1") }
+    ])), .None)
+}
+
+fn intent_navigate_response(s: Scene, asset: Json, digest: str,
+    level_name: str, scope: str, entity_id: str, regions: Vec<Json>,
+    components: Vec<Json>, total: u64, limit: u64, offset: u64,
+    max_bytes: u64, page_in: Vec<Json>, bytes: u64,
+    truncated: bool) -> Json {
+
+        result_with_revision(s, [
+            JsonField { key: "format", value: Json.Text(
+                "blood-intent-navigate/1") }
+            JsonField { key: "version", value: Json.Text(intent2_version()) }
+            JsonField { key: "digest", value: Json.Text(digest.clone()) }
+            JsonField { key: "asset_revision", value: Json.Number(
+                intent_num(asset, "revision", 0.0)) }
+            JsonField { key: "level", value: Json.Text(
+                if level_name.len() > 0 { level_name.clone() }
+                else if entity_id.len() > 0 { "entity" }
+                else if scope.len() > 0 { "region" } else { "world" }) }
+            JsonField { key: "scope", value: Json.Text(scope.clone()) }
+            JsonField { key: "scope_chain", value: intent_texts_json(
+                intent_scope_chain(asset, scope.clone())) }
+            JsonField { key: "regions", value: Json.Array(regions.clone()) }
+            JsonField { key: "entities", value: Json.Array(page_in.clone()) }
+            JsonField { key: "matched_count", value: Json.Number(
+                total.to_f64()) }
+            JsonField { key: "returned_count", value: Json.Number(
+                page_in.len().to_f64()) }
+            JsonField { key: "limit", value: Json.Number(limit.to_f64()) }
+            JsonField { key: "offset", value: Json.Number(offset.to_f64()) }
+            JsonField { key: "truncated", value: Json.Bool(truncated) }
+            JsonField { key: "components", value: Json.Array(
+                components.clone()) }
+            JsonField { key: "index", value: intent_index(asset.clone()) }
+            JsonField { key: "max_bytes", value: Json.Number(
+                max_bytes.to_f64()) }
+            JsonField { key: "response_bytes", value: Json.Number(
+                bytes.to_f64()) }
+        ])
+}
+
+fn execute_intent_navigate(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params,
+        ["expected_revision", "asset", "level", "scope", "entity",
+         "role", "limit", "offset", "max_bytes"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    if revision_guard(s, params, false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let checked = intent_asset_param_or_stored(s, params)
+    if checked.1 is .Some(e) { return (.None, .Some(e)) }
+    let asset = checked.0
+    let paging = intent_page_params(params)
+    if paging.3 is .Some(e) { return (.None, .Some(e)) }
+    let limit = paging.0
+    let offset = paging.1
+    let max_bytes = paging.2
+    let scope = intent_text(params, "scope")
+    let entity_id = intent_text(params, "entity")
+    let role = intent_text(params, "role")
+    let level_name = intent_text(params, "level")
+    if level_name.len() > 0 && level_name != "world" && level_name != "region" &&
+        level_name != "entity" && level_name != "component" {
+        return (.None, .Some(invalid_params(
+            "level_name must be world|region|entity|component")))
+    }
+    if scope.len() > 0 &&
+        intent_find(intent_arr(asset, "scopes"), scope).is_none() {
+        return (.None, .Some(rejected("unknown scope ${scope}")))
+    }
+    // Child regions of the requested scope (roots at world level_name).
+    let regions: Vec<Json> = []
+    for entry in intent_arr(asset, "scopes") {
+        if intent_text(entry, "parent") == scope {
+            let child = intent_text(entry, "id")
+            let members: u64 = 0
+            for entity in intent_arr(asset, "entities") {
+                if intent_text(entity, "scope") == child { members += 1 }
+            }
+            regions.push(Json.Object([
+                JsonField { key: "id", value: Json.Text(child) }
+                JsonField { key: "kind", value: Json.Text(
+                    intent_text(entry, "kind")) }
+                JsonField { key: "parent", value: Json.Text(scope.clone()) }
+                JsonField { key: "entities", value: Json.Number(
+                    members.to_f64()) }
+            ]))
+        }
+    }
+    // Entities in scope (descendants included via scope chain), or
+    // the one entity, optionally role-filtered.
+    let matched: Vec<Json> = []
+    for entity in intent_arr(asset, "entities") {
+        let id = intent_text(entity, "id")
+        if entity_id.len() > 0 && id != entity_id { continue }
+        if scope.len() > 0 {
+            let chain = intent_scope_chain(asset,
+                intent_text(entity, "scope"))
+            if !intent_contains(chain, scope.clone()) { continue }
+        }
+        if role.len() > 0 &&
+            !intent_contains(intent_entity_roles(asset, id.clone()), role.clone()) {
+            continue
+        }
+        matched.push(intent_compact_entity(s, asset, entity))
+    }
+    if entity_id.len() > 0 && matched.len() == 0 {
+        return (.None, .Some(rejected("unknown entity ${entity_id}")))
+    }
+    let total = matched.len()
+    let page: Vec<Json> = []
+    for i in offset..total {
+        if page.len() >= limit { break }
+        page.push(matched[i].clone())
+    }
+    // Component level_name: roles + relationships of the one entity.
+    let components: Vec<Json> = []
+    if entity_id.len() > 0 {
+        for rel in intent_arr(asset, "relationships") {
+            if intent_text(rel, "from") == entity_id ||
+                intent_text(rel, "to") == entity_id {
+                components.push(rel.clone())
+            }
+        }
+    }
+    let digest = intent_digest(asset.clone().encode())
+    let truncated = offset + page.len() < total
+    let probe = intent_navigate_response(s, asset, digest, level_name, scope, entity_id, regions, components, total, limit, offset, max_bytes, page.clone(), 0, truncated)
+    let overhead = probe.clone().encode().len() -
+        Json.Array(page.clone()).encode().len()
+    let trimmed = intent_trim_to_budget(page.clone(), overhead, max_bytes)
+    let final_page = trimmed.0
+    let final_truncated = truncated || trimmed.1 > 0
+    // Rebuild with the trimmed page; returned_count follows the page
+    // actually sent, response_bytes is measured on the final form
+    // (digit-width stable after one rebuild).
+    let draft = intent_navigate_response(s, asset, digest, level_name, scope, entity_id, regions, components, total, limit, offset, max_bytes, final_page.clone(), max_bytes, final_truncated)
+    let measured = draft.clone().encode().len()
+    let response = intent_navigate_response(s, asset, digest, level_name, scope, entity_id, regions, components, total, limit, offset, max_bytes, final_page, measured, final_truncated)
+    (.Some(response), .None)
+}
+
+fn intent_resolve_response(s: Scene, digest: str, query: str,
+    total: u64, ambiguous: bool, max_bytes: u64, page_in: Vec<Json>,
+    bytes: u64, truncated: bool) -> Json {
+
+        result_with_revision(s, [
+            JsonField { key: "format", value: Json.Text(
+                "blood-intent-resolve/1") }
+            JsonField { key: "digest", value: Json.Text(digest.clone()) }
+            JsonField { key: "query", value: Json.Text(query.clone()) }
+            JsonField { key: "candidates", value: Json.Array(page_in.clone()) }
+            JsonField { key: "matched_count", value: Json.Number(
+                total.to_f64()) }
+            JsonField { key: "returned_count", value: Json.Number(
+                page_in.len().to_f64()) }
+            JsonField { key: "ambiguous", value: Json.Bool(ambiguous) }
+            JsonField { key: "truncated", value: Json.Bool(truncated) }
+            JsonField { key: "max_bytes", value: Json.Number(
+                max_bytes.to_f64()) }
+            JsonField { key: "response_bytes", value: Json.Number(
+                bytes.to_f64()) }
+        ])
+}
+
+fn execute_intent_resolve(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params,
+        ["expected_revision", "asset", "query", "scope", "limit",
+         "offset", "max_bytes"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    if revision_guard(s, params, false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let checked = intent_asset_param_or_stored(s, params)
+    if checked.1 is .Some(e) { return (.None, .Some(e)) }
+    let asset = checked.0
+    let paging = intent_page_params(params)
+    if paging.3 is .Some(e) { return (.None, .Some(e)) }
+    let query = intent_text(params, "query")
+    if query.len() == 0 {
+        return (.None, .Some(invalid_params("query is required")))
+    }
+    let scope = intent_text(params, "scope")
+    // Rank: exact id 100, exact name 90, exact role 80, id/name
+    // prefix 60, substring 40. Ties break by entity id (canonical
+    // asset order), so resolution is deterministic.
+    let scored: Vec<Json> = []
+    for entity in intent_arr(asset, "entities") {
+        let id = intent_text(entity, "id")
+        let name = intent_text(entity, "name")
+        if scope.len() > 0 {
+            let chain = intent_scope_chain(asset,
+                intent_text(entity, "scope"))
+            if !intent_contains(chain, scope.clone()) { continue }
+        }
+        let score: u64 = 0
+        let matched_on = ""
+        if id == query { score = 100; matched_on = "id" }
+        else if name == query { score = 90; matched_on = "name" }
+        else if intent_contains(intent_entity_roles(asset, id.clone()),
+            query.clone()) { score = 80; matched_on = "role" }
+        else if id.starts_with(query.clone()) ||
+            name.starts_with(query.clone()) {
+            score = 60; matched_on = "prefix"
+        }
+        else if id.contains(query.clone()) ||
+            name.contains(query.clone()) {
+            score = 40; matched_on = "substring"
+        }
+        if score == 0 { continue }
+        let entry = intent_compact_entity(s, asset, entity)
+        scored.push(Json.Object([
+            JsonField { key: "entity", value: entry }
+            JsonField { key: "score", value: Json.Number(score.to_f64()) }
+            JsonField { key: "matched_on", value: Json.Text(matched_on) }
+            JsonField { key: "scope_chain", value: intent_texts_json(
+                intent_scope_chain(asset, intent_text(entity, "scope"))) }
+        ]))
+    }
+    // Sort by score descending, stable for equal scores.
+    let ranked = scored
+    let i: u64 = 0
+    while i < ranked.len() {
+        let j = i + 1
+        while j < ranked.len() {
+            let a = intent_num(ranked[i], "score", 0.0)
+            let b = intent_num(ranked[j], "score", 0.0)
+            if b > a {
+                let tmp = ranked[i].clone()
+                ranked[i] = ranked[j].clone()
+                ranked[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let total = ranked.len()
+    let page: Vec<Json> = []
+    for k in paging.1..total {
+        if page.len() >= paging.0 { break }
+        page.push(ranked[k].clone())
+    }
+    let ambiguous = total > 1 &&
+        intent_num(ranked[0], "score", 0.0) ==
+            intent_num(ranked[1], "score", 0.0)
+    let digest = intent_digest(asset.clone().encode())
+    let truncated = paging.1 + page.len() < total
+    let probe = intent_resolve_response(s, digest, query, total, ambiguous, paging.2, page.clone(), 0, truncated)
+    let overhead = probe.clone().encode().len() -
+        Json.Array(page.clone()).encode().len()
+    let trimmed = intent_trim_to_budget(page.clone(), overhead, paging.2)
+    let draft = intent_resolve_response(s, digest, query, total, ambiguous, paging.2, trimmed.0.clone(), paging.2, truncated || trimmed.1 > 0)
+    let measured = draft.clone().encode().len()
+    (.Some(intent_resolve_response(s, digest, query, total, ambiguous, paging.2, trimmed.0, measured, truncated || trimmed.1 > 0)), .None)
+}
+
+pub fn intent2_smoke() -> bool {
+    if intent2_version() != "b02-semantic-world/1" { return false }
+    let session = AgentSession.new()
+    let asset = "{\"name\":\"smoke\",\"revision\":1,\"brief\":{\"goal\":\"g\"},\"scopes\":[{\"id\":\"film\",\"kind\":\"project\"},{\"id\":\"shot1\",\"kind\":\"shot\",\"parent\":\"film\"}],\"entities\":[{\"id\":\"can\",\"name\":\"Can\",\"scope\":\"shot1\"}],\"decisions\":[],\"roles\":[{\"entity\":\"can\",\"role\":\"hero\"}],\"relationships\":[]}"
+    let stored = session.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"intent.store\",\"params\":{\"expected_revision\":0,\"asset\":${asset}}}")
+    if stored.contains("\"error\"") ||
+        !stored.contains("blood-intent-store/1") { return false }
+    // No asset resent: navigation reads the stored live index.
+    let nav = session.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"intent.navigate\",\"params\":{\"scope\":\"film\"}}")
+    if nav.contains("\"error\"") ||
+        !nav.contains("blood-intent-navigate/1") ||
+        !nav.contains("\"can\"") { return false }
+    let resolved = session.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"intent.resolve\",\"params\":{\"query\":\"hero\"}}")
+    if resolved.contains("\"error\"") ||
+        !resolved.contains("\"matched_on\":\"role\"") { return false }
+    if !http_role_allows("reader", "intent.navigate") { return false }
+    if http_role_allows("reader", "intent.store") { return false }
+    true
+}
