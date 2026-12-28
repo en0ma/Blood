@@ -48,7 +48,7 @@ python3 tools/production_fixture.py --engine ./app --seed 7 \
 - The district is box-mass fixture geometry and the characters are
   template-scale proxies, not production archviz or skinned
   performances.
-- M08/M12/M13 acceptance-depth slices were built but not on
+- M08/M12 acceptance-depth slices were built but not on
   main when this matrix was published; their rows say so rather
   than claiming protocol/persistence evidence that is not merged.
 - M14 closure still requires the original district and character
