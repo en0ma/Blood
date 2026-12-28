@@ -79,6 +79,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/solid-booleans.md` — Boolean implementation notes and evidence log
 - `docs/uv-attributes.md` — UV unwrap/packing, attribute domains and propagation (M03)
 - `docs/modeling.md` — modeling operations and remaps (M02)
+- `docs/surface-regions.md` — persistent surface regions, protected scoped sculpt, rebinding (#400)
 - `docs/deformers.md` — deformer stack, sculpt layers, array/symmetry generators (M19)
 - `docs/mograph.md` — cloners, distributions, effectors and fields (M04)
 - `docs/rigging.md` — skeletons, skin weights, FK/IK, blend shapes, constraints, retargeting (M07/M24)
