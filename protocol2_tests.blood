@@ -1,0 +1,262 @@
+namespace spatial
+
+// M12 protocol acceptance depth matrix (#115, with #278): structured
+// conflict recovery on the wire (stale revision, idempotency,
+// branch, job/stream/session conflicts, unknown method, session
+// framing errors), recovery-then-retry succeeding with state
+// untouched by the conflict, and bounded semantic queries
+// (scene.query pagination, caps, rejection matrix, page tiling).
+
+fn p2_error(line: str) -> Json {
+    if json_parse(line.clone()) is .Some(doc) {
+        if doc.clone().field("error") is .Some(error) { return error }
+    }
+    Json.Null
+}
+
+fn p2_data(line: str) -> Json {
+    let error = p2_error(line)
+    error.clone().field("data") ?? Json.Null
+}
+
+fn p2_recovery(line: str) -> Json {
+    p2_data(line).clone().field("recovery") ?? Json.Null
+}
+
+test "stale revision carries recovery and retry after reread succeeds" {
+    let session = AgentSession.new()
+    let created = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1]}}"#)
+    assert !created.contains("\"error\"")
+    // A second writer with the old revision conflicts; nothing applies.
+    let stale = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":2,"method":"object.create_box","params":{"expected_revision":0,"size":[2,2,2]}}"#)
+    assert aw_u64(p2_error(stale.clone()), "code") == 0 ||
+        p2_error(stale.clone()).encode().contains("-32001")
+    assert aw_text(p2_data(stale.clone()), "kind") == "stale_revision"
+    assert aw_bool(p2_data(stale.clone()), "retryable")
+    assert aw_u64(p2_data(stale.clone()), "current_revision") == 1
+    assert aw_text(p2_recovery(stale.clone()), "action") ==
+        "reread_revision_and_retry"
+    assert aw_bool(p2_recovery(stale.clone()), "retryable")
+    // Recovery path: re-read, retry with current revision, succeeds;
+    // exactly one extra object exists (the conflict applied nothing).
+    let described = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":3,"method":"scene.describe"}"#)
+    assert described.contains("\"revision\":1")
+    let retried = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":4,"method":"object.create_box","params":{"expected_revision":1,"size":[2,2,2]}}"#)
+    assert !retried.contains("\"error\"")
+    assert retried.contains("\"object\":1")
+}
+
+test "idempotency conflict is not blind-retryable and original replays" {
+    let session = AgentSession.new()
+    let first = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1],"idempotency_key":"p2-key"}}"#)
+    assert !first.contains("\"error\"")
+    let conflict = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":2,"method":"object.create_box","params":{"expected_revision":1,"size":[3,3,3],"idempotency_key":"p2-key"}}"#)
+    assert aw_text(p2_data(conflict.clone()), "kind") ==
+        "idempotency_conflict"
+    assert !aw_bool(p2_data(conflict.clone()), "retryable")
+    assert aw_text(p2_recovery(conflict.clone()), "action") ==
+        "use_original_request_or_new_key"
+    // Verbatim replay returns the recorded result, no new object.
+    let replay = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":3,"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1],"idempotency_key":"p2-key"}}"#)
+    assert !replay.contains("\"error\"")
+    assert replay.contains("\"object\":0")
+    // A fresh key for the new intent succeeds.
+    let fresh = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":4,"method":"object.create_box","params":{"expected_revision":1,"size":[3,3,3],"idempotency_key":"p2-key-2"}}"#)
+    assert !fresh.contains("\"error\"")
+    assert fresh.contains("\"object\":1")
+}
+
+test "branch conflict recovery preserves branch and mainline" {
+    let session = AgentSession.new()
+    let lines: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1]}}"#
+        r#"{"jsonrpc":"2.0","id":2,"method":"branch.create","params":{"name":"p2-branch"}}"#
+        r#"{"jsonrpc":"2.0","id":3,"method":"object.create_box","params":{"branch":"p2-branch","expected_revision":1,"size":[2,2,2]}}"#
+        r#"{"jsonrpc":"2.0","id":4,"method":"object.create_box","params":{"expected_revision":1,"size":[3,3,3]}}"#
+    ]
+    for line in lines {
+        assert !session.handle_line(line.clone()).contains("\"error\"")
+    }
+    let conflict = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":5,"method":"branch.commit","params":{"name":"p2-branch"}}"#)
+    assert aw_text(p2_data(conflict.clone()), "kind") == "branch_conflict"
+    assert aw_bool(p2_data(conflict.clone()), "retryable")
+    assert aw_text(p2_recovery(conflict.clone()), "action") ==
+        "reread_branch_and_mainline"
+    // Branch still listed (not discarded); mainline revision unmoved.
+    let listed = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":6,"method":"branch.list"}"#)
+    assert listed.contains("p2-branch")
+    let described = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":7,"method":"scene.describe"}"#)
+    assert described.contains("\"revision\":2")
+}
+
+test "every conflict code has a distinct recovery contract" {
+    let codes: Vec<i64> = [
+        rpc_stale_revision(), rpc_idempotency_conflict(),
+        rpc_branch_conflict(), rpc_job_conflict(),
+        rpc_stream_conflict(), rpc_session_conflict(),
+        rpc_scene_not_found(), rpc_branch_not_found(),
+        rpc_job_not_found(), rpc_stream_not_found(),
+        rpc_rejected(), rpc_method_not_found(), rpc_invalid_params(),
+        rpc_parse_error(), rpc_invalid_request(), rpc_internal_error()
+    ]
+    for code in codes {
+        let recovery = protocol_error_recovery(code)
+        assert aw_text(recovery.clone(), "action").len() > 0
+        assert aw_text(recovery.clone(), "guidance").len() > 20
+        assert aw_bool(recovery.clone(), "retryable") ==
+            protocol_error_retryable(code)
+        assert protocol_error_kind(code).len() > 0
+    }
+    // The six conflict actions are pairwise distinct.
+    let conflicts: Vec<i64> = [
+        rpc_stale_revision(), rpc_idempotency_conflict(),
+        rpc_branch_conflict(), rpc_job_conflict(),
+        rpc_stream_conflict(), rpc_session_conflict()
+    ]
+    for i in 0..conflicts.len() {
+        for j in i + 1..conflicts.len() {
+            assert aw_text(protocol_error_recovery(conflicts[i]), "action") !=
+                aw_text(protocol_error_recovery(conflicts[j]), "action")
+        }
+    }
+    assert protocol_error_retryable(rpc_stale_revision())
+    assert protocol_error_retryable(rpc_branch_conflict())
+    assert protocol_error_retryable(rpc_job_conflict())
+    assert !protocol_error_retryable(rpc_idempotency_conflict())
+    assert !protocol_error_retryable(rpc_stream_conflict())
+    assert !protocol_error_retryable(rpc_session_conflict())
+}
+
+test "session framing errors carry the same recovery shape" {
+    let session = AgentSession.new()
+    let unknown = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":1,"method":"no.such_op","params":{}}"#)
+    assert aw_text(p2_data(unknown.clone()), "kind") == "method_not_found"
+    assert aw_text(p2_recovery(unknown.clone()), "action") == "rediscover"
+    // Oversized line: parse error with recovery, session survives.
+    let big = session.handle_line("x".repeat(1048577))
+    assert aw_text(p2_data(big.clone()), "kind") == "parse_error"
+    assert aw_text(p2_recovery(big.clone()), "action").len() > 0
+    let alive = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":2,"method":"scene.describe"}"#)
+    assert !alive.contains("\"error\"")
+    // Shutdown then further requests: invalid_request with recovery.
+    let down = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":3,"method":"server.shutdown"}"#)
+    assert !down.contains("\"error\"")
+    let after = session.handle_line(
+        r#"{"jsonrpc":"2.0","id":4,"method":"scene.describe"}"#)
+    assert aw_text(p2_data(after.clone()), "kind") == "invalid_request"
+    assert aw_text(p2_recovery(after.clone()), "action").len() > 0
+}
+
+fn p2_big_asset(count: u64) -> str {
+    let entities = ""
+    let roles = ""
+    for i in 0..count {
+        if i > 0 { entities = "${entities},"; roles = "${roles}," }
+        let padded = if i < 10 { "e00${i}" } else if i < 100 { "e0${i}" } else { "e${i}" }
+        entities = "${entities}{\"id\":\"${padded}\",\"scope\":\"film\"}"
+        roles = "${roles}{\"entity\":\"${padded}\",\"role\":\"hero\"}"
+    }
+    "{\"revision\":1,\"scopes\":[{\"id\":\"film\",\"kind\":\"project\"}],\"entities\":[${entities}],\"roles\":[${roles}]}"
+}
+
+test "scene query pages tile the match set deterministically" {
+    let session = ProtocolSession.new()
+    let asset = p2_big_asset(300)
+    // Default page is bounded; totals report the whole set.
+    let first = aw_exec(mut session, "scene.query",
+        "{\"asset\":${asset},\"role\":\"hero\"}")
+    assert first.1 == 0
+    assert aw_u64(first.0.clone(), "matched_count") == 300
+    assert aw_u64(first.0.clone(), "returned_count") ==
+        scene_query_default_limit()
+    assert aw_bool(first.0.clone(), "truncated")
+    assert aw_u64(first.0.clone(), "next_offset") ==
+        scene_query_default_limit()
+    // Explicit pages tile exactly, in asset order, no overlap.
+    let seen: Vec<str> = []
+    let offset: u64 = 0
+    loop {
+        let page = aw_exec(mut session, "scene.query",
+            "{\"asset\":${asset},\"role\":\"hero\",\"limit\":64,\"offset\":${offset}}")
+        assert page.1 == 0
+        assert aw_u64(page.0.clone(), "matched_count") == 300
+        for entry in intent_arr_of(page.0.clone(), "matched") {
+            seen.push(aw_text(entry.clone(), "id"))
+        }
+        if !aw_bool(page.0.clone(), "truncated") { break }
+        offset = aw_u64(page.0.clone(), "next_offset")
+    }
+    assert seen.len() == 300
+    assert seen[0] == "e000" && seen[299] == "e299"
+    for i in 0..300 {
+        let padded = if i < 10 { "e00${i}" } else if i < 100 { "e0${i}" } else { "e${i}" }
+        assert seen[i] == padded
+    }
+    // Offset beyond the end is an empty, non-truncated page.
+    let beyond = aw_exec(mut session, "scene.query",
+        "{\"asset\":${asset},\"role\":\"hero\",\"limit\":10,\"offset\":9999}")
+    assert beyond.1 == 0
+    assert aw_u64(beyond.0.clone(), "returned_count") == 0
+    assert !aw_bool(beyond.0.clone(), "truncated")
+    assert aw_u64(beyond.0.clone(), "matched_count") == 300
+    // Max limit returns the whole set in one page.
+    let whole = aw_exec(mut session, "scene.query",
+        "{\"asset\":${asset},\"role\":\"hero\",\"limit\":512}")
+    assert aw_u64(whole.0.clone(), "returned_count") == 300
+    assert !aw_bool(whole.0.clone(), "truncated")
+}
+
+test "scene query bounds reject instead of clamping silently" {
+    let session = ProtocolSession.new()
+    let asset = p2_big_asset(4)
+    for extra in [
+        ",\"limit\":0", ",\"limit\":513", ",\"limit\":-1",
+        ",\"limit\":1.5", ",\"limit\":\"10\"", ",\"offset\":-1",
+        ",\"offset\":2.5", ",\"offset\":\"3\""
+    ] {
+        let outcome = aw_exec(mut session, "scene.query",
+            "{\"asset\":${asset},\"role\":\"hero\"${extra}}")
+        assert outcome.1 == rpc_invalid_params()
+    }
+    // Role list is bounded too.
+    let many_roles = ""
+    for i in 0..65 {
+        if i > 0 { many_roles = "${many_roles}," }
+        many_roles = "${many_roles}\"r${i}\""
+    }
+    let outcome = aw_exec(mut session, "scene.query",
+        "{\"asset\":${asset},\"roles\":[${many_roles}],\"match\":\"any\"}")
+    assert outcome.1 == rpc_invalid_params()
+    // Exactly at the caps is accepted.
+    let at_cap = aw_exec(mut session, "scene.query",
+        "{\"asset\":${asset},\"role\":\"hero\",\"limit\":512,\"offset\":0}")
+    assert at_cap.1 == 0
+}
+
+test "conformance reports recovery and bounded query checks" {
+    let report = protocol_conformance_report()
+    assert aw_bool(report.clone(), "conforming")
+    assert aw_u64(report.clone(), "checks_passed") ==
+        aw_u64(report.clone(), "checks_total")
+    let names: Vec<str> = []
+    for check in intent_arr_of(report.clone(), "checks") {
+        names.push(aw_text(check.clone(), "name"))
+        assert aw_bool(check.clone(), "passed")
+    }
+    assert names.contains("conflict_recovery_contract")
+    assert names.contains("bounded_semantic_query")
+}
