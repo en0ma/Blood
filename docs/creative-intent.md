@@ -143,3 +143,4 @@ yet (#397), region navigation is scope-based rather than spatial
 (#399), and independent review plus dedicated-hardware timing
 remain open for #281. No acceptance checkbox is closed by this
 slice.
+
