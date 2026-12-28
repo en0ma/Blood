@@ -57,3 +57,4 @@ stale writes reject atomically.
 - No dynamics: relationships are kinematic constraints, not
   forces. Independent visual review and dedicated-hardware
   timing remain open (L6/L7 evidence).
+
