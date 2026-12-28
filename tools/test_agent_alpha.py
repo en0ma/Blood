@@ -3912,6 +3912,54 @@ class AgentBenchmarkB16(unittest.TestCase):
         self.assertTrue(evidence["proportions"]["inversion"])
         self.assertTrue(evidence["reopened"]["render_digest_matches"])
 
+    def test_unfamiliar_brief_and_comparison(self):
+        proc = subprocess.run(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "agent_unfamiliar_brief.py"),
+             "--engine", ENGINE, "--json"],
+            text=True, capture_output=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["schema"],
+                         "blood-agent-unfamiliar-brief/1")
+        self.assertEqual(report["score"]["passed"], 8)
+        self.assertIsNone(report["client"]["model"])
+        self.assertIsNone(report["client"]["tokens"])
+        self.assertIsNone(report["reviewer_judgment"])
+        self.assertEqual(len(report["prompt_sha256"]), 64)
+        task = report["task_totals"]
+        self.assertEqual(task["errors"], task["expected_errors"])
+        cmp_ = report["comparison_vs_merged_baseline"]
+        self.assertEqual(cmp_["baseline"]["total_bytes"], 366319)
+        self.assertEqual(cmp_["byte_delta"],
+                         task["total_bytes"] - 366319)
+        self.assertTrue(cmp_["same_score"])
+        evidence = report["evidence"]
+        self.assertTrue(evidence["proportions"]["inversion"])
+        self.assertTrue(evidence["reopened"]["render_digest_matches"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "unfamiliar.json")
+            with open(path, "w") as fh:
+                json.dump(report, fh)
+            proc = subprocess.run(
+                [sys.executable,
+                 os.path.join(ROOT, "tools",
+                              "agent_benchmark_compare.py"),
+                 "--baseline", "--json", path],
+                text=True, capture_output=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            compared = json.loads(proc.stdout)
+            self.assertFalse(compared["identical_task"])
+            self.assertEqual(compared["byte_delta"],
+                             cmp_["byte_delta"])
+            bad = subprocess.run(
+                [sys.executable,
+                 os.path.join(ROOT, "tools",
+                              "agent_benchmark_compare.py"),
+                 "--baseline", path, path],
+                text=True, capture_output=True, timeout=60)
+            self.assertEqual(bad.returncode, 2)
+
 
 
 class Cameras4M17(unittest.TestCase):
