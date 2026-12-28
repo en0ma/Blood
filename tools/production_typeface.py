@@ -108,7 +108,7 @@ def main():
 
     engine = Engine(args.engine)
     try:
-        discovered = engine.call("protocol.discover", limit=256)
+        discovered = engine.call("protocol.discover", limit=512)
         ops = {op["name"] for op in discovered["operations"]}
         for required in ("font.import", "font.inspect", "font.shape",
                          "font.set_variation", "text.measure",
