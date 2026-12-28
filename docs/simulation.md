@@ -49,13 +49,53 @@ so checkpoint/rollback and protocol atomicity cover them. Particle
 systems are point-data assets (`Scene.add_particle_system`).
 
 Protocol operations: `sim.create_cloth`, `sim.create_soft_body`,
-`sim.create_particles`, `sim.add_collider`, `sim.step` (with cloth
-`bake`), `sim.inspect` (time, sampled positions, stretch / volume /
-alive diagnostics).
+`sim.create_particles`, `sim.add_collider`, `sim.add_dynamic`,
+`sim.step` (with cloth `bake`), `sim.inspect` (time, sampled
+positions, stretch / volume / alive diagnostics, dynamic bodies),
+`sim.validate` (read-only acceptance fixture report).
+
+## Two-way coupling, bake invalidation, shutter (M09 acceptance depth)
+
+- **Dynamic bodies (`SimDynamicBody`, `softsim2.blood`)**: rigid
+  sphere / axis-aligned box bodies with mass, velocity, friction,
+  restitution, thickness and gravity scale, coupled two-way with a
+  cloth or soft-body network. Contacts split the positional
+  correction by inverse mass, so a heavy body barely moves and a
+  light body is pushed by the sheet (and vice versa); bodies also
+  collide with static colliders (exact support radius for a box on a
+  plane, bounding radius otherwise) and with each other. Restitution
+  is computed from the predicted pre-projection velocity, because
+  XPBD velocity reconstruction after projection loses the impact
+  velocity. Bodies are translational only; rotating two-way bodies
+  live in the garment path (M22). Momentum and kinetic energy
+  accounting include bodies; snapshots include them.
+- **Bake / seek / invalidate (`ClothBake`)**: frames record tick,
+  positions, an FNV-1a digest over micrometre-quantised positions,
+  and full solver snapshots at a configurable checkpoint interval.
+  The header input digest covers solver version, `dt`, substeps,
+  iterations, particle count, colliders and dynamic bodies.
+  `seek(tick)` restores the closest checkpoint at or before the tick
+  and replays forward, reproducing the baked frame exactly.
+  `invalidate(from_tick)` drops only the suffix from the earliest
+  edited tick (frame 0 is always kept) and rewinds to the last kept
+  frame; `edit_add_collider` is the collider-change path: the
+  rebuilt suffix matches a clean run applying the same edit at the
+  same tick bit-for-bit in the validation fixture.
+- **Subframe shutter (`sim_shutter_samples`)**: stratified samples
+  centred on the tick boundary over a shutter fraction, reporting
+  per-vertex centroids (the midpoint for linear motion), swept
+  bounds, and max/mean displacement — the motion-blur evidence for a
+  baked tick pair. Interpolation between tick states is linear; it
+  does not re-run solver substeps.
+- **`sim.validate`** runs the border-pinned trampoline fixture (a
+  2 kg sphere dropped on a pinned sheet), bakes it, and reports
+  measured body/cloth response, contact count, penetration, seek
+  error, collider-edit invalidated frame count, rebuilt-suffix error
+  against a clean run, and shutter displacement/centroid error.
 
 ## Evidence
 
-`softsim_tests.blood` (21 tests): analytical free fall, pinned drape
+`softsim_tests.blood` (21 tests) and `softsim2_tests.blood` (12 tests): analytical free fall, pinned drape
 with exact pins and bounded stretch, compliance-vs-stretch ordering,
 plane/sphere/box drape non-penetration, wind displacement,
 self-collision separation with momentum conservation, bit-identical
@@ -68,9 +108,12 @@ self-colliding cloth stability run.
 
 ## Limitations
 
-- Colliders are static and primitive (plane/sphere/box); no
-  mesh/triangle colliders, no two-way coupling with M08 rigid bodies,
-  no moving/animated colliders yet.
+- Static colliders are primitive (plane/sphere/box); no
+  mesh/triangle colliders and no animated colliders yet. Two-way
+  dynamic bodies are translational sphere/box only (no rotation, no
+  capsule/convex), body-vs-static-sphere/box and body-vs-body use
+  bounding-radius reach, and they are not yet unified with the M08
+  rigid-body world or persisted in `blood-project/1`.
 - Self-collision is particle-thickness projection, not continuous
   triangle collision; fast cloth can tunnel through itself between
   substeps. The pair scan is grid-hashed by cell but still checks
@@ -85,6 +128,12 @@ self-colliding cloth stability run.
 - Wind is a uniform field with linear drag, not aerodynamic
   normal-based pressure; no turbulence fields (M20/M21 depth).
 - Cache bake stores full positions per frame in memory; no compressed
-  or on-disk cache format yet (M13/M27 interchange).
+  or on-disk cache format yet (M13/M27 interchange). `ClothBake`
+  covers cloth; soft-body and particle bakes are not yet unified
+  under the same seek/invalidate contract, and shutter sampling
+  interpolates linearly between tick states rather than sampling
+  solver substeps. Independent visual review and dedicated-hardware
+  p95 timings remain open for M09 acceptance.
 
 Garment cloth with mesh colliders, tearing and hair grooming build on this core; see `docs/cloth-hair.md` (M22).
+
