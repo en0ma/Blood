@@ -590,12 +590,15 @@ pub fn TriangleIndex.closest(index: TriangleIndex, probe: Vec3) -> Option<Closes
 
 // --- Subdivision creases ----------------------------------------------
 
-/// Authored edge crease: weight 0 is smooth Loop, weight >= 1 is a
+/// Authored crease: weight 0 is smooth Loop, weight >= 1 is a
 /// fully sharp crease (edge point is the midpoint and both endpoints
 /// follow the boundary rule along creased edges); fractional weights
 /// blend the smooth and sharp rules (semi-sharp, after DeRose et al.
 /// simplified to a single-level blend that decays by 1 per level when
-/// propagated).
+/// propagated). `a == b` is a vertex crease (slice 3): the vertex is
+/// a corner blended toward staying in place by min(weight, 1), so a
+/// sharp vertex crease pins the vertex exactly through subdivision
+/// without creasing any incident edge.
 @derive(Copy)
 pub struct EdgeCrease {
     pub a: u64
@@ -604,23 +607,34 @@ pub struct EdgeCrease {
 }
 
 fn crease_weight(creases: Vec<EdgeCrease>, a: u64, b: u64) -> f64 {
+    if a == b {
+        return 0.0
+    }
     for i in 0..creases.len() {
         let c = creases[i]
-        if (c.a == a && c.b == b) || (c.a == b && c.b == a) {
+        if c.a != c.b && ((c.a == a && c.b == b) || (c.a == b && c.b == a)) {
             return c.weight.max(0.0)
         }
     }
     0.0
 }
 
-/// Creases of the refined mesh: each creased edge splits into two
-/// half-edges through its edge point with weight decayed by 1 (so a
-/// weight-2 crease stays sharp for one more level, then blends).
-/// `edge_points` maps refined vertex IDs in the order
-/// loop_subdivide_creased appends them: original vertices first, then
-/// one point per unique undirected edge in first-face-encounter order.
-/// This helper recomputes that order from the control mesh.
-pub fn crease_propagate(mesh: Mesh, creases: Vec<EdgeCrease>) -> Vec<EdgeCrease> {
+/// Authored vertex-crease weight at `vertex` (0 when none).
+pub fn vertex_crease_weight(creases: Vec<EdgeCrease>, vertex: u64) -> f64 {
+    for i in 0..creases.len() {
+        let c = creases[i]
+        if c.a == vertex && c.b == vertex {
+            return c.weight.max(0.0)
+        }
+    }
+    0.0
+}
+
+/// Unique undirected edges of a mesh in first-face-encounter order:
+/// the order loop_subdivide_creased appends edge points after the
+/// original vertices. This is the topology contract cross-level
+/// sculpt reprojection and crease propagation both rely on.
+pub fn loop_edge_order(mesh: Mesh) -> Vec<EdgeCrease> {
     let edges: Vec<EdgeCrease> = []
     for f in 0..mesh.face_count() {
         if mesh.face(f) is .Some(face) {
@@ -640,6 +654,111 @@ pub fn crease_propagate(mesh: Mesh, creases: Vec<EdgeCrease>) -> Vec<EdgeCrease>
             }
         }
     }
+    move edges
+}
+
+/// Vertex count of the Loop refinement of `mesh` at `level` (0..2),
+/// or .None when the level or mesh is invalid. Topology only:
+/// crease weights never change counts or vertex order.
+pub fn subdivision_vertex_count(mesh: Mesh, level: u64) -> Option<u64> {
+    if level > 2 || mesh.vertex_count() == 0 || mesh.face_count() == 0 {
+        return .None
+    }
+    let current = mesh.clone()
+    for step in 0..level {
+        let none: Vec<EdgeCrease> = []
+        if loop_subdivide_creased(current.clone(), none) is .Some(next) {
+            current = move next
+        } else {
+            return .None
+        }
+        let _ = step
+    }
+    .Some(current.vertex_count())
+}
+
+/// Reproject per-vertex sculpt deltas between subdivision levels
+/// (slice 3, cross-level multires): refining keeps original-vertex
+/// deltas and gives each new edge point the average of its endpoint
+/// deltas; coarsening keeps the original vertices (the first
+/// cage-count entries at every level) and drops edge-point detail.
+/// The delta count must match `from_level` exactly and every delta
+/// must be finite, otherwise .None and nothing is invented. A
+/// refine-then-coarsen round trip is exact; coarsen-then-refine
+/// reproduces the averaged field, not dropped detail.
+pub fn sculpt_delta_reproject(mesh: Mesh, deltas: Vec<Vec3>, from_level: u64, to_level: u64) -> Option<Vec<Vec3>> {
+    if from_level > 2 || to_level > 2 {
+        return .None
+    }
+    for i in 0..deltas.len() {
+        if !deform_finite(deltas[i]) {
+            return .None
+        }
+    }
+    if subdivision_vertex_count(mesh.clone(), from_level) is .Some(expected) {
+        if deltas.len() != expected {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    // Topology meshes at each level (positions irrelevant here).
+    let levels: Vec<Mesh> = [mesh.clone()]
+    for step in 0..2 {
+        let none: Vec<EdgeCrease> = []
+        if loop_subdivide_creased(levels[step].clone(), none) is .Some(next) {
+            levels.push(move next)
+        } else {
+            return .None
+        }
+    }
+    let current = deltas.clone()
+    let level = from_level
+    while level < to_level {
+        let edges = loop_edge_order(levels[level].clone())
+        if current.len() != levels[level].vertex_count() {
+            return .None
+        }
+        let next: Vec<Vec3> = []
+        for v in 0..current.len() {
+            next.push(current[v])
+        }
+        for e in 0..edges.len() {
+            if edges[e].a >= current.len() || edges[e].b >= current.len() {
+                return .None
+            }
+            next.push(current[edges[e].a].add(current[edges[e].b]).scale(0.5))
+        }
+        if next.len() != levels[level + 1].vertex_count() {
+            return .None
+        }
+        current = move next
+        level += 1
+    }
+    while level > to_level {
+        let keep = levels[level - 1].vertex_count()
+        if current.len() != levels[level].vertex_count() || keep > current.len() {
+            return .None
+        }
+        let next: Vec<Vec3> = []
+        for v in 0..keep {
+            next.push(current[v])
+        }
+        current = move next
+        level -= 1
+    }
+    .Some(move current)
+}
+
+/// Creases of the refined mesh: each creased edge splits into two
+/// half-edges through its edge point with weight decayed by 1 (so a
+/// weight-2 crease stays sharp for one more level, then blends).
+/// `edge_points` maps refined vertex IDs in the order
+/// loop_subdivide_creased appends them: original vertices first, then
+/// one point per unique undirected edge in first-face-encounter order.
+/// This helper recomputes that order from the control mesh.
+pub fn crease_propagate(mesh: Mesh, creases: Vec<EdgeCrease>) -> Vec<EdgeCrease> {
+    let edges = loop_edge_order(mesh.clone())
     let out: Vec<EdgeCrease> = []
     for e in 0..edges.len() {
         let w = crease_weight(creases, edges[e].a, edges[e].b)
@@ -648,6 +767,13 @@ pub fn crease_propagate(mesh: Mesh, creases: Vec<EdgeCrease>) -> Vec<EdgeCrease>
             let decayed = (w - 1.0).max(0.0)
             out.push(EdgeCrease { a: edges[e].a, b: mid, weight: decayed })
             out.push(EdgeCrease { a: mid, b: edges[e].b, weight: decayed })
+        }
+    }
+    // Vertex creases stay on the same (original) vertex, decayed.
+    for i in 0..creases.len() {
+        let c = creases[i]
+        if c.a == c.b && c.weight > 0.0 && c.a < mesh.vertex_count() {
+            out.push(EdgeCrease { a: c.a, b: c.b, weight: (c.weight - 1.0).max(0.0) })
         }
     }
     move out
@@ -666,7 +792,7 @@ pub fn loop_subdivide_creased(mesh: Mesh, creases: Vec<EdgeCrease>) -> Option<Me
     }
     for i in 0..creases.len() {
         let c = creases[i]
-        if c.a == c.b || c.a >= mesh.vertex_count() || c.b >= mesh.vertex_count() {
+        if c.a >= mesh.vertex_count() || c.b >= mesh.vertex_count() {
             return .None
         }
         if !c.weight.is_finite() || c.weight < 0.0 || c.weight > 16.0 {
@@ -768,12 +894,13 @@ pub fn loop_subdivide_creased(mesh: Mesh, creases: Vec<EdgeCrease>) -> Option<Me
                 let beta = (0.625 - t * t) / n
                 smooth = p.scale(1.0 - n * beta).add(sum.scale(beta))
             }
+            let vertex_weight = vertex_crease_weight(creases, i)
             let sharp = p
-            if crease_ends == 2 {
+            if crease_ends == 2 && vertex_weight == 0.0 {
                 sharp = p.scale(0.75).add(crease_sum.scale(0.125))
             }
-            let blend = max_crease.max(0.0).min(1.0)
-            let q = if crease_ends == 0 && max_crease == 0.0 {
+            let blend = max_crease.max(vertex_weight).max(0.0).min(1.0)
+            let q = if crease_ends == 0 && max_crease == 0.0 && vertex_weight == 0.0 {
                 smooth
             } else {
                 smooth.add(sharp.sub(smooth).scale(blend))
