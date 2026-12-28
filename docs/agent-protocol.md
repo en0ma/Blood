@@ -218,14 +218,17 @@ protocol version 0.2:
   `session.journal_save`, `session.journal_load`, and the MCP
   adapter exposes them as explicit tools. MCP/CLI discovery now
   pages through the whole registry (it outgrew one 100-op page).
-- **Plugin records/sandboxing basics**: data-only authored records
+- **Plugin records/sandboxing basics**: authored records
   (`plugin.register/list/inspect/remove/data`) persisted in
   `blood-project/1` (omitted when empty; plugin-free documents stay
   byte-identical). Declared capabilities are allowlisted
   (`read_scene|mutate_scene|render|observe|io_export|io_import|jobs|stream`);
   unknown capabilities reject at registration and on project open.
-  Plugins cannot execute code in the engine; data is bounded opaque
-  JSON (64 records, 64 keys, 64 KiB per record).
+  Data is bounded JSON (64 records, 64 keys, 64 KiB per record); a
+  declarative evaluator in `data.evaluator` is schema-validated at
+  registration and runs only through the isolated, fuel-bounded
+  `plugin.validate`/`plugin.evaluate` interpreter — no host code
+  execution. See `docs/plugins.md`.
 - **Persistent project identity**: `project.set_identity` adopts a
   stable `project_id` surviving edits and save/open (digest stays
   content-derived); changing it forks and requires `force`. Until
@@ -600,12 +603,12 @@ protocol version 0.2:
   reference-image landmark detection and independent visual review
   remain open for #196/#197 (leading-line estimation landed with
   M31 composition depth above).
-- Plugin records are data-only: no plugin code execution, signing,
-  or marketplace. Cost is deterministic work counters, not
-  wall-clock or billing.
+- Plugin evaluators are declarative expressions only (no host code
+  execution, signing, or marketplace); recovery open quarantines
+  unsupported records explicitly rather than guessing. Cost is
+  deterministic work counters, not wall-clock or billing.
 
 `attribute.evaluated` (read-only) reports named channels for
 evaluated/subdivided geometry derived from cage channels without
 baking, with subdivision level, evaluated counts and a channel-set
 digest; cage channels stay editable while subdivided.
-
