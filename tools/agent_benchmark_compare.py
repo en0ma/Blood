@@ -24,7 +24,12 @@ SCHEMAS = {"blood-agent-benchmark/1",
            "blood-agent-unfamiliar-brief/1"}
 # Mirror of spatial.benchmark_merged_baseline() (PR #408).
 PINNED = {"schema": "blood-agent-benchmark/1", "status": "pass",
-          "prompt": "merged #408 baseline (pinned constants)",
+          "prompt": "Find the partially occluded object. Compare its "
+          "apparent and physical proportions against the nearer "
+          "comparison object. Move only the occluded object "
+          "+0.25 m in x. Verify from a second camera, undo and "
+          "redo, then save and reopen. The protected object "
+          "must not change.",
           "task_totals": {"calls": 34, "total_bytes": 366319},
           "score": {"passed": 8, "total": 8}}
 

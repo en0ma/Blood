@@ -4111,6 +4111,63 @@ class AgentBenchmarkB16(unittest.TestCase):
         self.assertTrue(evidence["proportions"]["inversion"])
         self.assertTrue(evidence["reopened"]["render_digest_matches"])
 
+    def test_identical_task_repeat_improves_on_baseline(self):
+        proc = subprocess.run(
+            [sys.executable,
+             os.path.join(ROOT, "tools",
+                          "agent_benchmark_repeat.py"),
+             "--engine", ENGINE, "--json"],
+            text=True, capture_output=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["schema"], "blood-agent-benchmark/1")
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["score"]["passed"], 8)
+        self.assertIsNone(report["client"]["model"])
+        self.assertIsNone(report["client"]["tokens"])
+        self.assertIsNone(report["reviewer_judgment"])
+        task = report["task_totals"]
+        # Identical task vs pinned #408 baseline (34 / 366,319):
+        # strictly fewer calls and bytes at the same 8/8 score.
+        self.assertLess(task["calls"], 34)
+        self.assertLess(task["total_bytes"], 366319 // 4)
+        self.assertEqual(task["errors"], task["expected_errors"])
+        self.assertEqual(task["expected_errors"], 1)
+        cmp_ = report["comparison_vs_merged_baseline"]
+        self.assertTrue(cmp_["identical_task"])
+        self.assertTrue(cmp_["improved"])
+        self.assertTrue(cmp_["same_score"])
+        self.assertLess(cmp_["byte_ratio"], 0.25)
+        work = report["work_totals_excluding_discovery"]
+        self.assertLess(work["calls"], 31)
+        self.assertLess(report["schema_bytes"], 303770 // 8)
+        evidence = report["evidence"]
+        self.assertEqual(evidence["candidates_masked"], 1)
+        self.assertTrue(evidence["proportions"]["inversion"])
+        self.assertEqual(
+            evidence["edit"]["changed_objects"], [0])
+        self.assertEqual(
+            evidence["undo_redo"]["delta_counts_after_undo"]
+            ["unchanged"], 4)
+        self.assertTrue(evidence["reopened"]
+                        ["render_digest_matches"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "repeat.json")
+            with open(path, "w") as fh:
+                json.dump(report, fh)
+            proc = subprocess.run(
+                [sys.executable,
+                 os.path.join(ROOT, "tools",
+                              "agent_benchmark_compare.py"),
+                 "--baseline", "--json", path],
+                text=True, capture_output=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            compared = json.loads(proc.stdout)
+            self.assertTrue(compared["identical_task"])
+            self.assertTrue(compared["improved"])
+            self.assertEqual(compared["byte_delta"],
+                             cmp_["byte_delta"])
+
     def test_unfamiliar_brief_and_comparison(self):
         proc = subprocess.run(
             [sys.executable,

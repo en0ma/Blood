@@ -657,9 +657,15 @@ overview or pick. Full report, budgets and the
 objects, document-plus-prompt input) measured 8/8 at 45 calls /
 415,931 bytes — cost growth with scene size, not improvement;
 `tools/agent_benchmark_compare.py` compares reports against the
-pinned baseline. #396–#399 repeat the identical baseline task
-against bounded observations, deltas, previews/picking and
-surroundings measurement.
+pinned baseline. The identical-task repeat
+(`tools/agent_benchmark_repeat.py`) reruns the baseline scene,
+prompt and eight checks through progressive discovery (#115),
+bounded observation (#396), deltas (#397), preview/pick (#398)
+and measurement (#399): 8/8 at 21 calls / 72,962 bytes vs the
+baseline 34 / 366,319 (byte ratio 0.199), with work excluding
+discovery at 19 calls / 58,957 bytes vs 31 / 62,281 — almost
+all byte saving is discovery, published with the split in
+`docs/agent-benchmark.md`.
 
 Character head construction (#402): `head.create` builds an
 editable head object from cage proportions and returns landmark
