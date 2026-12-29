@@ -381,6 +381,10 @@ pub struct ProtocolSession {
     // B13 (#397): pinned delta bases (delta.blood).
     priv delta_bases: Vec<DeltaBase>
     priv next_delta_handle: u64
+    // #171: session-scoped preview handles (preview_session.blood),
+    // bound to slot/branch/generation/revision/mapping.
+    priv previews: Vec<PreviewHandleState>
+    priv next_preview_handle: u64
 }
 
 fn work_state_new() -> WorkState {
@@ -400,7 +404,8 @@ pub fn ProtocolSession.new() -> ProtocolSession {
         slots: [slot_new(1, "default")], active: 0, records: [],
         jobs: [], next_job_handle: 1, next_slot_uid: 2,
         streams: [], next_stream_handle: 1, cost: cost_counters_new(),
-        observations: [], next_observation_handle: 1, delta_bases: [], next_delta_handle: 1
+        observations: [], next_observation_handle: 1, delta_bases: [], next_delta_handle: 1,
+        previews: [], next_preview_handle: 1
     }
 }
 
@@ -648,7 +653,8 @@ fn is_session_op(method: str) -> bool {
     method == "scene.delete" || method == "branch.create" || method == "branch.list" ||
     method == "branch.checkout" || method == "branch.commit" || method == "branch.discard" ||
     is_job_op(method) || is_workflow_session_op(method) ||
-    is_candidate_op(method) || is_observation_op(method) || is_delta_op(method)
+    is_candidate_op(method) || is_observation_op(method) || is_delta_op(method) ||
+    is_preview_op(method)
 }
 
 fn session_op_mutates(method: str) -> bool {
@@ -658,7 +664,8 @@ fn session_op_mutates(method: str) -> bool {
     method != "stream.list" && method != "camera.candidate_compare" &&
     method != "observation.overview" && method != "observation.entity" &&
     method != "observation.point" && method != "observation.list" &&
-    method != "delta.read" && method != "delta.list"
+    method != "delta.read" && method != "delta.list" &&
+    method != "preview.list"
 }
 
 // Session-registry and branch operations. `slot_at` is the routed slot;
@@ -686,6 +693,9 @@ fn execute_session_op_routed(mut session: ProtocolSession, slot_at: u64, branch_
     if is_observation_op(method.clone()) {
         return execute_observation_op(mut session, slot_at, branch_at, branch_name,
             branch_explicit, scene_explicit, method, params)
+    }
+    if is_preview_op(method.clone()) {
+        return execute_preview_op(mut session, method, params)
     }
     if method == "scene.list" {
         if check_known_fields(params.clone(), []) is .Some(e) { return (.None, .Some(e)) }
@@ -834,8 +844,15 @@ fn execute_session_op_routed(mut session: ProtocolSession, slot_at: u64, branch_
             if session.slots[slot_at].active_branch is .Some(active) {
                 if active == name { session.slots[slot_at].active_branch = .None }
             }
+            let released_previews = preview_purge_branch(mut session,
+                session.slots[slot_at].uid, name.clone())
+            let released_json: Vec<Json> = []
+            for token in released_previews {
+                released_json.push(Json.Text(token.clone()))
+            }
             return (.Some(Json.Object([
                 JsonField { key: "discarded", value: Json.Text(name.clone()) }
+                JsonField { key: "released_preview_handles", value: Json.Array(released_json) }
                 JsonField { key: "revision", value: json_number(session.slots[slot_at].main.scene.revision()) }
                 JsonField { key: "generation", value: json_number(session.slots[slot_at].generation) }
             ])), .None)
@@ -893,9 +910,16 @@ fn execute_session_op_routed(mut session: ProtocolSession, slot_at: u64, branch_
             if session.slots[slot_at].active_branch is .Some(active) {
                 if active == name { session.slots[slot_at].active_branch = .None }
             }
+            let released_previews = preview_purge_branch(mut session,
+                session.slots[slot_at].uid, name.clone())
+            let released_json: Vec<Json> = []
+            for token in released_previews {
+                released_json.push(Json.Text(token.clone()))
+            }
             let after = session.slots[slot_at].clone()
             return (.Some(Json.Object([
                 JsonField { key: "committed", value: Json.Text(name.clone()) }
+                JsonField { key: "released_preview_handles", value: Json.Array(released_json) }
                 JsonField { key: "handle", value: json_number(branch.handle) }
                 JsonField { key: "generation", value: json_number(after.generation) }
                 JsonField { key: "base_revision", value: json_number(branch.base_revision) }
@@ -1013,13 +1037,81 @@ pub fn ProtocolSession.execute(mut session: ProtocolSession, method: str, params
         }
     }
     let routed = params_without(params.clone(), "scene", "branch", "idempotency_key")
+    let live_revision = session.slots[slot_at].main.scene.revision()
+    if branch_at is .Some(index) {
+        live_revision = session.slots[slot_at].branches[index].state.scene.revision()
+    }
+    // #171: observe.preview registers a session-scoped handle.
+    // ttl_ops / observation_handle are session-layer params,
+    // stripped before the scene render; a supplied observation
+    // handle must still bind this scene/branch/revision.
+    let preview_ttl = preview_default_ttl_ops()
+    let preview_obs_handle: Option<str> = .None
+    if method == "observe.preview" {
+        if routed.clone().field("ttl_ops") is .Some(v) {
+            if v.as_u64() is .Some(n) {
+                if n == 0 || n > preview_max_ttl_ops() {
+                    session.cost.operations += 1
+                    return (.None, .Some(invalid_params(
+                        "ttl_ops must be an integer 1..4096")))
+                }
+                preview_ttl = n
+            } else {
+                session.cost.operations += 1
+                return (.None, .Some(invalid_params(
+                    "ttl_ops must be an integer 1..4096")))
+            }
+        }
+        if routed.clone().field("observation_handle") is .Some(v) {
+            if v.as_text() is .Some(text) {
+                if text.len() == 0 {
+                    session.cost.operations += 1
+                    return (.None, .Some(invalid_params(
+                        "observation_handle must be a non-empty observation handle string")))
+                }
+                preview_obs_handle = .Some(text)
+            } else {
+                session.cost.operations += 1
+                return (.None, .Some(invalid_params(
+                    "observation_handle must be an observation handle string from observation.snapshot")))
+            }
+        }
+        if preview_obs_handle is .Some(obs_token) {
+            let probe = Json.Object([
+                JsonField { key: "handle", value: Json.Text(obs_token.clone()) }])
+            let found = obs_lookup(mut session, probe, slot_at,
+                branch_name.clone(), true, true)
+            if found.1 is .Some(e) {
+                session.cost.operations += 1
+                return (.None, .Some(e))
+            }
+            let obs_index = found.0 ?? 0
+            let snap = session.observations[obs_index].clone()
+            if snap.revision != live_revision {
+                session.cost.operations += 1
+                return (.None, .Some(obs_conflict(
+                    "observation ${obs_token} is bound to revision ${snap.revision}; live revision is ${live_revision}. Take a fresh observation.snapshot and preview against it")))
+            }
+        }
+        routed = params_without(routed.clone(), "ttl_ops",
+            "observation_handle", "")
+    }
+    // #171: observe.pick with a session preview handle validates
+    // provenance (unknown/expired/cross-scene/cross-branch/
+    // generation/revision) and fills omitted mapping fields.
+    if method == "observe.pick" {
+        let validated = preview_validate_pick(mut session, slot_at,
+            branch_name.clone(), live_revision, routed.clone())
+        if validated.1 is .Some(e) {
+            session.cost.operations += 1
+            return (.None, .Some(e))
+        }
+        if validated.0 is .Some(rewritten) { routed = rewritten }
+    }
     // B01 (#396): a mutation carrying an observation handle is
     // validated against the pinned binding before it applies.
+    // #171: same for a session preview handle guard.
     if mutates && !is_session_op(method.clone()) {
-        let live_revision = session.slots[slot_at].main.scene.revision()
-        if branch_at is .Some(index) {
-            live_revision = session.slots[slot_at].branches[index].state.scene.revision()
-        }
         let guarded = observation_mutation_guard(mut session, slot_at, branch_name.clone(),
             branch_explicit, live_revision, routed.clone())
         if guarded.1 is .Some(e) {
@@ -1027,6 +1119,13 @@ pub fn ProtocolSession.execute(mut session: ProtocolSession, method: str, params
             return (.None, .Some(e))
         }
         if guarded.0 is .Some(stripped) { routed = stripped }
+        let preview_guarded = preview_mutation_guard(mut session, slot_at,
+            branch_name.clone(), live_revision, routed.clone())
+        if preview_guarded.1 is .Some(e) {
+            session.cost.operations += 1
+            return (.None, .Some(e))
+        }
+        if preview_guarded.0 is .Some(stripped) { routed = stripped }
     }
     let outcome = (.None, .Some(rejected("unreachable")))
     if is_session_op(method.clone()) {
@@ -1036,6 +1135,14 @@ pub fn ProtocolSession.execute(mut session: ProtocolSession, method: str, params
         outcome = execute_on_state(mut session.slots[slot_at].branches[index].state, method.clone(), routed)
     } else {
         outcome = execute_on_state(mut session.slots[slot_at].main, method.clone(), routed)
+    }
+    // #171: register the session preview handle on success.
+    if method == "observe.preview" && outcome.1.is_none() {
+        if outcome.0 is .Some(result) {
+            outcome = (.Some(preview_register(mut session, slot_at,
+                branch_name.clone(), result, preview_ttl,
+                preview_obs_handle.clone())), .None)
+        }
     }
     session.cost.operations += 1
     if outcome.1.is_none() {

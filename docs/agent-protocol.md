@@ -205,6 +205,20 @@ protocol version 0.2:
   text under the 1 MiB line, or via `session.journal_save/load`
   file transport (atomic temp/verify/rename) and the
   `blood-engine journal save|load` CLI verbs.
+- **Session preview handles (#171)**: every `observe.preview`
+  rendered through a session registers a typed handle
+  (`blood-preview-session/1`, `preview_session.blood`) bound to
+  scene slot, branch, project generation, revision, frame/crop/
+  display mapping and an optional pinned `observation_handle`
+  (#396). Bounded at 16 handles with TTL in session operations
+  (`ttl_ops` default 256); `preview.list`/`preview.release` manage
+  them, branch discard/commit releases branch handles, and
+  `observe.pick` plus any mutation carrying `preview: {handle}`
+  reject unknown/forged/expired/cross-scene/cross-branch/
+  generation-stale/revision-stale handles before returning
+  identity or applying an edit. Handles are session state only:
+  a fresh process or journal restore starts with none. See
+  [preview-picking](preview-picking.md).
 - **Observation streaming**: `stream.open` pins a snapshot like a
   job (`kind: observe` render rows with `object_ids|depths|rgb|coverage`
   buffers, or `kind: sequence` frame manifests).
