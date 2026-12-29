@@ -79,3 +79,4 @@ view measurements), `head.inspect`, `head.expression`
   scripted tests here cannot establish original character
   creation. That acceptance item stays open.
 
+
