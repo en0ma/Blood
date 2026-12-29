@@ -389,3 +389,4 @@ instead of silently downgrading, progressive band preview
 with cancellation and exact comparison against the CPU
 reference, balanced frame partitioning with retry plans, and
 geometry/texture streaming plans. See `docs/gpu-rendering.md`.
+
