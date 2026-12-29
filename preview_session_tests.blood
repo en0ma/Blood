@@ -1,0 +1,414 @@
+namespace spatial
+
+// #171 matrix: session-scoped preview handles connecting #396
+// observation identity with #398 preview/picking — registration
+// and mapping fill, forged/fresh-process/release rejection,
+// stale pick and stale-write guard, cross-branch/cross-scene/
+// generation rejection, branch discard/commit rollback release,
+// TTL expiry and count eviction, observation-handle binding,
+// mapping mismatch, determinism and rejection matrix.
+
+fn pv1_session() -> ProtocolSession {
+    let session = ProtocolSession.new()
+    let hero = aw_exec(mut session, "object.create_box",
+        r#"{"expected_revision":0,"size":[2,2,2],"origin":[0,0,0]}"#)
+    assert hero.1 == 0 && aw_u64(hero.0.clone(), "object") == 0
+    session
+}
+
+fn pv1_preview(mut session: ProtocolSession) -> (Json, i64) {
+    aw_exec(mut session, "observe.preview",
+        r#"{"width":32,"height":32,"include_image":false}"#)
+}
+
+fn pv1_token(result: Json) -> str { aw_text(result.clone(), "preview_handle") }
+
+fn pv1_field(value: Json, key: str) -> Json {
+    if value.clone().field(key) is .Some(found) { return found }
+    Json.Null
+}
+
+test "preview registers session handle and pick fills mapping from it" {
+    let session = pv1_session()
+    let preview = pv1_preview(mut session)
+    assert preview.1 == 0
+    let token = pv1_token(preview.0.clone())
+    assert token.starts_with("prev-1-")
+    let handle = pv1_field(preview.0.clone(), "preview")
+    assert aw_text(handle.clone(), "handle") == token
+    assert aw_bool(handle.clone(), "session_scoped")
+    assert aw_text(handle.clone(), "format") == "blood-preview-session/1"
+    assert aw_text(handle.clone(), "scene") == "default"
+    assert pv1_field(handle.clone(), "branch").is_null()
+    assert aw_u64(handle.clone(), "generation") == 1
+    assert aw_u64(handle.clone(), "revision") == 1
+    assert aw_u64(handle.clone(), "ttl_ops") == 256
+    assert aw_u64(preview.0.clone(), "preview_handles") == 1
+    assert aw_u64(preview.0.clone(), "max_preview_handles") == 16
+    // Exact measured bytes after handle injection.
+    assert aw_u64(preview.0.clone(), "response_bytes") ==
+        preview.0.clone().encode().len()
+    assert session.preview_handle_count() == 1
+    assert session.revision() == 1
+    // Pick with only the handle: width/height/crop/display fill
+    // from the bound mapping.
+    let pick = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert pick.1 == 0
+    assert aw_u64(pick.0.clone(), "object") == 0
+    assert aw_text(pick.0.clone(), "state") == "hit"
+    // Bare string form is the same capability.
+    let pick2 = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[15.5,15.5],\"preview\":\"${token}\"}")
+    assert pick2.1 == 0 && aw_u64(pick2.0.clone(), "object") == 0
+    // List reports the binding.
+    let list = aw_exec(mut session, "preview.list", "{}")
+    assert list.1 == 0
+    assert aw_text(list.0.clone(), "format") == "blood-preview-session/1"
+    assert aw_u64(list.0.clone(), "preview_handles") == 1
+    if pv1_field(list.0.clone(), "handles").as_array() is .Some(items) {
+        assert items.len() == 1
+        assert aw_text(items[0].clone(), "handle") == token
+        assert aw_u64(items[0].clone(), "width") == 32
+    } else { assert false }
+}
+
+test "preview with image still registers and bytes stay bounded" {
+    let session = pv1_session()
+    let preview = aw_exec(mut session, "observe.preview",
+        r#"{"width":32,"height":32}"#)
+    assert preview.1 == 0
+    assert aw_text(preview.0.clone(), "image_format") == "png"
+    assert aw_u64(preview.0.clone(), "image_bytes") > 0
+    assert pv1_token(preview.0.clone()).starts_with("prev-1-")
+    assert aw_u64(preview.0.clone(), "response_bytes") ==
+        preview.0.clone().encode().len()
+}
+
+test "forged fresh-process and released handles reject" {
+    let session = pv1_session()
+    let preview = pv1_preview(mut session)
+    let token = pv1_token(preview.0.clone())
+    let forged = aw_exec(mut session, "observe.pick",
+        r#"{"pixel":[15.5,15.5],"preview":{"handle":"prev-99-0000000000000000"}}"#)
+    assert forged.1 == -32013
+    // A fresh session (fresh process) knows no handles.
+    let fresh = pv1_session()
+    let replay = aw_exec(mut fresh, "observe.pick",
+        "{\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert replay.1 == -32013
+    assert fresh.preview_handle_count() == 0
+    // Release frees it; later use and double release reject.
+    let released = aw_exec(mut session, "preview.release",
+        "{\"handle\":\"${token}\"}")
+    assert released.1 == 0
+    assert aw_text(released.0.clone(), "released") == token
+    assert !aw_bool(released.0.clone(), "expired")
+    assert session.preview_handle_count() == 0
+    let after = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert after.1 == -32013
+    let again = aw_exec(mut session, "preview.release",
+        "{\"handle\":\"${token}\"}")
+    assert again.1 == -32013
+}
+
+test "stale pick and stale write reject, fresh guard applies" {
+    let session = pv1_session()
+    let preview = pv1_preview(mut session)
+    let token = pv1_token(preview.0.clone())
+    // Edit guarded by the fresh handle applies exactly once.
+    let edit = aw_exec(mut session, "object.set_visible",
+        "{\"expected_revision\":1,\"object\":0,\"visible\":false,\"preview\":{\"handle\":\"${token}\"}}")
+    assert edit.1 == 0
+    assert session.revision() == 2
+    // The same handle is now revision-stale for pick and write.
+    let pick = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert pick.1 == -32014
+    let stale_write = aw_exec(mut session, "object.set_visible",
+        "{\"expected_revision\":2,\"object\":0,\"visible\":true,\"preview\":{\"handle\":\"${token}\"}}")
+    assert stale_write.1 == -32014
+    assert session.revision() == 2
+    // A stateless preview object cannot guard an edit.
+    let stateless = aw_exec(mut session, "object.set_visible",
+        r#"{"expected_revision":2,"object":0,"visible":true,"preview":{"revision":2,"width":32,"height":32}}"#)
+    assert stateless.1 == -32602
+    assert session.revision() == 2
+    // Legacy stateless pick still validates revision/mapping.
+    let legacy = aw_exec(mut session, "observe.pick",
+        r#"{"width":32,"height":32,"pixel":[15.5,15.5],"preview":{"revision":2,"width":32,"height":32,"crop":{"x":0,"y":0,"width":32,"height":32},"display_width":32,"display_height":32}}"#)
+    assert legacy.1 == 0
+}
+
+test "cross branch preview rejects and discard releases handles" {
+    let session = pv1_session()
+    let main_preview = pv1_preview(mut session)
+    let main_token = pv1_token(main_preview.0.clone())
+    let branch = aw_exec(mut session, "branch.create",
+        r#"{"name":"candidate","checkout":true}"#)
+    assert branch.1 == 0
+    // Mainline handle routed to the branch rejects.
+    let cross = aw_exec(mut session, "observe.pick",
+        "{\"branch\":\"candidate\",\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${main_token}\"}}")
+    assert cross.1 == -32014
+    // Preview on the branch, edit it guarded, then roll back by
+    // discarding: the branch handle is released with the branch.
+    let branch_preview = aw_exec(mut session, "observe.preview",
+        r#"{"branch":"candidate","width":32,"height":32,"include_image":false}"#)
+    assert branch_preview.1 == 0
+    let branch_token = pv1_token(branch_preview.0.clone())
+    assert aw_text(pv1_field(branch_preview.0.clone(), "preview"),
+        "branch") == "candidate"
+    assert session.preview_handle_count() == 2
+    let discarded = aw_exec(mut session, "branch.discard",
+        r#"{"name":"candidate"}"#)
+    assert discarded.1 == 0
+    if pv1_field(discarded.0.clone(),
+        "released_preview_handles").as_array() is .Some(items) {
+        assert items.len() == 1
+        if items[0].clone().as_text() is .Some(name) {
+            assert name == branch_token
+        } else { assert false }
+    } else { assert false }
+    assert session.preview_handle_count() == 1
+    let after = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${branch_token}\"}}")
+    assert after.1 == -32013
+    // Mainline handle survived the rollback.
+    let main_pick = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${main_token}\"}}")
+    assert main_pick.1 == 0
+}
+
+test "branch commit releases its preview handles" {
+    let session = pv1_session()
+    let branch = aw_exec(mut session, "branch.create",
+        r#"{"name":"ship","checkout":true}"#)
+    assert branch.1 == 0
+    let edit = aw_exec(mut session, "object.create_box",
+        r#"{"expected_revision":1,"size":[1,1,1],"origin":[3,0,0]}"#)
+    assert edit.1 == 0
+    let preview = aw_exec(mut session, "observe.preview",
+        r#"{"branch":"ship","width":32,"height":32,"include_image":false}"#)
+    assert preview.1 == 0
+    let token = pv1_token(preview.0.clone())
+    let committed = aw_exec(mut session, "branch.commit",
+        r#"{"name":"ship"}"#)
+    assert committed.1 == 0
+    if pv1_field(committed.0.clone(),
+        "released_preview_handles").as_array() is .Some(items) {
+        assert items.len() == 1
+    } else { assert false }
+    assert session.preview_handle_count() == 0
+    let after = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert after.1 == -32013
+}
+
+test "undo makes branch preview stale until re-preview" {
+    let session = pv1_session()
+    let branch = aw_exec(mut session, "branch.create",
+        r#"{"name":"undoable","checkout":true}"#)
+    assert branch.1 == 0
+    let preview = aw_exec(mut session, "observe.preview",
+        r#"{"branch":"undoable","width":32,"height":32,"include_image":false}"#)
+    let token = pv1_token(preview.0.clone())
+    let edit = aw_exec(mut session, "object.set_visible",
+        "{\"branch\":\"undoable\",\"expected_revision\":1,\"object\":0,\"visible\":false,\"preview\":{\"handle\":\"${token}\"}}")
+    assert edit.1 == 0
+    let undone = aw_exec(mut session, "scene.undo",
+        r#"{"branch":"undoable","expected_revision":2}"#)
+    assert undone.1 == 0
+    // Rollback moved the branch revision: old handle is stale,
+    // a fresh preview picks the restored object.
+    let stale = aw_exec(mut session, "observe.pick",
+        "{\"branch\":\"undoable\",\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert stale.1 == -32014
+    let fresh = aw_exec(mut session, "observe.preview",
+        r#"{"branch":"undoable","width":32,"height":32,"include_image":false}"#)
+    assert fresh.1 == 0
+    let fresh_token = pv1_token(fresh.0.clone())
+    let pick = aw_exec(mut session, "observe.pick",
+        "{\"branch\":\"undoable\",\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${fresh_token}\"}}")
+    assert pick.1 == 0 && aw_u64(pick.0.clone(), "object") == 0
+}
+
+test "cross scene and generation stale handles reject" {
+    let session = pv1_session()
+    let preview = pv1_preview(mut session)
+    let token = pv1_token(preview.0.clone())
+    let other = aw_exec(mut session, "scene.create",
+        r#"{"name":"other","select":true}"#)
+    assert other.1 == 0
+    let cross = aw_exec(mut session, "observe.pick",
+        "{\"scene\":\"other\",\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert cross.1 == -32014
+    let back = aw_exec(mut session, "scene.select",
+        r#"{"name":"default"}"#)
+    assert back.1 == 0
+    // Save/reopen advances generation and invalidates the handle.
+    let saved = aw_exec(mut session, "project.save", "{}")
+    assert saved.1 == 0
+    let document = pv1_field(saved.0.clone(), "document")
+    let opened = session.execute("project.open", Json.Object([
+        JsonField { key: "expected_revision", value: json_number(1) }
+        JsonField { key: "data", value: document }
+    ]))
+    assert opened.1.is_none()
+    let stale = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert stale.1 == -32014
+    assert session.preview_handle_count() == 0
+}
+
+test "ttl expiry and count eviction are bounded and reported" {
+    let session = pv1_session()
+    let preview = aw_exec(mut session, "observe.preview",
+        r#"{"width":16,"height":16,"include_image":false,"ttl_ops":2}"#)
+    assert preview.1 == 0
+    let token = pv1_token(preview.0.clone())
+    // Burn session operations past the TTL.
+    for i in 0..4 {
+        let listed = aw_exec(mut session, "preview.list", "{}")
+        assert listed.1 == 0
+    }
+    let expired = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[7.5,7.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert expired.1 == -32013 || expired.1 == -32014
+    assert session.preview_handle_count() == 0
+    // Count cap evicts oldest first and reports it.
+    let first_token = ""
+    let last_evicted: u64 = 0
+    for i in 0..17 {
+        let made = aw_exec(mut session, "observe.preview",
+            r#"{"width":16,"height":16,"include_image":false}"#)
+        assert made.1 == 0
+        if i == 0 { first_token = pv1_token(made.0.clone()) }
+        if pv1_field(made.0.clone(),
+            "evicted_preview_handles").as_array() is .Some(items) {
+            last_evicted = items.len()
+            if i == 16 {
+                assert items.len() == 1
+                if items[0].clone().as_text() is .Some(name) {
+                    assert name == first_token
+                } else { assert false }
+            }
+        }
+    }
+    assert last_evicted == 1
+    assert session.preview_handle_count() == 16
+    let evicted_pick = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[7.5,7.5],\"preview\":{\"handle\":\"${first_token}\"}}")
+    assert evicted_pick.1 == -32013
+}
+
+test "observation handle binds preview and stale observation rejects" {
+    let session = pv1_session()
+    let snap = aw_exec(mut session, "observation.snapshot",
+        r#"{"expected_revision":1,"width":32,"height":32,"object":0}"#)
+    assert snap.1 == 0
+    let obs_token = aw_text(snap.0.clone(), "handle")
+    let preview = aw_exec(mut session, "observe.preview",
+        "{\"width\":32,\"height\":32,\"include_image\":false,\"observation_handle\":\"${obs_token}\"}")
+    assert preview.1 == 0
+    assert aw_text(pv1_field(preview.0.clone(), "preview"),
+        "observation_handle") == obs_token
+    let list = aw_exec(mut session, "preview.list", "{}")
+    if pv1_field(list.0.clone(), "handles").as_array() is .Some(items) {
+        assert aw_text(items[0].clone(), "observation_handle") == obs_token
+    } else { assert false }
+    // Unknown observation handle rejects before rendering.
+    let unknown = aw_exec(mut session, "observe.preview",
+        r#"{"width":32,"height":32,"include_image":false,"observation_handle":"obs-99-0000000000000000"}"#)
+    assert unknown.1 == -32013
+    // After an edit the pinned observation no longer binds live.
+    let edit = aw_exec(mut session, "object.set_visible",
+        r#"{"expected_revision":1,"object":0,"visible":false}"#)
+    assert edit.1 == 0
+    let stale = aw_exec(mut session, "observe.preview",
+        "{\"width\":32,\"height\":32,\"include_image\":false,\"observation_handle\":\"${obs_token}\"}")
+    assert stale.1 == -32014
+    assert session.preview_handle_count() == 1
+}
+
+test "mapping mismatch against session handle rejects" {
+    let session = pv1_session()
+    let preview = aw_exec(mut session, "observe.preview",
+        r#"{"width":32,"height":32,"crop":{"x":8,"y":8,"width":16,"height":16},"display_width":64,"display_height":64,"include_image":false}"#)
+    assert preview.1 == 0
+    let token = pv1_token(preview.0.clone())
+    let wrong_width = aw_exec(mut session, "observe.pick",
+        "{\"width\":64,\"pixel\":[31.5,31.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert wrong_width.1 == -32602
+    let wrong_handle_width = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[31.5,31.5],\"preview\":{\"handle\":\"${token}\",\"width\":64}}")
+    assert wrong_handle_width.1 == -32602
+    let wrong_crop = aw_exec(mut session, "observe.pick",
+        "{\"crop\":{\"x\":0,\"y\":0,\"width\":32,\"height\":32},\"pixel\":[31.5,31.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert wrong_crop.1 == -32602
+    let wrong_display = aw_exec(mut session, "observe.pick",
+        "{\"display_width\":32,\"pixel\":[31.5,31.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert wrong_display.1 == -32602
+    // Exact bound mapping picks the center object.
+    let pick = aw_exec(mut session, "observe.pick",
+        "{\"pixel\":[31.5,31.5],\"preview\":{\"handle\":\"${token}\"}}")
+    assert pick.1 == 0 && aw_u64(pick.0.clone(), "object") == 0
+}
+
+test "preview handles are deterministic across identical sessions" {
+    let a = pv1_session()
+    let b = pv1_session()
+    let pa = pv1_preview(mut a)
+    let pb = pv1_preview(mut b)
+    assert pv1_token(pa.0.clone()) == pv1_token(pb.0.clone())
+    assert pa.0.clone().encode() == pb.0.clone().encode()
+}
+
+test "preview rejection matrix and registry surface" {
+    let session = pv1_session()
+    let bad_ttl_zero = aw_exec(mut session, "observe.preview",
+        r#"{"width":16,"height":16,"include_image":false,"ttl_ops":0}"#)
+    assert bad_ttl_zero.1 == -32602
+    let bad_ttl_big = aw_exec(mut session, "observe.preview",
+        r#"{"width":16,"height":16,"include_image":false,"ttl_ops":4097}"#)
+    assert bad_ttl_big.1 == -32602
+    let bad_ttl_type = aw_exec(mut session, "observe.preview",
+        r#"{"width":16,"height":16,"include_image":false,"ttl_ops":"soon"}"#)
+    assert bad_ttl_type.1 == -32602
+    let bad_obs_type = aw_exec(mut session, "observe.preview",
+        r#"{"width":16,"height":16,"include_image":false,"observation_handle":7}"#)
+    assert bad_obs_type.1 == -32602
+    let bad_handle_type = aw_exec(mut session, "observe.pick",
+        r#"{"pixel":[7.5,7.5],"preview":{"handle":7}}"#)
+    assert bad_handle_type.1 == -32602
+    let empty_handle = aw_exec(mut session, "observe.pick",
+        r#"{"pixel":[7.5,7.5],"preview":{"handle":""}}"#)
+    assert empty_handle.1 == -32602
+    let release_missing = aw_exec(mut session, "preview.release", "{}")
+    assert release_missing.1 == -32602
+    let release_unknown = aw_exec(mut session, "preview.release",
+        r#"{"handle":"prev-99-0000000000000000"}"#)
+    assert release_unknown.1 == -32013
+    let list_unknown_field = aw_exec(mut session, "preview.list",
+        r#"{"bogus":1}"#)
+    assert list_unknown_field.1 == -32602
+    assert session.preview_handle_count() == 0
+    // Registry/discovery/roles surface.
+    assert is_preview_op("preview.list")
+    assert is_preview_op("preview.release")
+    assert !is_preview_op("observe.preview")
+    if operation_lookup("preview.list") is .Some(found) {
+        assert !found.mutates
+    } else { assert false }
+    if operation_lookup("preview.release") is .Some(found) {
+        assert found.mutates
+    } else { assert false }
+    assert http_role_allows("reader", "preview.list")
+    assert !http_role_allows("reader", "preview.release")
+    assert http_role_allows("editor", "preview.release")
+    let discover = aw_exec(mut session, "protocol.discover",
+        r#"{"names":["preview.list","preview.release","observe.preview"]}"#)
+    assert discover.1 == 0
+    assert aw_u64(discover.0.clone(), "returned") == 3
+}
