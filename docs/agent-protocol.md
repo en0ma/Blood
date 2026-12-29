@@ -719,3 +719,17 @@ Spatial measurement (#399, `blood-measure/1`): `measure.surroundings`
 offsets/alignment, support and ground height) and `measure.ratio`
 (physical vs apparent proportions, perspective and orthographic,
 undefined ratios flagged). See `docs/measurement.md`.
+
+### B20 stage-1 proxy ride (proxy_ride.blood, #421)
+
+`blood-proxy-ride/1` is the general native proxy-ride evaluation
+behind The Cyclist stage 1 — not a shot shortcut: rolling without
+slip, geared crank/pedal rotation, authored foot/hand contact
+error and excess over a stated tolerance, lateral tracking camera
+with subject height fraction, deterministic reference-frame
+digests, and a bounded whole-sequence audit (first failure,
+framing ranges, batched-vs-per-frame task cost, no per-frame
+array). `ride.frame` evaluates one frame, `ride.sequence` the
+whole span; both read-only, defaulting to the stage-1 dimensions
+(15 s, 24 fps, 360 frames) with every dimension overridable.
+Full contract and limits: `docs/proxy-ride.md`.
