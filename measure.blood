@@ -1,0 +1,384 @@
+namespace spatial
+
+// B04/B05 spatial measurement (#399): surroundings, proportions and
+// relative placement computed in native Blood from evaluated scene
+// geometry. A client never rebuilds scene transforms and never
+// infers metric distance from pixels: physical quantities come from
+// world-space evaluated triangles, apparent quantities from the
+// calibrated RenderCamera projection (#195), and the two are always
+// reported separately with frame, units, sign, denominator, method
+// and uncertainty.
+//
+// Contract (blood-measure/1):
+// - Frame of reference: world space, right-handed, +Y up, meters.
+//   Signed quantities name their axis/direction explicitly.
+// - Method codes: 0 exact_surface (triangle-triangle closest point
+//   over evaluated faces, query.distance kernel), 1 bounds (world
+//   AABB of evaluated geometry; exact for axis extents, an upper
+//   bound for diagonal extents), 2 projected_bounds (AABB corners
+//   through the calibrated camera; exact for the bounds, not the
+//   silhouette), 3 landmark (explicit caller-supplied world points).
+// - Uncertainty is a bound in the reported unit, not a statistical
+//   estimate: exact_surface carries the contact tolerance, bounds
+//   carries half the AABB diagonal slack for non-axis measures and
+//   0 for axis extents. Undefined values are flagged, never zeroed:
+//   a zero denominator sets ratio_defined=false, a missing anchor
+//   rejects, an open surface sets open_surface=true (support and
+//   containment readings on it are surface readings, not solid).
+// - Results are bounded: at most measure_max_neighbors() witness
+//   rows, sorted by clearance then object ID, with truncation and
+//   the full candidate count reported. Witness handles are stable
+//   object/face IDs plus world witness points, so a later edit can
+//   address exactly what was measured (stale after any revision
+//   change; the report carries the revision it measured).
+
+pub fn measure_version() -> str { "blood-measure/1" }
+pub fn measure_max_neighbors() -> u64 { 16 }
+pub fn measure_max_candidates() -> u64 { 256 }
+pub fn measure_method_exact_surface() -> u64 { 0 }
+pub fn measure_method_bounds() -> u64 { 1 }
+pub fn measure_method_projected_bounds() -> u64 { 2 }
+pub fn measure_method_landmark() -> u64 { 3 }
+
+pub fn measure_method_name(method: u64) -> str {
+    if method == 0 { return "exact_surface" }
+    if method == 1 { return "bounds" }
+    if method == 2 { return "projected_bounds" }
+    if method == 3 { return "landmark" }
+    "unknown"
+}
+
+fn ms_finite(v: f64) -> bool { v.is_finite() && v.abs() < 1.0e15 }
+fn ms_finite_vec(p: Vec3) -> bool { ms_finite(p.x) && ms_finite(p.y) && ms_finite(p.z) }
+fn ms_len(p: Vec3) -> f64 { p.dot(p).sqrt() }
+
+/// One measured neighbour: exact surface clearance with witnesses,
+/// signed center offset in world meters, and axis alignment of the
+/// offset (cosine against each world axis, sign included).
+@derive(Copy)
+pub struct MeasureNeighbor {
+    pub object: u64
+    pub clearance_m: f64
+    pub intersecting: bool
+    pub witness_subject: Vec3
+    pub witness_neighbor: Vec3
+    pub face_subject: u64
+    pub face_neighbor: u64
+    /// neighbor_center - subject_center, world meters, signed.
+    pub center_offset_m: Vec3
+    pub center_distance_m: f64
+    /// Cosine of center_offset against +X/+Y/+Z (0 when coincident).
+    pub alignment: Vec3
+    /// Vertical relation of neighbor bounds to subject bounds:
+    /// signed gap neighbor_min_y - subject_max_y (positive: fully
+    /// above) and subject_min_y - neighbor_max_y (positive: fully
+    /// below). Both <= 0 means the Y intervals overlap.
+    pub gap_above_m: f64
+    pub gap_below_m: f64
+    pub open_surface: bool
+}
+
+pub struct SurroundingsReport {
+    pub revision: u64
+    pub subject: u64
+    pub subject_bounds_min: Vec3
+    pub subject_bounds_max: Vec3
+    pub subject_size_m: Vec3
+    pub subject_center_m: Vec3
+    pub subject_open_surface: bool
+    /// Signed height of subject bounds bottom above the ground
+    /// plane y = ground_y_m (negative: below it / penetrating).
+    pub ground_y_m: f64
+    pub height_above_ground_m: f64
+    /// Support reading: nearest candidate whose top is at or below
+    /// the subject bottom within support_tolerance_m and whose XZ
+    /// bounds overlap the subject XZ bounds. has_support false when
+    /// none qualifies; support_gap_m is then the smallest positive
+    /// drop to any XZ-overlapping candidate below, or -1 when no
+    /// candidate is below at all.
+    pub has_support: bool
+    pub support_object: u64
+    pub support_gap_m: f64
+    pub support_tolerance_m: f64
+    pub neighbors: Vec<MeasureNeighbor>
+    pub candidates_considered: u64
+    pub truncated: bool
+    pub method: u64
+    pub uncertainty_m: f64
+}
+
+/// Open-surface detection over evaluated triangles: an undirected
+/// edge (endpoints quantized to micrometers) used by exactly one
+/// face is a boundary edge. Bounded: above the face budget the
+/// answer is unknown, reported as open (never assumed closed).
+pub fn Scene.measure_open_surface(s: Scene, object: u64) -> bool {
+    if object >= s.object_count() || s.object_deleted(object) { return true }
+    let faces = s.evaluated_face_count(object)
+    if faces == 0 || faces > 4096 { return true }
+    let edges: Vec<(i64, i64, i64, i64, i64, i64)> = []
+    for face in 0..faces {
+        if s.world_triangle(object, face) is .Some(t) {
+            let pts: Vec<Vec3> = [t.a, t.b, t.c]
+            for e in 0..3 {
+                let p = pts[e]
+                let q = pts[(e + 1) % 3]
+                let a = ((p.x * 1000000.0).round().to_i64(), (p.y * 1000000.0).round().to_i64(), (p.z * 1000000.0).round().to_i64())
+                let b = ((q.x * 1000000.0).round().to_i64(), (q.y * 1000000.0).round().to_i64(), (q.z * 1000000.0).round().to_i64())
+                if a.0 < b.0 || (a.0 == b.0 && (a.1 < b.1 || (a.1 == b.1 && a.2 <= b.2))) {
+                    edges.push((a.0, a.1, a.2, b.0, b.1, b.2))
+                } else {
+                    edges.push((b.0, b.1, b.2, a.0, a.1, a.2))
+                }
+            }
+        } else { return true }
+    }
+    for i in 0..edges.len() {
+        let count: u64 = 0
+        for j in 0..edges.len() {
+            if edges[i].0 == edges[j].0 && edges[i].1 == edges[j].1 && edges[i].2 == edges[j].2
+                && edges[i].3 == edges[j].3 && edges[i].4 == edges[j].4 && edges[i].5 == edges[j].5 {
+                count += 1
+            }
+        }
+        if count == 1 { return true }
+    }
+    false
+}
+
+fn ms_center(b: Bounds) -> Vec3 {
+    Vec3 { x: (b.min.x + b.max.x) * 0.5, y: (b.min.y + b.max.y) * 0.5, z: (b.min.z + b.max.z) * 0.5 }
+}
+
+/// Measure a subject's surroundings. Candidates default to every
+/// other live visible object (bounded); an explicit candidate list
+/// (e.g. door, chair, ground slab resolved from semantic roles by
+/// the caller, #281) is measured exactly as given. Hidden/deleted/
+/// empty candidates are skipped and not counted. Physical readings
+/// do not depend on any camera.
+pub fn Scene.measure_surroundings(s: Scene, subject: u64, candidates: Vec<u64>, use_all: bool, ground_y_m: f64, support_tolerance_m: f64, limit: u64) -> Option<SurroundingsReport> {
+    if !ms_finite(ground_y_m) || !ms_finite(support_tolerance_m) || support_tolerance_m < 0.0 { return .None }
+    if limit == 0 || limit > measure_max_neighbors() { return .None }
+    if subject >= s.object_count() || s.object_deleted(subject) || !s.visible(subject) { return .None }
+    let sb = s.object_world_bounds(subject) ?? return .None
+    let ids: Vec<u64> = []
+    if use_all {
+        for id in 0..s.object_count() {
+            if id != subject && !s.object_deleted(id) && s.visible(id) { ids.push(id) }
+        }
+    } else {
+        if candidates.len() > measure_max_candidates() { return .None }
+        for id in candidates {
+            if id == subject { return .None }
+            ids.push(id)
+        }
+    }
+    if ids.len() > measure_max_candidates() { return .None }
+    let neighbors: Vec<MeasureNeighbor> = []
+    let considered: u64 = 0
+    let has_support = false
+    let support_object: u64 = 0
+    let support_gap: f64 = -1.0
+    let best_drop: f64 = -1.0
+    for id in ids {
+        if id >= s.object_count() || s.object_deleted(id) || !s.visible(id) { continue }
+        let nb = s.object_world_bounds(id) ?? continue
+        let dist = s.object_distance(subject, id) ?? continue
+        considered += 1
+        let offset = ms_center(nb).sub(ms_center(sb))
+        let center_distance = ms_len(offset)
+        let alignment = if center_distance > 0.0 {
+            Vec3 { x: offset.x / center_distance, y: offset.y / center_distance, z: offset.z / center_distance }
+        } else { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+        neighbors.push(MeasureNeighbor {
+            object: id
+            clearance_m: dist.distance
+            intersecting: dist.intersecting
+            witness_subject: dist.point_a
+            witness_neighbor: dist.point_b
+            face_subject: dist.face_a
+            face_neighbor: dist.face_b
+            center_offset_m: offset
+            center_distance_m: center_distance
+            alignment: alignment
+            gap_above_m: nb.min.y - sb.max.y
+            gap_below_m: sb.min.y - nb.max.y
+            open_surface: s.measure_open_surface(id)
+        })
+        // Support: candidate top at/below subject bottom, XZ overlap.
+        let xz_overlap = nb.min.x <= sb.max.x && nb.max.x >= sb.min.x && nb.min.z <= sb.max.z && nb.max.z >= sb.min.z
+        if xz_overlap && nb.max.y <= sb.min.y + support_tolerance_m {
+            let drop = sb.min.y - nb.max.y
+            if best_drop < 0.0 || drop < best_drop { best_drop = drop }
+            if drop <= support_tolerance_m && (!has_support || drop < support_gap) {
+                has_support = true
+                support_object = id
+                support_gap = drop
+            }
+        }
+    }
+    // Insertion sort by clearance, then object ID (deterministic).
+    for i in 1..neighbors.len() {
+        let j = i
+        while j > 0 && (neighbors[j].clearance_m < neighbors[j - 1].clearance_m
+            || (neighbors[j].clearance_m == neighbors[j - 1].clearance_m && neighbors[j].object < neighbors[j - 1].object)) {
+            let tmp = neighbors[j]
+            neighbors[j] = neighbors[j - 1]
+            neighbors[j - 1] = tmp
+            j -= 1
+        }
+    }
+    let truncated = neighbors.len() > limit
+    let kept: Vec<MeasureNeighbor> = []
+    for i in 0..neighbors.len() {
+        if i >= limit { break }
+        kept.push(neighbors[i])
+    }
+    .Some(SurroundingsReport {
+        revision: s.revision()
+        subject: subject
+        subject_bounds_min: sb.min
+        subject_bounds_max: sb.max
+        subject_size_m: sb.size()
+        subject_center_m: ms_center(sb)
+        subject_open_surface: s.measure_open_surface(subject)
+        ground_y_m: ground_y_m
+        height_above_ground_m: sb.min.y - ground_y_m
+        has_support: has_support
+        support_object: support_object
+        support_gap_m: if has_support { support_gap } else { best_drop }
+        support_tolerance_m: support_tolerance_m
+        neighbors: kept
+        candidates_considered: considered
+        truncated: truncated
+        method: measure_method_exact_surface()
+        uncertainty_m: 0.000000001
+    })
+}
+
+/// Physical vs apparent size of one subject under one camera.
+/// Physical height is the world Y extent of evaluated bounds
+/// (meters, camera-invariant). Apparent height is the projected
+/// bounds height in pixels (projected_bounds method). Occlusion and
+/// framing come from the #114 subject mask when a render is
+/// requested by the caller; here visibility classification is
+/// geometric: in_frame / cropped / offscreen / behind, from bounds
+/// corners, so offscreen surroundings still measure physically.
+@derive(Copy)
+pub struct SubjectMeasure {
+    pub object: u64
+    pub size_m: Vec3
+    pub center_m: Vec3
+    pub height_m: f64
+    pub diagonal_m: f64
+    pub apparent_width_px: f64
+    pub apparent_height_px: f64
+    pub center_axial_depth_m: f64
+    pub corners_in_frame: u64
+    pub cropped: bool
+    pub offscreen: bool
+    pub open_surface: bool
+}
+
+pub fn Scene.measure_subject(s: Scene, camera: RenderCamera, width: u64, height: u64, object: u64) -> Option<SubjectMeasure> {
+    let proj = s.subject_projection(camera, width, height, object) ?? return .None
+    .Some(SubjectMeasure {
+        object: object
+        size_m: proj.size
+        center_m: Vec3 { x: (proj.bounds_min.x + proj.bounds_max.x) * 0.5, y: (proj.bounds_min.y + proj.bounds_max.y) * 0.5, z: (proj.bounds_min.z + proj.bounds_max.z) * 0.5 }
+        height_m: proj.size.y
+        diagonal_m: ms_len(proj.size)
+        apparent_width_px: proj.projected_width_px
+        apparent_height_px: proj.projected_height_px
+        center_axial_depth_m: proj.center_axial_depth
+        corners_in_frame: proj.corners_in_frame
+        cropped: proj.cropped
+        offscreen: proj.corners_in_frame == 0
+        open_surface: s.measure_open_surface(object)
+    })
+}
+
+/// Ratio of two subjects: physical (height and diagonal) and
+/// apparent (projected height) reported side by side with the
+/// denominator named. ratio_defined false when the denominator is
+/// zero (flagged, values left 0). Equal apparent height with
+/// unequal physical height is the forced-perspective signature and
+/// is reported, not corrected.
+pub struct RatioReport {
+    pub revision: u64
+    pub numerator: SubjectMeasure
+    pub denominator: SubjectMeasure
+    pub physical_height_ratio: f64
+    pub physical_diagonal_ratio: f64
+    pub apparent_height_ratio: f64
+    pub ratio_defined: bool
+    pub apparent_defined: bool
+    pub equal_apparent_height: bool
+    pub projection: u64
+    pub method: u64
+    pub uncertainty_px: f64
+}
+
+pub fn Scene.measure_ratio(s: Scene, camera: RenderCamera, width: u64, height: u64, numerator: u64, denominator: u64, equal_tolerance_px: f64) -> Option<RatioReport> {
+    if numerator == denominator { return .None }
+    if !ms_finite(equal_tolerance_px) || equal_tolerance_px < 0.0 { return .None }
+    let a = s.measure_subject(camera, width, height, numerator) ?? return .None
+    let b = s.measure_subject(camera, width, height, denominator) ?? return .None
+    let ratio_defined = b.height_m > 0.0 && b.diagonal_m > 0.0
+    let apparent_defined = b.apparent_height_px > 0.0
+    .Some(RatioReport {
+        revision: s.revision()
+        numerator: a
+        denominator: b
+        physical_height_ratio: if ratio_defined { a.height_m / b.height_m } else { 0.0 }
+        physical_diagonal_ratio: if ratio_defined { a.diagonal_m / b.diagonal_m } else { 0.0 }
+        apparent_height_ratio: if apparent_defined { a.apparent_height_px / b.apparent_height_px } else { 0.0 }
+        ratio_defined: ratio_defined
+        apparent_defined: apparent_defined
+        equal_apparent_height: apparent_defined && (a.apparent_height_px - b.apparent_height_px).abs() <= equal_tolerance_px
+        projection: camera.projection
+        method: measure_method_projected_bounds()
+        uncertainty_px: 0.5
+    })
+}
+
+/// Landmark ratio: distances between explicit world landmarks
+/// (anchors resolved by the caller, e.g. from #281 roles).
+/// |a-b| / |c-d| with signed axis components of each segment.
+/// Undefined when the denominator segment has zero length.
+pub struct LandmarkRatio {
+    pub numerator_m: f64
+    pub denominator_m: f64
+    pub ratio: f64
+    pub ratio_defined: bool
+    pub numerator_delta_m: Vec3
+    pub denominator_delta_m: Vec3
+    pub method: u64
+    pub uncertainty_m: f64
+}
+
+pub fn measure_landmark_ratio(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Option<LandmarkRatio> {
+    if !ms_finite_vec(a) || !ms_finite_vec(b) || !ms_finite_vec(c) || !ms_finite_vec(d) { return .None }
+    let nd = b.sub(a)
+    let dd = d.sub(c)
+    let n = ms_len(nd)
+    let m = ms_len(dd)
+    .Some(LandmarkRatio {
+        numerator_m: n
+        denominator_m: m
+        ratio: if m > 0.0 { n / m } else { 0.0 }
+        ratio_defined: m > 0.0
+        numerator_delta_m: nd
+        denominator_delta_m: dd
+        method: measure_method_landmark()
+        uncertainty_m: 0.0
+    })
+}
+
+/// Signed clearance along a direction: project the exact witness
+/// segment onto a unit direction. Positive means the neighbour lies
+/// in the +direction half-space from the subject witness.
+pub fn measure_signed_clearance(neighbor: MeasureNeighbor, direction: Vec3) -> Option<f64> {
+    if !ms_finite_vec(direction) { return .None }
+    let unit = direction.unit() ?? return .None
+    .Some(neighbor.witness_neighbor.sub(neighbor.witness_subject).dot(unit))
+}
