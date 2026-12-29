@@ -64,3 +64,4 @@ timing remain open.
 - No collision avoidance steering — clearance conflicts are
   measured and reported for the agent to resolve.
 - Independent visual review (L6) and timing remain open.
+
