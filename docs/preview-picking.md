@@ -1,4 +1,4 @@
-# Preview images and pixel picking (B07, #398)
+# Preview images and pixel picking (B07, #398; session handles #171)
 
 An external agent can look at the scene and point at what it sees:
 
@@ -74,25 +74,59 @@ Attribution honesty:
   surface (transmission material) is ambiguous and additionally
   reports `behind_object`/`behind_face`/`behind_distance`.
 
-## Staleness and editing
+## Session handles, staleness and editing (#171)
 
-`observe.preview` returns a `preview` handle
-`{revision, width, height, crop, display_width, display_height}` plus
-the bound observation identity. Pass the handle to `observe.pick`:
-a stale revision (scene edited since the preview) rejects with
-`-32001` before any identity is returned, and dimension/crop/display
-mismatches reject as invalid params. Passing the observation identity
-as `observation` to any operation is likewise stale-checked. The
-intended loop: preview → pick → `branch.create` → edit only the picked
-object on the branch → preview/pick the branch to observe the change →
-`scene.undo` on the branch or commit. This loop is exercised end to
-end over MCP in `tools/test_agent_alpha.py` (`PreviewPickB07`).
+Every preview rendered through a session registers a typed,
+session-scoped handle (`blood-preview-session/1`): the `preview`
+object carries `{handle, session_scoped, scene, branch, generation,
+revision, width, height, crop, display_width, display_height,
+ttl_ops, observation_handle}` and the result repeats the token as
+`preview_handle`. The handle is bound to the scene slot, branch,
+project generation, revision and display mapping it was rendered
+from. At most 16 handles live in a session (oldest evicted and
+reported in `evicted_preview_handles`); each carries a TTL in
+session operations (`ttl_ops`, default 256, max 4096).
+`preview.list` reports live handles with age/TTL and sweeps expired
+ones; `preview.release` frees one explicitly. Discarding or
+committing the branch a preview was rendered on releases its
+handles — rollback closes the candidate.
 
-Limitation: the preview handle is revision-bound and stateless — it
-proves the scene has not changed since the preview, but does not pin
-an evaluated frame across edits. For pinned evidence across edits use
-`observation.snapshot` (#396, merged); picks resolve against the live
-scene at the guarded revision.
+Pass the handle to `observe.pick` as `preview: {handle}` (or the
+bare string): unknown, forged, released, evicted, expired,
+cross-scene, cross-branch, generation-stale (save/reopen) and
+revision-stale handles reject (`-32013`/`-32014`) before any
+identity is returned, and omitted width/height/crop/display fields
+fill from the bound mapping while supplied ones must match it.
+Handles are session state only — not persisted in
+`blood-project/1` or the session journal — so a fresh process or
+journal restore starts with none and old handles reject as unknown.
+
+A mutation may carry the same guard, `preview: {handle}`: the edit
+applies only while the handle still binds the routed
+scene/branch/generation at the live revision, so a repair planned
+from a preview never lands on IDs from an older observation. A
+stateless preview object cannot guard an edit. Previewing against
+pinned evidence: pass `observation_handle` from
+`observation.snapshot` (#396) and the preview validates that the
+snapshot still binds the routed scene/branch at the live revision
+and records it on the handle. The legacy stateless handle object
+(no `handle` field) still validates revision/mapping in
+`observe.pick` for compatibility, but only the session handle
+proves provenance.
+
+The intended loop: preview → pick → `branch.create` → edit only the
+picked object on the branch (guarded by the branch preview handle)
+→ preview/pick the branch to observe the change → `scene.undo` on
+the branch (the pre-edit handle goes stale; re-preview) or commit
+(branch handles release). This loop is exercised end to end over
+MCP in `tools/test_agent_alpha.py` (`PreviewPickB07`,
+`PreviewSession171`), including native image delivery, rollback,
+stale-write rejection and fresh-process handle rejection.
+
+Limitation: the handle binds identity and mapping, it does not pin
+an evaluated frame or pixels across edits. For pinned evidence
+across edits use `observation.snapshot` (#396); picks resolve
+against the live scene at the guarded revision.
 
 ## Measured bytes
 
@@ -102,3 +136,7 @@ is a few hundred bytes; a preview's text/structured metadata is
 bounded independently of image size because pixels travel once, in the
 image block. Exact figures from the alpha run are recorded in the
 #398 issue update for this slice.
+
+
+
+
