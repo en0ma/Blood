@@ -1,0 +1,704 @@
+namespace spatial
+
+// B09 temporal exception inspection (#401): inspect an animation
+// interval and return only the exceptions — contact drift,
+// penetration, clipping and discontinuities — as bounded
+// intervals with peak errors, affected IDs and review frames,
+// instead of a per-frame dump the agent must re-scan.
+//
+// Method, stated plainly: the protocol layer evaluates the
+// authored animation on a staged clone at each sampled frame and
+// hands this module evaluated world AABBs and centres. All
+// measurement, interval merging, coverage accounting, digesting
+// and changed-interval diffing is native here. AABB penetration
+// is conservative: rotated geometry can report overlap where the
+// exact surfaces clear, so a penetration interval is a review
+// prompt with a measured bound depth, not a contact proof.
+// Contact drift is only measured inside explicit declared
+// contact intervals; movement outside them is intentional by
+// declaration and never reported as drift. Sampled scans
+// (stride > 1 or missing frames) mark the unsampled frames
+// unknown: absence of an interval in a gap is not evidence of
+// absence, and coverage fields say so numerically.
+
+pub fn temporal_exceptions_version() -> str { "blood-temporal-exceptions/1" }
+
+// Exception kinds. The numeric codes are part of the protocol
+// result (kind_code) so clients can match baseline intervals
+// without parsing names.
+pub fn temporal_kind_drift() -> u64 { 0 }
+pub fn temporal_kind_penetration() -> u64 { 1 }
+pub fn temporal_kind_clipping() -> u64 { 2 }
+pub fn temporal_kind_discontinuity() -> u64 { 3 }
+pub fn temporal_kind_ground() -> u64 { 4 }
+
+pub fn temporal_kind_name(kind: u64) -> str {
+    if kind == 0 { return "contact_drift" }
+    if kind == 1 { return "penetration" }
+    if kind == 2 { return "clipping" }
+    if kind == 3 { return "discontinuity" }
+    if kind == 4 { return "ground_penetration" }
+    "unknown"
+}
+
+fn te_finite(value: f64) -> bool {
+    value.is_finite() && value.abs() < 1.0e12
+}
+
+fn te_vec_finite(v: Vec3) -> bool {
+    te_finite(v.x) && te_finite(v.y) && te_finite(v.z)
+}
+
+fn te_length(v: Vec3) -> f64 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+/// Scan configuration: rational timebase, sample stride,
+/// tolerances in metres, discontinuity thresholds (0 disables
+/// that check), optional ground plane and container, and the
+/// return budget. Budgets bound the response, never the truth:
+/// truncation is reported with the full interval count.
+@derive(Copy)
+pub struct TemporalConfig {
+    pub fps_num: u64
+    pub fps_den: u64
+    pub stride: u64
+    pub drift_tolerance_m: f64
+    pub penetration_tolerance_m: f64
+    pub clipping_tolerance_m: f64
+    /// Largest allowed centre movement per frame interval, in
+    /// metres per frame; scaled by the sampled frame gap.
+    pub max_step_m_per_frame: f64
+    /// Largest allowed velocity change, metres per frame^2.
+    pub max_velocity_change_m: f64
+    pub ground_y: Option<f64>
+    pub container: Option<Bounds>
+    pub max_intervals: u64
+}
+
+pub fn temporal_config_default() -> TemporalConfig {
+    TemporalConfig {
+        fps_num: 24,
+        fps_den: 1,
+        stride: 1,
+        drift_tolerance_m: 0.01,
+        penetration_tolerance_m: 0.001,
+        clipping_tolerance_m: 0.001,
+        max_step_m_per_frame: 0.0,
+        max_velocity_change_m: 0.0,
+        ground_y: .None,
+        container: .None,
+        max_intervals: 64,
+    }
+}
+
+pub fn temporal_config_valid(config: TemporalConfig) -> bool {
+    if config.fps_num == 0 || config.fps_den == 0 { return false }
+    if config.fps_num > 1000000 || config.fps_den > 1000000 { return false }
+    if config.stride == 0 || config.stride > 1000000 { return false }
+    if !te_finite(config.drift_tolerance_m) || config.drift_tolerance_m < 0.0 { return false }
+    if !te_finite(config.penetration_tolerance_m) || config.penetration_tolerance_m < 0.0 { return false }
+    if !te_finite(config.clipping_tolerance_m) || config.clipping_tolerance_m < 0.0 { return false }
+    if !te_finite(config.max_step_m_per_frame) || config.max_step_m_per_frame < 0.0 { return false }
+    if !te_finite(config.max_velocity_change_m) || config.max_velocity_change_m < 0.0 { return false }
+    if config.ground_y is .Some(y) {
+        if !te_finite(y) { return false }
+    }
+    if config.container is .Some(box) {
+        if !te_vec_finite(box.min) || !te_vec_finite(box.max) { return false }
+        if box.min.x > box.max.x || box.min.y > box.max.y || box.min.z > box.max.z { return false }
+    }
+    if config.max_intervals == 0 || config.max_intervals > 4096 { return false }
+    true
+}
+
+/// Exact frame time under the rational timebase. Frame times
+/// are computed from the frame index every time, never
+/// accumulated, so out-of-order access cannot drift.
+pub fn temporal_frame_seconds(config: TemporalConfig, frame: u64) -> Option<f64> {
+    if !temporal_config_valid(config) { return .None }
+    .Some(frame.to_f64() * config.fps_den.to_f64() / config.fps_num.to_f64())
+}
+
+/// One evaluated entity at one sampled frame: world AABB plus
+/// its centre, in metres.
+@derive(Copy)
+pub struct TemporalSample {
+    pub frame: u64
+    pub entity: u64
+    pub center: Vec3
+    pub bounds: Bounds
+}
+
+/// A declared contact: between start_frame and end_frame
+/// inclusive the entity's contact point (centre + offset) is
+/// expected to stay at the anchor. Outside the interval the
+/// same movement is intentional and unreported.
+@derive(Copy)
+pub struct TemporalContact {
+    pub entity: u64
+    pub anchor: Vec3
+    pub offset: Vec3
+    pub start_frame: u64
+    pub end_frame: u64
+}
+
+/// One merged exception interval. peak_error is the measured
+/// quantity in metres (drift distance, overlap depth, container
+/// excursion, step or velocity change), not the excess over
+/// tolerance; tolerances are echoed separately in the report.
+@derive(Copy)
+pub struct TemporalInterval {
+    pub kind: u64
+    pub entity: u64
+    pub other_present: bool
+    pub other: u64
+    pub start_frame: u64
+    pub end_frame: u64
+    pub peak_frame: u64
+    pub peak_error_m: f64
+    /// Sampled frames inside the interval that violated.
+    pub violating_samples: u64
+    /// True when every frame in [start, end] was sampled and
+    /// violated; false when the interval spans sampled frames
+    /// with unknown frames between them.
+    pub exhaustive_span: bool
+}
+
+pub struct TemporalReport {
+    pub intervals: Vec<TemporalInterval>
+    pub total_intervals: u64
+    pub truncated: bool
+    pub total_frames: u64
+    pub sampled_frames: u64
+    pub missed_frames: u64
+    pub unknown_gap_runs: u64
+    pub coverage_ratio: f64
+    pub exhaustive: bool
+    pub digest: u64
+}
+
+fn te_mix(acc: u64, value: u64) -> u64 {
+    let x = acc.wrapping_add(value.wrapping_add(2654435769u64))
+    x.wrapping_mul(1099511628211u64)
+}
+
+fn te_quantize(v: f64) -> u64 {
+    if !v.is_finite() { return 18446744073709551615u64 }
+    let scaled = (v + 1000000.0) * 1000000000.0
+    if scaled <= 0.0 { return 0 }
+    if scaled >= 18000000000000000000.0 { return 18000000000000000000u64 }
+    scaled.round().to_u64()
+}
+
+/// Deterministic digest over the full (untruncated) interval
+/// set plus coverage, quantized to 1e-9 m. Forward, reverse and
+/// stride-permuted evaluation of the same animation must agree;
+/// a fresh process replaying the same project must agree.
+pub fn temporal_intervals_digest(intervals: Vec<TemporalInterval>, sampled_frames: u64, missed_frames: u64) -> u64 {
+    let acc: u64 = 1469598103934665603
+    acc = te_mix(acc, intervals.len())
+    acc = te_mix(acc, sampled_frames)
+    acc = te_mix(acc, missed_frames)
+    for i in 0..intervals.len() {
+        let item = intervals[i]
+        acc = te_mix(acc, item.kind)
+        acc = te_mix(acc, item.entity)
+        acc = te_mix(acc, if item.other_present { item.other.wrapping_add(1) } else { 0 })
+        acc = te_mix(acc, item.start_frame)
+        acc = te_mix(acc, item.end_frame)
+        acc = te_mix(acc, item.peak_frame)
+        acc = te_mix(acc, te_quantize(item.peak_error_m))
+        acc = te_mix(acc, item.violating_samples)
+    }
+    acc % 9007199254740992u64
+}
+
+struct TeViolation {
+    kind: u64
+    entity: u64
+    other_present: bool
+    other: u64
+    frame: u64
+    error_m: f64
+}
+
+fn te_violation_before(a: TeViolation, b: TeViolation) -> bool {
+    if a.kind != b.kind { return a.kind < b.kind }
+    if a.entity != b.entity { return a.entity < b.entity }
+    if a.other_present != b.other_present { return !a.other_present }
+    if a.other != b.other { return a.other < b.other }
+    a.frame < b.frame
+}
+
+fn te_sort_violations(move items: Vec<TeViolation>) -> Vec<TeViolation> {
+    let i: u64 = 1
+    while i < items.len() {
+        let j = i
+        while j > 0 && te_violation_before(items[j], items[j - 1]) {
+            let tmp = items[j - 1]
+            items[j - 1] = items[j]
+            items[j] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    items
+}
+
+fn te_sort_samples(move items: Vec<TemporalSample>) -> Vec<TemporalSample> {
+    let i: u64 = 1
+    while i < items.len() {
+        let j = i
+        while j > 0 {
+            let a = items[j]
+            let b = items[j - 1]
+            let before = a.frame < b.frame || (a.frame == b.frame && a.entity < b.entity)
+            if !before { break }
+            items[j - 1] = a
+            items[j] = b
+            j -= 1
+        }
+        i += 1
+    }
+    items
+}
+
+fn te_sample_valid(sample: TemporalSample) -> bool {
+    if !te_vec_finite(sample.center) { return false }
+    if !te_vec_finite(sample.bounds.min) || !te_vec_finite(sample.bounds.max) { return false }
+    sample.bounds.min.x <= sample.bounds.max.x &&
+        sample.bounds.min.y <= sample.bounds.max.y &&
+        sample.bounds.min.z <= sample.bounds.max.z
+}
+
+/// AABB overlap depth: the smallest axis overlap, or <= 0 when
+/// separated on some axis. Touching faces give exactly 0.
+pub fn temporal_overlap_depth(a: Bounds, b: Bounds) -> f64 {
+    let ox = a.max.x.min(b.max.x) - a.min.x.max(b.min.x)
+    let oy = a.max.y.min(b.max.y) - a.min.y.max(b.min.y)
+    let oz = a.max.z.min(b.max.z) - a.min.z.max(b.min.z)
+    ox.min(oy).min(oz)
+}
+
+/// Largest excursion of bounds outside the container, or <= 0
+/// when fully inside (flush faces give exactly 0).
+pub fn temporal_container_excursion(bounds: Bounds, container: Bounds) -> f64 {
+    let low = (container.min.x - bounds.min.x)
+        .max(container.min.y - bounds.min.y)
+        .max(container.min.z - bounds.min.z)
+    let high = (bounds.max.x - container.max.x)
+        .max(bounds.max.y - container.max.y)
+        .max(bounds.max.z - container.max.z)
+    low.max(high)
+}
+
+fn te_collect_violations(samples: Vec<TemporalSample>, contacts: Vec<TemporalContact>, config: TemporalConfig) -> Vec<TeViolation> {
+    let out: Vec<TeViolation> = []
+    // Per-frame checks: drift, ground, clipping, penetration.
+    for i in 0..samples.len() {
+        let sample = samples[i]
+        for c in 0..contacts.len() {
+            let contact = contacts[c]
+            if contact.entity == sample.entity &&
+                sample.frame >= contact.start_frame &&
+                sample.frame <= contact.end_frame {
+                let point = sample.center.add(contact.offset)
+                let drift = te_length(point.sub(contact.anchor))
+                if drift > config.drift_tolerance_m {
+                    out.push(TeViolation {
+                        kind: temporal_kind_drift(), entity: sample.entity,
+                        other_present: false, other: 0,
+                        frame: sample.frame, error_m: drift,
+                    })
+                }
+            }
+        }
+        if config.ground_y is .Some(ground) {
+            let depth = ground - sample.bounds.min.y
+            if depth > config.penetration_tolerance_m {
+                out.push(TeViolation {
+                    kind: temporal_kind_ground(), entity: sample.entity,
+                    other_present: false, other: 0,
+                    frame: sample.frame, error_m: depth,
+                })
+            }
+        }
+        if config.container is .Some(container) {
+            let excursion = temporal_container_excursion(sample.bounds, container)
+            if excursion > config.clipping_tolerance_m {
+                out.push(TeViolation {
+                    kind: temporal_kind_clipping(), entity: sample.entity,
+                    other_present: false, other: 0,
+                    frame: sample.frame, error_m: excursion,
+                })
+            }
+        }
+        for j in i + 1..samples.len() {
+            let other = samples[j]
+            if other.frame != sample.frame { break }
+            if other.entity == sample.entity { continue }
+            let depth = temporal_overlap_depth(sample.bounds, other.bounds)
+            if depth > config.penetration_tolerance_m {
+                let lo = if sample.entity < other.entity { sample.entity } else { other.entity }
+                let hi = if sample.entity > other.entity { sample.entity } else { other.entity }
+                out.push(TeViolation {
+                    kind: temporal_kind_penetration(), entity: lo,
+                    other_present: true, other: hi,
+                    frame: sample.frame, error_m: depth,
+                })
+            }
+        }
+    }
+    // Discontinuity: step and velocity change between
+    // consecutive sampled frames of one entity. Thresholds
+    // scale with the sampled gap so a stride scan does not
+    // flag ordinary motion it merely sampled coarsely; the
+    // reported error stays the measured step / velocity change.
+    if config.max_step_m_per_frame > 0.0 || config.max_velocity_change_m > 0.0 {
+        for i in 0..samples.len() {
+            let sample = samples[i]
+            // Previous sampled frame of the same entity.
+            let prev: Option<TemporalSample> = .None
+            let prev2: Option<TemporalSample> = .None
+            let k = i
+            while k > 0 {
+                k -= 1
+                if samples[k].entity == sample.entity {
+                    if prev.is_none() {
+                        prev = .Some(samples[k])
+                    } else {
+                        prev2 = .Some(samples[k])
+                        break
+                    }
+                }
+            }
+            if prev is .Some(before) {
+                let gap = (sample.frame - before.frame).to_f64()
+                if gap > 0.0 {
+                    let step = te_length(sample.center.sub(before.center))
+                    let flagged = false
+                    let error = step
+                    if config.max_step_m_per_frame > 0.0 &&
+                        step > config.max_step_m_per_frame * gap {
+                        flagged = true
+                    }
+                    if config.max_velocity_change_m > 0.0 {
+                        if prev2 is .Some(earlier) {
+                            let gap2 = (before.frame - earlier.frame).to_f64()
+                            if gap2 > 0.0 {
+                                let v1 = before.center.sub(earlier.center).scale(1.0 / gap2)
+                                let v2 = sample.center.sub(before.center).scale(1.0 / gap)
+                                let change = te_length(v2.sub(v1))
+                                if change > config.max_velocity_change_m {
+                                    flagged = true
+                                    if change > error { error = change }
+                                }
+                            }
+                        }
+                    }
+                    if flagged {
+                        out.push(TeViolation {
+                            kind: temporal_kind_discontinuity(),
+                            entity: sample.entity,
+                            other_present: false, other: 0,
+                            frame: sample.frame, error_m: error,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn te_merge_violations(violations: Vec<TeViolation>, stride: u64) -> Vec<TemporalInterval> {
+    let sorted = te_sort_violations(move violations.clone())
+    let intervals: Vec<TemporalInterval> = []
+    for i in 0..sorted.len() {
+        let v = sorted[i]
+        let merged = false
+        if intervals.len() > 0 {
+            let last = intervals[intervals.len() - 1]
+            let same = last.kind == v.kind && last.entity == v.entity &&
+                last.other_present == v.other_present && last.other == v.other
+            // Adjacent sampled frames merge; a wider gap starts a
+            // new interval rather than claiming the unknown
+            // frames between two violations.
+            if same && v.frame > last.end_frame && v.frame - last.end_frame <= stride {
+                last.end_frame = v.frame
+                last.violating_samples += 1
+                if v.error_m > last.peak_error_m {
+                    last.peak_error_m = v.error_m
+                    last.peak_frame = v.frame
+                }
+                intervals[intervals.len() - 1] = last
+                merged = true
+            }
+        }
+        if !merged {
+            intervals.push(TemporalInterval {
+                kind: v.kind, entity: v.entity,
+                other_present: v.other_present, other: v.other,
+                start_frame: v.frame, end_frame: v.frame,
+                peak_frame: v.frame, peak_error_m: v.error_m,
+                violating_samples: 1, exhaustive_span: true,
+            })
+        }
+    }
+    for i in 0..intervals.len() {
+        let item = intervals[i]
+        item.exhaustive_span =
+            item.end_frame - item.start_frame + 1 == item.violating_samples
+        intervals[i] = item
+    }
+    // Present in review order: earliest first, then kind/entity.
+    let i: u64 = 1
+    while i < intervals.len() {
+        let j = i
+        while j > 0 {
+            let a = intervals[j]
+            let b = intervals[j - 1]
+            let before = a.start_frame < b.start_frame ||
+                (a.start_frame == b.start_frame && a.kind < b.kind) ||
+                (a.start_frame == b.start_frame && a.kind == b.kind &&
+                    a.entity < b.entity)
+            if !before { break }
+            intervals[j - 1] = a
+            intervals[j] = b
+            j -= 1
+        }
+        i += 1
+    }
+    intervals
+}
+
+/// Scan sampled frames in [start_frame, end_frame] and return
+/// only exception intervals plus coverage accounting. Samples
+/// may arrive in any evaluation order; they are sorted here, so
+/// forward, reverse and permuted access produce identical
+/// reports. Rejects invalid config, duplicate frame/entity
+/// samples, samples outside the range and malformed contacts
+/// instead of guessing.
+pub fn temporal_scan(samples_in: Vec<TemporalSample>, contacts: Vec<TemporalContact>, config: TemporalConfig, start_frame: u64, end_frame: u64) -> Option<TemporalReport> {
+    if !temporal_config_valid(config) { return .None }
+    if end_frame < start_frame { return .None }
+    if end_frame - start_frame + 1 > 1000000 { return .None }
+    if samples_in.len() > 262144 { return .None }
+    if contacts.len() > 4096 { return .None }
+    for c in 0..contacts.len() {
+        let contact = contacts[c]
+        if contact.end_frame < contact.start_frame { return .None }
+        if !te_vec_finite(contact.anchor) || !te_vec_finite(contact.offset) { return .None }
+    }
+    let samples = te_sort_samples(move samples_in.clone())
+    let sampled_frames: u64 = 0
+    let last_frame: Option<u64> = .None
+    for i in 0..samples.len() {
+        let sample = samples[i]
+        if !te_sample_valid(sample) { return .None }
+        if sample.frame < start_frame || sample.frame > end_frame { return .None }
+        if i > 0 && samples[i - 1].frame == sample.frame &&
+            samples[i - 1].entity == sample.entity { return .None }
+        if last_frame.is_none() || last_frame is .Some(f) && f != sample.frame {
+            sampled_frames += 1
+            last_frame = .Some(sample.frame)
+        }
+    }
+    let total_frames = end_frame - start_frame + 1
+    let missed = total_frames - sampled_frames
+    // Unknown gap runs: maximal unsampled runs inside the range.
+    let gap_runs: u64 = 0
+    let expected = start_frame
+    let seen: Option<u64> = .None
+    for i in 0..samples.len() {
+        let frame = samples[i].frame
+        if seen.is_none() || seen is .Some(f) && f != frame {
+            if frame > expected { gap_runs += 1 }
+            expected = frame + 1
+            seen = .Some(frame)
+        }
+    }
+    if expected <= end_frame { gap_runs += 1 }
+    let violations = te_collect_violations(samples, contacts, config)
+    let all = te_merge_violations(violations, config.stride)
+    let digest = temporal_intervals_digest(all.clone(), sampled_frames, missed)
+    let truncated = all.len() > config.max_intervals
+    let kept: Vec<TemporalInterval> = []
+    for i in 0..all.len() {
+        if i < config.max_intervals { kept.push(all[i]) }
+    }
+    .Some(TemporalReport {
+        intervals: kept,
+        total_intervals: all.len(),
+        truncated: truncated,
+        total_frames: total_frames,
+        sampled_frames: sampled_frames,
+        missed_frames: missed,
+        unknown_gap_runs: gap_runs,
+        coverage_ratio: sampled_frames.to_f64() / total_frames.to_f64(),
+        exhaustive: missed == 0,
+        digest: digest,
+    })
+}
+
+/// Independent exhaustive oracle: brute-force per identity and
+/// per frame run detection, sharing only the measured-quantity
+/// primitives with the scan. Tests verify the merged scan
+/// against this oracle on injected one-frame and sustained
+/// failures; it is not used to produce protocol results.
+pub fn temporal_oracle_intervals(samples_in: Vec<TemporalSample>, contacts: Vec<TemporalContact>, config: TemporalConfig, start_frame: u64, end_frame: u64) -> Option<Vec<TemporalInterval>> {
+    if !temporal_config_valid(config) { return .None }
+    if end_frame < start_frame { return .None }
+    let samples = te_sort_samples(move samples_in.clone())
+    let violations = te_collect_violations(samples, contacts, config)
+    // Collect distinct identities, then walk the frame range
+    // for each and emit maximal violating runs.
+    let identities: Vec<TeViolation> = []
+    for i in 0..violations.len() {
+        let v = violations[i]
+        let known = false
+        for j in 0..identities.len() {
+            let id = identities[j]
+            if id.kind == v.kind && id.entity == v.entity &&
+                id.other_present == v.other_present && id.other == v.other {
+                known = true
+            }
+        }
+        if !known { identities.push(v) }
+    }
+    let intervals: Vec<TemporalInterval> = []
+    for n in 0..identities.len() {
+        let id = identities[n]
+        let run_start: Option<u64> = .None
+        let run_end: u64 = 0
+        let peak_frame: u64 = 0
+        let peak: f64 = 0.0
+        let count: u64 = 0
+        let frame = start_frame
+        while frame <= end_frame {
+            let error: Option<f64> = .None
+            for i in 0..violations.len() {
+                let v = violations[i]
+                if v.kind == id.kind && v.entity == id.entity &&
+                    v.other_present == id.other_present &&
+                    v.other == id.other && v.frame == frame {
+                    error = .Some(v.error_m)
+                }
+            }
+            if error is .Some(e) {
+                if run_start.is_none() {
+                    run_start = .Some(frame)
+                    peak = e
+                    peak_frame = frame
+                    count = 0
+                }
+                run_end = frame
+                count += 1
+                if e > peak { peak = e; peak_frame = frame }
+            } else {
+                if run_start is .Some(begin) {
+                    intervals.push(TemporalInterval {
+                        kind: id.kind, entity: id.entity,
+                        other_present: id.other_present, other: id.other,
+                        start_frame: begin, end_frame: run_end,
+                        peak_frame: peak_frame, peak_error_m: peak,
+                        violating_samples: count,
+                        exhaustive_span: run_end - begin + 1 == count,
+                    })
+                    run_start = .None
+                }
+            }
+            if frame == end_frame { break }
+            frame += 1
+        }
+        if run_start is .Some(begin) {
+            intervals.push(TemporalInterval {
+                kind: id.kind, entity: id.entity,
+                other_present: id.other_present, other: id.other,
+                start_frame: begin, end_frame: run_end,
+                peak_frame: peak_frame, peak_error_m: peak,
+                violating_samples: count,
+                exhaustive_span: run_end - begin + 1 == count,
+            })
+        }
+    }
+    .Some(intervals)
+}
+
+/// One changed interval relative to a baseline scan.
+@derive(Copy)
+pub struct TemporalChange {
+    /// 0 added, 1 removed, 2 changed.
+    pub change: u64
+    pub interval: TemporalInterval
+    /// New peak minus baseline peak (0 for added/removed).
+    pub peak_delta_m: f64
+}
+
+fn te_same_identity(a: TemporalInterval, b: TemporalInterval) -> bool {
+    a.kind == b.kind && a.entity == b.entity &&
+        a.other_present == b.other_present && a.other == b.other &&
+        a.start_frame == b.start_frame && a.end_frame == b.end_frame
+}
+
+/// Diff two interval sets by identity (kind, entities, span).
+/// After an edit this returns only added, removed and
+/// peak-changed intervals; unchanged exceptions are not resent.
+pub fn temporal_interval_diff(baseline: Vec<TemporalInterval>, current: Vec<TemporalInterval>) -> Vec<TemporalChange> {
+    let changes: Vec<TemporalChange> = []
+    for i in 0..current.len() {
+        let item = current[i]
+        let matched: Option<TemporalInterval> = .None
+        for j in 0..baseline.len() {
+            if te_same_identity(baseline[j], item) { matched = .Some(baseline[j]) }
+        }
+        if matched is .Some(old) {
+            let delta = item.peak_error_m - old.peak_error_m
+            if delta.abs() > 1.0e-9 || item.peak_frame != old.peak_frame ||
+                item.violating_samples != old.violating_samples {
+                changes.push(TemporalChange {
+                    change: 2, interval: item, peak_delta_m: delta,
+                })
+            }
+        } else {
+            changes.push(TemporalChange {
+                change: 0, interval: item, peak_delta_m: 0.0,
+            })
+        }
+    }
+    for j in 0..baseline.len() {
+        let old = baseline[j]
+        let found = false
+        for i in 0..current.len() {
+            if te_same_identity(current[i], old) { found = true }
+        }
+        if !found {
+            changes.push(TemporalChange {
+                change: 1, interval: old, peak_delta_m: 0.0,
+            })
+        }
+    }
+    changes
+}
+
+/// Review-tile frames for one interval: the peak frame and its
+/// immediate neighbours, clipped to the scanned range. This is
+/// the bounded evidence set an agent renders to see a defect
+/// appear and clear without pulling the whole shot.
+pub fn temporal_review_tile_frames(peak_frame: u64, first_frame: u64, last_frame: u64) -> Vec<u64> {
+    let frames: Vec<u64> = []
+    if peak_frame < first_frame || peak_frame > last_frame { return frames }
+    if peak_frame > first_frame { frames.push(peak_frame - 1) }
+    frames.push(peak_frame)
+    if peak_frame < last_frame { frames.push(peak_frame + 1) }
+    frames
+}
+
+/// Whether a frame was actually sampled under a stride scan
+/// starting at first_frame. Unsampled review tiles are unknown,
+/// never presented as observed evidence.
+pub fn temporal_frame_observed(frame: u64, first_frame: u64, stride: u64) -> bool {
+    if stride == 0 || frame < first_frame { return false }
+    (frame - first_frame) % stride == 0
+}
