@@ -1,0 +1,1655 @@
+namespace spatial
+
+// A24 traffic, navigation and crowd simulation (#417).
+//
+// Editable directed lane and pedestrian networks: nodes, directed
+// edges (vehicle lane or pedestrian path, width, speed limit,
+// optional signal group), and agents authored by origin/destination
+// node. Routes are found in-engine (Dijkstra over kind-matching
+// edges); an agent with no route is reported unreachable and never
+// spawned, never teleported. Signals cycle per group: vehicles get
+// green then amber, pedestrians crossing that group get green only
+// after a clearance interval, so a crossing and its traffic are
+// never green together. Movement is a deterministic fixed-step
+// simulation: seeded per-agent variation (speed factor, departure
+// jitter, lateral offset, gait stride/phase) hashed from
+// (seed, agent id) only, so editing an isolated route cannot change
+// another agent's variation. Car-following and crossing conflicts
+// use oriented clearance in each agent's heading frame; the lower
+// priority agent yields (same-lane leaders are always yielded to),
+// wait-for cycles are detected as deadlocks and resolved by a
+// declared creep rule, and every collision, signal violation,
+// spawn delay, despawn and deadlock is counted explicitly.
+//
+// A vehicle can be timed to an authored cue point/time: the cue
+// planner estimates route travel time from speed limits and shifts
+// departure, then the simulation measures the actual crossing
+// error. Pedestrian feet are planted by distance-based gait phase;
+// planted-foot slip is measured from world foot positions, not
+// assumed. Detail budgets classify agents full / instanced /
+// impostor by camera distance with a hard cap on full-detail
+// agents (farthest demoted first); camera changes never move an
+// agent. Frame evaluation is a pure function of the authored
+// record, which encodes to a flat record and decodes exactly, so
+// seek, scrub and reopen reproduce the same digest.
+//
+// Honest limits: agents are oriented rectangles on a ground-plane
+// network (no lane changing, turning radius, or vehicle dynamics),
+// avoidance is braking-only, memory is a documented estimate and
+// frame cost is reported as work counters, not wall-clock time
+// (dedicated-hardware p95 stays with #169). Independent visual
+// review (L6) remains open.
+
+pub fn traffic_version() -> str { "blood-traffic/1" }
+pub fn traffic_max_agents() -> u64 { 256 }
+pub fn traffic_max_frames() -> u64 { 4096 }
+pub fn traffic_max_nodes() -> u64 { 512 }
+pub fn traffic_max_edges() -> u64 { 1024 }
+
+fn tf_finite(x: f64) -> bool { x.is_finite() && x.abs() < 1.0e12 }
+fn tf_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+fn tf_v(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+fn tf_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn tf_dist(a: Vec3, b: Vec3) -> f64 { tf_len(a.sub(b)) }
+
+fn tf_hash_unit(seed: u64, agent: u64, draw: u64) -> f64 {
+    let z = seed
+        .wrapping_add(agent.wrapping_mul(11400714819323198485u64))
+        .wrapping_add(draw.wrapping_mul(10723151780598845931u64))
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931u64)
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+
+@derive(Copy)
+pub struct TrafficSpec {
+    pub seed: u64
+    pub frames: u64
+    pub fps: f64
+    /// 0..1 scales seeded departure/speed/gait variation.
+    pub variation: f64
+    pub signal_period_s: f64
+    pub signal_green_s: f64
+    pub signal_offset_s: f64
+    pub min_gap_m: f64
+    /// Hard cap on full-detail agents in any frame.
+    pub detail_budget: u64
+    pub camera_a: Vec3
+    pub camera_b: Vec3
+    pub camera_switch_frame: u64
+    pub cue_agent: u64
+    pub cue_time_s: f64
+    pub cue_point: Vec3
+    pub deadlock_s: f64
+    // Tolerances declared before comparison (#417 acceptance).
+    pub min_clearance_m: f64
+    pub max_cue_error_s: f64
+    pub max_foot_slip_mps: f64
+}
+
+@derive(Copy)
+pub struct TrafficNode {
+    pub position: Vec3
+}
+
+@derive(Copy)
+pub struct TrafficEdge {
+    pub from_node: u64
+    pub to_node: u64
+    /// 0 vehicle lane, 1 pedestrian path.
+    pub kind: u64
+    pub width_m: f64
+    pub speed_limit_mps: f64
+    pub has_signal: bool
+    pub signal_group: u64
+}
+
+@derive(Copy)
+pub struct TrafficAgent {
+    /// 0 vehicle, 1 pedestrian.
+    pub kind: u64
+    pub origin: u64
+    pub destination: u64
+    pub depart_s: f64
+    pub cruise_mps: f64
+    pub length_m: f64
+    pub radius_m: f64
+    pub priority: u64
+}
+
+pub fn traffic_default_spec() -> TrafficSpec {
+    TrafficSpec {
+        seed: 417, frames: 361, fps: 24.0, variation: 1.0
+        signal_period_s: 16.0, signal_green_s: 8.0, signal_offset_s: 0.0
+        min_gap_m: 0.6, detail_budget: 8
+        camera_a: tf_v(-18.0, 6.0, -18.0), camera_b: tf_v(18.0, 6.0, 18.0)
+        camera_switch_frame: 180
+        cue_agent: 0, cue_time_s: 7.2, cue_point: tf_v(0.0, 0.0, -1.75)
+        deadlock_s: 3.0
+        min_clearance_m: 0.0, max_cue_error_s: 0.75, max_foot_slip_mps: 0.05
+    }
+}
+
+fn tf_edge_length(nodes: Vec<TrafficNode>, edge: TrafficEdge) -> f64 {
+    tf_dist(nodes[edge.from_node].position, nodes[edge.to_node].position)
+}
+
+pub fn traffic_valid(spec: TrafficSpec, nodes: Vec<TrafficNode>,
+    edges: Vec<TrafficEdge>, agents: Vec<TrafficAgent>) -> bool {
+    if spec.frames < 2 || spec.frames > traffic_max_frames() { return false }
+    if !tf_finite(spec.fps) || spec.fps < 1.0 || spec.fps > 240.0 { return false }
+    if !tf_finite(spec.variation) || spec.variation < 0.0 || spec.variation > 1.0 { return false }
+    if !tf_finite(spec.signal_period_s) || spec.signal_period_s < 4.0 || spec.signal_period_s > 300.0 { return false }
+    if !tf_finite(spec.signal_green_s) || spec.signal_green_s < 1.0 { return false }
+    // Pedestrians need a clearance interval and their own green.
+    if spec.signal_green_s + 2.0 >= spec.signal_period_s { return false }
+    if !tf_finite(spec.signal_offset_s) { return false }
+    if !tf_finite(spec.min_gap_m) || spec.min_gap_m < 0.0 || spec.min_gap_m > 5.0 { return false }
+    if spec.detail_budget > traffic_max_agents() { return false }
+    if !tf_finite(spec.camera_a.x) || !tf_finite(spec.camera_a.y) || !tf_finite(spec.camera_a.z) { return false }
+    if !tf_finite(spec.camera_b.x) || !tf_finite(spec.camera_b.y) || !tf_finite(spec.camera_b.z) { return false }
+    if !tf_finite(spec.cue_time_s) || spec.cue_time_s < 0.0 || spec.cue_time_s > 3600.0 { return false }
+    if !tf_finite(spec.cue_point.x) || !tf_finite(spec.cue_point.z) { return false }
+    if !tf_finite(spec.deadlock_s) || spec.deadlock_s < 0.1 || spec.deadlock_s > 60.0 { return false }
+    if !tf_finite(spec.min_clearance_m) || spec.min_clearance_m < 0.0 || spec.min_clearance_m > 5.0 { return false }
+    if !tf_finite(spec.max_cue_error_s) || spec.max_cue_error_s < 0.0 || spec.max_cue_error_s > 60.0 { return false }
+    if !tf_finite(spec.max_foot_slip_mps) || spec.max_foot_slip_mps < 0.0 || spec.max_foot_slip_mps > 5.0 { return false }
+    if nodes.len() < 2 || nodes.len() > traffic_max_nodes() { return false }
+    if edges.len() < 1 || edges.len() > traffic_max_edges() { return false }
+    if agents.len() < 1 || agents.len() > traffic_max_agents() { return false }
+    if spec.frames * agents.len() > 262144 { return false }
+    if spec.cue_agent >= agents.len() { return false }
+    let i: u64 = 0
+    while i < nodes.len() {
+        let p = nodes[i].position
+        if !tf_finite(p.x) || !tf_finite(p.y) || !tf_finite(p.z) { return false }
+        i += 1
+    }
+    i = 0
+    while i < edges.len() {
+        let e = edges[i]
+        if e.from_node >= nodes.len() || e.to_node >= nodes.len() { return false }
+        if e.from_node == e.to_node || e.kind > 1 { return false }
+        if !tf_finite(e.width_m) || e.width_m < 0.3 || e.width_m > 12.0 { return false }
+        if !tf_finite(e.speed_limit_mps) || e.speed_limit_mps < 0.5 || e.speed_limit_mps > 40.0 { return false }
+        if e.signal_group > 63 { return false }
+        if tf_edge_length(nodes, e) < 0.01 { return false }
+        i += 1
+    }
+    i = 0
+    while i < agents.len() {
+        let a = agents[i]
+        if a.kind > 1 { return false }
+        if a.origin >= nodes.len() || a.destination >= nodes.len() { return false }
+        if !tf_finite(a.depart_s) || a.depart_s < 0.0 || a.depart_s > 3600.0 { return false }
+        if !tf_finite(a.cruise_mps) || a.cruise_mps < 0.1 || a.cruise_mps > 40.0 { return false }
+        if !tf_finite(a.length_m) || a.length_m < 0.2 || a.length_m > 12.0 { return false }
+        if !tf_finite(a.radius_m) || a.radius_m < 0.1 || a.radius_m > 3.0 { return false }
+        if a.priority > 1000 { return false }
+        i += 1
+    }
+    true
+}
+
+/// Signal state for a group at time t: 0 red, 1 amber, 2 green.
+/// Vehicles: green, then 1 s amber, then red. Pedestrians crossing
+/// the same group: green only after a 1 s clearance following the
+/// vehicle amber, ending 1 s before the next vehicle green.
+pub fn traffic_signal_state(spec: TrafficSpec, group: u64, kind: u64, t: f64) -> u64 {
+    let raw = t + spec.signal_offset_s + group.to_f64() * spec.signal_period_s * 0.5
+    let phase = raw - (raw / spec.signal_period_s).floor() * spec.signal_period_s
+    if kind == 0 {
+        if phase < spec.signal_green_s { return 2 }
+        if phase < spec.signal_green_s + 1.0 { return 1 }
+        return 0
+    }
+    if phase >= spec.signal_green_s + 2.0 && phase < spec.signal_period_s - 1.0 {
+        return 2
+    }
+    0
+}
+
+/// Dijkstra route over kind-matching directed edges. Returns the
+/// edge-index route, or None when the destination is unreachable.
+pub fn traffic_route(nodes: Vec<TrafficNode>, edges: Vec<TrafficEdge>,
+    agent: TrafficAgent) -> Option<Vec<u64>> {
+    if agent.origin == agent.destination {
+        let empty: Vec<u64> = []
+        return .Some(move empty)
+    }
+    let dist: Vec<f64> = []
+    let prev_edge: Vec<i64> = []
+    let done: Vec<bool> = []
+    let i: u64 = 0
+    while i < nodes.len() {
+        dist.push(1.0e18)
+        prev_edge.push(-1)
+        done.push(false)
+        i += 1
+    }
+    dist[agent.origin] = 0.0
+    let iter: u64 = 0
+    while iter < nodes.len() {
+        let best: i64 = -1
+        let best_dist = 1.0e18
+        i = 0
+        while i < nodes.len() {
+            if !done[i] && dist[i] < best_dist {
+                best = i.to_i64()
+                best_dist = dist[i]
+            }
+            i += 1
+        }
+        if best < 0 { break }
+        let u = best.to_u64()
+        done[u] = true
+        if u == agent.destination { break }
+        let e: u64 = 0
+        while e < edges.len() {
+            let edge = edges[e]
+            if edge.from_node == u && edge.kind == agent.kind {
+                let cost = tf_edge_length(nodes, edge)
+                    / edge.speed_limit_mps.min(agent.cruise_mps)
+                if dist[u] + cost < dist[edge.to_node] {
+                    dist[edge.to_node] = dist[u] + cost
+                    prev_edge[edge.to_node] = e.to_i64()
+                }
+            }
+            e += 1
+        }
+        iter += 1
+    }
+    if dist[agent.destination] >= 1.0e17 { return .None }
+    let reversed: Vec<u64> = []
+    let at = agent.destination
+    while at != agent.origin {
+        let e = prev_edge[at]
+        if e < 0 { return .None }
+        reversed.push(e.to_u64())
+        at = edges[e.to_u64()].from_node
+        if reversed.len() > edges.len() { return .None }
+    }
+    let route: Vec<u64> = []
+    i = reversed.len()
+    while i > 0 {
+        i -= 1
+        route.push(reversed[i])
+    }
+    .Some(move route)
+}
+
+/// Default crossing network: east-west and north-south vehicle
+/// lanes (right-hand traffic), a pedestrian crossing over each
+/// road, and sidewalks. Signal group 0 = east-west, 1 = north-south.
+pub fn traffic_default_network() -> (Vec<TrafficNode>, Vec<TrafficEdge>) {
+    let pts: Vec<Vec3> = [
+        tf_v(-40.0, 0.0, -1.75), tf_v(-6.0, 0.0, -1.75),
+        tf_v(6.0, 0.0, -1.75), tf_v(40.0, 0.0, -1.75),
+        tf_v(40.0, 0.0, 1.75), tf_v(6.0, 0.0, 1.75),
+        tf_v(-6.0, 0.0, 1.75), tf_v(-40.0, 0.0, 1.75),
+        tf_v(1.75, 0.0, -40.0), tf_v(1.75, 0.0, -6.0),
+        tf_v(1.75, 0.0, 6.0), tf_v(1.75, 0.0, 40.0),
+        tf_v(-1.75, 0.0, 40.0), tf_v(-1.75, 0.0, 6.0),
+        tf_v(-1.75, 0.0, -6.0), tf_v(-1.75, 0.0, -40.0),
+        tf_v(3.5, 0.0, -7.0), tf_v(3.5, 0.0, 7.0),
+        tf_v(-7.0, 0.0, 3.5), tf_v(7.0, 0.0, 3.5),
+        tf_v(-30.0, 0.0, -7.0), tf_v(30.0, 0.0, -7.0),
+        tf_v(-30.0, 0.0, 7.0), tf_v(30.0, 0.0, 7.0),
+        tf_v(-3.5, 0.0, -7.0), tf_v(-3.5, 0.0, 7.0)
+    ]
+    let nodes: Vec<TrafficNode> = []
+    let i: u64 = 0
+    while i < pts.len() {
+        nodes.push(TrafficNode { position: pts[i] })
+        i += 1
+    }
+    // (from, to, kind, width, limit, has_signal, group)
+    let raw: Vec<(u64, u64, u64, f64, f64, bool, u64)> = [
+        (0, 1, 0, 3.5, 11.0, false, 0), (1, 2, 0, 3.5, 8.0, true, 0),
+        (2, 3, 0, 3.5, 11.0, false, 0),
+        (4, 5, 0, 3.5, 11.0, false, 0), (5, 6, 0, 3.5, 8.0, true, 0),
+        (6, 7, 0, 3.5, 11.0, false, 0),
+        (8, 9, 0, 3.5, 11.0, false, 1), (9, 10, 0, 3.5, 8.0, true, 1),
+        (10, 11, 0, 3.5, 11.0, false, 1),
+        (12, 13, 0, 3.5, 11.0, false, 1), (13, 14, 0, 3.5, 8.0, true, 1),
+        (14, 15, 0, 3.5, 11.0, false, 1),
+        (16, 17, 1, 3.0, 2.0, true, 0), (17, 16, 1, 3.0, 2.0, true, 0),
+        (18, 19, 1, 3.0, 2.0, true, 1), (19, 18, 1, 3.0, 2.0, true, 1),
+        (20, 24, 1, 2.0, 2.0, false, 0), (24, 16, 1, 3.0, 2.0, true, 1),
+        (16, 21, 1, 2.0, 2.0, false, 0), (21, 16, 1, 2.0, 2.0, false, 0),
+        (16, 24, 1, 3.0, 2.0, true, 1), (24, 20, 1, 2.0, 2.0, false, 0),
+        (17, 25, 1, 3.0, 2.0, true, 1),
+        (25, 22, 1, 2.0, 2.0, false, 0), (22, 25, 1, 2.0, 2.0, false, 0),
+        (25, 17, 1, 3.0, 2.0, true, 1), (23, 17, 1, 2.0, 2.0, false, 0),
+        (17, 23, 1, 2.0, 2.0, false, 0)
+    ]
+    let edges: Vec<TrafficEdge> = []
+    i = 0
+    while i < raw.len() {
+        let r = raw[i]
+        edges.push(TrafficEdge {
+            from_node: r.0, to_node: r.1, kind: r.2, width_m: r.3
+            speed_limit_mps: r.4, has_signal: r.5, signal_group: r.6
+        })
+        i += 1
+    }
+    (move nodes, move edges)
+}
+
+/// Default agents at three densities: 0 sparse (crossing, two
+/// vehicles, two pedestrians), 1 medium, 2 dense. Departures are
+/// staggered so queues form at signals without spawning overlap.
+pub fn traffic_default_agents(density: u64) -> Vec<TrafficAgent> {
+    let agents: Vec<TrafficAgent> = [
+        TrafficAgent { kind: 0, origin: 0, destination: 3, depart_s: 0.0, cruise_mps: 8.0, length_m: 4.4, radius_m: 0.9, priority: 50 },
+        TrafficAgent { kind: 0, origin: 8, destination: 11, depart_s: 2.0, cruise_mps: 8.0, length_m: 4.4, radius_m: 0.9, priority: 50 },
+        TrafficAgent { kind: 1, origin: 16, destination: 17, depart_s: 1.0, cruise_mps: 1.4, length_m: 0.6, radius_m: 0.3, priority: 60 },
+        TrafficAgent { kind: 1, origin: 18, destination: 19, depart_s: 3.0, cruise_mps: 1.4, length_m: 0.6, radius_m: 0.3, priority: 60 }
+    ]
+    if density == 0 { return move agents }
+    let extra_veh: Vec<(u64, u64, f64)> = [
+        (4, 7, 5.0), (12, 15, 7.0), (0, 3, 18.0), (8, 11, 20.0),
+        (4, 7, 23.0), (12, 15, 25.0), (0, 3, 34.0), (8, 11, 36.0),
+        (4, 7, 39.0), (12, 15, 41.0)
+    ]
+    let veh_count = if density == 1 { 4 } else { 10 }
+    let i: u64 = 0
+    while i < veh_count {
+        let r = extra_veh[i]
+        agents.push(TrafficAgent {
+            kind: 0, origin: r.0, destination: r.1, depart_s: r.2
+            cruise_mps: 7.5, length_m: 4.4, radius_m: 0.9, priority: 50
+        })
+        i += 1
+    }
+    let extra_ped: Vec<(u64, u64, f64)> = [
+        (17, 16, 10.0), (19, 18, 12.0), (20, 23, 4.0), (21, 22, 14.0),
+        (16, 17, 26.0), (18, 19, 28.0), (17, 16, 42.0), (19, 18, 44.0),
+        (20, 21, 8.0), (23, 22, 30.0)
+    ]
+    let ped_count = if density == 1 { 4 } else { 10 }
+    i = 0
+    while i < ped_count {
+        let r = extra_ped[i]
+        agents.push(TrafficAgent {
+            kind: 1, origin: r.0, destination: r.1, depart_s: r.2
+            cruise_mps: 1.35, length_m: 0.6, radius_m: 0.3, priority: 60
+        })
+        i += 1
+    }
+    move agents
+}
+
+pub struct TrafficAgentFrame {
+    pub frame: u64
+    pub agent: u64
+    pub kind: u64
+    /// 0 waiting, 1 active, 2 arrived/despawned, 3 unreachable.
+    pub status: u64
+    pub position: Vec3
+    pub heading_x: f64
+    pub heading_z: f64
+    pub speed_mps: f64
+    pub route_s_m: f64
+    /// 0 full, 1 instanced, 2 impostor.
+    pub detail: u64
+    pub planted_l: bool
+    pub planted_r: bool
+    pub foot_l: Vec3
+    pub foot_r: Vec3
+}
+
+pub struct TrafficFrameSummary {
+    pub frame: u64
+    pub time_s: f64
+    pub active: u64
+    pub waiting: u64
+    pub arrived: u64
+    pub unreachable: u64
+    pub full_detail: u64
+    pub instanced: u64
+    pub impostor: u64
+    pub instance_batches: u64
+    pub min_clearance_m: f64
+}
+
+pub struct TrafficAgentResult {
+    pub agent: u64
+    pub kind: u64
+    pub status: u64
+    pub route_edges: u64
+    pub route_length_m: f64
+    pub spawn_s: f64
+    pub despawn_s: f64
+    pub wait_s: f64
+    pub max_speed_mps: f64
+    pub trajectory_digest: u64
+}
+
+pub struct TrafficInterval {
+    pub code: str
+    pub start_s: f64
+    pub end_s: f64
+    pub frames: u64
+    pub peak: f64
+}
+
+pub struct TrafficReport {
+    pub rows: Vec<TrafficAgentFrame>
+    pub summaries: Vec<TrafficFrameSummary>
+    pub agents: Vec<TrafficAgentResult>
+    pub intervals: Vec<TrafficInterval>
+    pub digest: u64
+    pub detail_digest: u64
+    pub active_peak: u64
+    pub arrived: u64
+    pub unreachable: u64
+    pub despawned: u64
+    pub spawn_delayed_frames: u64
+    pub collision_pair_frames: u64
+    pub first_collision_frame: i64
+    pub first_collision_a: i64
+    pub first_collision_b: i64
+    pub min_clearance_m: f64
+    pub signal_violations: u64
+    pub first_signal_violation_frame: i64
+    pub first_signal_violation_agent: i64
+    pub amber_entries: u64
+    pub deadlock_events: u64
+    pub first_deadlock_frame: i64
+    pub first_deadlock_agent: i64
+    pub max_foot_slip_mps: f64
+    pub planted_frames: u64
+    pub max_continuity_error_m: f64
+    pub cue_crossed: bool
+    pub cue_crossing_s: f64
+    pub cue_error_s: f64
+    pub max_full_detail: u64
+    pub max_instance_batches: u64
+    pub pair_checks: u64
+    pub agent_steps: u64
+    pub work_per_frame: f64
+    pub estimated_memory_bytes: u64
+}
+
+fn tf_mix(hash: u64, value: u64) -> u64 {
+    (hash * 31 + value % 1000000007) % 1000000007
+}
+fn tf_quantize(x: f64) -> u64 {
+    let scaled = (x * 1000000.0).round()
+    if scaled >= 0.0 { return scaled.to_u64() * 2 }
+    (0.0 - scaled).to_u64() * 2 + 1
+}
+
+// Route geometry for one agent, flattened across all agents by the
+// caller: segment start/end points, cumulative start, length,
+// edge index.
+struct TfRoute {
+    starts: Vec<Vec3>
+    ends: Vec<Vec3>
+    cum: Vec<f64>
+    lens: Vec<f64>
+    edge_ids: Vec<u64>
+    total: f64
+    cue_s: f64
+}
+
+fn tf_build_route(spec: TrafficSpec, nodes: Vec<TrafficNode>,
+    edges: Vec<TrafficEdge>, route: Vec<u64>) -> TfRoute {
+    let starts: Vec<Vec3> = []
+    let ends: Vec<Vec3> = []
+    let cum: Vec<f64> = []
+    let lens: Vec<f64> = []
+    let total = 0.0
+    let i: u64 = 0
+    while i < route.len() {
+        let e = edges[route[i]]
+        let a = nodes[e.from_node].position
+        let b = nodes[e.to_node].position
+        starts.push(a)
+        ends.push(b)
+        cum.push(total)
+        let len = tf_dist(a, b)
+        lens.push(len)
+        total += len
+        i += 1
+    }
+    // Cue distance: projection of the authored cue point onto the
+    // route polyline (closest segment wins).
+    let cue_s = total * 0.5
+    let best = 1.0e18
+    i = 0
+    while i < route.len() {
+        let a = starts[i]
+        let d = ends[i].sub(a)
+        let len2 = d.dot(d)
+        let frac = tf_clamp(spec.cue_point.sub(a).dot(d) / len2, 0.0, 1.0)
+        let p = a.add(d.scale(frac))
+        let dist = tf_dist(p, spec.cue_point)
+        if dist < best {
+            best = dist
+            cue_s = cum[i] + frac * lens[i]
+        }
+        i += 1
+    }
+    TfRoute {
+        starts: move starts, ends: move ends, cum: move cum
+        lens: move lens, edge_ids: route.clone(), total: total, cue_s: cue_s
+    }
+}
+
+fn tf_route_segment(route: TfRoute, s: f64) -> u64 {
+    let i: u64 = 0
+    while i < route.lens.len() {
+        if s <= route.cum[i] + route.lens[i] || i + 1 == route.lens.len() {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+/// Position and heading at route distance s with a lateral offset
+/// that tapers to zero at segment ends, so joints cannot teleport.
+fn tf_route_pose(route: TfRoute, s: f64, lateral: f64) -> (Vec3, Vec3) {
+    if route.lens.len() == 0 {
+        return (tf_v(0.0, 0.0, 0.0), tf_v(1.0, 0.0, 0.0))
+    }
+    let seg = tf_route_segment(route, s)
+    let local = tf_clamp(s - route.cum[seg], 0.0, route.lens[seg])
+    let frac = local / route.lens[seg]
+    let a = route.starts[seg]
+    let d = route.ends[seg].sub(a)
+    let dir = d.scale(1.0 / route.lens[seg])
+    let blend = tf_clamp(local.min(route.lens[seg] - local) / 2.0, 0.0, 1.0)
+    let perp = tf_v(0.0 - dir.z, 0.0, dir.x)
+    let pos = a.add(d.scale(frac)).add(perp.scale(lateral * blend))
+    (pos, dir)
+}
+
+/// Oriented-rectangle separation between two agents. Positive is
+/// clear space, negative is overlap depth.
+fn tf_clearance(pos_a: Vec3, dir_a: Vec3, len_a: f64, wid_a: f64,
+    pos_b: Vec3, dir_b: Vec3, len_b: f64, wid_b: f64) -> f64 {
+    let delta = pos_b.sub(pos_a)
+    let sep = tf_frame_separation(delta, dir_a, len_a, wid_a, len_b, wid_b)
+    let sep_b = tf_frame_separation(delta.scale(-1.0), dir_b, len_b, wid_b, len_a, wid_a)
+    sep.max(sep_b)
+}
+
+fn tf_frame_separation(delta: Vec3, dir: Vec3, len_a: f64, wid_a: f64,
+    len_b: f64, wid_b: f64) -> f64 {
+    let perp = tf_v(0.0 - dir.z, 0.0, dir.x)
+    let dx = delta.dot(dir).abs() - (len_a + len_b) * 0.5
+    let dz = delta.dot(perp).abs() - (wid_a + wid_b) * 0.5
+    if dx < 0.0 && dz < 0.0 { return dx.max(dz) }
+    let ox = dx.max(0.0)
+    let oz = dz.max(0.0)
+    (ox * ox + oz * oz).sqrt()
+}
+
+fn tf_accel(kind: u64) -> f64 { if kind == 0 { 2.5 } else { 1.5 } }
+fn tf_brake(kind: u64) -> f64 { if kind == 0 { 4.0 } else { 3.0 } }
+
+/// Seeded variation for one agent: (speed factor, departure jitter
+/// seconds, lateral offset metres, gait stride metres, gait phase).
+/// Depends only on (seed, agent id, variation), never on other
+/// agents, so isolated route edits preserve unrelated trajectories.
+pub fn traffic_variation(spec: TrafficSpec, agent_id: u64, agent: TrafficAgent)
+    -> (f64, f64, f64, f64, f64) {
+    let v = spec.variation
+    let speed_span = if agent.kind == 0 { 0.2 } else { 0.3 }
+    let speed_factor = 1.0 + (tf_hash_unit(spec.seed, agent_id, 1) - 0.5) * speed_span * v
+    let jitter = (tf_hash_unit(spec.seed, agent_id, 2) - 0.5) * 2.0 * v
+    let lateral_span = if agent.kind == 0 { 0.3 } else { 0.9 }
+    let lateral = (tf_hash_unit(spec.seed, agent_id, 3) - 0.5) * lateral_span * v
+    let stride = 0.62 + tf_hash_unit(spec.seed, agent_id, 4) * 0.28 * v
+    let phase = tf_hash_unit(spec.seed, agent_id, 5)
+    (speed_factor, jitter, lateral, stride, phase)
+}
+
+/// Estimated travel time from route start to the cue point at
+/// authored cruise and edge limits, with a simple acceleration
+/// allowance. Used by the cue planner; the simulation then
+/// measures the true crossing.
+pub fn traffic_cue_estimate(spec: TrafficSpec, nodes: Vec<TrafficNode>,
+    edges: Vec<TrafficEdge>, agents: Vec<TrafficAgent>) -> Option<f64> {
+    if !traffic_valid(spec, nodes, edges, agents) { return .None }
+    let agent = agents[spec.cue_agent]
+    if traffic_route(nodes, edges, agent) is .Some(route) {
+        let built = tf_build_route(spec, nodes, edges, route)
+        let variation = traffic_variation(spec, spec.cue_agent, agent)
+        let cruise = agent.cruise_mps * variation.0
+        let time = 0.0
+        let remaining = built.cue_s
+        let i: u64 = 0
+        while i < built.lens.len() && remaining > 0.0 {
+            let seg_len = built.lens[i].min(remaining)
+            let limit = edges[built.edge_ids[i]].speed_limit_mps.min(cruise)
+            time += seg_len / limit
+            remaining -= seg_len
+            i += 1
+        }
+        // Acceleration from rest to cruise, roughly half the
+        // constant-speed time over the acceleration distance.
+        time += cruise / (2.0 * tf_accel(agent.kind))
+        return .Some(time)
+    }
+    .None
+}
+
+/// Run the deterministic fixed-step simulation. Pure function of
+/// the authored record: seek/scrub order and camera choice cannot
+/// change trajectories (detail is digested separately).
+pub fn traffic_simulate(spec: TrafficSpec, nodes: Vec<TrafficNode>,
+    edges: Vec<TrafficEdge>, agents: Vec<TrafficAgent>) -> Option<TrafficReport> {
+    if !traffic_valid(spec, nodes, edges, agents) { return .None }
+    let n = agents.len()
+    let dt = 1.0 / spec.fps
+    // Flatten routes.
+    let seg_starts: Vec<Vec3> = []
+    let seg_ends: Vec<Vec3> = []
+    let seg_cum: Vec<f64> = []
+    let seg_lens: Vec<f64> = []
+    let seg_edge: Vec<u64> = []
+    let route_offset: Vec<u64> = []
+    let route_count: Vec<u64> = []
+    let route_total: Vec<f64> = []
+    let route_cue_s: Vec<f64> = []
+    let reachable: Vec<bool> = []
+    let i: u64 = 0
+    while i < n {
+        route_offset.push(seg_starts.len())
+        if traffic_route(nodes, edges, agents[i]) is .Some(route) {
+            let built = tf_build_route(spec, nodes, edges, route)
+            route_count.push(built.lens.len())
+            route_total.push(built.total)
+            route_cue_s.push(built.cue_s)
+            reachable.push(true)
+            let k: u64 = 0
+            while k < built.lens.len() {
+                seg_starts.push(built.starts[k])
+                seg_ends.push(built.ends[k])
+                seg_cum.push(built.cum[k])
+                seg_lens.push(built.lens[k])
+                seg_edge.push(built.edge_ids[k])
+                k += 1
+            }
+        } else {
+            route_count.push(0)
+            route_total.push(0.0)
+            route_cue_s.push(0.0)
+            reachable.push(false)
+        }
+        i += 1
+    }
+    // Per-agent seeded variation and state.
+    let speed_factor: Vec<f64> = []
+    let depart_at: Vec<f64> = []
+    let lateral: Vec<f64> = []
+    let stride: Vec<f64> = []
+    let gait_phase0: Vec<f64> = []
+    let status: Vec<u64> = []
+    let route_s: Vec<f64> = []
+    let speed: Vec<f64> = []
+    let spawn_s: Vec<f64> = []
+    let despawn_s: Vec<f64> = []
+    let wait_s: Vec<f64> = []
+    let max_speed: Vec<f64> = []
+    let traj_digest: Vec<u64> = []
+    i = 0
+    while i < n {
+        let variation = traffic_variation(spec, i, agents[i])
+        speed_factor.push(variation.0)
+        depart_at.push((agents[i].depart_s + variation.1).max(0.0))
+        lateral.push(variation.2)
+        stride.push(variation.3)
+        gait_phase0.push(variation.4)
+        status.push(if reachable[i] { 0 } else { 3 })
+        route_s.push(0.0)
+        speed.push(0.0)
+        spawn_s.push(-1.0)
+        despawn_s.push(-1.0)
+        wait_s.push(0.0)
+        max_speed.push(0.0)
+        traj_digest.push(17 + i)
+        i += 1
+    }
+    let rows: Vec<TrafficAgentFrame> = []
+    let summaries: Vec<TrafficFrameSummary> = []
+    let deadlock_frame: Vec<bool> = []
+    let digest: u64 = 23
+    let detail_digest: u64 = 29
+    let active_peak: u64 = 0
+    let spawn_delayed: u64 = 0
+    let collision_pair_frames: u64 = 0
+    let first_collision_frame: i64 = -1
+    let first_collision_a: i64 = -1
+    let first_collision_b: i64 = -1
+    let min_clearance = 1.0e12
+    let signal_violations: u64 = 0
+    let first_signal_frame: i64 = -1
+    let first_signal_agent: i64 = -1
+    let amber_entries: u64 = 0
+    let deadlock_events: u64 = 0
+    let first_deadlock_frame: i64 = -1
+    let first_deadlock_agent: i64 = -1
+    let cycle_since: f64 = -1.0
+    let cycle_counted = false
+    let max_foot_slip = 0.0
+    let planted_frames: u64 = 0
+    let max_continuity = 0.0
+    let cue_crossed = false
+    let cue_crossing = -1.0
+    let max_full: u64 = 0
+    let max_batches: u64 = 0
+    let pair_checks: u64 = 0
+    let agent_steps: u64 = 0
+    let prev_pos: Vec<Vec3> = []
+    let prev_speed: Vec<f64> = []
+    let prev_foot_l: Vec<Vec3> = []
+    let prev_foot_r: Vec<Vec3> = []
+    let prev_planted_l: Vec<bool> = []
+    let prev_planted_r: Vec<bool> = []
+    let prev_status: Vec<u64> = []
+    i = 0
+    while i < n {
+        prev_pos.push(nodes[agents[i].origin].position)
+        prev_speed.push(0.0)
+        prev_foot_l.push(nodes[agents[i].origin].position)
+        prev_foot_r.push(nodes[agents[i].origin].position)
+        prev_planted_l.push(false)
+        prev_planted_r.push(false)
+        prev_status.push(9)
+        i += 1
+    }
+    let blocked_by: Vec<i64> = []
+    let target_speed: Vec<f64> = []
+    let desired_speed: Vec<f64> = []
+    i = 0
+    while i < n {
+        blocked_by.push(-1)
+        target_speed.push(0.0)
+        desired_speed.push(0.0)
+        i += 1
+    }
+
+    let frame: u64 = 0
+    while frame < spec.frames {
+        let t = frame.to_f64() * dt
+        // Spawn due agents unless the spawn point is occupied.
+        i = 0
+        while i < n {
+            if status[i] == 0 && t >= depart_at[i] {
+                let pose = tf_flat_pose(seg_starts, seg_ends, seg_cum, seg_lens,
+                    route_offset[i], route_count[i], 0.0, lateral[i],
+                    nodes[agents[i].origin].position)
+                let occupied = false
+                let j: u64 = 0
+                while j < n {
+                    if j != i && status[j] == 1 {
+                        let other = tf_agent_pose(seg_starts, seg_ends, seg_cum,
+                            seg_lens, route_offset, route_count, route_s,
+                            lateral, agents, nodes, j)
+                        let clear = tf_clearance(pose.0, pose.1, agents[i].length_m,
+                            agents[i].radius_m * 2.0, other.0, other.1,
+                            agents[j].length_m, agents[j].radius_m * 2.0)
+                        if clear < spec.min_gap_m { occupied = true }
+                    }
+                    j += 1
+                }
+                if occupied {
+                    spawn_delayed += 1
+                } else if route_total[i] <= 0.0 {
+                    status[i] = 2
+                    spawn_s[i] = t
+                    despawn_s[i] = t
+                } else {
+                    status[i] = 1
+                    spawn_s[i] = t
+                }
+            }
+            i += 1
+        }
+        // Poses for every agent this frame.
+        let poses: Vec<Vec3> = []
+        let dirs: Vec<Vec3> = []
+        let body_lateral: Vec<f64> = []
+        i = 0
+        while i < n {
+            let pose = tf_agent_pose(seg_starts, seg_ends, seg_cum, seg_lens,
+                route_offset, route_count, route_s, lateral, agents, nodes, i)
+            poses.push(pose.0)
+            dirs.push(pose.1)
+            body_lateral.push(pose.2)
+            i += 1
+        }
+        // Detail classification with a hard full-detail budget:
+        // farthest full candidates are demoted to instanced first.
+        let camera = if frame < spec.camera_switch_frame { spec.camera_a } else { spec.camera_b }
+        let detail: Vec<u64> = []
+        let cam_dist: Vec<f64> = []
+        i = 0
+        while i < n {
+            let d = tf_dist(poses[i], camera)
+            cam_dist.push(d)
+            if status[i] != 1 { detail.push(2) }
+            else if d < 30.0 { detail.push(0) }
+            else if d < 90.0 { detail.push(1) }
+            else { detail.push(2) }
+            i += 1
+        }
+        let full_count: u64 = 0
+        i = 0
+        while i < n {
+            if detail[i] == 0 { full_count += 1 }
+            i += 1
+        }
+        while full_count > spec.detail_budget {
+            let farthest: i64 = -1
+            let far_dist = -1.0
+            i = 0
+            while i < n {
+                if detail[i] == 0 && cam_dist[i] > far_dist {
+                    far_dist = cam_dist[i]
+                    farthest = i.to_i64()
+                }
+                i += 1
+            }
+            if farthest < 0 { break }
+            detail[farthest.to_u64()] = 1
+            full_count -= 1
+        }
+        // Pairwise clearance among active agents.
+        let frame_min_clear = 1.0e12
+        i = 0
+        while i < n {
+            if status[i] == 1 {
+                let j = i + 1
+                while j < n {
+                    if status[j] == 1 {
+                        pair_checks += 1
+                        let clear = tf_clearance(poses[i], dirs[i],
+                            agents[i].length_m, agents[i].radius_m * 2.0,
+                            poses[j], dirs[j], agents[j].length_m,
+                            agents[j].radius_m * 2.0)
+                        if clear < frame_min_clear { frame_min_clear = clear }
+                        if clear < 0.0 {
+                            collision_pair_frames += 1
+                            if first_collision_frame < 0 {
+                                first_collision_frame = frame.to_i64()
+                                first_collision_a = i.to_i64()
+                                first_collision_b = j.to_i64()
+                            }
+                        }
+                    }
+                    j += 1
+                }
+            }
+            i += 1
+        }
+        if frame_min_clear < min_clearance { min_clearance = frame_min_clear }
+        // Rows, gait, continuity, digests.
+        let counts: Vec<u64> = [0, 0, 0, 0]
+        let detail_counts: Vec<u64> = [0, 0, 0]
+        let batch_keys: Vec<u64> = []
+        i = 0
+        while i < n {
+            counts[status[i]] += 1
+            if status[i] == 1 {
+                detail_counts[detail[i]] += 1
+                let key = agents[i].kind * 3 + detail[i]
+                let seen = false
+                let b: u64 = 0
+                while b < batch_keys.len() {
+                    if batch_keys[b] == key { seen = true }
+                    b += 1
+                }
+                if !seen { batch_keys.push(key) }
+            }
+            let feet = tf_feet(agents[i], poses[i], dirs[i], route_s[i],
+                stride[i], gait_phase0[i], status[i] == 1, body_lateral[i])
+            if agents[i].kind == 1 && status[i] == 1 {
+                if feet.2 || feet.3 { planted_frames += 1 }
+                if frame > 0 && prev_status[i] == 1 {
+                    if feet.2 && prev_planted_l[i] {
+                        let slip = tf_dist(feet.0, prev_foot_l[i]) / dt
+                        if slip > max_foot_slip { max_foot_slip = slip }
+                    }
+                    if feet.3 && prev_planted_r[i] {
+                        let slip = tf_dist(feet.1, prev_foot_r[i]) / dt
+                        if slip > max_foot_slip { max_foot_slip = slip }
+                    }
+                }
+            }
+            if frame > 0 && prev_status[i] == 1 && status[i] == 1 {
+                let moved = tf_dist(poses[i], prev_pos[i])
+                let allowed = prev_speed[i].max(speed[i]) * dt + 0.02
+                if moved - allowed > max_continuity {
+                    max_continuity = moved - allowed
+                }
+            }
+            rows.push(TrafficAgentFrame {
+                frame: frame, agent: i, kind: agents[i].kind
+                status: status[i], position: poses[i]
+                heading_x: dirs[i].x, heading_z: dirs[i].z
+                speed_mps: speed[i], route_s_m: route_s[i]
+                detail: detail[i], planted_l: feet.2, planted_r: feet.3
+                foot_l: feet.0, foot_r: feet.1
+            })
+            digest = tf_mix(digest, tf_quantize(poses[i].x))
+            digest = tf_mix(digest, tf_quantize(poses[i].z))
+            digest = tf_mix(digest, tf_quantize(speed[i]))
+            digest = tf_mix(digest, status[i] * 4 + agents[i].kind)
+            detail_digest = tf_mix(detail_digest, detail[i] * 256 + i)
+            traj_digest[i] = tf_mix(traj_digest[i], tf_quantize(poses[i].x))
+            traj_digest[i] = tf_mix(traj_digest[i], tf_quantize(poses[i].z))
+            traj_digest[i] = tf_mix(traj_digest[i], status[i])
+            prev_pos[i] = poses[i]
+            prev_speed[i] = speed[i]
+            prev_foot_l[i] = feet.0
+            prev_foot_r[i] = feet.1
+            prev_planted_l[i] = feet.2
+            prev_planted_r[i] = feet.3
+            prev_status[i] = status[i]
+            i += 1
+        }
+        if counts[1] > active_peak { active_peak = counts[1] }
+        if detail_counts[0] > max_full { max_full = detail_counts[0] }
+        if batch_keys.len() > max_batches { max_batches = batch_keys.len() }
+        summaries.push(TrafficFrameSummary {
+            frame: frame, time_s: t, active: counts[1], waiting: counts[0]
+            arrived: counts[2], unreachable: counts[3]
+            full_detail: detail_counts[0], instanced: detail_counts[1]
+            impostor: detail_counts[2], instance_batches: batch_keys.len()
+            min_clearance_m: if frame_min_clear > 1.0e11 { 999.0 } else { frame_min_clear }
+        })
+        deadlock_frame.push(false)
+        if frame + 1 >= spec.frames { break }
+        // --- Step to next frame -------------------------------------
+        i = 0
+        while i < n {
+            blocked_by[i] = -1
+            target_speed[i] = 0.0
+            desired_speed[i] = 0.0
+            if status[i] == 1 {
+                agent_steps += 1
+                let seg = tf_flat_segment(seg_cum, seg_lens, route_offset[i],
+                    route_count[i], route_s[i])
+                let edge = edges[seg_edge[route_offset[i] + seg]]
+                let desired = (agents[i].cruise_mps * speed_factor[i])
+                    .min(edge.speed_limit_mps)
+                desired_speed[i] = desired
+                let target = desired
+                // Ease into the destination so despawn is reached.
+                let remaining = route_total[i] - route_s[i]
+                let end_allowed = 0.3 + (2.0 * tf_brake(agents[i].kind) * remaining.max(0.0)).sqrt()
+                if end_allowed < target { target = end_allowed }
+                // Signal stop lines ahead (including a signal edge
+                // the agent is just entering from its start node).
+                let k: u64 = 0
+                while k < route_count[i] {
+                    let e = edges[seg_edge[route_offset[i] + k]]
+                    if e.has_signal {
+                        let line = seg_cum[route_offset[i] + k]
+                        if route_s[i] <= line + 0.01 {
+                            let state = traffic_signal_state(spec, e.signal_group,
+                                agents[i].kind, t)
+                            // Brake for amber too when stopping is
+                            // feasible; too close to stop, proceed
+                            // and the amber entry is counted.
+                            let stop_dist = line - agents[i].length_m * 0.5
+                                - 0.3 - route_s[i]
+                            let can_stop = stop_dist
+                                > speed[i] * speed[i]
+                                    / (2.0 * tf_brake(agents[i].kind))
+                            if state == 0 || (state == 1 && can_stop) {
+                                let stop_center = line - agents[i].length_m * 0.5 - 0.3
+                                let dist = stop_center - route_s[i]
+                                let braking = desired * desired
+                                    / tf_brake(agents[i].kind)
+                                    + desired * 2.0 + 2.0
+                                if dist < braking {
+                                    let allowed = (tf_brake(agents[i].kind)
+                                        * dist.max(0.0)).sqrt()
+                                    if allowed < target {
+                                        target = allowed
+                                        blocked_by[i] = -2
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                // Car-following and crossing conflicts.
+                let perp = tf_v(0.0 - dirs[i].z, 0.0, dirs[i].x)
+                let j: u64 = 0
+                while j < n {
+                    if j != i && status[j] == 1 {
+                        pair_checks += 1
+                        let delta = poses[j].sub(poses[i])
+                        let gap = delta.dot(dirs[i])
+                            - (agents[i].length_m + agents[j].length_m) * 0.5
+                        let lateral_gap = delta.dot(perp).abs()
+                            - (agents[i].radius_m + agents[j].radius_m)
+                        let braking = desired * desired
+                            / (2.0 * tf_brake(agents[i].kind)) + desired * 2.0
+                            + spec.min_gap_m + 1.0
+                        // Conflict if the other agent is in my
+                        // lane, or moving laterally into it (a
+                        // pedestrian entering a crosswalk). An
+                        // agent merely beside the lane, moving
+                        // parallel, does not block it.
+                        let lat = delta.dot(perp)
+                        let other_lat_vel = dirs[j].scale(speed[j]).dot(perp)
+                        let entering = lateral_gap < 0.8
+                            && lat * other_lat_vel < 0.0
+                            && other_lat_vel.abs() > 0.2
+                        // Pedestrians pass each other laterally
+                        // instead of stopping face to face.
+                        if agents[i].kind == 1 && agents[j].kind == 1
+                            && dirs[i].dot(dirs[j]) < -0.5 && gap < 3.0
+                            && gap > -1.0 && lateral_gap < 0.7 {
+                            let away = if lat >= 0.0 { -1.0 } else { 1.0 }
+                            lateral[i] = tf_clamp(
+                                lateral[i] + away * 0.6 * dt, -0.9, 0.9)
+                        }
+                        if gap > 0.0 - (agents[i].length_m + agents[j].length_m) && gap < braking && (lateral_gap < 0.05 || entering) {
+                            let seg_j = tf_flat_segment(seg_cum, seg_lens,
+                                route_offset[j], route_count[j], route_s[j])
+                            let same_lane = seg_edge[route_offset[i] + seg]
+                                == seg_edge[route_offset[j] + seg_j]
+                                && dirs[i].dot(dirs[j]) > 0.9
+                            let yields = same_lane
+                                || dirs[i].dot(dirs[j]) < -0.5
+                                || agents[j].priority > agents[i].priority
+                                || (agents[j].priority == agents[i].priority && j < i)
+                                || (speed[j] < 0.05 && gap < spec.min_gap_m + 0.3)
+                            if yields {
+                                let other_along = dirs[j].dot(dirs[i]) * speed[j]
+                                // Conservative curve: half brake
+                                // capacity and half leader speed, so
+                                // closing speed cannot overshoot
+                                // into the agent ahead.
+                                let allowed = other_along * 0.8
+                                    + (1.2 * tf_brake(agents[i].kind)
+                                        * (gap - spec.min_gap_m).max(0.0)).sqrt()
+                                if allowed < target {
+                                    target = allowed
+                                    blocked_by[i] = j.to_i64()
+                                }
+                            }
+                        }
+                    }
+                    j += 1
+                }
+                target_speed[i] = target
+                if speed[i] < 0.05 && desired > 0.5 && target < desired - 0.01 {
+                    wait_s[i] += dt
+                }
+            }
+            i += 1
+        }
+        // Deadlock: wait-for cycles among stopped active agents.
+        let in_cycle: Vec<bool> = []
+        i = 0
+        while i < n {
+            in_cycle.push(false)
+            i += 1
+        }
+        i = 0
+        while i < n {
+            if status[i] == 1 && blocked_by[i] >= 0 && speed[i] < 0.1 {
+                let at = blocked_by[i]
+                let hops: u64 = 0
+                while at >= 0 && hops <= n {
+                    if at.to_u64() == i {
+                        in_cycle[i] = true
+                        break
+                    }
+                    let next = blocked_by[at.to_u64()]
+                    if status[at.to_u64()] != 1 || speed[at.to_u64()] >= 0.1 {
+                        break
+                    }
+                    at = next
+                    hops += 1
+                }
+            }
+            i += 1
+        }
+        let any_cycle = false
+        i = 0
+        while i < n {
+            if in_cycle[i] { any_cycle = true }
+            i += 1
+        }
+        deadlock_frame[frame] = any_cycle
+        if any_cycle {
+            if cycle_since < 0.0 {
+                cycle_since = t
+                cycle_counted = false
+            }
+            if !cycle_counted && t - cycle_since >= spec.deadlock_s {
+                deadlock_events += 1
+                cycle_counted = true
+                if first_deadlock_frame < 0 {
+                    first_deadlock_frame = frame.to_i64()
+                    let c: u64 = 0
+                    while c < n {
+                        if in_cycle[c] && first_deadlock_agent < 0 {
+                            first_deadlock_agent = c.to_i64()
+                        }
+                        c += 1
+                    }
+                }
+            }
+        } else {
+            cycle_since = -1.0
+            cycle_counted = false
+        }
+        // Integrate.
+        i = 0
+        while i < n {
+            if status[i] == 1 {
+                let dv = tf_clamp(target_speed[i] - speed[i],
+                    0.0 - tf_brake(agents[i].kind) * dt,
+                    tf_accel(agents[i].kind) * dt)
+                speed[i] += dv
+                if speed[i] < 0.0 { speed[i] = 0.0 }
+                if speed[i] > max_speed[i] { max_speed[i] = speed[i] }
+                let before = route_s[i]
+                let after = before + speed[i] * dt
+                // Signal entries crossed this step.
+                let k: u64 = 0
+                while k < route_count[i] {
+                    let e = edges[seg_edge[route_offset[i] + k]]
+                    let line = seg_cum[route_offset[i] + k]
+                    if e.has_signal && before < line && after >= line {
+                        let state = traffic_signal_state(spec, e.signal_group,
+                            agents[i].kind, t + dt)
+                        if state == 0 {
+                            signal_violations += 1
+                            if first_signal_frame < 0 {
+                                first_signal_frame = frame.to_i64()
+                                first_signal_agent = i.to_i64()
+                            }
+                        }
+                        if state == 1 { amber_entries += 1 }
+                    }
+                    k += 1
+                }
+                if i == spec.cue_agent && !cue_crossed
+                    && before < route_cue_s[i] && after >= route_cue_s[i]
+                    && after > before {
+                    cue_crossed = true
+                    cue_crossing = t + dt * (route_cue_s[i] - before) / (after - before)
+                }
+                if after >= route_total[i] {
+                    if speed[i] > 0.0 {
+                        despawn_s[i] = t + dt * (route_total[i] - before)
+                            / (after - before)
+                    } else {
+                        despawn_s[i] = t + dt
+                    }
+                    route_s[i] = route_total[i]
+                    speed[i] = 0.0
+                    status[i] = 2
+                } else {
+                    route_s[i] = after
+                }
+            }
+            i += 1
+        }
+        frame += 1
+    }
+    // Intervals from summaries and deadlock frames.
+    let intervals: Vec<TrafficInterval> = []
+    tf_push_intervals(mut intervals, summaries, 0, spec)
+    tf_push_intervals(mut intervals, summaries, 1, spec)
+    let run_start: f64 = -1.0
+    let run_frames: u64 = 0
+    frame = 0
+    while frame < deadlock_frame.len() {
+        if deadlock_frame[frame] {
+            if run_start < 0.0 { run_start = frame.to_f64() * dt; run_frames = 0 }
+            run_frames += 1
+        } else if run_start >= 0.0 {
+            intervals.push(TrafficInterval {
+                code: "deadlock", start_s: run_start
+                end_s: frame.to_f64() * dt, frames: run_frames, peak: 1.0
+            })
+            run_start = -1.0
+        }
+        frame += 1
+    }
+    if run_start >= 0.0 {
+        intervals.push(TrafficInterval {
+            code: "deadlock", start_s: run_start
+            end_s: deadlock_frame.len().to_f64() * dt, frames: run_frames
+            peak: 1.0
+        })
+    }
+    let cue_error = if cue_crossed {
+        cue_crossing - spec.cue_time_s
+    } else {
+        (spec.frames - 1).to_f64() * dt - spec.cue_time_s
+    }
+    if cue_error.abs() > spec.max_cue_error_s {
+        intervals.push(TrafficInterval {
+            code: "cue", start_s: spec.cue_time_s, end_s: spec.cue_time_s
+            frames: 1, peak: cue_error
+        })
+    }
+    let results: Vec<TrafficAgentResult> = []
+    let arrived: u64 = 0
+    let unreachable: u64 = 0
+    let despawned: u64 = 0
+    i = 0
+    while i < n {
+        if status[i] == 2 { arrived += 1; despawned += 1 }
+        if status[i] == 3 { unreachable += 1 }
+        results.push(TrafficAgentResult {
+            agent: i, kind: agents[i].kind, status: status[i]
+            route_edges: route_count[i], route_length_m: route_total[i]
+            spawn_s: spawn_s[i], despawn_s: despawn_s[i], wait_s: wait_s[i]
+            max_speed_mps: max_speed[i], trajectory_digest: traj_digest[i]
+        })
+        i += 1
+    }
+    let memory = nodes.len() * 32 + edges.len() * 48
+        + n * 160 + seg_starts.len() * 64 + rows.len() * 72
+    .Some(TrafficReport {
+        rows: move rows, summaries: move summaries, agents: move results
+        intervals: move intervals, digest: digest, detail_digest: detail_digest
+        active_peak: active_peak, arrived: arrived, unreachable: unreachable
+        despawned: despawned, spawn_delayed_frames: spawn_delayed
+        collision_pair_frames: collision_pair_frames
+        first_collision_frame: first_collision_frame
+        first_collision_a: first_collision_a
+        first_collision_b: first_collision_b
+        min_clearance_m: if min_clearance > 1.0e11 { 999.0 } else { min_clearance }
+        signal_violations: signal_violations
+        first_signal_violation_frame: first_signal_frame
+        first_signal_violation_agent: first_signal_agent
+        amber_entries: amber_entries
+        deadlock_events: deadlock_events
+        first_deadlock_frame: first_deadlock_frame
+        first_deadlock_agent: first_deadlock_agent
+        max_foot_slip_mps: max_foot_slip
+        planted_frames: planted_frames, max_continuity_error_m: max_continuity
+        cue_crossed: cue_crossed, cue_crossing_s: cue_crossing
+        cue_error_s: cue_error, max_full_detail: max_full
+        max_instance_batches: max_batches, pair_checks: pair_checks
+        agent_steps: agent_steps
+        work_per_frame: (pair_checks + agent_steps).to_f64() / spec.frames.to_f64()
+        estimated_memory_bytes: memory
+    })
+}
+
+fn tf_flat_segment(seg_cum: Vec<f64>, seg_lens: Vec<f64>, offset: u64,
+    count: u64, s: f64) -> u64 {
+    if count == 0 { return 0 }
+    let k: u64 = 0
+    while k < count {
+        if s <= seg_cum[offset + k] + seg_lens[offset + k] || k + 1 == count {
+            return k
+        }
+        k += 1
+    }
+    0
+}
+
+fn tf_flat_pose(seg_starts: Vec<Vec3>, seg_ends: Vec<Vec3>, seg_cum: Vec<f64>,
+    seg_lens: Vec<f64>, offset: u64, count: u64, s: f64, lateral: f64,
+    fallback: Vec3) -> (Vec3, Vec3, f64) {
+    if count == 0 { return (fallback, tf_v(1.0, 0.0, 0.0), 0.0) }
+    let seg = tf_flat_segment(seg_cum, seg_lens, offset, count, s)
+    let local = tf_clamp(s - seg_cum[offset + seg], 0.0, seg_lens[offset + seg])
+    let frac = local / seg_lens[offset + seg]
+    let a = seg_starts[offset + seg]
+    let d = seg_ends[offset + seg].sub(a)
+    let dir = d.scale(1.0 / seg_lens[offset + seg])
+    let blend = tf_clamp(local.min(seg_lens[offset + seg] - local) / 2.0, 0.0, 1.0)
+    let perp = tf_v(0.0 - dir.z, 0.0, dir.x)
+    (a.add(d.scale(frac)).add(perp.scale(lateral * blend)), dir, lateral * blend)
+}
+
+fn tf_agent_pose(seg_starts: Vec<Vec3>, seg_ends: Vec<Vec3>, seg_cum: Vec<f64>,
+    seg_lens: Vec<f64>, route_offset: Vec<u64>, route_count: Vec<u64>,
+    route_s: Vec<f64>, lateral: Vec<f64>, agents: Vec<TrafficAgent>,
+    nodes: Vec<TrafficNode>, i: u64) -> (Vec3, Vec3, f64) {
+    tf_flat_pose(seg_starts, seg_ends, seg_cum, seg_lens, route_offset[i],
+        route_count[i], route_s[i], lateral[i], nodes[agents[i].origin].position)
+}
+
+/// Pedestrian feet from distance-based gait phase. Stance foot
+/// travels backward relative to the body at body speed, so its
+/// world position is planted; slip is measured by the caller.
+fn tf_feet(agent: TrafficAgent, pos: Vec3, dir: Vec3, s: f64, stride: f64,
+    phase0: f64, active: bool, body_lateral: f64) -> (Vec3, Vec3, bool, bool) {
+    if agent.kind != 1 || !active {
+        return (pos, pos, false, false)
+    }
+    // Planted feet do not inherit the body's lateral taper: the
+    // body shifts over the planted foot, not the other way round.
+    let perp0 = tf_v(0.0 - dir.z, 0.0, dir.x)
+    let base = pos.sub(perp0.scale(body_lateral))
+    let cycle = stride * 2.0
+    let phase = phase0 + s / cycle
+    let frac = phase - phase.floor()
+    let perp = tf_v(0.0 - dir.z, 0.0, dir.x)
+    let left = tf_foot(base, dir, perp, cycle, frac, 0.11)
+    let right_frac = frac + 0.5 - (frac + 0.5).floor()
+    let right = tf_foot(base, dir, perp, cycle, right_frac, -0.11)
+    (left.0, right.0, left.1, right.1)
+}
+
+fn tf_foot(pos: Vec3, dir: Vec3, perp: Vec3, cycle: f64, frac: f64,
+    side: f64) -> (Vec3, bool) {
+    if frac < 0.6 {
+        let offset = cycle * 0.3 * (1.0 - 2.0 * (frac / 0.6))
+        return (pos.add(dir.scale(offset)).add(perp.scale(side)), true)
+    }
+    let u = (frac - 0.6) / 0.4
+    let smooth = u * u * (3.0 - 2.0 * u)
+    let offset = cycle * 0.3 * (2.0 * smooth - 1.0)
+    let lift = 0.08 * (std.f64.PI * u).sin()
+    (pos.add(dir.scale(offset)).add(perp.scale(side)).add(tf_v(0.0, lift, 0.0)), false)
+}
+
+fn tf_push_intervals(mut intervals: Vec<TrafficInterval>,
+    summaries: Vec<TrafficFrameSummary>, mode: u64, spec: TrafficSpec) {
+    let active = false
+    let start = 0.0
+    let end = 0.0
+    let run: u64 = 0
+    let peak = 0.0
+    let i: u64 = 0
+    while i < summaries.len() {
+        let clear = summaries[i].min_clearance_m
+        let failing = if mode == 0 { clear < 0.0 } else {
+            clear >= 0.0 && clear < spec.min_clearance_m
+        }
+        if failing {
+            if !active {
+                active = true
+                start = summaries[i].time_s
+                run = 0
+                peak = clear
+            }
+            end = summaries[i].time_s
+            run += 1
+            if clear < peak { peak = clear }
+        } else if active {
+            intervals.push(TrafficInterval {
+                code: if mode == 0 { "collision" } else { "clearance" }
+                start_s: start, end_s: end, frames: run, peak: peak
+            })
+            active = false
+        }
+        i += 1
+    }
+    if active {
+        intervals.push(TrafficInterval {
+            code: if mode == 0 { "collision" } else { "clearance" }
+            start_s: start, end_s: end, frames: run, peak: peak
+        })
+    }
+}
+
+pub struct TrafficCuePlan {
+    pub feasible: bool
+    pub planned_depart_s: f64
+    pub estimated_travel_s: f64
+    pub cue_signal_red: bool
+    pub report: TrafficReport
+}
+
+/// Time the cue agent's crossing of the authored cue point to the
+/// authored cue time by shifting its departure, then simulate and
+/// measure the actual error. Infeasible cues (departure would be
+/// before zero, or the cue instant is red for that agent) are
+/// reported, never silently retimed.
+pub fn traffic_cue(spec: TrafficSpec, nodes: Vec<TrafficNode>,
+    edges: Vec<TrafficEdge>, agents: Vec<TrafficAgent>) -> Option<TrafficCuePlan> {
+    if traffic_cue_estimate(spec, nodes, edges, agents) is .Some(estimate) {
+        let planned = spec.cue_time_s - estimate
+        let feasible = planned >= 0.0
+        let revised = agents.clone()
+        // Departure jitter is part of the authored record; the plan
+        // sets authored departure so jittered departure matches.
+        let variation = traffic_variation(spec, spec.cue_agent, agents[spec.cue_agent])
+        let authored = (planned.max(0.0) - variation.1).max(0.0)
+        let agent = revised[spec.cue_agent]
+        agent.depart_s = authored
+        revised[spec.cue_agent] = agent
+        // Is the cue instant red on the agent's signal group?
+        let cue_red = false
+        if traffic_route(nodes, edges, agents[spec.cue_agent]) is .Some(route) {
+            let k: u64 = 0
+            while k < route.len() {
+                let e = edges[route[k]]
+                if e.has_signal && traffic_signal_state(spec, e.signal_group,
+                    agents[spec.cue_agent].kind, spec.cue_time_s) == 0 {
+                    cue_red = true
+                }
+                k += 1
+            }
+        }
+        if traffic_simulate(spec, nodes, edges, revised) is .Some(report) {
+            return .Some(TrafficCuePlan {
+                feasible: feasible && !cue_red
+                planned_depart_s: planned.max(0.0)
+                estimated_travel_s: estimate
+                cue_signal_red: cue_red
+                report: move report
+            })
+        }
+    }
+    .None
+}
+
+pub struct TrafficRevise {
+    pub changed_agent: u64
+    pub unrelated_preserved: u64
+    pub unrelated_total: u64
+    pub before_digest: u64
+    pub after_digest: u64
+    pub changed_before_digest: u64
+    pub changed_after_digest: u64
+    pub changed_status: u64
+    pub report: TrafficReport
+}
+
+/// Change one agent's origin/destination and verify every other
+/// agent's trajectory is preserved bit-for-bit. Preservation holds
+/// when the changed agent does not interact with the others; when
+/// it does, the count says so honestly instead of claiming it.
+pub fn traffic_revise(spec: TrafficSpec, nodes: Vec<TrafficNode>,
+    edges: Vec<TrafficEdge>, agents: Vec<TrafficAgent>, agent_id: u64,
+    new_origin: u64, new_destination: u64) -> Option<TrafficRevise> {
+    if agent_id >= agents.len() { return .None }
+    if new_origin >= nodes.len() || new_destination >= nodes.len() { return .None }
+    if traffic_simulate(spec, nodes, edges, agents) is .Some(before) {
+        let revised = agents.clone()
+        let agent = revised[agent_id]
+        agent.origin = new_origin
+        agent.destination = new_destination
+        revised[agent_id] = agent
+        if traffic_simulate(spec, nodes, edges, revised) is .Some(after) {
+            let preserved: u64 = 0
+            let total: u64 = 0
+            let i: u64 = 0
+            while i < agents.len() {
+                if i != agent_id {
+                    total += 1
+                    if before.agents[i].trajectory_digest
+                        == after.agents[i].trajectory_digest {
+                        preserved += 1
+                    }
+                }
+                i += 1
+            }
+            return .Some(TrafficRevise {
+                changed_agent: agent_id
+                unrelated_preserved: preserved
+                unrelated_total: total
+                before_digest: before.digest
+                after_digest: after.digest
+                changed_before_digest: before.agents[agent_id].trajectory_digest
+                changed_after_digest: after.agents[agent_id].trajectory_digest
+                changed_status: after.agents[agent_id].status
+                report: move after
+            })
+        }
+    }
+    .None
+}
+
+/// Flat authored record: spec, nodes, edges, agents. Exact decode
+/// so a reopened network reproduces the same digest.
+pub fn traffic_encode(spec: TrafficSpec, nodes: Vec<TrafficNode>,
+    edges: Vec<TrafficEdge>, agents: Vec<TrafficAgent>) -> Option<Vec<f64>> {
+    if !traffic_valid(spec, nodes, edges, agents) { return .None }
+    let out: Vec<f64> = [
+        1.0, spec.seed.to_f64(), spec.frames.to_f64(), spec.fps,
+        spec.variation, spec.signal_period_s, spec.signal_green_s,
+        spec.signal_offset_s, spec.min_gap_m, spec.detail_budget.to_f64(),
+        spec.camera_a.x, spec.camera_a.y, spec.camera_a.z,
+        spec.camera_b.x, spec.camera_b.y, spec.camera_b.z,
+        spec.camera_switch_frame.to_f64(), spec.cue_agent.to_f64(),
+        spec.cue_time_s, spec.cue_point.x, spec.cue_point.y, spec.cue_point.z,
+        spec.deadlock_s, spec.min_clearance_m, spec.max_cue_error_s,
+        spec.max_foot_slip_mps,
+        nodes.len().to_f64(), edges.len().to_f64(), agents.len().to_f64()
+    ]
+    let i: u64 = 0
+    while i < nodes.len() {
+        out.push(nodes[i].position.x)
+        out.push(nodes[i].position.y)
+        out.push(nodes[i].position.z)
+        i += 1
+    }
+    i = 0
+    while i < edges.len() {
+        let e = edges[i]
+        out.push(e.from_node.to_f64())
+        out.push(e.to_node.to_f64())
+        out.push(e.kind.to_f64())
+        out.push(e.width_m)
+        out.push(e.speed_limit_mps)
+        out.push(if e.has_signal { 1.0 } else { 0.0 })
+        out.push(e.signal_group.to_f64())
+        i += 1
+    }
+    i = 0
+    while i < agents.len() {
+        let a = agents[i]
+        out.push(a.kind.to_f64())
+        out.push(a.origin.to_f64())
+        out.push(a.destination.to_f64())
+        out.push(a.depart_s)
+        out.push(a.cruise_mps)
+        out.push(a.length_m)
+        out.push(a.radius_m)
+        out.push(a.priority.to_f64())
+        i += 1
+    }
+    .Some(move out)
+}
+
+pub fn traffic_decode(record: Vec<f64>)
+    -> Option<(TrafficSpec, Vec<TrafficNode>, Vec<TrafficEdge>, Vec<TrafficAgent>)> {
+    if record.len() < 29 || record[0] != 1.0 { return .None }
+    let node_count = record[26]
+    let edge_count = record[27]
+    let agent_count = record[28]
+    if node_count < 0.0 || edge_count < 0.0 || agent_count < 0.0 { return .None }
+    let expected = 29 + node_count.to_u64() * 3 + edge_count.to_u64() * 7
+        + agent_count.to_u64() * 8
+    if record.len() != expected { return .None }
+    let spec = TrafficSpec {
+        seed: record[1].to_u64(), frames: record[2].to_u64(), fps: record[3]
+        variation: record[4], signal_period_s: record[5]
+        signal_green_s: record[6], signal_offset_s: record[7]
+        min_gap_m: record[8], detail_budget: record[9].to_u64()
+        camera_a: tf_v(record[10], record[11], record[12])
+        camera_b: tf_v(record[13], record[14], record[15])
+        camera_switch_frame: record[16].to_u64(), cue_agent: record[17].to_u64()
+        cue_time_s: record[18], cue_point: tf_v(record[19], record[20], record[21])
+        deadlock_s: record[22], min_clearance_m: record[23]
+        max_cue_error_s: record[24], max_foot_slip_mps: record[25]
+    }
+    let at: u64 = 29
+    let nodes: Vec<TrafficNode> = []
+    let i: u64 = 0
+    while i < node_count.to_u64() {
+        nodes.push(TrafficNode {
+            position: tf_v(record[at], record[at + 1], record[at + 2])
+        })
+        at += 3
+        i += 1
+    }
+    let edges: Vec<TrafficEdge> = []
+    i = 0
+    while i < edge_count.to_u64() {
+        edges.push(TrafficEdge {
+            from_node: record[at].to_u64(), to_node: record[at + 1].to_u64()
+            kind: record[at + 2].to_u64(), width_m: record[at + 3]
+            speed_limit_mps: record[at + 4], has_signal: record[at + 5] != 0.0
+            signal_group: record[at + 6].to_u64()
+        })
+        at += 7
+        i += 1
+    }
+    let agents: Vec<TrafficAgent> = []
+    i = 0
+    while i < agent_count.to_u64() {
+        agents.push(TrafficAgent {
+            kind: record[at].to_u64(), origin: record[at + 1].to_u64()
+            destination: record[at + 2].to_u64(), depart_s: record[at + 3]
+            cruise_mps: record[at + 4], length_m: record[at + 5]
+            radius_m: record[at + 6], priority: record[at + 7].to_u64()
+        })
+        at += 8
+        i += 1
+    }
+    if !traffic_valid(spec, nodes, edges, agents) { return .None }
+    .Some((spec, move nodes, move edges, move agents))
+}
+
+pub fn traffic_smoke() -> bool {
+    if traffic_version() != "blood-traffic/1" { return false }
+    let spec = traffic_default_spec()
+    let network = traffic_default_network()
+    let agents = traffic_default_agents(0)
+    if traffic_simulate(spec, network.0, network.1, agents) is .Some(report) {
+        if report.summaries.len() != 361 { return false }
+        if report.collision_pair_frames != 0 { return false }
+        if report.signal_violations != 0 { return false }
+        if report.unreachable != 0 { return false }
+        if report.max_full_detail > spec.detail_budget { return false }
+        if report.planted_frames == 0 { return false }
+        // Reopen reproduces the digest.
+        if traffic_encode(spec, network.0, network.1, agents) is .Some(record) {
+            if traffic_decode(record) is .Some(decoded) {
+                if traffic_simulate(decoded.0, decoded.1, decoded.2, decoded.3)
+                    is .Some(again) {
+                    if again.digest != report.digest { return false }
+                } else { return false }
+            } else { return false }
+        } else { return false }
+    } else { return false }
+    // Cue timing lands inside the declared tolerance.
+    if traffic_cue(spec, network.0, network.1, agents) is .Some(plan) {
+        if !plan.report.cue_crossed { return false }
+        if plan.report.cue_error_s.abs() > spec.max_cue_error_s { return false }
+    } else { return false }
+    true
+}
