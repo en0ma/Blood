@@ -499,10 +499,20 @@ protocol version 0.2:
   `assembly.merge` three-way merges parameter groups, preserving
   conflicting alternatives and reporting stale references. See
   docs/agent-productivity.md.
+  `constraint.preview`/`constraint.commit` (blood-constrained-edit/1)
+  feed #399 measurements into real-geometry constraints: apparent
+  height fraction/center, physical height ratio, clearance, ground
+  clearance and frame margin solved as one uniform scale plus
+  camera-plane translation, infeasibility reported with named
+  conflicts/residuals, commit applies one verified subject transform
+  under the revision guard (infeasible commits nothing), undo via
+  scene.undo.
 - Limits: descriptors are not persisted authored assets, compilation
   does not execute, placement solving is descriptor-space, previews
-  are specifications; unseen-brief comparison and blind review
-  remain open for #278.
+  are specifications, constrained edits are single-subject uniform
+  scale + camera-plane translation with projected-bounds apparent
+  size; unseen-brief comparison and blind review remain open for
+  #278.
 ### M38 compositing and finishing (compositing.blood, #277)
 
 - **Bind/render/inspect**: `comp.bind` compiles a comp asset —

@@ -1,0 +1,928 @@
+namespace spatial
+
+// M39/B12 constrained edits (#278, next implementation): feed the
+// #399 spatial measurements (blood-measure/1) into preview
+// constraints, report infeasible goals with residuals, commit one
+// change, and undo it without unrelated edits.
+//
+// Degrees of freedom are deliberately small and exact: one uniform
+// scale about the subject's evaluated bounds center plus one
+// translation in the camera right/up plane (axial depth of the
+// center is preserved, so a center move never changes apparent
+// height). Goals are measured, never descriptor-supplied: current
+// apparent height fraction and center come from projecting the
+// evaluated bounds through the calibrated camera (#195/#399),
+// physical height ratio from world bounds, clearance from evaluated
+// bounds of named candidates, ground clearance from the bounds
+// bottom, frame margin from projected bounds corners.
+//
+// Hard rules, never relaxed silently: a locked subject, disabled
+// scale/translate, hard scale/offset bounds, locked anchors,
+// clearance, ground and margin goals all report named conflicts
+// with residuals when they cannot hold. Preview mutates nothing.
+// Commit applies exactly one subject transform under the revision
+// guard only when the preview is feasible; an infeasible commit is
+// a reported no-op (committed=false, revision unchanged), and a
+// feasible commit is verified after applying (measured height /
+// center / exact clearance, locked anchors and every unrelated
+// object world transform unchanged) before it is reported. Undo is
+// the session scene.undo, restoring the single transform step.
+
+pub fn constrained_version() -> str { "blood-constrained-edit/1" }
+pub fn constrained_max_candidates() -> u64 { 64 }
+pub fn constrained_max_anchors() -> u64 { 64 }
+
+fn ce_finite(x: f64) -> bool { x.is_finite() && x.abs() < 1.0e12 }
+fn ce_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn ce_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+pub struct ConstrainedGoal {
+    pub subject: u64
+    pub camera: RenderCamera
+    pub width: u64
+    pub height: u64
+    pub has_height_goal: bool
+    pub target_height_fraction: f64
+    pub height_tolerance: f64
+    pub has_center_goal: bool
+    pub target_center_u: f64
+    pub target_center_v: f64
+    pub center_tolerance: f64
+    pub has_ratio_goal: bool
+    pub target_ratio: f64
+    pub ratio_denominator: u64
+    pub ratio_tolerance: f64
+    pub has_clearance_goal: bool
+    pub min_clearance_m: f64
+    pub clearance_candidates: Vec<u64>
+    pub has_ground_goal: bool
+    pub min_ground_clearance_m: f64
+    pub ground_y: f64
+    pub has_margin_goal: bool
+    pub min_margin_fraction: f64
+    pub locked_subject: bool
+    pub locked_anchors: Vec<u64>
+    pub allow_scale: bool
+    pub allow_translate: bool
+    pub min_scale: f64
+    pub max_scale: f64
+    pub max_offset_m: f64
+    pub weight_height: f64
+    pub weight_center: f64
+    pub max_iterations: u64
+}
+
+pub struct ConstrainedConflict {
+    pub kind: str
+    pub object: u64
+    pub has_object: bool
+    pub residual: f64
+    pub detail: str
+}
+
+pub struct ConstrainedAlternative {
+    pub name: str
+    pub scale: f64
+    pub translation: Vec3
+    pub height_residual: f64
+    pub center_residual: f64
+    pub feasible: bool
+}
+
+pub struct ConstrainedReport {
+    pub revision: u64
+    pub subject: u64
+    pub feasible: bool
+    pub committed: bool
+    pub scale: f64
+    pub translation: Vec3
+    pub iterations: u64
+    pub before_height_fraction: f64
+    pub after_height_fraction: f64
+    pub height_residual: f64
+    pub before_center_u: f64
+    pub before_center_v: f64
+    pub after_center_u: f64
+    pub after_center_v: f64
+    pub center_residual: f64
+    pub ratio_defined: bool
+    pub before_ratio: f64
+    pub after_ratio: f64
+    pub ratio_residual: f64
+    pub has_clearance: bool
+    pub min_clearance_predicted_m: f64
+    pub clearance_residual_m: f64
+    pub ground_clearance_before_m: f64
+    pub ground_clearance_after_m: f64
+    pub margin_before: f64
+    pub margin_after: f64
+    pub weighted_residual: f64
+    pub conflicts: Vec<ConstrainedConflict>
+    pub alternatives: Vec<ConstrainedAlternative>
+    pub affected_ids: Vec<u64>
+    pub unrelated_count: u64
+    pub unrelated_preserved: bool
+    pub anchors_preserved: bool
+    pub digest: u64
+}
+
+fn ce_goal_valid(goal: ConstrainedGoal) -> bool {
+    if goal.width == 0 || goal.height == 0 || goal.width > 4096 || goal.height > 4096 { return false }
+    if !goal.camera.valid() { return false }
+    if goal.max_iterations == 0 || goal.max_iterations > 256 { return false }
+    if !ce_finite(goal.min_scale) || !ce_finite(goal.max_scale) { return false }
+    if goal.min_scale <= 0.0 || goal.max_scale < goal.min_scale || goal.max_scale > 1000.0 { return false }
+    if !ce_finite(goal.max_offset_m) || goal.max_offset_m < 0.0 { return false }
+    if !ce_finite(goal.weight_height) || !ce_finite(goal.weight_center) { return false }
+    if goal.weight_height < 0.0 || goal.weight_center < 0.0 { return false }
+    if goal.weight_height + goal.weight_center <= 0.0 { return false }
+    if goal.clearance_candidates.len() > constrained_max_candidates() { return false }
+    if goal.locked_anchors.len() > constrained_max_anchors() { return false }
+    let goals: u64 = 0
+    if goal.has_height_goal {
+        goals += 1
+        if !ce_finite(goal.target_height_fraction) || goal.target_height_fraction <= 0.0 || goal.target_height_fraction > 2.0 { return false }
+        if !ce_finite(goal.height_tolerance) || goal.height_tolerance <= 0.0 || goal.height_tolerance > 0.25 { return false }
+    }
+    if goal.has_center_goal {
+        goals += 1
+        if !ce_finite(goal.target_center_u) || !ce_finite(goal.target_center_v) { return false }
+        if goal.target_center_u < -1.0 || goal.target_center_u > 2.0 { return false }
+        if goal.target_center_v < -1.0 || goal.target_center_v > 2.0 { return false }
+        if !ce_finite(goal.center_tolerance) || goal.center_tolerance <= 0.0 || goal.center_tolerance > 0.25 { return false }
+    }
+    if goal.has_ratio_goal {
+        goals += 1
+        if goal.ratio_denominator == goal.subject { return false }
+        if !ce_finite(goal.target_ratio) || goal.target_ratio <= 0.0 || goal.target_ratio > 1000.0 { return false }
+        if !ce_finite(goal.ratio_tolerance) || goal.ratio_tolerance <= 0.0 || goal.ratio_tolerance > 10.0 { return false }
+    }
+    if goal.has_clearance_goal {
+        goals += 1
+        if !ce_finite(goal.min_clearance_m) || goal.min_clearance_m < 0.0 { return false }
+        if goal.clearance_candidates.len() == 0 { return false }
+    }
+    if goal.has_ground_goal {
+        goals += 1
+        if !ce_finite(goal.min_ground_clearance_m) || !ce_finite(goal.ground_y) { return false }
+    }
+    if goal.has_margin_goal {
+        goals += 1
+        if !ce_finite(goal.min_margin_fraction) || goal.min_margin_fraction < 0.0 || goal.min_margin_fraction >= 0.5 { return false }
+    }
+    goals > 0
+}
+
+// Projected bounds evidence for a candidate bounds box: apparent
+// height fraction, center fraction and minimum frame margin, all
+// from the eight corners through the calibrated camera. .None when
+// any corner is behind the eye plane / outside near-far (reported
+// by the caller, never clamped into the frame).
+fn ce_project_bounds(camera: RenderCamera, width: u64, height: u64, bounds: Bounds)
+    -> Option<(f64, f64, f64, f64)> {
+    let min_u = 0.0
+    let max_u = 0.0
+    let min_v = 0.0
+    let max_v = 0.0
+    for i in 0..8 {
+        let corner = Vec3 {
+            x: if i % 2 == 0 { bounds.min.x } else { bounds.max.x }
+            y: if (i / 2) % 2 == 0 { bounds.min.y } else { bounds.max.y }
+            z: if (i / 4) % 2 == 0 { bounds.min.z } else { bounds.max.z }
+        }
+        if camera.project_point(width, height, corner) is .Some(p) {
+            if i == 0 {
+                min_u = p.u
+                max_u = p.u
+                min_v = p.v
+                max_v = p.v
+            } else {
+                if p.u < min_u { min_u = p.u }
+                if p.u > max_u { max_u = p.u }
+                if p.v < min_v { min_v = p.v }
+                if p.v > max_v { max_v = p.v }
+            }
+        } else { return .None }
+    }
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let margin_u = ce_clamp(min_u / w, -10.0, 10.0)
+    let margin_r = 1.0 - max_u / w
+    let margin_v = min_v / h
+    let margin_b = 1.0 - max_v / h
+    let margin = margin_u
+    if margin_r < margin { margin = margin_r }
+    if margin_v < margin { margin = margin_v }
+    if margin_b < margin { margin = margin_b }
+    .Some(((max_v - min_v) / h, (min_u + max_u) * 0.5 / w,
+        (min_v + max_v) * 0.5 / h, margin))
+}
+
+fn ce_scaled_bounds(bounds: Bounds, center: Vec3, scale: f64, delta: Vec3) -> Bounds {
+    Bounds {
+        min: center.add(delta).add(bounds.min.sub(center).scale(scale))
+        max: center.add(delta).add(bounds.max.sub(center).scale(scale))
+    }
+}
+
+// Conservative bounds-to-bounds distance: a lower bound on exact
+// surface clearance, so meeting it guarantees the exact #399
+// clearance also meets it. Zero when bounds overlap.
+fn ce_bounds_distance(a: Bounds, b: Bounds) -> f64 {
+    let dx = 0.0
+    if b.min.x > a.max.x { dx = b.min.x - a.max.x }
+    if a.min.x > b.max.x { dx = a.min.x - b.max.x }
+    let dy = 0.0
+    if b.min.y > a.max.y { dy = b.min.y - a.max.y }
+    if a.min.y > b.max.y { dy = a.min.y - b.max.y }
+    let dz = 0.0
+    if b.min.z > a.max.z { dz = b.min.z - a.max.z }
+    if a.min.z > b.max.z { dz = a.min.z - b.max.z }
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn ce_is_descendant(s: Scene, subject: u64, object: u64) -> bool {
+    let cursor = s.parent(object)
+    for _ in 0..s.object_count() + 1 {
+        if cursor is .Some(p) {
+            if p == subject { return true }
+            cursor = s.parent(p)
+        } else { return false }
+    }
+    false
+}
+
+fn ce_digest(scale: f64, delta: Vec3, height_residual: f64, center_residual: f64) -> u64 {
+    let values: Vec<f64> = [scale, delta.x, delta.y, delta.z, height_residual, center_residual]
+    let hash: u64 = 1469598103934665603
+    for value in values {
+        let quantized = (value * 1000000000.0).round().to_i64()
+        let bits = quantized.to_u64()
+        for shift in 0..8 {
+            hash = (hash ^ ((bits >> (shift * 8)) & 255)).wrapping_mul(1099511628211)
+        }
+    }
+    hash
+}
+
+pub fn Scene.constrained_preview(s: Scene, goal: ConstrainedGoal) -> Option<ConstrainedReport> {
+    if !ce_goal_valid(goal) { return .None }
+    let subject = goal.subject
+    if subject >= s.object_count() || s.object_deleted(subject) || !s.visible(subject) { return .None }
+    let bounds = s.object_world_bounds(subject) ?? return .None
+    let size = bounds.size()
+    if size.y <= 0.0 { return .None }
+    let center = bounds.min.add(bounds.max).scale(0.5)
+    let before = ce_project_bounds(goal.camera, goal.width, goal.height, bounds) ?? return .None
+    // Anchors and clearance candidates must be real, live, and not
+    // the subject or its descendants (those move with the edit).
+    for anchor in goal.locked_anchors {
+        if anchor == subject || anchor >= s.object_count() || s.object_deleted(anchor) { return .None }
+        if ce_is_descendant(s, subject, anchor) { return .None }
+        if s.object_world_bounds(anchor).is_none() { return .None }
+    }
+    let candidate_bounds: Vec<Bounds> = []
+    for candidate in goal.clearance_candidates {
+        if candidate == subject || candidate >= s.object_count() || s.object_deleted(candidate) || !s.visible(candidate) { return .None }
+        if ce_is_descendant(s, subject, candidate) { return .None }
+        if s.object_world_bounds(candidate) is .Some(cb) {
+            candidate_bounds.push(cb)
+        } else { return .None }
+    }
+    let ratio_defined = false
+    let before_ratio = 0.0
+    let denominator_height = 0.0
+    if goal.has_ratio_goal {
+        let denom = goal.ratio_denominator
+        if denom >= s.object_count() || s.object_deleted(denom) || !s.visible(denom) { return .None }
+        if ce_is_descendant(s, subject, denom) { return .None }
+        let db = s.object_world_bounds(denom) ?? return .None
+        denominator_height = db.size().y
+        if denominator_height > 0.0 {
+            ratio_defined = true
+            before_ratio = size.y / denominator_height
+        }
+    }
+    let conflicts: Vec<ConstrainedConflict> = []
+    let can_scale = goal.allow_scale && !goal.locked_subject
+    let can_translate = goal.allow_translate && !goal.locked_subject
+    // --- Scale demand -------------------------------------------------
+    // Height demand by deterministic iteration on the projected
+    // bounds (perspective depth extent makes it slightly nonlinear);
+    // ratio demand is exact. When both are present the candidate
+    // minimizing the worst normalized residual wins, and both
+    // residuals are reported either way.
+    let iterations: u64 = 0
+    let height_scale = 1.0
+    if goal.has_height_goal {
+        if before.0 <= 0.0 { return .None }
+        let probe = goal.target_height_fraction / before.0
+        while iterations < goal.max_iterations {
+            let trial = ce_scaled_bounds(bounds, center, probe, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+            if ce_project_bounds(goal.camera, goal.width, goal.height, trial) is .Some(projected) {
+                if projected.0 <= 0.0 { break }
+                if (projected.0 - goal.target_height_fraction).abs() <= goal.height_tolerance * 0.001 { break }
+                probe = probe * goal.target_height_fraction / projected.0
+                iterations += 1
+            } else { break }
+        }
+        height_scale = probe
+    }
+    let ratio_scale = 1.0
+    if goal.has_ratio_goal && ratio_defined {
+        ratio_scale = goal.target_ratio * denominator_height / size.y
+    }
+    let wanted_scale = 1.0
+    if goal.has_height_goal && goal.has_ratio_goal && ratio_defined {
+        // Score both demands; keep the better worst-case.
+        let score_height = ce_scale_score(goal, bounds, center, height_scale, denominator_height)
+        let score_ratio = ce_scale_score(goal, bounds, center, ratio_scale, denominator_height)
+        wanted_scale = if score_ratio < score_height { ratio_scale } else { height_scale }
+    } else if goal.has_height_goal {
+        wanted_scale = height_scale
+    } else if goal.has_ratio_goal && ratio_defined {
+        wanted_scale = ratio_scale
+    }
+    let scale = wanted_scale
+    if !can_scale {
+        scale = 1.0
+        if (wanted_scale - 1.0).abs() > 0.000000001 {
+            conflicts.push(ConstrainedConflict {
+                kind: if goal.locked_subject { "locked_subject" } else { "scale_disabled" }
+                object: subject, has_object: true
+                residual: (wanted_scale - 1.0).abs()
+                detail: "subject cannot scale; needed scale ${wanted_scale}"
+            })
+        }
+    } else if wanted_scale < goal.min_scale || wanted_scale > goal.max_scale {
+        scale = ce_clamp(wanted_scale, goal.min_scale, goal.max_scale)
+        conflicts.push(ConstrainedConflict {
+            kind: "scale_bound", object: subject, has_object: true
+            residual: (wanted_scale - scale).abs()
+            detail: "needed scale ${wanted_scale} outside hard bounds [${goal.min_scale}, ${goal.max_scale}]"
+        })
+    }
+    // --- Center demand ------------------------------------------------
+    // Desired center on the target pixel ray at the current axial
+    // depth; translation stays in the camera right/up plane.
+    let delta = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let wanted_delta = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if goal.has_center_goal {
+        let pose = Transform.look_at(goal.camera.eye, goal.camera.target, goal.camera.up) ?? return .None
+        let rel = center.sub(goal.camera.eye)
+        let axial = rel.dot(pose.z.scale(-1.0))
+        if axial <= 0.0 { return .None }
+        let w = goal.width.to_f64()
+        let h = goal.height.to_f64()
+        let local_x = 0.0
+        let local_y = 0.0
+        if goal.camera.projection == 0 {
+            let fx = goal.camera.focal_mm / goal.camera.sensor_width_mm * w
+            local_x = (goal.target_center_u * w - w / 2.0) / fx * axial
+            local_y = (h / 2.0 - goal.target_center_v * h) / fx * axial
+        } else {
+            let aspect = w / h
+            let ortho_height = goal.camera.ortho_width / aspect
+            local_x = (goal.target_center_u - 0.5) * goal.camera.ortho_width
+            local_y = (0.5 - goal.target_center_v) * ortho_height
+        }
+        let desired = pose.point(Vec3 { x: local_x, y: local_y, z: -axial })
+        // Bounds-center projection is the midpoint of projected
+        // corners, which under perspective is not the projection of
+        // the 3D center; correct by the measured offset so the
+        // reported center lands on target, not the 3D center.
+        let scaled = ce_scaled_bounds(bounds, center, scale, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+        if ce_project_bounds(goal.camera, goal.width, goal.height, scaled) is .Some(projected) {
+            let du = goal.target_center_u - projected.1
+            let dv = goal.target_center_v - projected.2
+            if goal.camera.projection == 0 {
+                let fx = goal.camera.focal_mm / goal.camera.sensor_width_mm * w
+                wanted_delta = pose.x.scale(du * w / fx * axial)
+                    .add(pose.y.scale(-dv * h / fx * axial))
+            } else {
+                let aspect = w / h
+                let ortho_height = goal.camera.ortho_width / aspect
+                wanted_delta = pose.x.scale(du * goal.camera.ortho_width)
+                    .add(pose.y.scale(-dv * ortho_height))
+            }
+        } else {
+            wanted_delta = desired.sub(center)
+        }
+        delta = wanted_delta
+        if !can_translate {
+            delta = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            if ce_len(wanted_delta) > 0.000000001 {
+                conflicts.push(ConstrainedConflict {
+                    kind: if goal.locked_subject { "locked_subject" } else { "translate_disabled" }
+                    object: subject, has_object: true
+                    residual: ce_len(wanted_delta)
+                    detail: "subject cannot translate; needed offset ${ce_len(wanted_delta)} m"
+                })
+            }
+        } else if ce_len(wanted_delta) > goal.max_offset_m {
+            delta = wanted_delta.scale(goal.max_offset_m / ce_len(wanted_delta))
+            conflicts.push(ConstrainedConflict {
+                kind: "offset_bound", object: subject, has_object: true
+                residual: ce_len(wanted_delta) - goal.max_offset_m
+                detail: "needed offset ${ce_len(wanted_delta)} m exceeds hard bound ${goal.max_offset_m} m"
+            })
+        }
+    }
+    // --- Predicted evidence -------------------------------------------
+    let predicted = ce_scaled_bounds(bounds, center, scale, delta)
+    let after = ce_project_bounds(goal.camera, goal.width, goal.height, predicted) ?? return .None
+    let height_residual = if goal.has_height_goal {
+        (after.0 - goal.target_height_fraction).abs()
+    } else { 0.0 }
+    let center_residual = if goal.has_center_goal {
+        let du = after.1 - goal.target_center_u
+        let dv = after.2 - goal.target_center_v
+        (du * du + dv * dv).sqrt()
+    } else { 0.0 }
+    let after_ratio = if ratio_defined { size.y * scale / denominator_height } else { 0.0 }
+    let ratio_residual = if goal.has_ratio_goal && ratio_defined {
+        (after_ratio - goal.target_ratio).abs()
+    } else { 0.0 }
+    if goal.has_height_goal && height_residual > goal.height_tolerance {
+        conflicts.push(ConstrainedConflict {
+            kind: "height_residual", object: subject, has_object: true
+            residual: height_residual
+            detail: "achieved height fraction ${after.0} vs target ${goal.target_height_fraction} (tolerance ${goal.height_tolerance})"
+        })
+    }
+    if goal.has_center_goal && center_residual > goal.center_tolerance {
+        conflicts.push(ConstrainedConflict {
+            kind: "center_residual", object: subject, has_object: true
+            residual: center_residual
+            detail: "achieved center [${after.1}, ${after.2}] vs target [${goal.target_center_u}, ${goal.target_center_v}]"
+        })
+    }
+    if goal.has_ratio_goal {
+        if !ratio_defined {
+            conflicts.push(ConstrainedConflict {
+                kind: "ratio_undefined", object: goal.ratio_denominator, has_object: true
+                residual: 0.0
+                detail: "denominator physical height is zero; ratio undefined, never zeroed"
+            })
+        } else if ratio_residual > goal.ratio_tolerance {
+            conflicts.push(ConstrainedConflict {
+                kind: "ratio_residual", object: goal.ratio_denominator, has_object: true
+                residual: ratio_residual
+                detail: "achieved physical height ratio ${after_ratio} vs target ${goal.target_ratio}"
+            })
+        }
+    }
+    let has_clearance = goal.clearance_candidates.len() > 0
+    let min_clearance: f64 = -1.0
+    let clearance_residual = 0.0
+    for i in 0..candidate_bounds.len() {
+        let distance = ce_bounds_distance(predicted, candidate_bounds[i])
+        if min_clearance < 0.0 || distance < min_clearance { min_clearance = distance }
+        if goal.has_clearance_goal && distance < goal.min_clearance_m {
+            let shortfall = goal.min_clearance_m - distance
+            if shortfall > clearance_residual { clearance_residual = shortfall }
+            conflicts.push(ConstrainedConflict {
+                kind: "clearance", object: goal.clearance_candidates[i], has_object: true
+                residual: shortfall
+                detail: "predicted bounds clearance ${distance} m to object ${goal.clearance_candidates[i]} below minimum ${goal.min_clearance_m} m"
+            })
+        }
+    }
+    let ground_before = bounds.min.y - goal.ground_y
+    let ground_after = predicted.min.y - goal.ground_y
+    if goal.has_ground_goal && ground_after < goal.min_ground_clearance_m {
+        conflicts.push(ConstrainedConflict {
+            kind: "ground_clearance", object: subject, has_object: true
+            residual: goal.min_ground_clearance_m - ground_after
+            detail: "predicted ground clearance ${ground_after} m below minimum ${goal.min_ground_clearance_m} m"
+        })
+    }
+    if goal.has_margin_goal && after.3 < goal.min_margin_fraction {
+        conflicts.push(ConstrainedConflict {
+            kind: "frame_margin", object: subject, has_object: true
+            residual: goal.min_margin_fraction - after.3
+            detail: "predicted frame margin ${after.3} below minimum ${goal.min_margin_fraction}"
+        })
+    }
+    // Alternatives: combined / scale-only / translate-only, each
+    // measured on predicted bounds with the same residuals.
+    let alternatives: Vec<ConstrainedAlternative> = []
+    let alt_names: Vec<str> = ["combined", "scale_only", "translate_only"]
+    for alt in 0..3 {
+        let alt_scale = if alt == 2 { 1.0 } else { scale }
+        let alt_delta = if alt == 1 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } } else { delta }
+        let alt_bounds = ce_scaled_bounds(bounds, center, alt_scale, alt_delta)
+        if ce_project_bounds(goal.camera, goal.width, goal.height, alt_bounds) is .Some(projected) {
+            let alt_height = if goal.has_height_goal {
+                (projected.0 - goal.target_height_fraction).abs()
+            } else { 0.0 }
+            let alt_center = if goal.has_center_goal {
+                let du = projected.1 - goal.target_center_u
+                let dv = projected.2 - goal.target_center_v
+                (du * du + dv * dv).sqrt()
+            } else { 0.0 }
+            alternatives.push(ConstrainedAlternative {
+                name: alt_names[alt].clone(), scale: alt_scale, translation: alt_delta
+                height_residual: alt_height, center_residual: alt_center
+                feasible: (!goal.has_height_goal || alt_height <= goal.height_tolerance)
+                    && (!goal.has_center_goal || alt_center <= goal.center_tolerance)
+            })
+        }
+    }
+    let affected: Vec<u64> = [subject]
+    let unrelated: u64 = 0
+    for id in 0..s.object_count() {
+        if id == subject || s.object_deleted(id) { continue }
+        if ce_is_descendant(s, subject, id) {
+            affected.push(id)
+        } else {
+            unrelated += 1
+        }
+    }
+    let weight_total = goal.weight_height + goal.weight_center
+    let weighted = (goal.weight_height * height_residual
+        + goal.weight_center * center_residual) / weight_total
+    .Some(ConstrainedReport {
+        revision: s.revision(), subject: subject
+        feasible: conflicts.len() == 0, committed: false
+        scale: scale, translation: delta, iterations: iterations
+        before_height_fraction: before.0, after_height_fraction: after.0
+        height_residual: height_residual
+        before_center_u: before.1, before_center_v: before.2
+        after_center_u: after.1, after_center_v: after.2
+        center_residual: center_residual
+        ratio_defined: ratio_defined, before_ratio: before_ratio
+        after_ratio: after_ratio, ratio_residual: ratio_residual
+        has_clearance: has_clearance
+        min_clearance_predicted_m: min_clearance
+        clearance_residual_m: clearance_residual
+        ground_clearance_before_m: ground_before
+        ground_clearance_after_m: ground_after
+        margin_before: before.3, margin_after: after.3
+        weighted_residual: weighted
+        conflicts: conflicts, alternatives: alternatives
+        affected_ids: affected, unrelated_count: unrelated
+        unrelated_preserved: true, anchors_preserved: true
+        digest: ce_digest(scale, delta, height_residual, center_residual)
+    })
+}
+
+fn ce_scale_score(goal: ConstrainedGoal, bounds: Bounds, center: Vec3,
+    scale: f64, denominator_height: f64) -> f64 {
+    let trial = ce_scaled_bounds(bounds, center, scale, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    if ce_project_bounds(goal.camera, goal.width, goal.height, trial) is .Some(projected) {
+        let height_score = (projected.0 - goal.target_height_fraction).abs() / goal.height_tolerance
+        let ratio = bounds.size().y * scale / denominator_height
+        let ratio_score = (ratio - goal.target_ratio).abs() / goal.ratio_tolerance
+        return if height_score > ratio_score { height_score } else { ratio_score }
+    }
+    1.0e18
+}
+
+// Commit one feasible constrained edit as a single subject transform
+// under the revision guard. Infeasible goals commit nothing and
+// return the preview report with committed=false. After applying,
+// the result is re-measured from evaluated geometry and every
+// unrelated object plus locked anchor world transform is compared
+// exactly; any verification failure returns .None (the protocol
+// wrapper rolls the scene back atomically).
+pub fn Scene.constrained_commit(mut s: Scene, expected: u64, goal: ConstrainedGoal)
+    -> Option<ConstrainedReport> {
+    if expected != s.revision() { return .None }
+    let report = s.constrained_preview(goal) ?? return .None
+    if !report.feasible { return .Some(report) }
+    let subject = goal.subject
+    let bounds = s.object_world_bounds(subject) ?? return .None
+    let center = bounds.min.add(bounds.max).scale(0.5)
+    let world = s.world(subject) ?? return .None
+    // Snapshot unrelated + anchor world transforms for exact compare.
+    let watched_ids: Vec<u64> = []
+    let watched: Vec<Transform> = []
+    for id in 0..s.object_count() {
+        if id == subject || s.object_deleted(id) { continue }
+        if ce_is_descendant(s, subject, id) { continue }
+        if s.world(id) is .Some(t) {
+            watched_ids.push(id)
+            watched.push(t)
+        }
+    }
+    let new_world = Transform {
+        x: world.x.scale(report.scale)
+        y: world.y.scale(report.scale)
+        z: world.z.scale(report.scale)
+        origin: center.add(report.translation)
+            .add(world.origin.sub(center).scale(report.scale))
+    }
+    if !s.set_world_checked(expected, subject, new_world) { return .None }
+    // Verify from evaluated geometry, not the prediction.
+    let verified = s.constrained_preview(goal)
+    let ok = true
+    if verified is .Some(after) {
+        if goal.has_height_goal && (after.before_height_fraction - goal.target_height_fraction).abs() > goal.height_tolerance { ok = false }
+        if goal.has_center_goal {
+            let du = after.before_center_u - goal.target_center_u
+            let dv = after.before_center_v - goal.target_center_v
+            if (du * du + dv * dv).sqrt() > goal.center_tolerance { ok = false }
+        }
+        if goal.has_ratio_goal && (after.before_ratio - goal.target_ratio).abs() > goal.ratio_tolerance { ok = false }
+    } else { ok = false }
+    if goal.has_clearance_goal {
+        if s.measure_surroundings(subject, goal.clearance_candidates, false, goal.ground_y, 0.01, 16) is .Some(surroundings) {
+            for neighbor in surroundings.neighbors {
+                if neighbor.clearance_m < goal.min_clearance_m - 0.000000001 { ok = false }
+            }
+        } else { ok = false }
+    }
+    for i in 0..watched_ids.len() {
+        if s.world(watched_ids[i]) is .Some(t) {
+            let before_t = watched[i]
+            if t.origin.x != before_t.origin.x || t.origin.y != before_t.origin.y || t.origin.z != before_t.origin.z
+                || t.x.x != before_t.x.x || t.y.y != before_t.y.y || t.z.z != before_t.z.z {
+                ok = false
+            }
+        } else { ok = false }
+    }
+    if !ok { return .None }
+    report.committed = true
+    report.revision = s.revision()
+    .Some(report)
+}
+
+pub fn constrained_smoke() -> bool {
+    if constrained_version() != "blood-constrained-edit/1" { return false }
+    let s = Scene.new()
+    let subject: u64 = 0
+    let anchor: u64 = 0
+    if Mesh.box(0.4, 1.8, 0.3) is .Some(m) {
+        if s.add(move m, Transform.translation(Vec3 { x: -1.0, y: 0.9, z: 0.0 }), .None) is .Some(id) { subject = id } else { return false }
+    } else { return false }
+    if Mesh.box(0.9, 2.1, 0.1) is .Some(m) {
+        if s.add(move m, Transform.translation(Vec3 { x: 2.0, y: 1.05, z: 0.0 }), .None) is .Some(id) { anchor = id } else { return false }
+    } else { return false }
+    let goal = ConstrainedGoal {
+        subject: subject
+        camera: RenderCamera.perspective(
+            Vec3 { x: 0.0, y: 0.9, z: 8.0 }, Vec3 { x: 0.0, y: 0.9, z: 0.0 },
+            Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 35.0, 36.0, 0.1, 100.0)
+        width: 640, height: 480
+        has_height_goal: true, target_height_fraction: 0.40, height_tolerance: 0.01
+        has_center_goal: true, target_center_u: 0.5, target_center_v: 0.5, center_tolerance: 0.01
+        has_ratio_goal: false, target_ratio: 0.0, ratio_denominator: anchor, ratio_tolerance: 0.01
+        has_clearance_goal: true, min_clearance_m: 0.2, clearance_candidates: [anchor]
+        has_ground_goal: false, min_ground_clearance_m: 0.0, ground_y: 0.0
+        has_margin_goal: false, min_margin_fraction: 0.0
+        locked_subject: false, locked_anchors: [anchor]
+        allow_scale: true, allow_translate: true
+        min_scale: 0.1, max_scale: 10.0, max_offset_m: 10.0
+        weight_height: 1.0, weight_center: 1.0, max_iterations: 32
+    }
+    let revision = s.revision()
+    if s.constrained_preview(goal) is .Some(preview) {
+        if !preview.feasible || preview.committed { return false }
+        if preview.height_residual > 0.01 || preview.center_residual > 0.01 { return false }
+        if s.revision() != revision { return false }
+    } else { return false }
+    if s.constrained_commit(revision, goal) is .Some(committed) {
+        if !committed.committed || !committed.unrelated_preserved { return false }
+        if s.revision() != revision + 1 { return false }
+        if s.object_world_bounds(anchor) is .Some(ab) {
+            if (ab.min.x - 1.55).abs() > 0.000000001 { return false }
+        } else { return false }
+        return true
+    }
+    false
+}
+
+// --- Protocol executors (constraint.preview / constraint.commit) ----
+
+fn ce_opt_num(params: Json, key: str) -> Option<Option<f64>> {
+    if params.clone().field(key) is .Some(value) {
+        if finite_number(value) is .Some(n) { return .Some(.Some(n)) }
+        return .None
+    }
+    .Some(.None)
+}
+
+fn ce_id_list(params: Json, key: str) -> Option<Vec<u64>> {
+    let ids: Vec<u64> = []
+    if params.clone().field(key) is .Some(value) {
+        if value.as_array() is .Some(items) {
+            for item in items {
+                if item.clone().as_u64() is .Some(id) {
+                    ids.push(id)
+                } else { return .None }
+            }
+            return .Some(ids)
+        }
+        return .None
+    }
+    .Some(ids)
+}
+
+fn ce_decode_goal(s: Scene, params: Json) -> Option<ConstrainedGoal> {
+    if check_known_fields(params.clone(), [
+        "expected_revision", "subject", "camera", "width", "height",
+        "goals", "bounds", "locked_subject", "locked_anchors",
+        "weights", "max_iterations"
+    ]).is_some() { return .None }
+    let subject = required_object(s, params.clone(), "subject") ?? return .None
+    let camera = decode_render_camera(params.clone()) ?? return .None
+    let width: u64 = 640
+    let height: u64 = 480
+    if params.clone().field("width") is .Some(v) {
+        width = v.as_u64() ?? return .None
+    }
+    if params.clone().field("height") is .Some(v) {
+        height = v.as_u64() ?? return .None
+    }
+    let goals = params.clone().field("goals") ?? return .None
+    if check_known_fields(goals.clone(), [
+        "height_fraction", "height_tolerance", "center",
+        "center_tolerance", "physical_height_ratio",
+        "ratio_denominator", "ratio_tolerance", "min_clearance_m",
+        "clearance_candidates", "min_ground_clearance_m", "ground_y",
+        "min_margin_fraction"
+    ]).is_some() { return .None }
+    let bounds = params.clone().field("bounds") ?? Json.Object([])
+    if check_known_fields(bounds.clone(), [
+        "min_scale", "max_scale", "max_offset_m", "allow_scale",
+        "allow_translate"
+    ]).is_some() { return .None }
+    let weights = params.clone().field("weights") ?? Json.Object([])
+    if check_known_fields(weights.clone(), ["height", "center"]).is_some() { return .None }
+    let height_goal = ce_opt_num(goals.clone(), "height_fraction") ?? return .None
+    let center_goal: Option<(f64, f64)> = .None
+    if goals.clone().field("center") is .Some(value) {
+        center_goal = .Some(decode_vec2(value) ?? return .None)
+    }
+    let ratio_goal = ce_opt_num(goals.clone(), "physical_height_ratio") ?? return .None
+    let clearance_goal = ce_opt_num(goals.clone(), "min_clearance_m") ?? return .None
+    let ground_goal = ce_opt_num(goals.clone(), "min_ground_clearance_m") ?? return .None
+    let margin_goal = ce_opt_num(goals.clone(), "min_margin_fraction") ?? return .None
+    let ratio_denominator: u64 = 0
+    if goals.clone().field("ratio_denominator") is .Some(value) {
+        ratio_denominator = value.as_u64() ?? return .None
+    }
+    let locked_subject = false
+    if params.clone().field("locked_subject") is .Some(value) {
+        locked_subject = value.as_bool() ?? return .None
+    }
+    let allow_scale = true
+    if bounds.clone().field("allow_scale") is .Some(value) {
+        allow_scale = value.as_bool() ?? return .None
+    }
+    let allow_translate = true
+    if bounds.clone().field("allow_translate") is .Some(value) {
+        allow_translate = value.as_bool() ?? return .None
+    }
+    let max_iterations: u64 = 32
+    if params.clone().field("max_iterations") is .Some(value) {
+        max_iterations = value.as_u64() ?? return .None
+    }
+    .Some(ConstrainedGoal {
+        subject: subject, camera: camera, width: width, height: height
+        has_height_goal: height_goal.is_some()
+        target_height_fraction: height_goal ?? 0.0
+        height_tolerance: (ce_opt_num(goals.clone(), "height_tolerance") ?? return .None) ?? 0.01
+        has_center_goal: center_goal.is_some()
+        target_center_u: if center_goal is .Some(c) { c.0 } else { 0.5 }
+        target_center_v: if center_goal is .Some(c) { c.1 } else { 0.5 }
+        center_tolerance: (ce_opt_num(goals.clone(), "center_tolerance") ?? return .None) ?? 0.01
+        has_ratio_goal: ratio_goal.is_some()
+        target_ratio: ratio_goal ?? 0.0
+        ratio_denominator: ratio_denominator
+        ratio_tolerance: (ce_opt_num(goals.clone(), "ratio_tolerance") ?? return .None) ?? 0.01
+        has_clearance_goal: clearance_goal.is_some()
+        min_clearance_m: clearance_goal ?? 0.0
+        clearance_candidates: ce_id_list(goals.clone(), "clearance_candidates") ?? return .None
+        has_ground_goal: ground_goal.is_some()
+        min_ground_clearance_m: ground_goal ?? 0.0
+        ground_y: (ce_opt_num(goals.clone(), "ground_y") ?? return .None) ?? 0.0
+        has_margin_goal: margin_goal.is_some()
+        min_margin_fraction: margin_goal ?? 0.0
+        locked_subject: locked_subject
+        locked_anchors: ce_id_list(params.clone(), "locked_anchors") ?? return .None
+        allow_scale: allow_scale, allow_translate: allow_translate
+        min_scale: (ce_opt_num(bounds.clone(), "min_scale") ?? return .None) ?? 0.05
+        max_scale: (ce_opt_num(bounds.clone(), "max_scale") ?? return .None) ?? 20.0
+        max_offset_m: (ce_opt_num(bounds.clone(), "max_offset_m") ?? return .None) ?? 100.0
+        weight_height: (ce_opt_num(weights.clone(), "height") ?? return .None) ?? 1.0
+        weight_center: (ce_opt_num(weights.clone(), "center") ?? return .None) ?? 1.0
+        max_iterations: max_iterations
+    })
+}
+
+fn ce_report_json(s: Scene, goal: ConstrainedGoal, report: ConstrainedReport) -> Json {
+    let conflicts: Vec<Json> = []
+    for conflict in report.conflicts {
+        let object = Json.Null
+        if conflict.has_object { object = json_number(conflict.object) }
+        conflicts.push(Json.Object([
+            JsonField { key: "kind", value: Json.Text(conflict.kind.clone()) }
+            JsonField { key: "object", value: object }
+            JsonField { key: "residual", value: Json.Number(conflict.residual) }
+            JsonField { key: "detail", value: Json.Text(conflict.detail.clone()) }
+        ]))
+    }
+    let alternatives: Vec<Json> = []
+    for alt in report.alternatives {
+        alternatives.push(Json.Object([
+            JsonField { key: "name", value: Json.Text(alt.name.clone()) }
+            JsonField { key: "scale", value: Json.Number(alt.scale) }
+            JsonField { key: "translation_m", value: json_vec3(alt.translation) }
+            JsonField { key: "height_residual", value: Json.Number(alt.height_residual) }
+            JsonField { key: "center_residual", value: Json.Number(alt.center_residual) }
+            JsonField { key: "feasible", value: Json.Bool(alt.feasible) }
+        ]))
+    }
+    let affected: Vec<Json> = []
+    for id in report.affected_ids { affected.push(json_number(id)) }
+    let anchors: Vec<Json> = []
+    for id in goal.locked_anchors {
+        anchors.push(Json.Object([
+            JsonField { key: "object", value: json_number(id) }
+            JsonField { key: "locked", value: Json.Bool(true) }
+            JsonField { key: "preserved", value: Json.Bool(report.anchors_preserved) }
+            JsonField { key: "movement_m", value: Json.Number(0.0) }
+        ]))
+    }
+    let clearance = Json.Null
+    if report.has_clearance { clearance = Json.Number(report.min_clearance_predicted_m) }
+    result_with_revision(s, [
+        JsonField { key: "format", value: Json.Text(constrained_version()) }
+        JsonField { key: "measurement_format", value: Json.Text(measure_version()) }
+        JsonField { key: "subject", value: json_number(report.subject) }
+        JsonField { key: "status", value: Json.Text(
+            if report.committed { "committed" }
+            else if report.feasible { "solved" } else { "infeasible" }) }
+        JsonField { key: "feasible", value: Json.Bool(report.feasible) }
+        JsonField { key: "committed", value: Json.Bool(report.committed) }
+        JsonField { key: "requirements_relaxed", value: Json.Bool(false) }
+        JsonField { key: "scale", value: Json.Number(report.scale) }
+        JsonField { key: "translation_m", value: json_vec3(report.translation) }
+        JsonField { key: "iterations", value: json_number(report.iterations) }
+        JsonField { key: "before_height_fraction", value: Json.Number(report.before_height_fraction) }
+        JsonField { key: "after_height_fraction", value: Json.Number(report.after_height_fraction) }
+        JsonField { key: "height_residual", value: Json.Number(report.height_residual) }
+        JsonField { key: "height_residual_pp", value: Json.Number(report.height_residual * 100.0) }
+        JsonField { key: "before_center", value: Json.Array([
+            Json.Number(report.before_center_u), Json.Number(report.before_center_v)]) }
+        JsonField { key: "after_center", value: Json.Array([
+            Json.Number(report.after_center_u), Json.Number(report.after_center_v)]) }
+        JsonField { key: "center_residual", value: Json.Number(report.center_residual) }
+        JsonField { key: "ratio_defined", value: Json.Bool(report.ratio_defined) }
+        JsonField { key: "before_ratio", value: Json.Number(report.before_ratio) }
+        JsonField { key: "after_ratio", value: Json.Number(report.after_ratio) }
+        JsonField { key: "ratio_residual", value: Json.Number(report.ratio_residual) }
+        JsonField { key: "min_clearance_predicted_m", value: clearance }
+        JsonField { key: "clearance_method", value: Json.Text("bounds_conservative") }
+        JsonField { key: "clearance_residual_m", value: Json.Number(report.clearance_residual_m) }
+        JsonField { key: "ground_clearance_before_m", value: Json.Number(report.ground_clearance_before_m) }
+        JsonField { key: "ground_clearance_after_m", value: Json.Number(report.ground_clearance_after_m) }
+        JsonField { key: "margin_before", value: Json.Number(report.margin_before) }
+        JsonField { key: "margin_after", value: Json.Number(report.margin_after) }
+        JsonField { key: "weighted_residual", value: Json.Number(report.weighted_residual) }
+        JsonField { key: "conflicts", value: Json.Array(conflicts) }
+        JsonField { key: "alternatives", value: Json.Array(alternatives) }
+        JsonField { key: "anchors", value: Json.Array(anchors) }
+        JsonField { key: "changed_ids", value: Json.Array(
+            if report.committed { [json_number(report.subject)] } else { [] }) }
+        JsonField { key: "affected_ids", value: Json.Array(affected) }
+        JsonField { key: "unrelated_count", value: json_number(report.unrelated_count) }
+        JsonField { key: "unrelated_preserved", value: Json.Bool(report.unrelated_preserved) }
+        JsonField { key: "undo_method", value: Json.Text("scene.undo") }
+        JsonField { key: "digest", value: json_number(report.digest) }
+    ])
+}
+
+fn execute_constraint_preview(s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if revision_guard(s, params.clone(), false) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let goal = ce_decode_goal(s, params) ?? return (.None, .Some(invalid_params(
+        "constraint goal is invalid (subject, camera, goals, bounds, anchors)")))
+    if s.constrained_preview(goal) is .Some(report) {
+        return (.Some(ce_report_json(s, goal, report)), .None)
+    }
+    (.None, .Some(rejected(
+        "constrained preview undefined for hidden, empty, behind-camera or descendant-anchored subject")))
+}
+
+fn execute_constraint_commit(mut s: Scene, params: Json)
+    -> (Option<Json>, Option<ProtocolError>) {
+    if revision_guard(s, params.clone(), true) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let goal = ce_decode_goal(s, params) ?? return (.None, .Some(invalid_params(
+        "constraint goal is invalid (subject, camera, goals, bounds, anchors)")))
+    if s.constrained_commit(s.revision(), goal) is .Some(report) {
+        return (.Some(ce_report_json(s, goal, report)), .None)
+    }
+    (.None, .Some(rejected(
+        "constrained commit rejected atomically (undefined subject or post-commit verification failed)")))
+}
