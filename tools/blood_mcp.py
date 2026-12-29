@@ -20,6 +20,12 @@ expose only blood_discover + blood_call (+ file tools) in tools/list
 instead of every operation schema. The agent then pays for categories,
 task-scoped compact schemas and exact schemas on demand. Default
 (full tool list) is unchanged for compatibility.
+
+Image results (observe.preview, render.image) are returned as a
+native MCP image content block; the base64 payload is stripped from
+the text block and structuredContent so encoded pixels are never
+duplicated in the response (B07 #398). Metadata — including the
+preview handle for observe.pick — stays in text/structured form.
 """
 import json
 import os
@@ -165,6 +171,22 @@ COMPACT_TOOLS = [
     },
 ]
 
+def result_content(result):
+    """MCP content for one engine result, image-aware (B07 #398)."""
+    if isinstance(result, dict) and isinstance(result.get("image_base64"), str):
+        metadata = {k: v for k, v in result.items() if k != "image_base64"}
+        return {
+            "content": [
+                {"type": "image", "data": result["image_base64"],
+                 "mimeType": "image/png"},
+                {"type": "text", "text": json.dumps(metadata)},
+            ],
+            "structuredContent": metadata,
+            "isError": False,
+        }
+    return {"content": [{"type": "text", "text": json.dumps(result)}],
+            "structuredContent": result, "isError": False}
+
 
 class McpServer:
     def __init__(self, engine, compact=None):
@@ -239,10 +261,7 @@ class McpServer:
             return {"content": [{"type": "text",
                                   "text": json.dumps(resp["error"])}],
                     "isError": True}
-        result = resp["result"]
-        return {"content": [{"type": "text",
-                              "text": json.dumps(result)}],
-                "structuredContent": result, "isError": False}
+        return result_content(resp["result"])
 
     def call_tool(self, name, arguments):
         if self.compact and name == "blood_discover":
@@ -280,10 +299,7 @@ class McpServer:
                 return {"content": [{"type": "text",
                                       "text": json.dumps(resp["error"])}],
                         "isError": True}
-            result = resp["result"]
-            return {"content": [{"type": "text",
-                                  "text": json.dumps(result)}],
-                    "structuredContent": result, "isError": False}
+            return result_content(resp["result"])
         op = self.operations.get(name)
         if op is None:
             return {"content": [{"type": "text", "text": f"unknown tool: {name}"}],
@@ -302,9 +318,7 @@ class McpServer:
         if "error" in resp:
             return {"content": [{"type": "text", "text": json.dumps(resp["error"])}],
                     "isError": True}
-        result = resp["result"]
-        return {"content": [{"type": "text", "text": json.dumps(result)}],
-                "structuredContent": result, "isError": False}
+        return result_content(resp["result"])
 
     def handle(self, msg):
         """Return response dict or None for notifications."""
