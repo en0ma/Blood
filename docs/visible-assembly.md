@@ -106,3 +106,16 @@ assembly; no traffic, vegetation, golden-hour look or motion
 blur — stages 3–4. Rendered frames are evidence for
 independent visual review (L6), which remains open; they are not
 a substitute for it.
+
+## Smooth surfaces (production quality)
+
+Rider parts ship with one Loop subdivision level plus
+angle-limited smooth shading (60 degrees); mechanism tubing is
+12-sided and smooth-shaded at 70 degrees without subdivision
+(thin spokes would shrink). Ground boxes stay flat.
+
+General feedback tools: `surface.inspect` measures adjacent-face
+normal angles (mean/p95/max, sharp fraction) per object;
+`surface.smooth` applies subdivision level 0..2 + smoothing
+angle to a bounded object set and returns the post-edit
+measurement. Detect faceting, repair, re-inspect.

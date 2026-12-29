@@ -3213,6 +3213,16 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("passes", "array", false, "Subset of color|line|value|atmosphere|alpha|display (default all)")
             param("history", "object", false, "{previous_style_digest, cut, disocclusion} temporal history declaration")
         ])
+        spec("surface.inspect", false, "Smooth-surface feedback (blood-smooth-surface/1): per-object subdivision level, smooth shading, smoothing angle, evaluated counts and adjacent-face normal angles across shared edges (mean/p95/max degrees, fraction sharper than the smoothing angle) so faceting is measured, not guessed; read-only, bounded 256 objects", [
+            revision_param(false)
+            param("objects", "array", true, "Object IDs to inspect (1..256, no duplicates)")
+        ])
+        spec("surface.smooth", true, "Apply production smooth surface (blood-smooth-surface/1): Loop subdivision level 0..2 plus angle-limited smooth shading on a bounded object set as one validated edit, returning post-edit facet-angle reports per object; cage stays editable and level 0 restores it; invalid set/level/angle rejects unchanged", [
+            revision_param(true)
+            param("objects", "array", true, "Object IDs to smooth (1..256, no duplicates)")
+            param("level", "integer", false, "Loop subdivision level 0..2 (default 1)")
+            param("angle_deg", "number", false, "Smoothing angle degrees 0..180 (default 60); sharper edges stay creases")
+        ])
         spec("value.report", false, "Measured value design (#201): grayscale thumbnail, luminance histogram/quantiles, palette coverage, local subject contrast and clipping per depth layer, on the raw or styled frame under the same view; measurement only, no preferred palette", [
             revision_param(false)
             param("style", "object", false, "Optional style asset; report measures the styled frame")
@@ -3613,7 +3623,8 @@ fn operation_dispatch_names() -> Vec<str> {
         "sim.particle_seek", "sim.step", "sim.validate", "spline.create",
         "spline.inspect", "spline.sample", "spline.sweep", "stream.ack",
         "stream.cancel", "stream.list", "stream.next", "stream.open",
-        "style.apply", "style.inspect", "text.create", "text.create_glyphs",
+        "style.apply", "style.inspect", "surface.inspect",
+        "surface.smooth", "text.create", "text.create_glyphs",
         "text.inspect", "text.measure", "text.on_spline", "text.set_content",
         "tracking.plan", "tracking.revise", "traffic.cue", "traffic.revise",
         "traffic.simulate", "transaction.batch", "uv.report", "uv.unwrap",
@@ -3704,12 +3715,12 @@ fn operation_dispatch_mutates() -> Vec<bool> {
         true, true, false, true,
         false, false, true, true,
         true, false, true, true,
-        false, false, true, true,
-        false, false, true, true,
-        false, false, false, false,
-        false, true, false, true,
-        true, false, false, false,
-        false,
+        false, false, false, true,
+        true, true, false, false,
+        true, true, false, false,
+        false, false, false, true,
+        false, true, true, false,
+        false, false, false,
     ]
 }
 
@@ -14788,6 +14799,80 @@ fn execute_interaction_assemble(mut s: Scene, params: Json) -> (Option<Json>, Op
     (.None, .Some(rejected("visible assembly rejected (invalid spec, locks, frame or radial)")))
 }
 
+
+// --- Smooth surfaces (production quality, #421) ---------------------------
+// surface.inspect measures facet angles; surface.smooth applies
+// Loop subdivision + angle-limited smooth shading and returns the
+// post-edit measurement, closing the detect-repair loop.
+
+fn ss_objects(params: Json) -> Option<Vec<u64>> {
+    let field = params.clone().field("objects") ?? return .None
+    let items = field.as_array() ?? return .None
+    if items.len() == 0 || items.len() > 256 { return .None }
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone().as_u64() ?? return .None)
+    }
+    .Some(out)
+}
+
+fn ss_report_json(r: SmoothSurfaceReport) -> Json {
+    Json.Object([
+        JsonField { key: "object", value: json_number(r.object) }
+        JsonField { key: "subdivision", value: json_number(r.subdivision) }
+        JsonField { key: "smooth", value: Json.Bool(r.smooth) }
+        JsonField { key: "angle_deg", value: Json.Number(r.angle_deg) }
+        JsonField { key: "evaluated_vertices", value: json_number(r.evaluated_vertices) }
+        JsonField { key: "evaluated_faces", value: json_number(r.evaluated_faces) }
+        JsonField { key: "shared_edges", value: json_number(r.shared_edges) }
+        JsonField { key: "mean_angle_deg", value: Json.Number(r.mean_angle_deg) }
+        JsonField { key: "p95_angle_deg", value: Json.Number(r.p95_angle_deg) }
+        JsonField { key: "max_angle_deg", value: Json.Number(r.max_angle_deg) }
+        JsonField { key: "sharp_fraction", value: Json.Number(r.sharp_fraction) }
+    ])
+}
+
+fn execute_surface_inspect(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "objects"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), false) is .Some(e) { return (.None, .Some(e)) }
+    let objects = ss_objects(params) ?? return (.None, .Some(invalid_params("objects must be 1..256 object IDs")))
+    let rows: Vec<Json> = []
+    for i in 0..objects.len() {
+        if smooth_surface_inspect(s, objects[i]) is .Some(r) {
+            rows.push(ss_report_json(r))
+        } else {
+            return (.None, .Some(rejected("surface inspect rejected (missing/deleted object or evaluated mesh beyond cap)")))
+        }
+    }
+    (.Some(result_with_revision(s, [
+        JsonField { key: "version", value: Json.Text(smooth_surface_version()) }
+        JsonField { key: "surfaces", value: Json.Array(rows) }
+    ])), .None)
+}
+
+fn execute_surface_smooth(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params.clone(), ["expected_revision", "objects", "level", "angle_deg", "observation"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let objects = ss_objects(params.clone()) ?? return (.None, .Some(invalid_params("objects must be 1..256 object IDs")))
+    let level: u64 = 1
+    if params.clone().field("level") is .Some(field) {
+        level = field.as_u64() ?? return (.None, .Some(invalid_params("level must be 0..2")))
+    }
+    let angle_deg = 60.0
+    if params.clone().field("angle_deg") is .Some(field) {
+        angle_deg = field.as_f64() ?? return (.None, .Some(invalid_params("angle_deg must be 0..180")))
+    }
+    if smooth_surface_apply(mut s, objects, level, angle_deg) is .Some(reports) {
+        let rows: Vec<Json> = []
+        for i in 0..reports.len() { rows.push(ss_report_json(reports[i])) }
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "version", value: Json.Text(smooth_surface_version()) }
+            JsonField { key: "surfaces", value: Json.Array(rows) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("surface smooth rejected (invalid objects, level or angle); scene unchanged for validated set")))
+}
+
 // --- Traffic, navigation and crowd (A24, issue #417) ----------------------
 // traffic.simulate/cue/revise are read-only measurements over
 // traffic.blood on the default crossing network (custom networks
@@ -19725,6 +19810,8 @@ fn dispatch_operation(mut s: Scene, method: str, raw_params: Json, in_batch: boo
     if method == "lighting.design" { return execute_lighting_design(s, params) }
     if method == "lighting.evaluate" { return execute_lighting_evaluate(s, params) }
     if method == "lighting.compare" { return execute_lighting_compare(s, params) }
+    if method == "surface.inspect" { return execute_surface_inspect(s, params) }
+    if method == "surface.smooth" { return execute_surface_smooth(mut s, params) }
     if method == "style.inspect" { return execute_style_inspect(s, params) }
     if method == "style.apply" { return execute_style_apply(s, params) }
     if method == "value.report" { return execute_value_report(s, params) }
