@@ -781,16 +781,18 @@ Full contract and limits: `docs/proxy-ride.md`.
 
 ### Cyclist stage-2 visible assembly (visible_assembly.blood, #421)
 
-`blood-visible-assembly/1` turns a solved interaction frame into
+`blood-visible-assembly/2` turns a solved interaction frame into
 visible editable geometry — general tools, no cyclist shortcut.
 `interaction.posed` (read-only) previews the posed rider part
-meshes (shirt/pants/skin/shoes/hair counts, head/pelvis, contact
+meshes (shirt/pants/skin/shoes/hair/eyes/iris/teeth/lips counts, head/pelvis, head_faces/eyelid_gap_m/lip_gap_m/identity_digest, contact
 measurements, signed wheel/crank angles) without touching the
 scene. `interaction.assemble` (mutating, revision-guarded)
 builds the ride assembly in the scene: mechanism with wheels and
 crank rotated to the frame, posed rider parts with authored
 materials, optional road strip; returns object IDs, bounds,
 counts, contact measurements and digest, rear axle at origin.
-Forward pedalling is clockwise about +Z (negative angles), the
+Head controls: blink/smile/jaw expression on the #402 cage,
+melanin, hair_length, hair_strands, gaze_yaw_deg; materials
+from the #419 look. Forward pedalling is clockwise about +Z (negative angles), the
 convention mechanism/interaction/proxy-ride now share. Full
 contract and limits: `docs/visible-assembly.md`.

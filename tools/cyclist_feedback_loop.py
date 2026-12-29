@@ -84,9 +84,9 @@ e = Engine()
 try:
     posed = e.call("interaction.posed", frame=12)
     asm = e.call("interaction.assemble", guard=True, frame=12)
-    rider = asm["rider_objects"]          # shirt pants skin shoes hair
+    rider = asm["rider_objects"]          # shirt pants skin shoes hair eyes iris teeth lips
     bike = asm["mechanism_objects"]       # frame rear front crank
-    shirt, pants, skin, shoes, hair = rider
+    shirt, pants, skin, shoes, hair = rider[:5]
     evidence["assembly"] = {
         "objects": len(asm["objects"]), "faces": asm["faces"],
         "pedal_slip_m": asm["pedal_slip_m"],
@@ -157,6 +157,65 @@ try:
     evidence["witnesses_pants"] = {
         "state": wit["state"], "occluder_total": wit["occluder_total"],
         "occluders": [o["object"] for o in wit.get("occluders", [])]}
+
+    # --- head close-up: preview/pick/mask on the cage face ---
+    head = asm["head_center"]
+    head_cam = {"projection": "perspective",
+                "eye": [head[0] + 0.55, head[1] + 0.08, 0.75],
+                "target": head, "up": [0, 1, 0], "focal_mm": 50,
+                "sensor_width_mm": 36, "near": 0.05, "far": 100}
+    eyes, iris, teeth, lips = rider[5], rider[6], rider[7], rider[8]
+    evidence["head"] = {
+        "head_faces": asm["head_faces"],
+        "hair_strands": asm["hair_strands"],
+        "eyelid_gap_m": asm["eyelid_gap_m"],
+        "lip_gap_m": asm["lip_gap_m"],
+        "identity_digest": asm["identity_digest"]}
+    check("cage_head_not_ellipsoid", asm["head_faces"] > 1000
+          and asm["hair_strands"] > 0, evidence["head"])
+    hpreview = e.call("observe.preview", width=W, height=H,
+                      samples=4, seed=7, camera=head_cam,
+                      lights=LIGHTS, background=[0.55, 0.68, 0.88])
+    evidence["head_preview"] = {
+        "bytes": len(base64.b64decode(hpreview["image_base64"])),
+        "valid_pixels": hpreview.get("valid_pixels")}
+    hpick = e.call("observe.pick", width=W, height=H,
+                   camera=head_cam, pixel=[W / 2 - 0.5, H / 2 - 0.5],
+                   preview=hpreview["preview"],
+                   fields=["face", "material", "normal"])
+    evidence["head_pick"] = {k: hpick.get(k) for k in
+                             ("state", "object", "face", "material")}
+    check("head_pick_hits_rider",
+          hpick["state"] == "hit" and hpick["object"] in rider,
+          evidence["head_pick"])
+    for name, obj in (("hair", hair), ("skin", skin),
+                      ("eyes", eyes)):
+        mask = e.call("observe.mask", object=obj, width=128,
+                      height=86, samples=4, camera=head_cam)
+        evidence[f"head_mask_{name}"] = {
+            "state": mask["state"],
+            "visible_fraction": mask["visible_fraction_of_isolated"],
+            "visible_pixels": mask["visible_pixels"]}
+    check("hair_visible_closeup",
+          evidence["head_mask_hair"]["visible_pixels"] > 50,
+          evidence["head_mask_hair"])
+    check("eyes_visible_closeup",
+          evidence["head_mask_eyes"]["visible_pixels"] > 0,
+          evidence["head_mask_eyes"])
+    # Expression evidence through the public posed preview.
+    blink = e.call("interaction.posed", frame=12, blink=1.0)
+    jaw = e.call("interaction.posed", frame=12, jaw=1.0)
+    evidence["expression"] = {
+        "eyelid_gap_open": posed["eyelid_gap_m"],
+        "eyelid_gap_blink": blink["eyelid_gap_m"],
+        "lip_gap_rest": posed["lip_gap_m"],
+        "lip_gap_jaw": jaw["lip_gap_m"],
+        "identity_digest": posed["identity_digest"]}
+    check("expression_moves_gaps",
+          blink["eyelid_gap_m"] < posed["eyelid_gap_m"]
+          and jaw["lip_gap_m"] > posed["lip_gap_m"]
+          and blink["identity_digest"] == posed["identity_digest"],
+          evidence["expression"])
 
     # --- measurement ---
     surr = e.call("measure.surroundings", subject=shirt,
