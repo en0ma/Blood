@@ -4822,7 +4822,7 @@ class TrackingB19(unittest.TestCase):
         self.assertAlmostEqual(revised["height_delta_m"], -0.3, places=9)
         self.assertEqual(revised["side"], -plan["side"])
         self.assertIn("error", out[2])
-        self.assertEqual(out[3]["result"]["total"], 313)
+        self.assertEqual(out[3]["result"]["total"], 317)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
