@@ -63,3 +63,4 @@ texture/geometry streaming beyond device memory, and
 distributed partitioning across workers. None of that is
 claimed here; no acceptance checkbox closes on this slice.
 
+
