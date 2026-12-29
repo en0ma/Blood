@@ -5563,9 +5563,10 @@ class VisibleAssemblyB20(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = [json.loads(l) for l in proc.stdout.splitlines()]
         posed = out[0]["result"]
-        self.assertEqual(posed["version"], "blood-visible-assembly/1")
+        self.assertEqual(posed["version"], "blood-visible-assembly/2")
         self.assertEqual([p["name"] for p in posed["parts"]],
-                         ["shirt", "pants", "skin", "shoes", "hair"])
+                         ["shirt", "pants", "skin", "shoes", "hair",
+                          "eyes", "iris", "teeth", "lips"])
         self.assertGreater(posed["rider_faces"], 800)
         self.assertLess(posed["pedal_slip_m"], 1e-6)
         self.assertLess(posed["grip_drift_m"], 1e-6)
@@ -5575,9 +5576,9 @@ class VisibleAssemblyB20(unittest.TestCase):
         self.assertGreater(posed["head_center"][1], 1.3)
         assembled = out[1]["result"]
         self.assertEqual(len(assembled["mechanism_objects"]), 4)
-        self.assertEqual(len(assembled["rider_objects"]), 5)
+        self.assertEqual(len(assembled["rider_objects"]), 9)
         self.assertEqual(len(assembled["ground_objects"]), 42)
-        self.assertEqual(len(assembled["objects"]), 51)
+        self.assertEqual(len(assembled["objects"]), 55)
         self.assertGreater(assembled["faces"], 1500)
         self.assertGreater(assembled["bounds_max"][1], 1.45)
         self.assertLess(assembled["bounds_min"][1], 0.02)

@@ -1,6 +1,6 @@
 # Visible posed assembly — Cyclist stage 2 (#421)
 
-`blood-visible-assembly/1` (`visible_assembly.blood`) turns a
+`blood-visible-assembly/2` (`visible_assembly.blood`) turns a
 solved interaction frame (#414) into visible, editable scene
 geometry. Stage 1 was numbers only; stage 2 is the first thing a
 human or an agent can look at: a posed rider on an editable
@@ -23,9 +23,11 @@ these tools together, not a special case inside them.
   and the signed wheel/crank angles. Bounded: no vertex arrays.
 - `interaction.assemble` (mutating, revision-guarded) — build
   the assembly in the scene: mechanism objects with wheels and
-  crank rotated to the frame, five rider part objects
-  (shirt/pants/skin/shoes/hair) with authored materials (skin
-  albedo from the human-look model, #419), and an optional road
+  crank rotated to the frame, nine rider part objects
+  (shirt/pants/skin/shoes/hair/eyes/iris/teeth/lips) with
+  materials from the human-look model (#419: skin albedo and
+  roughness, hair colour, iris, teeth whiteness, lip tint,
+  fabric), and an optional road
   strip whose dashes shift with travel distance so the world
   moves past the rider between frames. Returns every object ID,
   bounds, counts, contact measurements and a deterministic
@@ -37,6 +39,13 @@ Both take the `interaction.solve` parameters (scenario
 fps, speeds, locks) plus `frame` (default 24) and `radial`
 (segment shell tessellation, 6..24, default 12).
 `interaction.assemble` adds `include_ground` (default true).
+Head/face/hair controls on both: `blink` 0..1, `smile` -1..1,
+`jaw` 0..1 (expression deltas on the #402 cage), `melanin`
+0..1, `hair_length` 0..1, `hair_strands` 0..240 (groomed strand
+shells), `gaze_yaw_deg` -45..45. Responses add `head_faces`,
+`hair_strands`, `eyelid_gap_m`, `lip_gap_m` and
+`identity_digest` (look revisions preserve it). Out-of-range
+values reject; nothing is clamped silently.
 
 ## Conventions
 
@@ -60,8 +69,16 @@ Clothing follows the body: shirt torso with flattened chest
 volume, trouser legs to the ankle. An earlier garment cone to
 the solver's hem point rendered as a cloak covering seat and
 rear wheel and was removed; the hem stays a measured diagnostic.
-The head carries nose, ears, eyes, brows and mouth so it reads
-as a face in profile. Ground dressing includes sidewalk, hedge
+The head is the #402 parametric cage (landmarks, eye/mouth
+loops, brow/cheek/nose/chin displacements, blink/smile/jaw
+expression deltas) oriented by a basis blending world up with
+the torso lean, with ears, sclera eyeballs, iris/pupil along
+the gaze direction, lid arcs with lash lines that drop with
+blink, brow arcs, mouth cavity, upper/lower teeth arcs and
+lips that follow smile/jaw. Hair is a scalp shell cut at the
+hairline (high forehead, lower nape) plus deterministic
+groomed strand shells swept back and down, varied by the #419
+groom control. Ground dressing includes sidewalk, hedge
 row and windowed building masses behind the rider.
 
 ## Rendering frames
@@ -95,10 +112,13 @@ delta changed exactly the edited part, render.compare exact.
 
 Segment shells intersect at joints instead of forming one welded
 skin (surroundings clearance 0 between shirt/pants/skin/frame).
-The head is a shaped ellipsoid with facial features, not the
-#402 cage head with teeth and expressions. Hands are palm and
-finger shells, not articulated digits. Clothing is shaped
-shells, not cloth simulation; no hair strands. Steering moves the grip anchors but
+The cage head is a parametric surface with authored feature
+displacements, not a sculpted scan; skin/hair response is the
+#419 model approximated by authored materials (no SSS or pore
+displacement in the renderer yet). Hair strands are groomed
+shells, not simulated groom. Hands are palm and finger shells,
+not articulated digits. Clothing is shaped shells, not cloth
+simulation. Steering moves the grip anchors but
 the frame/fork mesh is not yet steered as a separate object, so
 in `ride_turn` the hands can sit slightly off the visible bar.
 Street dressing is masses and hedges, not the #415 architecture
