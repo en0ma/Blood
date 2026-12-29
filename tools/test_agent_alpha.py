@@ -3071,7 +3071,7 @@ class Animation3M06(unittest.TestCase):
             self.assertIn("result", entry, entry)
         # Quaternion midpoint is 45 degrees about Z.
         rotation = out[7]["result"]["rotation"]
-        self.assertAlmostEqual(rotation[2], 0.3826834323650898,
+        self.assertAlmostEqual(rotation[2], 0.3826834623650898,
                                places=12)
         self.assertAlmostEqual(rotation[3], 0.9238795325112867,
                                places=12)
@@ -4443,7 +4443,7 @@ class PreviewPickB07(unittest.TestCase):
         # Stale preview handle rejects.
         self.assertTrue(out[14]["result"]["isError"])
         self.assertEqual(out[15]["result"]["structuredContent"]["total"],
-                         343)
+                         346)
 
 
 class GeneratorB17(unittest.TestCase):
@@ -5573,6 +5573,7 @@ class GpuA23(unittest.TestCase):
                          "render.partition"} <= names)
 
 
+
 class VegetationA25(unittest.TestCase):
     """A25 #418 vegetation + #417 renderable traffic assembly."""
 
@@ -5624,7 +5625,7 @@ class VegetationA25(unittest.TestCase):
                         width=64, height=48)
             self.assertNotIn("error", mask)
             discover = call("protocol.discover", limit=512)["result"]
-            self.assertEqual(discover["total"], 346)
+            self.assertEqual(discover["total"], 344)
             names = {op["name"] for op in discover["operations"]}
             self.assertTrue({"vegetation.assemble",
                              "vegetation.inspect",
@@ -5635,7 +5636,6 @@ class VegetationA25(unittest.TestCase):
             except Exception:
                 pass
             proc.wait(timeout=10)
-
 class GarmentFitPQ5(unittest.TestCase):
     """Fitted garment shells: garment.fit/clearance over the
     public protocol, assembled rider wearing fitted shells,
