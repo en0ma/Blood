@@ -2,8 +2,9 @@
 
 Status: vanishing points, horizon overlays, perspective
 classification, frustum-clipped measurement, unprojection with
-explicit unknowns, and vanishing-point/focal recovery over the
-calibrated physical camera. Issue #195 stays open; no acceptance
+explicit unknowns, vanishing-point/focal recovery, and axial
+depth vs ray distance with cropped off-axis projection and
+orthographic size over the calibrated physical camera. Issue #195 stays open; no acceptance
 checkbox closes on this slice alone (independent visual review of
 rendered fixtures and dedicated-hardware timing remain).
 
@@ -86,9 +87,31 @@ outside it `display_valid` is false rather than a folded guess.
   vanishing points given gate/shift/squeeze, rejecting pairs that
   cannot come from orthogonal directions under any focal length.
 
+- **Depth readings** (`perspective2.blood`, `blood-perspective-depth/1`):
+  `depth_reading` reports axial depth (perpendicular from the eye
+  plane — what a depth buffer stores) and ray distance
+  (eye-to-point, always >= axial, equal only on the view axis)
+  separately, with their ratio, the off-axis angle, full-frame and
+  crop-local pixels with an explicit crop status (`in_crop`,
+  `in_frame_outside_crop`, `offscreen`, `behind`, `clipped`), and
+  the orthographic pixel. A crop never changes the projection:
+  crop-local is full-frame minus the crop origin, and invalid crops
+  reject rather than clamp. `depth_segment` pairs the perspective
+  span with the depth-independent orthographic span (equal world
+  lengths span equally at any range), so physical vs apparent size
+  can be read side by side. `unproject_crop` recovers a crop pixel
+  by `axial_depth` or by `ray_distance` — off-axis those are
+  different points, and `depth_confusion_m` prices the mistake of
+  holding one kind as the other, in meters. Measured in the same
+  scenes as picking (#398) and measurement (#399): the 1.8 m
+  target at 8 m vs 0.9 m comparison at 3.2 m (perspective span
+  ratio 0.8, orthographic 2.0) and the gallery 2.4 m totem at
+  10 m vs 1.0 m plinth at 3 m (apparent ratio 0.72, orthographic
+  2.4).
+
 ## Protocol
 
-Three read-only operations (registry now 201):
+Four read-only operations (registry now 326):
 
 - `perspective.inspect` — labeled directions, optional triad,
   ground normal and anchor; returns vanishing points, horizon,
@@ -98,6 +121,10 @@ Three read-only operations (registry now 201):
   segments with clipped measurement.
 - `perspective.unproject` — pixels with `depth` or
   `plane_point` + `plane_normal`; neither is `missing_depth`.
+- `perspective.depth` — points/segments/crop pixels with axial
+  depth, ray distance, crop status and orthographic size; crop
+  pixels take `axial_depth` or `ray_distance` explicitly and
+  report `confusion_m`.
 
 Example:
 
@@ -121,8 +148,11 @@ ratios with shifted crop and near-plane clipping, segment
 foreshortening, equal-size and forced-perspective pairs (including
 the viewpoint move that breaks the illusion), unprojection
 unknowns, focal recovery, overlay clipping, residuals, rejection
-and property sweeps. Production smoke exit 193 wires the native
-and protocol surfaces.
+and property sweeps. `perspective2_tests.blood` covers axial vs ray in both canonical
+scenes, cropped off-axis projection and crop unprojection by each
+depth kind (including the confusion cost), orthographic
+depth-independence, property sweeps and rejection. Production
+smoke exits 193 and 246 wire the native and protocol surfaces.
 
 ## Limitations
 

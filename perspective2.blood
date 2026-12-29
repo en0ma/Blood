@@ -1,0 +1,321 @@
+namespace spatial
+
+// M30 perspective depth (issue #195, next implementation step):
+// axial depth versus ray distance, cropped off-axis projection and
+// orthographic size, measured in the same scenes the picking (#398)
+// and measurement (#399) slices use. The three readings agents most
+// often confuse are kept separate and named:
+//   * axial depth   -- perpendicular distance from the eye plane,
+//                      the z a depth buffer / unproject_depth uses;
+//   * ray distance  -- straight-line eye-to-point distance, always
+//                      >= axial depth, equal only on the view axis;
+//   * orthographic size -- projected span independent of depth.
+// A crop never changes the underlying projection: crop-local pixels
+// are full-frame pixels minus the crop origin, and unprojecting a
+// crop pixel by axial depth or by ray distance gives two different
+// points off-axis; both are offered explicitly, never silently
+// substituted. Confusing the two is quantified as a confusion error
+// in meters so an agent can see what the mistake would cost.
+
+pub fn perspective_depth_version() -> str { "blood-perspective-depth/1" }
+
+fn pdepth_finite3(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn pdepth_dims_ok(width: u64, height: u64) -> bool {
+    width > 0 && height > 0 && width <= 16384 && height <= 16384
+}
+
+fn pdepth_fx(c: PhysicalCamera, width: u64) -> f64 {
+    c.effective_focal_mm() / c.sensor_width_mm * width.to_f64()
+}
+
+fn pdepth_fy(c: PhysicalCamera, height: u64) -> f64 {
+    c.effective_focal_mm() / c.sensor_height_mm * height.to_f64()
+}
+
+fn pdepth_principal(c: PhysicalCamera, width: u64, height: u64) -> (f64, f64) {
+    let cx = width.to_f64() / 2.0 + c.shift_x_mm / c.sensor_width_mm * width.to_f64()
+    let cy = height.to_f64() / 2.0 - c.shift_y_mm / c.sensor_height_mm * height.to_f64()
+    (cx, cy)
+}
+
+/// Crop rectangle in full-frame pixels. A valid crop lies entirely
+/// inside the frame with positive size; anything else is rejected,
+/// never clamped into a different crop than the agent asked for.
+@derive(Copy)
+pub struct CropRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn crop_rect_valid(crop: CropRect, width: u64, height: u64) -> bool {
+    if !pdepth_dims_ok(width, height) { return false }
+    if !crop.x.is_finite() || !crop.y.is_finite()
+        || !crop.width.is_finite() || !crop.height.is_finite() { return false }
+    crop.x >= 0.0 && crop.y >= 0.0 && crop.width > 0.0 && crop.height > 0.0
+        && crop.x + crop.width <= width.to_f64()
+        && crop.y + crop.height <= height.to_f64()
+}
+
+@derive(Copy)
+pub struct DepthReading {
+    /// 0 visible, 1 offscreen, 2 behind, 3 near, 4 far (as
+    /// perspective_point).
+    pub status: u64
+    /// Perpendicular distance from the eye plane, meters (negative
+    /// behind). This is the depth a depth buffer stores.
+    pub axial_depth: f64
+    /// Straight-line eye-to-point distance, meters (>= 0). Equal
+    /// to axial depth only on the view axis.
+    pub ray_distance: f64
+    /// ray_distance / axial_depth when in front (>= 1), else 0.
+    pub ratio: f64
+    /// Angle between the view axis and the eye-to-point ray.
+    pub off_axis_rad: f64
+    /// cos(off_axis_rad) = axial_depth / ray_distance in front.
+    pub cos_off_axis: f64
+    /// Undistorted full-frame pixel; meaningful unless behind.
+    pub u: f64
+    pub v: f64
+    pub in_frame: bool
+    /// Crop-local pixel (full-frame minus crop origin). Reported
+    /// even outside the crop so the agent sees by how much.
+    pub crop_u: f64
+    pub crop_v: f64
+    /// Crop-local normalized coordinates in [0, 1] inside the crop.
+    pub crop_nx: f64
+    pub crop_ny: f64
+    pub in_crop: bool
+    /// 0 in crop, 1 in frame but outside crop, 2 offscreen,
+    /// 3 behind, 4 near/far clipped.
+    pub crop_status: u64
+    /// Orthographic pixel for the same point at ortho_width: the
+    /// position does not move with depth, only with lateral offset.
+    pub ortho_u: f64
+    pub ortho_v: f64
+    pub ortho_in_frame: bool
+}
+
+/// Full depth reading for one world point: axial vs ray, full-frame
+/// and crop-local pixels, orthographic pixel. ortho_width is the
+/// world width spanned by the image width.
+pub fn PhysicalCamera.depth_reading(c: PhysicalCamera, world: Vec3, width: u64, height: u64, crop: CropRect, ortho_width: f64) -> Option<DepthReading> {
+    if !pdepth_dims_ok(width, height) || !pdepth_finite3(world) { return .None }
+    if !crop_rect_valid(crop, width, height) { return .None }
+    if !ortho_width.is_finite() || ortho_width <= 0.0 { return .None }
+    if c.perspective_point(world, width, height) is .Some(point) {
+        if c.pose() is .Some(pose) {
+            if pose.inverse() is .Some(inverse) {
+                let local = inverse.point(world)
+                let ray = world.sub(c.eye).dot(world.sub(c.eye)).sqrt()
+                let axial = point.depth
+                let in_front = axial > 0.0
+                let ratio = if in_front && ray > 0.0 { ray / axial } else { 0.0 }
+                let cos_off = if in_front && ray > 0.0 { axial / ray } else { 0.0 }
+                let off_axis = if in_front && ray > 0.0 {
+                    cos_off.max(-1.0).min(1.0).acos()
+                } else { 0.0 }
+                let crop_u = point.u - crop.x
+                let crop_v = point.v - crop.y
+                let in_crop = point.status != 2
+                    && crop_u >= 0.0 && crop_u <= crop.width
+                    && crop_v >= 0.0 && crop_v <= crop.height
+                let crop_status: u64 = if point.status == 2 { 3 }
+                    else if point.status == 3 || point.status == 4 { 4 }
+                    else if in_crop { 0 }
+                    else if point.in_frame { 1 } else { 2 }
+                // Orthographic: lateral offset only, depth-free.
+                // Same center convention as the render camera:
+                // image center spans ortho_width across the width.
+                let scale = width.to_f64() / ortho_width
+                let ortho_u = width.to_f64() / 2.0 + local.x * scale / c.anamorphic_squeeze
+                let ortho_v = height.to_f64() / 2.0 - local.y * scale
+                return .Some(DepthReading {
+                    status: point.status
+                    axial_depth: axial, ray_distance: ray
+                    ratio: ratio, off_axis_rad: off_axis, cos_off_axis: cos_off
+                    u: point.u, v: point.v, in_frame: point.in_frame
+                    crop_u: crop_u, crop_v: crop_v
+                    crop_nx: crop_u / crop.width, crop_ny: crop_v / crop.height
+                    in_crop: in_crop, crop_status: crop_status
+                    ortho_u: ortho_u, ortho_v: ortho_v
+                    ortho_in_frame: ortho_u >= 0.0 && ortho_u <= width.to_f64()
+                        && ortho_v >= 0.0 && ortho_v <= height.to_f64()
+                })
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct DepthSegment {
+    /// Perspective status of the frustum-clipped segment (as
+    /// measure_segment): 0 visible, 1 clipped, 2 behind, 3 offscreen.
+    pub status: u64
+    pub world_length: f64
+    /// Perspective projected span of the clipped portion, pixels.
+    pub perspective_span_px: f64
+    /// Orthographic span of the full segment, pixels: independent
+    /// of depth, so equal world lengths span equally at any range.
+    pub ortho_span_px: f64
+    /// Orthographic pixels per meter (width / ortho_width).
+    pub ortho_px_per_meter: f64
+    /// Perspective pixels per meter at the segment midpoint depth.
+    pub perspective_px_per_meter: f64
+    /// Axial depth range of the clipped portion.
+    pub depth_min: f64
+    pub depth_max: f64
+    /// Ray-distance range of the two authored endpoints.
+    pub ray_min: f64
+    pub ray_max: f64
+    pub foreshortening: f64
+}
+
+/// Segment size under perspective vs orthographic projection, with
+/// axial and ray ranges reported separately.
+pub fn PhysicalCamera.depth_segment(c: PhysicalCamera, a: Vec3, b: Vec3, width: u64, height: u64, ortho_width: f64) -> Option<DepthSegment> {
+    if !pdepth_dims_ok(width, height) || !pdepth_finite3(a) || !pdepth_finite3(b) { return .None }
+    if !ortho_width.is_finite() || ortho_width <= 0.0 { return .None }
+    if c.measure_segment(a, b, width, height) is .Some(m) {
+        if c.pose() is .Some(pose) {
+            if pose.inverse() is .Some(inverse) {
+                let la = inverse.point(a)
+                let lb = inverse.point(b)
+                let scale = width.to_f64() / ortho_width
+                let dx = (lb.x - la.x) * scale / c.anamorphic_squeeze
+                let dy = (lb.y - la.y) * scale
+                let ortho_span = (dx * dx + dy * dy).sqrt()
+                let ray_a = a.sub(c.eye).dot(a.sub(c.eye)).sqrt()
+                let ray_b = b.sub(c.eye).dot(b.sub(c.eye)).sqrt()
+                let depth_mid = (m.depth_min + m.depth_max) / 2.0
+                let persp_ppm = if depth_mid > 0.0 && m.span_px > 0.0 {
+                    pdepth_fx(c, width) / depth_mid
+                } else { 0.0 }
+                return .Some(DepthSegment {
+                    status: m.status, world_length: m.world_length
+                    perspective_span_px: m.span_px
+                    ortho_span_px: ortho_span
+                    ortho_px_per_meter: scale
+                    perspective_px_per_meter: persp_ppm
+                    depth_min: m.depth_min, depth_max: m.depth_max
+                    ray_min: ray_a.min(ray_b), ray_max: ray_a.max(ray_b)
+                    foreshortening: m.foreshortening
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Unproject a crop-local pixel. kind 0 = value is axial depth,
+/// kind 1 = value is ray distance. Off-axis the two recover
+/// different points; the caller must say which it holds (a depth
+/// buffer holds axial, a rangefinder holds ray). Unknown status
+/// follows UnprojectResult.
+pub fn PhysicalCamera.unproject_crop(c: PhysicalCamera, crop: CropRect, crop_u: f64, crop_v: f64, width: u64, height: u64, kind: u64, value: f64) -> UnprojectResult {
+    let unknown = UnprojectResult {
+        known: false, status: 4
+        point: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        depth: 0.0, distance: 0.0
+    }
+    if !crop_rect_valid(crop, width, height) { return unknown }
+    if !crop_u.is_finite() || !crop_v.is_finite() || !value.is_finite() { return unknown }
+    if kind > 1 { return unknown }
+    let u = crop.x + crop_u
+    let v = crop.y + crop_v
+    if kind == 0 {
+        return c.unproject_depth(u, v, width, height, value)
+    }
+    // Ray distance: walk the chief ray exactly value meters, then
+    // report the axial depth that point actually has.
+    if value <= 0.0 {
+        unknown.status = 1
+        return unknown
+    }
+    if c.direction_for_pixel(u, v, width, height) is .Some(direction) {
+        if c.pose() is .Some(pose) {
+            let forward = pose.z.scale(-1.0)
+            let axial = direction.dot(forward) * value
+            if axial < c.near || axial > c.far {
+                unknown.status = 3
+                return unknown
+            }
+            return UnprojectResult {
+                known: true, status: 0
+                point: c.eye.add(direction.scale(value))
+                depth: axial, distance: value
+            }
+        }
+    }
+    unknown
+}
+
+/// Cost of confusing the two depth kinds at one pixel: distance in
+/// meters between the point recovered treating `value` as axial
+/// depth and the point recovered treating it as ray distance.
+/// Zero on the view axis, growing off-axis. None when either
+/// reading is unknown.
+pub fn PhysicalCamera.depth_confusion_m(c: PhysicalCamera, u: f64, v: f64, width: u64, height: u64, value: f64) -> Option<f64> {
+    let full = CropRect { x: 0.0, y: 0.0, width: width.to_f64(), height: height.to_f64() }
+    let axial = c.unproject_crop(full, u, v, width, height, 0, value)
+    let ray = c.unproject_crop(full, u, v, width, height, 1, value)
+    if axial.known && ray.known {
+        let d = axial.point.sub(ray.point)
+        return .Some(d.dot(d).sqrt())
+    }
+    .None
+}
+
+/// Smoke wiring: canonical #398/#399 scene (1.8 m target at 8 m,
+/// 0.9 m comparison at 3.2 m) through the native and protocol
+/// surfaces. Axial equals the authored range on-axis, ray exceeds
+/// it at the target top, crop round-trips, ortho span is
+/// depth-independent.
+pub fn perspective_depth_smoke() -> bool {
+    if perspective_depth_version() != "blood-perspective-depth/1" { return false }
+    let c = PhysicalCamera.default(
+        Vec3 { x: 0.0, y: 0.9, z: 8.0 }, Vec3 { x: 0.0, y: 0.9, z: 0.0 }
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    )
+    let full = CropRect { x: 0.0, y: 0.0, width: 960.0, height: 540.0 }
+    // Target center on-axis at 8 m: axial == ray == 8.
+    if c.depth_reading(Vec3 { x: 0.0, y: 0.9, z: 0.0 }, 960, 540, full, 12.0) is .Some(r) {
+        if (r.axial_depth - 8.0).abs() > 0.000001 { return false }
+        if (r.ray_distance - 8.0).abs() > 0.000001 { return false }
+        if (r.ratio - 1.0).abs() > 0.000001 { return false }
+    } else { return false }
+    // Target top (1.8 m): same axial depth, longer ray.
+    if c.depth_reading(Vec3 { x: 0.0, y: 1.8, z: 0.0 }, 960, 540, full, 12.0) is .Some(r) {
+        if (r.axial_depth - 8.0).abs() > 0.000001 { return false }
+        if !(r.ray_distance > 8.04 && r.ray_distance < 8.06) { return false }
+        if !(r.off_axis_rad > 0.1 && r.off_axis_rad < 0.12) { return false }
+    } else { return false }
+    // Orthographic span of the 1.8 m target equals the 0.9 m
+    // comparison scaled by world height, at any depth.
+    if c.depth_segment(
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.8, z: 0.0 }
+        960, 540, 12.0
+    ) is .Some(target) {
+        if c.depth_segment(
+            Vec3 { x: 0.0, y: 0.0, z: 4.8 }, Vec3 { x: 0.0, y: 0.9, z: 4.8 }
+            960, 540, 12.0
+        ) is .Some(near) {
+            if (target.ortho_span_px - 2.0 * near.ortho_span_px).abs() > 0.000001 { return false }
+            // Perspective: near comparison looms larger per meter.
+            if !(near.perspective_px_per_meter > target.perspective_px_per_meter) { return false }
+        } else { return false }
+    } else { return false }
+    // Protocol surface.
+    let session = AgentSession.new()
+    let out = session.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"perspective.depth\",\"params\":{\"camera\":{\"eye\":[0,0.9,8],\"target\":[0,0.9,0]},\"width\":960,\"height\":540,\"crop\":[480,0,480,540],\"ortho_width\":12,\"points\":[[0,1.8,0]],\"segments\":[[[0,0,0],[0,1.8,0]]],\"pixels\":[{\"crop_u\":0,\"crop_v\":180,\"axial_depth\":8}]}}")
+    if out.contains("\"error\"") { return false }
+    if !out.contains("\"axial_depth\":8") { return false }
+    if !out.contains("\"crop_status\":\"in_crop\"") { return false }
+    if !http_role_allows("reader", "perspective.depth") { return false }
+    true
+}
