@@ -233,19 +233,19 @@ correctness check and is repeated. Measured on the
 
 | Phase | Baseline calls/bytes | Repeat calls/bytes |
 | --- | ---: | ---: |
-| discovery | 3 / 304,038 | 2 / 13,956 |
+| discovery | 3 / 304,038 | 2 / 14,005 |
 | find occluded | 6 / 12,219 | 2 / 7,169 |
 | proportions | 4 / 8,239 | 1 / 1,237 |
 | edit + protect | 7 / 2,957 | 5 / 4,921 |
 | second camera | 3 / 16,431 | 3 / 19,400 |
 | undo/redo | 4 / 1,251 | 4 / 2,191 |
 | save + fresh-process reopen | 7 / 21,184 | 4 / 24,039 |
-| **Task total** | **34 / 366,319** | **21 / 72,913** |
+| **Task total** | **34 / 366,319** | **21 / 72,962** |
 | Work excluding discovery | 31 / 62,281 | 19 / 58,957 |
 
 8/8 checks, 1 expected error (stale replay), attempts 1,
 model/tokens/reviewer `null`. Against the pinned #408
-baseline that is −13 calls (ratio 0.618) and −293,406 bytes
+baseline that is −13 calls (ratio 0.618) and −293,357 bytes
 (ratio 0.199, an 80.1% byte saving) at the same score — an
 identical-task improvement under the native
 `benchmark_identical_repeat` verdict, which requires strictly

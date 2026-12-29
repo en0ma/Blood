@@ -661,7 +661,7 @@ pinned baseline. The identical-task repeat
 (`tools/agent_benchmark_repeat.py`) reruns the baseline scene,
 prompt and eight checks through progressive discovery (#115),
 bounded observation (#396), deltas (#397), preview/pick (#398)
-and measurement (#399): 8/8 at 21 calls / 72,913 bytes vs the
+and measurement (#399): 8/8 at 21 calls / 72,962 bytes vs the
 baseline 34 / 366,319 (byte ratio 0.199), with work excluding
 discovery at 19 calls / 58,957 bytes vs 31 / 62,281 — almost
 all byte saving is discovery, published with the split in
