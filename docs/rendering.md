@@ -183,6 +183,20 @@ these slices alone.
   are bounded to 256×256 pixels, 16 samples and 32 lights per request
   so responses stay transport-sized. A fixed seed reproduces identical
   response bytes.
+- Production frames (PQ8): `render.image`/`render.sequence` accept
+  explicit `production: true`, lifting bounds to 1920×1080, 64 samples,
+  `width*height*samples <= 33554432`. GI path budget scales to
+  33,554,432 and temporal (motion blur / depth of field) joint budget
+  to 67,108,864; denoising is the existing GI denoiser. Preview and
+  observation caps are unchanged without the flag. Results report
+  `production` and `pixel_samples`. Native `RenderSettings.valid`
+  allows up to 3840px / 8,294,400 pixels / 67,108,864 pixel-samples;
+  protocol bounds remain the transport gate. Sequence total budget
+  (33,554,432 frame-pixel-joint-samples) still applies, so a 1080p
+  sequence is a few frames per request — chunk long films as jobs.
+  `tools/cyclist_production_frame.py` renders a 1920×1080 Cyclist
+  proof frame and runs feedback checks (preview/pick/mask/composition/
+  render.compare/quality) at preview size before the production render.
 - Frame sequences (Gate B): `render.sequence` renders a deterministic
   rational-timebase frame range (animation/cloners evaluated per
   frame on a pinned clone, cached TLAS built once and refit across
