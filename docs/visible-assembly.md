@@ -54,9 +54,15 @@ wheel angle.
 The rider is translated by the frame's travel distance so the
 assembly is framed at the origin at any frame; the road dashes
 carry the travel instead. Head centre follows the torso lean.
-Hands curl around the grip bar; shoes sit sole-on-pedal with
-heel behind and toe forward; the garment hem is a flared shell
-to the solver's lagged hem point.
+Hands wrap the grip bar (palm, four curled fingers, thumb);
+shoes sit sole-on-pedal with heel behind and toe forward.
+Clothing follows the body: shirt torso with flattened chest
+volume, trouser legs to the ankle. An earlier garment cone to
+the solver's hem point rendered as a cloak covering seat and
+rear wheel and was removed; the hem stays a measured diagnostic.
+The head carries nose, ears, eyes, brows and mouth so it reads
+as a face in profile. Ground dressing includes sidewalk, hedge
+row and windowed building masses behind the rider.
 
 ## Rendering frames
 
@@ -67,19 +73,36 @@ fresh engine process, calls `interaction.assemble`, then
 writes PNGs plus a contact sheet. Directional light `direction`
 is **toward the source** (upward for a sun); passing a downward
 direction puts the sun below the horizon and top faces render
-black — that was the stage-1 proxy render's lighting defect, a
-client error, not an engine one.
+black. Intensity matters as much as direction: at sun 3.2 the
+rider rendered near-black (shirt pixel ~9,46,64) through the
+BRDF 1/pi factor and was misread as inverted normals; the
+frames tool uses sun 7.5 + sky fill + rim.
+
+## Feedback loop
+
+`tools/cyclist_feedback_loop.py` interrogates the assembly with
+the engine's own tools, not pixels alone: observation
+snapshot/overview, preview/pick, mask/witnesses, surroundings/
+ratio measurement, composition, constraint preview, delta
+isolation of a one-part edit, render.compare exactness,
+tracking plan, animate.exceptions and quality.compare with
+fault injection. 14 checks; failures are the repair list.
+Latest evidence: pedal slip ~1e-16 m, grip drift 0, mask visible
+fractions shirt 0.82 / pants 0.74 / skin 0.73, pick hits shirt,
+delta changed exactly the edited part, render.compare exact.
 
 ## Honest limits
 
 Segment shells intersect at joints instead of forming one welded
-skin. The head is an ellipsoid with a hair cap, not the #402
-cage head with eyes, teeth and expressions. Hands are palm and
-finger shells, not articulated digits. The garment is a flared
-shell, not cloth simulation. Steering moves the grip anchors but
+skin (surroundings clearance 0 between shirt/pants/skin/frame).
+The head is a shaped ellipsoid with facial features, not the
+#402 cage head with teeth and expressions. Hands are palm and
+finger shells, not articulated digits. Clothing is shaped
+shells, not cloth simulation; no hair strands. Steering moves the grip anchors but
 the frame/fork mesh is not yet steered as a separate object, so
 in `ride_turn` the hands can sit slightly off the visible bar.
-No street, buildings, traffic, vegetation, golden-hour look or
-motion blur — stages 3–4. Rendered frames are evidence for
+Street dressing is masses and hedges, not the #415 architecture
+assembly; no traffic, vegetation, golden-hour look or motion
+blur — stages 3–4. Rendered frames are evidence for
 independent visual review (L6), which remains open; they are not
 a substitute for it.

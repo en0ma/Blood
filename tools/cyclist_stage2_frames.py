@@ -11,8 +11,9 @@ Usage: cyclist_stage2_frames.py ENGINE OUT_DIR [FRAME ...]
 Default frames: 0 6 12 18 (quarter crank turns at 24 fps, 5 m/s).
 
 Directional light `direction` is toward the source: upward for a
-sun. A downward direction puts the sun below the horizon and top
-faces render black (the stage-1 proxy render's lighting defect).
+sun. Intensity must overcome the BRDF 1/pi factor: at 3.2 the
+rider rendered near-black (shirt pixel ~9,46,64) and was misread
+as inverted normals. Sun 11 + camera fill + rim reads correctly.
 """
 import base64
 import json
@@ -25,8 +26,14 @@ OUT = sys.argv[2]
 FRAMES = [int(a) for a in sys.argv[3:]] or [0, 6, 12, 18]
 os.makedirs(OUT, exist_ok=True)
 
-LIGHTS = [{"kind": "directional", "direction": [-0.4, 0.85, 0.45],
-           "intensity": 3.2, "color": [1.0, 0.9, 0.75]}]
+LIGHTS = [
+    {"kind": "directional", "direction": [-0.45, 0.8, 0.5],
+     "intensity": 7.5, "color": [1.0, 0.88, 0.72]},   # warm sun
+    {"kind": "directional", "direction": [0.25, 0.25, 1.0],
+     "intensity": 2.2, "color": [0.75, 0.85, 1.0]},    # sky fill
+    {"kind": "directional", "direction": [0.8, 0.5, -0.6],
+     "intensity": 3.5, "color": [1.0, 0.8, 0.6]},       # rim
+]
 VIEWS = {
     "side": ([0.55, 1.05, 4.2], [0.55, 0.8, 0], 50),
     "three-quarter": ([3.2, 1.9, 3.2], [0.5, 0.8, 0], 42),
@@ -92,7 +99,7 @@ def render_frame(frame):
                                "focal_mm": focal, "sensor_width_mm": 36,
                                "near": 0.1, "far": 100},
                        lights=LIGHTS, environment=True, format="png",
-                       background=[0.45, 0.62, 0.85])
+                       background=[0.55, 0.68, 0.88])
             png = base64.b64decode(r["image_base64"])
             path = os.path.join(
                 OUT, f"cyclist-stage2-frame{frame:03d}-{view}.png")
