@@ -126,3 +126,4 @@ assembly; no traffic, vegetation, golden-hour look or motion
 blur — stages 3–4. Rendered frames are evidence for
 independent visual review (L6), which remains open; they are not
 a substitute for it.
+
