@@ -1,0 +1,866 @@
+namespace spatial
+
+// A23 GPU acceleration and interactive production rendering
+// (issue #416), foundation slice.
+//
+// Honest state of this build: there is NO GPU backend compiled
+// in and no device enumeration. Nothing here pretends otherwise.
+// What this slice builds is the contract a GPU backend must
+// satisfy, exercised end to end on the CPU paths that exist:
+//
+// - Capability negotiation: devices declare kind, memory,
+//   dimension limits and a feature mask; a request declares
+//   preference/requirement, required features and minimum
+//   memory. Negotiation is a pure function over a device list,
+//   so a future enumerated GPU (or a synthetic device in tests)
+//   goes through exactly the same selection rules. Requiring a
+//   GPU when none is available is REJECTED, never silently
+//   downgraded; preferring one falls back only when the caller
+//   allowed fallback, and the fallback is reported with its
+//   reason. Unsupported required features are reported as a
+//   mask, never dropped quietly.
+// - Progressive preview sessions: a frame is planned into row
+//   bands; a session steps bands under a caller budget, reports
+//   progress and work-to-first-preview in deterministic pixel
+//   units, supports cancellation (idempotent, terminal) and
+//   row invalidation that resets only overlapping completed
+//   bands (incremental update after a local edit). Stepping a
+//   cancelled or complete session is a no-op, not an error
+//   path that corrupts state.
+// - Scene.render_preview runs that session against the real
+//   renderer (accelerated CPU bands via render_image_rows),
+//   assembling completed rows; a completed preview is compared
+//   against the brute-force CPU reference under predeclared
+//   exact tolerances through render_compare_images, so the
+//   matched CPU/candidate comparison harness a GPU path will
+//   be judged by is already the production one.
+// - Frame partitioning for distributed rendering: balanced row
+//   partitions whose assembly is bit-identical to the one-shot
+//   render, plus a retry plan naming only failed partitions
+//   (recovery after interruption without redoing finished work).
+// - Streaming plan: geometry/texture bytes against a device
+//   memory budget with a reserve fraction; reports resident
+//   fit, chunk counts and peak bytes so beyond-device-memory
+//   scenes are planned, not discovered by crashing.
+// - Temporal stability between two frames (mean/max radiance
+//   delta) for the matched-sequence checks.
+//
+// Remaining for #416 (not claimed): an actual GPU backend on a
+// documented device, driver/hardware-tracing reporting from
+// real enumeration, wall-clock p95 preview/final timings on
+// that device, denoising/motion-blur parity on GPU, and
+// texture/geometry streaming execution (this slice plans it).
+
+pub fn render_backend_version() -> str { "a23-render-backend/1" }
+
+// Feature mask bits.
+pub fn backend_feature_ray_tracing() -> u64 { 1 }
+pub fn backend_feature_compute() -> u64 { 2 }
+pub fn backend_feature_hdr_output() -> u64 { 4 }
+pub fn backend_feature_aov_ids() -> u64 { 8 }
+pub fn backend_feature_motion_blur() -> u64 { 16 }
+pub fn backend_feature_depth_of_field() -> u64 { 32 }
+pub fn backend_feature_denoise() -> u64 { 64 }
+pub fn backend_feature_volumes() -> u64 { 128 }
+pub fn backend_feature_fp64() -> u64 { 256 }
+pub fn backend_feature_hardware_ray_tracing() -> u64 { 512 }
+
+pub fn backend_all_features() -> u64 { 1023 }
+
+// Device kinds.
+pub fn backend_kind_none() -> u64 { 99 }
+pub fn backend_kind_cpu_reference() -> u64 { 0 }
+pub fn backend_kind_cpu_accelerated() -> u64 { 1 }
+pub fn backend_kind_gpu() -> u64 { 2 }
+
+pub struct RenderDevice {
+    pub kind: u64
+    pub name: str
+    pub api: str
+    pub driver: str
+    pub available: bool
+    pub unavailable_reason: str
+    pub memory_bytes: u64
+    pub max_dimension: u64
+    pub features: u64
+    pub hardware_ray_tracing: bool
+}
+
+fn cpu_features() -> u64 {
+    backend_feature_ray_tracing() | backend_feature_hdr_output()
+        | backend_feature_aov_ids() | backend_feature_motion_blur()
+        | backend_feature_depth_of_field() | backend_feature_denoise()
+        | backend_feature_volumes() | backend_feature_fp64()
+}
+
+/// Devices this build can actually use, plus the GPU slot
+/// reported unavailable with its reason. Memory 0 for CPU
+/// means "host memory, not a device budget"; negotiation
+/// treats it as unbounded only for CPU kinds.
+pub fn host_render_devices() -> Vec<RenderDevice> {
+    let devices: Vec<RenderDevice> = []
+    devices.push(RenderDevice {
+        kind: backend_kind_cpu_reference()
+        name: "cpu-reference"
+        api: "native-blood"
+        driver: "none"
+        available: true
+        unavailable_reason: ""
+        memory_bytes: 0
+        max_dimension: 8192
+        features: cpu_features()
+        hardware_ray_tracing: false
+    })
+    devices.push(RenderDevice {
+        kind: backend_kind_cpu_accelerated()
+        name: "cpu-accelerated-tlas"
+        api: "native-blood"
+        driver: "none"
+        available: true
+        unavailable_reason: ""
+        memory_bytes: 0
+        max_dimension: 8192
+        features: cpu_features()
+        hardware_ray_tracing: false
+    })
+    devices.push(RenderDevice {
+        kind: backend_kind_gpu()
+        name: "gpu-unenumerated"
+        api: "none"
+        driver: "none"
+        available: false
+        unavailable_reason: "no GPU backend compiled in this build and no device enumeration; CPU reference/accelerated paths are the only renderers"
+        memory_bytes: 0
+        max_dimension: 0
+        features: 0
+        hardware_ray_tracing: false
+    })
+    devices
+}
+
+@derive(Copy)
+pub struct BackendRequest {
+    pub prefer_gpu: bool
+    pub require_gpu: bool
+    pub allow_fallback: bool
+    pub required_features: u64
+    pub min_memory_bytes: u64
+    pub width: u64
+    pub height: u64
+}
+
+pub fn BackendRequest.default(width: u64, height: u64) -> BackendRequest {
+    BackendRequest {
+        prefer_gpu: true
+        require_gpu: false
+        allow_fallback: true
+        required_features: 0
+        min_memory_bytes: 0
+        width: width
+        height: height
+    }
+}
+
+pub struct BackendNegotiation {
+    pub accepted: bool
+    pub selected_kind: u64
+    pub selected_name: str
+    pub fallback_used: bool
+    pub gpu_available: bool
+    pub unsupported_features: u64
+    pub reason: str
+}
+
+fn device_usable(device: RenderDevice, request: BackendRequest) -> bool {
+    if !device.available { return false }
+    if (device.features & request.required_features)
+        != request.required_features { return false }
+    if device.max_dimension > 0
+        && (request.width > device.max_dimension
+            || request.height > device.max_dimension) { return false }
+    if device.kind == backend_kind_gpu()
+        && device.memory_bytes < request.min_memory_bytes {
+        return false
+    }
+    true
+}
+
+/// Pure capability negotiation over a device list. Selection
+/// order: usable GPU first when preferred/required, then
+/// accelerated CPU, then reference CPU. Rejection (accepted
+/// false, selected_kind none) when a required GPU is absent,
+/// when fallback is disallowed and the preferred GPU is
+/// absent, or when no device satisfies the requirements.
+/// Unsupported required features are the mask no available
+/// device provides.
+pub fn negotiate_backend(devices: Vec<RenderDevice>,
+                         request: BackendRequest) -> BackendNegotiation {
+    let gpu_available = false
+    let provided: u64 = 0
+    for i in 0..devices.len() {
+        if devices[i].available {
+            provided = provided | devices[i].features
+            if devices[i].kind == backend_kind_gpu() {
+                gpu_available = true
+            }
+        }
+    }
+    let unsupported = request.required_features & ~provided
+    let want_gpu = request.prefer_gpu || request.require_gpu
+    // Pick by kind priority.
+    let order: Vec<u64> = []
+    if want_gpu { order.push(backend_kind_gpu()) }
+    order.push(backend_kind_cpu_accelerated())
+    order.push(backend_kind_cpu_reference())
+    if !want_gpu { order.push(backend_kind_gpu()) }
+    let picked: Option<u64> = .None
+    for o in 0..order.len() {
+        if picked.is_none() {
+            for i in 0..devices.len() {
+                if picked.is_none() && devices[i].kind == order[o]
+                    && device_usable(devices[i].clone(), request) {
+                    picked = .Some(i)
+                }
+            }
+        }
+    }
+    if request.require_gpu {
+        let gpu_picked = false
+        if picked is .Some(i) {
+            if devices[i].kind == backend_kind_gpu() { gpu_picked = true }
+        }
+        if !gpu_picked {
+            return BackendNegotiation {
+                accepted: false
+                selected_kind: backend_kind_none()
+                selected_name: ""
+                fallback_used: false
+                gpu_available: gpu_available
+                unsupported_features: unsupported
+                reason: "GPU required but no usable GPU device; refusing silent CPU downgrade"
+            }
+        }
+    }
+    if picked is .Some(i) {
+        let device = devices[i].clone()
+        let fell_back = want_gpu
+            && device.kind != backend_kind_gpu()
+        if fell_back && !request.allow_fallback {
+            return BackendNegotiation {
+                accepted: false
+                selected_kind: backend_kind_none()
+                selected_name: ""
+                fallback_used: false
+                gpu_available: gpu_available
+                unsupported_features: unsupported
+                reason: "GPU preferred but unavailable and fallback disallowed by caller"
+            }
+        }
+        return BackendNegotiation {
+            accepted: true
+            selected_kind: device.kind
+            selected_name: device.name
+            fallback_used: fell_back
+            gpu_available: gpu_available
+            unsupported_features: unsupported
+            reason: if fell_back {
+                "GPU unavailable in this build; fell back to CPU with caller permission"
+            } else { "selected device satisfies the request" }
+        }
+    }
+    BackendNegotiation {
+        accepted: false
+        selected_kind: backend_kind_none()
+        selected_name: ""
+        fallback_used: false
+        gpu_available: gpu_available
+        unsupported_features: unsupported
+        reason: "no available device satisfies required features, memory and dimension limits"
+    }
+}
+
+// --- Progressive preview sessions ---------------------------------
+
+@derive(Copy)
+pub struct PreviewBand {
+    pub y0: u64
+    pub y1: u64
+}
+
+/// Row bands of at most band_rows covering [0, height).
+/// Empty when width/height/band_rows is zero.
+pub fn preview_bands(height: u64, band_rows: u64) -> Vec<PreviewBand> {
+    let bands: Vec<PreviewBand> = []
+    if height == 0 || band_rows == 0 { return bands }
+    let y: u64 = 0
+    while y < height {
+        let end = y + band_rows
+        if end > height { end = height }
+        bands.push(PreviewBand { y0: y, y1: end })
+        y = end
+    }
+    bands
+}
+
+// Session states.
+pub fn preview_state_ready() -> u64 { 0 }
+pub fn preview_state_running() -> u64 { 1 }
+pub fn preview_state_complete() -> u64 { 2 }
+pub fn preview_state_cancelled() -> u64 { 3 }
+
+pub struct PreviewSession {
+    pub width: u64
+    pub height: u64
+    pub bands: Vec<PreviewBand>
+    pub completed: Vec<bool>
+    pub state: u64
+    pub steps: u64
+    pub bands_done: u64
+    pub pixels_done: u64
+    /// Work (pixels) completed when the first band finished:
+    /// the deterministic time-to-first-preview measure.
+    pub first_preview_pixels: u64
+    pub invalidations: u64
+}
+
+pub fn PreviewSession.new(width: u64, height: u64,
+                          band_rows: u64) -> Option<PreviewSession> {
+    if width == 0 || height == 0 || band_rows == 0 { return .None }
+    let bands = preview_bands(height, band_rows)
+    let completed: Vec<bool> = []
+    for i in 0..bands.len() { completed.push(false) }
+    .Some(PreviewSession {
+        width: width
+        height: height
+        bands: bands
+        completed: completed
+        state: preview_state_ready()
+        steps: 0
+        bands_done: 0
+        pixels_done: 0
+        first_preview_pixels: 0
+        invalidations: 0
+    })
+}
+
+pub fn PreviewSession.total_pixels(s: PreviewSession) -> u64 {
+    s.width * s.height
+}
+
+pub fn PreviewSession.progress(s: PreviewSession) -> f64 {
+    let total = s.total_pixels()
+    if total == 0 { return 0.0 }
+    s.pixels_done.to_f64() / total.to_f64()
+}
+
+/// Advance up to max_bands unfinished bands (in band order).
+/// Returns the band indices completed by this step so the
+/// caller renders exactly those. No-op on cancelled/complete
+/// sessions and on a zero budget.
+pub fn PreviewSession.step(mut s: PreviewSession,
+                           max_bands: u64) -> Vec<u64> {
+    let done_now: Vec<u64> = []
+    if s.state == preview_state_cancelled()
+        || s.state == preview_state_complete()
+        || max_bands == 0 { return done_now }
+    s.state = preview_state_running()
+    s.steps += 1
+    for i in 0..s.bands.len() {
+        if done_now.len() < max_bands && !s.completed[i] {
+            s.completed[i] = true
+            s.bands_done += 1
+            s.pixels_done += s.width * (s.bands[i].y1 - s.bands[i].y0)
+            if s.first_preview_pixels == 0 {
+                s.first_preview_pixels = s.pixels_done
+            }
+            done_now.push(i)
+        }
+    }
+    if s.bands_done == s.bands.len() {
+        s.state = preview_state_complete()
+    }
+    done_now
+}
+
+/// Cancel is terminal and idempotent. Cancelling a complete
+/// session does nothing and returns false.
+pub fn PreviewSession.cancel(mut s: PreviewSession) -> bool {
+    if s.state == preview_state_complete()
+        || s.state == preview_state_cancelled() { return false }
+    s.state = preview_state_cancelled()
+    true
+}
+
+/// Incremental update: reset completed bands overlapping rows
+/// [y0, y1) so only they re-render. Returns bands reset.
+/// A cancelled session stays cancelled; a complete session
+/// returns to running when anything was reset.
+pub fn PreviewSession.invalidate_rows(mut s: PreviewSession,
+                                      y0: u64, y1: u64) -> u64 {
+    if y0 >= y1 || y0 >= s.height { return 0 }
+    let end = if y1 > s.height { s.height } else { y1 }
+    let reset: u64 = 0
+    for i in 0..s.bands.len() {
+        if s.completed[i] && s.bands[i].y0 < end && y0 < s.bands[i].y1 {
+            s.completed[i] = false
+            s.bands_done -= 1
+            s.pixels_done -= s.width * (s.bands[i].y1 - s.bands[i].y0)
+            reset += 1
+        }
+    }
+    if reset > 0 {
+        s.invalidations += 1
+        if s.state == preview_state_complete() {
+            s.state = preview_state_running()
+        }
+    }
+    reset
+}
+
+// --- Partitioning and streaming plans ------------------------------
+
+/// Balanced row partitions: sizes differ by at most one row,
+/// covering [0, height) exactly, in order. Empty on invalid
+/// input (zero height/partitions or more partitions than rows
+/// would create empty partitions, which are rejected).
+pub fn partition_frame(height: u64, partitions: u64) -> Vec<PreviewBand> {
+    let bands: Vec<PreviewBand> = []
+    if height == 0 || partitions == 0 || partitions > height {
+        return bands
+    }
+    let base = height / partitions
+    let extra = height % partitions
+    let y: u64 = 0
+    for p in 0..partitions {
+        let rows = base + if p < extra { 1 } else { 0 }
+        bands.push(PreviewBand { y0: y, y1: y + rows })
+        y += rows
+    }
+    bands
+}
+
+/// Retry plan after interruption: the bands for exactly the
+/// failed partition indices, deduplicated and in partition
+/// order. .None when any index is out of range.
+pub fn retry_partitions(bands: Vec<PreviewBand>,
+                        failed: Vec<u64>) -> Option<Vec<PreviewBand>> {
+    let retry: Vec<PreviewBand> = []
+    for p in 0..bands.len() {
+        let wanted = false
+        for f in 0..failed.len() {
+            if failed[f] >= bands.len() { return .None }
+            if failed[f] == p { wanted = true }
+        }
+        if wanted { retry.push(bands[p]) }
+    }
+    .Some(retry)
+}
+
+@derive(Copy)
+pub struct StreamPlan {
+    pub geometry_bytes: u64
+    pub texture_bytes: u64
+    pub device_memory_bytes: u64
+    pub usable_bytes: u64
+    pub fits_resident: bool
+    pub geometry_chunks: u64
+    pub texture_chunks: u64
+    pub chunk_bytes: u64
+    pub peak_bytes: u64
+}
+
+/// Plan geometry/texture residency against a device budget.
+/// usable = memory * (1 - reserve). When the total fits, one
+/// chunk each and peak is the total. Otherwise geometry and
+/// textures stream in chunks of at most usable/2 each (both
+/// resident streams share the budget), peak <= usable.
+/// .None on zero memory or reserve outside [0, 1).
+pub fn stream_plan(geometry_bytes: u64, texture_bytes: u64,
+                   device_memory_bytes: u64,
+                   reserve_fraction: f64) -> Option<StreamPlan> {
+    if device_memory_bytes == 0 || !reserve_fraction.is_finite()
+        || reserve_fraction < 0.0 || reserve_fraction >= 1.0 {
+        return .None
+    }
+    let usable = (device_memory_bytes.to_f64()
+        * (1.0 - reserve_fraction)).to_u64()
+    if usable == 0 { return .None }
+    let total = geometry_bytes + texture_bytes
+    if total <= usable {
+        return .Some(StreamPlan {
+            geometry_bytes: geometry_bytes
+            texture_bytes: texture_bytes
+            device_memory_bytes: device_memory_bytes
+            usable_bytes: usable
+            fits_resident: true
+            geometry_chunks: if geometry_bytes > 0 { 1 } else { 0 }
+            texture_chunks: if texture_bytes > 0 { 1 } else { 0 }
+            chunk_bytes: total
+            peak_bytes: total
+        })
+    }
+    let chunk = usable / 2
+    if chunk == 0 { return .None }
+    let geometry_chunks = (geometry_bytes + chunk - 1) / chunk
+    let texture_chunks = (texture_bytes + chunk - 1) / chunk
+    .Some(StreamPlan {
+        geometry_bytes: geometry_bytes
+        texture_bytes: texture_bytes
+        device_memory_bytes: device_memory_bytes
+        usable_bytes: usable
+        fits_resident: false
+        geometry_chunks: geometry_chunks
+        texture_chunks: texture_chunks
+        chunk_bytes: chunk
+        peak_bytes: chunk * 2
+    })
+}
+
+// --- Scene preview / partition reports -----------------------------
+
+pub struct PreviewReport {
+    pub accepted: bool
+    pub selected_kind: u64
+    pub selected_name: str
+    pub fallback_used: bool
+    pub gpu_available: bool
+    pub reason: str
+    pub state: u64
+    pub width: u64
+    pub height: u64
+    pub bands_total: u64
+    pub bands_done: u64
+    pub steps: u64
+    pub pixels_done: u64
+    pub pixels_total: u64
+    pub progress: f64
+    pub first_preview_pixels: u64
+    pub cancelled: bool
+    /// Mean linear RGB over completed rows (0 when none).
+    pub mean_rgb: Vec3
+    /// Digest over completed rows in band order.
+    pub digest: u64
+    /// Matched comparison vs the brute-force CPU reference;
+    /// only meaningful when compare_ran (completed preview).
+    pub compare_ran: bool
+    pub compare_exact: bool
+    pub compare_pass: bool
+    pub compare_max_rgb_error: f64
+    pub compare_object_mismatches: u64
+}
+
+fn gpu_mix(acc: u64, value: u64) -> u64 {
+    let mixed = acc ^ value.wrapping_add(11400714819323198485u64)
+    mixed.wrapping_mul(1099511628211u64)
+}
+
+fn gpu_quantize(value: f64) -> u64 {
+    if !value.is_finite() { return 18446744073709551615u64 }
+    let scaled = value.abs() * 1000000000.0 + 0.5
+    if scaled >= 18000000000000000000.0 {
+        return 18000000000000000000u64
+    }
+    let magnitude = scaled.to_u64()
+    if value < 0.0 { return magnitude.wrapping_mul(2).wrapping_add(1) }
+    magnitude.wrapping_mul(2)
+}
+
+fn empty_pixel() -> Pixel {
+    Pixel {
+        valid: false
+        object: 0
+        face: 0
+        depth: 0.0
+        normal: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        geometric_normal: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        rgb: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        material: .None
+        direct: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        shadowed: 0
+        lit: 0
+    }
+}
+
+/// Progressive preview through the negotiated backend. Bands
+/// render through the accelerated CPU path (the only
+/// accelerated path in this build; negotiation says so).
+/// max_steps bounds stepping (0 = run to completion);
+/// cancel_after_steps > 0 cancels after that many steps,
+/// exercising the cancellation path deterministically.
+/// A rejected negotiation renders nothing and reports why.
+pub fn Scene.render_preview(s: Scene, camera: RenderCamera,
+                            lights: Vec<RenderLight>,
+                            settings: RenderSettings,
+                            band_rows: u64, bands_per_step: u64,
+                            max_steps: u64, cancel_after_steps: u64,
+                            request: BackendRequest)
+        -> Option<PreviewReport> {
+    if !camera.valid() || !settings.valid() || band_rows == 0
+        || bands_per_step == 0 { return .None }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    let negotiation = negotiate_backend(host_render_devices(), request)
+    let session = PreviewSession.new(settings.width, settings.height,
+                                     band_rows) ?? return .None
+    let report = PreviewReport {
+        accepted: negotiation.accepted
+        selected_kind: negotiation.selected_kind
+        selected_name: negotiation.selected_name
+        fallback_used: negotiation.fallback_used
+        gpu_available: negotiation.gpu_available
+        reason: negotiation.reason
+        state: session.state
+        width: settings.width
+        height: settings.height
+        bands_total: session.bands.len()
+        bands_done: 0
+        steps: 0
+        pixels_done: 0
+        pixels_total: session.total_pixels()
+        progress: 0.0
+        first_preview_pixels: 0
+        cancelled: false
+        mean_rgb: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        digest: 1469598103934665603u64
+        compare_ran: false
+        compare_exact: false
+        compare_pass: false
+        compare_max_rgb_error: 0.0
+        compare_object_mismatches: 0
+    }
+    if !negotiation.accepted { return .Some(report) }
+    // Assembled frame, filled band by band.
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    for i in 0..settings.width * settings.height {
+        pixels.push(empty_pixel())
+        coverage.push(0.0)
+    }
+    let rgb_sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    while session.state != preview_state_complete()
+        && session.state != preview_state_cancelled() {
+        if max_steps > 0 && session.steps >= max_steps { break }
+        let done_now = session.step(bands_per_step)
+        if done_now.len() == 0 { break }
+        for d in 0..done_now.len() {
+            let band = session.bands[done_now[d]]
+            if s.render_image_rows(camera, lights.clone(), settings,
+                                   band.y0, band.y1) is .Some(rows) {
+                for r in 0..rows.height {
+                    for x in 0..settings.width {
+                        let src = r * settings.width + x
+                        let dst = (band.y0 + r) * settings.width + x
+                        pixels[dst] = rows.pixels[src]
+                        coverage[dst] = rows.coverage[src]
+                        rgb_sum = rgb_sum.add(rows.pixels[src].rgb)
+                        report.digest = gpu_mix(report.digest,
+                            gpu_quantize(rows.pixels[src].rgb.x))
+                        report.digest = gpu_mix(report.digest,
+                            gpu_quantize(rows.pixels[src].rgb.y))
+                        report.digest = gpu_mix(report.digest,
+                            gpu_quantize(rows.pixels[src].rgb.z))
+                        report.digest = gpu_mix(report.digest,
+                            if rows.pixels[src].valid {
+                                rows.pixels[src].object + 1
+                            } else { 0 })
+                    }
+                }
+            } else { return .None }
+        }
+        if cancel_after_steps > 0
+            && session.steps >= cancel_after_steps
+            && session.state != preview_state_complete() {
+            session.cancel()
+        }
+    }
+    report.state = session.state
+    report.bands_done = session.bands_done
+    report.steps = session.steps
+    report.pixels_done = session.pixels_done
+    report.progress = session.progress()
+    report.first_preview_pixels = session.first_preview_pixels
+    report.cancelled = session.state == preview_state_cancelled()
+    if session.pixels_done > 0 {
+        report.mean_rgb = rgb_sum.scale(
+            1.0 / session.pixels_done.to_f64())
+    }
+    if session.state == preview_state_complete() {
+        // Matched comparison: assembled preview vs brute-force
+        // CPU reference under predeclared exact tolerances.
+        let assembled = RenderImage {
+            revision: s.revision()
+            width: settings.width
+            height: settings.height
+            samples: settings.samples
+            seed: settings.seed
+            pixels: pixels
+            coverage: coverage
+            display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+            particle_system_ids: []
+            particle_ids: []
+            particle_coverage: []
+            particle_identity_alpha: []
+        }
+        if s.render_image_reference(camera, lights.clone(), settings)
+            is .Some(reference) {
+            if render_compare_images(assembled, reference,
+                    RenderCompareTolerances.exact()) is .Some(found) {
+                report.compare_ran = true
+                report.compare_exact = found.exact
+                report.compare_pass = found.pass
+                report.compare_max_rgb_error = found.max_rgb_error
+                report.compare_object_mismatches =
+                    found.object_mismatches
+            }
+        }
+    }
+    .Some(report)
+}
+
+pub struct PartitionReport {
+    pub width: u64
+    pub height: u64
+    pub partitions: u64
+    pub rows_min: u64
+    pub rows_max: u64
+    pub pixels: u64
+    /// Assembly bit-identical to the one-shot accelerated render.
+    pub exact_vs_one_shot: bool
+    pub max_rgb_error: f64
+    pub digest: u64
+    pub stream: StreamPlan
+}
+
+/// Distributed-frame check: render each partition's rows,
+/// assemble, and compare against the one-shot render under
+/// exact tolerances; include the streaming plan for the
+/// declared geometry/texture/device-memory budgets.
+pub fn Scene.render_partitioned(s: Scene, camera: RenderCamera,
+                                lights: Vec<RenderLight>,
+                                settings: RenderSettings,
+                                partitions: u64,
+                                geometry_bytes: u64,
+                                texture_bytes: u64,
+                                device_memory_bytes: u64,
+                                reserve_fraction: f64)
+        -> Option<PartitionReport> {
+    if !camera.valid() || !settings.valid() { return .None }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    let bands = partition_frame(settings.height, partitions)
+    if bands.len() == 0 { return .None }
+    let plan = stream_plan(geometry_bytes, texture_bytes,
+                           device_memory_bytes, reserve_fraction)
+        ?? return .None
+    let pixels: Vec<Pixel> = []
+    let coverage: Vec<f64> = []
+    for i in 0..settings.width * settings.height {
+        pixels.push(empty_pixel())
+        coverage.push(0.0)
+    }
+    let rows_min = settings.height
+    let rows_max: u64 = 0
+    let digest = 1469598103934665603u64
+    for b in 0..bands.len() {
+        let band = bands[b]
+        let rows = band.y1 - band.y0
+        if rows < rows_min { rows_min = rows }
+        if rows > rows_max { rows_max = rows }
+        if s.render_image_rows(camera, lights.clone(), settings,
+                               band.y0, band.y1) is .Some(part) {
+            for r in 0..part.height {
+                for x in 0..settings.width {
+                    let src = r * settings.width + x
+                    let dst = (band.y0 + r) * settings.width + x
+                    pixels[dst] = part.pixels[src]
+                    coverage[dst] = part.coverage[src]
+                    digest = gpu_mix(digest,
+                        gpu_quantize(part.pixels[src].rgb.x))
+                    digest = gpu_mix(digest,
+                        gpu_quantize(part.pixels[src].rgb.y))
+                    digest = gpu_mix(digest,
+                        gpu_quantize(part.pixels[src].rgb.z))
+                }
+            }
+        } else { return .None }
+    }
+    let assembled = RenderImage {
+        revision: s.revision()
+        width: settings.width
+        height: settings.height
+        samples: settings.samples
+        seed: settings.seed
+        pixels: pixels
+        coverage: coverage
+        display: DisplayTransform { exposure: settings.exposure, curve: settings.curve, srgb: settings.srgb }
+        particle_system_ids: []
+        particle_ids: []
+        particle_coverage: []
+        particle_identity_alpha: []
+    }
+    let exact = false
+    let max_error = 0.0
+    if s.render_image(camera, lights.clone(), settings) is .Some(one) {
+        if render_compare_images(assembled, one,
+                RenderCompareTolerances.exact()) is .Some(found) {
+            exact = found.exact
+            max_error = found.max_rgb_error
+        } else { return .None }
+    } else { return .None }
+    .Some(PartitionReport {
+        width: settings.width
+        height: settings.height
+        partitions: partitions
+        rows_min: rows_min
+        rows_max: rows_max
+        pixels: settings.width * settings.height
+        exact_vs_one_shot: exact
+        max_rgb_error: max_error
+        digest: digest
+        stream: plan
+    })
+}
+
+@derive(Copy)
+pub struct TemporalStability {
+    pub pixels: u64
+    pub mean_abs_delta: f64
+    pub max_abs_delta: f64
+    pub identity_mismatches: u64
+}
+
+/// Frame-to-frame stability between two same-size renders:
+/// radiance delta and identity churn. .None on size mismatch.
+pub fn temporal_stability(a: RenderImage, b: RenderImage)
+        -> Option<TemporalStability> {
+    if a.width != b.width || a.height != b.height
+        || a.pixels.len() != b.pixels.len() { return .None }
+    let sum = 0.0
+    let max_delta = 0.0
+    let mismatches: u64 = 0
+    for i in 0..a.pixels.len() {
+        let dx = (a.pixels[i].rgb.x - b.pixels[i].rgb.x).abs()
+        let dy = (a.pixels[i].rgb.y - b.pixels[i].rgb.y).abs()
+        let dz = (a.pixels[i].rgb.z - b.pixels[i].rgb.z).abs()
+        sum += dx + dy + dz
+        if dx > max_delta { max_delta = dx }
+        if dy > max_delta { max_delta = dy }
+        if dz > max_delta { max_delta = dz }
+        if a.pixels[i].valid != b.pixels[i].valid
+            || (a.pixels[i].valid
+                && a.pixels[i].object != b.pixels[i].object) {
+            mismatches += 1
+        }
+    }
+    let count = a.pixels.len()
+    .Some(TemporalStability {
+        pixels: count
+        mean_abs_delta: if count > 0 {
+            sum / (count.to_f64() * 3.0)
+        } else { 0.0 }
+        max_abs_delta: max_delta
+        identity_mismatches: mismatches
+    })
+}
