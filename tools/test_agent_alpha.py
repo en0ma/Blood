@@ -1398,7 +1398,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 289)
+        self.assertEqual(data["evidence"]["operation_count"], 296)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -2072,7 +2072,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 289)
+        self.assertEqual(out[3]["result"]["operation_count"], 296)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2128,7 +2128,7 @@ class LightingDesign(unittest.TestCase):
         compare = out[2]["result"]
         self.assertTrue(compare["geometry_unchanged"])
         self.assertLess(compare["drift"][0]["drift_stops"], 0)
-        self.assertEqual(out[3]["result"]["operation_count"], 289)
+        self.assertEqual(out[3]["result"]["operation_count"], 296)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2243,7 +2243,7 @@ class Painterly(unittest.TestCase):
         self.assertEqual(len(report["histogram"]), 16)
         self.assertEqual(len(report["depth_layers"]), 4)
         self.assertEqual(len(report["palette_coverage"]), 1)
-        self.assertEqual(out[4]["result"]["operation_count"], 289)
+        self.assertEqual(out[4]["result"]["operation_count"], 296)
         self.assertTrue(out[4]["result"]["conforming"])
 
 
@@ -2306,7 +2306,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 289)
+        self.assertEqual(out[4]["result"]["operation_count"], 296)
 
 
 class ProductivityM39(unittest.TestCase):
@@ -2393,11 +2393,11 @@ class ProductivityM39(unittest.TestCase):
             merged["merged"]["lighting"]["intensity"], 1.2)
         self.assertEqual(
             merged["merged"]["framing"]["height"], 0.4)
-        self.assertEqual(out[6]["result"]["operation_count"], 289)
+        self.assertEqual(out[6]["result"]["operation_count"], 296)
 
 
 class IntentM41(unittest.TestCase):
-    """M41 creative intent (#281): bind/inspect/query/edit/diff."""
+    """M41 creative intent (#284): bind/inspect/query/edit/diff."""
 
     def test_intent_ops(self):
         asset = {
@@ -2463,7 +2463,7 @@ class IntentM41(unittest.TestCase):
         self.assertEqual(out[3]["result"]["revision"], 4)
         self.assertEqual(
             out[4]["result"]["protected_changed"], [])
-        self.assertEqual(out[5]["result"]["operation_count"], 289)
+        self.assertEqual(out[5]["result"]["operation_count"], 296)
 
 
 class AttributesM03(unittest.TestCase):
@@ -2500,7 +2500,7 @@ class AttributesM03(unittest.TestCase):
         exported = json.dumps(out[3]["result"])
         self.assertIn("_WEAR", exported)
         self.assertIn("blood_attributes", exported)
-        self.assertEqual(out[4]["result"]["operation_count"], 289)
+        self.assertEqual(out[4]["result"]["operation_count"], 296)
 
 
 class McpAdapter(unittest.TestCase):
@@ -2941,7 +2941,7 @@ class CompositingM38(unittest.TestCase):
         self.assertEqual(out[1]["result"]["vertices"], 12)
         # Closed housing has no boundary loops to bridge.
         self.assertIn("error", out[2], out[2])
-        self.assertEqual(out[3]["result"]["total"], 289)
+        self.assertEqual(out[3]["result"]["total"], 296)
         names = [op["name"] for op in out[3]["result"]["operations"]]
         for name in ("modeling.bevel", "modeling.bridge",
                      "modeling.bridge_loops"):
@@ -2990,7 +2990,7 @@ class Foundation3(unittest.TestCase):
         self.assertTrue(out[4]["result"]["multi_shell_valid"])
         self.assertEqual(len(out[4]["result"]["shells"]), 2)
         self.assertIn("error", out[6], out[6])
-        self.assertEqual(out[7]["result"]["operation_count"], 289)
+        self.assertEqual(out[7]["result"]["operation_count"], 296)
         self.assertTrue(out[7]["result"]["conforming"])
 
 
@@ -3082,7 +3082,7 @@ class Animation3M06(unittest.TestCase):
         self.assertEqual(sequential["spring_pos"],
                          seeked["spring_pos"])
         self.assertEqual(sequential["residual"], seeked["residual"])
-        self.assertEqual(out[-1]["result"]["operation_count"], 289)
+        self.assertEqual(out[-1]["result"]["operation_count"], 296)
         self.assertTrue(out[-1]["result"]["conforming"])
 
 
@@ -3146,7 +3146,7 @@ class EvaluationM05(unittest.TestCase):
         self.assertGreater(agreement["valid_pixels"], 0)
         self.assertEqual(agreement["mismatches"], 0)
         self.assertEqual(out[8]["result"]["missing_producers"], 0)
-        self.assertEqual(out[9]["result"]["operation_count"], 289)
+        self.assertEqual(out[9]["result"]["operation_count"], 296)
         self.assertTrue(out[9]["result"]["conforming"])
 
 
@@ -3192,7 +3192,7 @@ class Softsim2M09(unittest.TestCase):
         self.assertLess(report["suffix_error"], 1e-9)
         self.assertEqual(report["invalidated_frames"], 61)
         self.assertGreater(report["shutter_max_displacement"], 0)
-        self.assertEqual(out[5]["result"]["operation_count"], 289)
+        self.assertEqual(out[5]["result"]["operation_count"], 296)
         self.assertTrue(out[5]["result"]["conforming"])
 
 
@@ -3246,7 +3246,7 @@ class RenderCompareM10(unittest.TestCase):
         self.assertEqual(converged["convergence"][-1]["rmse_rgb_error"], 0)
         for entry in out[4:7]:
             self.assertIn("error", entry, entry)
-        self.assertEqual(out[7]["result"]["operation_count"], 289)
+        self.assertEqual(out[7]["result"]["operation_count"], 296)
         self.assertTrue(out[7]["result"]["conforming"])
 
 
@@ -3486,7 +3486,7 @@ class DynamicsM08(unittest.TestCase):
                          diag["state_hash"])
         self.assertEqual(out[8]["result"]["state_hash"],
                          diag["state_hash"])
-        self.assertEqual(out[9]["result"]["operation_count"], 289)
+        self.assertEqual(out[9]["result"]["operation_count"], 296)
         self.assertTrue(out[9]["result"]["conforming"])
 
 class PerceptionM11(unittest.TestCase):
@@ -3537,7 +3537,7 @@ class PerceptionM11(unittest.TestCase):
         blocker = out[3]["result"]
         self.assertIn(blocker["state"], ("visible", "cropped"))
         self.assertIn("error", out[4])
-        self.assertEqual(out[5]["result"]["operation_count"], 289)
+        self.assertEqual(out[5]["result"]["operation_count"], 296)
         self.assertTrue(out[5]["result"]["conforming"])
 
 
@@ -3737,7 +3737,7 @@ class Materials3M15(unittest.TestCase):
         clear = out[1]["result"]
         self.assertGreater(clear["center_transmitted"][2], 0.8)
         self.assertIn("error", out[2])
-        self.assertEqual(out[3]["result"]["total"], 289)
+        self.assertEqual(out[3]["result"]["total"], 296)
 
 
 class ProductionM14(unittest.TestCase):
@@ -3767,7 +3767,7 @@ class ProductionM14(unittest.TestCase):
         self.assertEqual(len(report["matrix"]), 13)
         self.assertEqual(report["character_joints"][0], 24)
         self.assertIn("error", out[2])
-        self.assertEqual(out[3]["result"]["total"], 289)
+        self.assertEqual(out[3]["result"]["total"], 296)
 
     def test_production_fixture_external_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3855,7 +3855,7 @@ class RenderQualityM16(unittest.TestCase):
                         report["flicker_rmse"])
         self.assertEqual(report["invalid_pixels"], 0)
         self.assertIn("error", out[9])
-        self.assertEqual(out[10]["result"]["total"], 289)
+        self.assertEqual(out[10]["result"]["total"], 296)
 
 
 class ObservationB01(unittest.TestCase):
@@ -3897,7 +3897,7 @@ class ObservationB01(unittest.TestCase):
         # up to JSON spacing in this adapter's re-encode.
         self.assertGreater(snap["response_bytes"], 0)
         self.assertLess(snap["response_bytes"], 65536)
-        self.assertEqual(out[3]["result"]["total"], 289)
+        self.assertEqual(out[3]["result"]["total"], 296)
         handle = snap["handle"]
         # Second process: handles are session state, so an unknown
         # handle rejects with the observation recovery contract.
@@ -3997,7 +3997,7 @@ class MoGraph3M20(unittest.TestCase):
         self.assertEqual(report["revision"], 75)
         self.assertIn("error", out[5])
         document = out[6]["result"]["document"]
-        self.assertEqual(out[7]["result"]["total"], 289)
+        self.assertEqual(out[7]["result"]["total"], 296)
         # Restart: fresh process, reopen, delayed state identical.
         lines = [
             call(1, "project.open",
@@ -4151,7 +4151,145 @@ class Cameras4M17(unittest.TestCase):
             out[4]["result"]["previous_focal_mm"], 50)
         self.assertNotIn("error", out[5])
         self.assertEqual(out[6]["result"]["focal_mm"], 50)
-        self.assertEqual(out[7]["result"]["total"], 289)
+        self.assertEqual(out[7]["result"]["total"], 296)
+
+
+class DeltaB13(unittest.TestCase):
+    """B13 (#397): bounded queries / live deltas measurement.
+
+    Runs tools/delta_benchmark.py against the real binary: a
+    1,000-object scene, engine-side pin, four edits, bounded delta
+    and overview reads must pass every correctness check and cost a
+    small fraction of scene.describe / protocol.discover."""
+
+    def test_delta_benchmark_report(self):
+        proc = subprocess.run(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "delta_benchmark.py"),
+             "--engine", ENGINE, "--json"],
+            text=True, capture_output=True, timeout=180)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["schema"], "blood-delta-benchmark/1")
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["objects"], 1000)
+        for check in report["checks"]:
+            self.assertTrue(check["ok"], check["name"])
+        phases = report["phases"]
+        self.assertLess(phases["delta"]["total_bytes"],
+                        phases["describe"]["total_bytes"] // 4)
+        self.assertLess(phases["overview"]["total_bytes"], 8192)
+        self.assertGreater(phases["discover"]["total_bytes"], 100000)
+        self.assertEqual(
+            report["comparison"]["baseline_403_total_bytes"], 366319)
+
+
+class PreviewPickB07(unittest.TestCase):
+    """B07 #398: MCP native image preview, crop pick, branch edit
+    of only the picked object, undo, stale pick rejection."""
+
+    def test_preview_pick_branch_edit_undo_stale(self):
+        camera = {"eye": [0, 0, 7], "target": [0, 0, 0],
+                  "focal_mm": 35, "sensor_width_mm": 36}
+        ident = {"x": [1, 0, 0], "y": [0, 1, 0], "z": [0, 0, 1],
+                 "origin": [3, 0, 0]}
+        moved = dict(ident, origin=[-3, 0, 0])
+        def tool(i, name, args):
+            return {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                    "params": {"name": name, "arguments": args}}
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            tool(3, "blood_object_create_box", {"size": [2, 2, 2]}),
+            tool(4, "blood_object_duplicate", {"object": 0}),
+            tool(5, "blood_object_set_transform",
+                 {"object": 1, "transform": ident}),
+            tool(6, "blood_observe_preview",
+                 {"width": 64, "height": 64, "camera": camera}),
+            tool(7, "blood_observe_pick",
+                 {"width": 64, "height": 64, "camera": camera,
+                  "pixel": [31.5, 31.5]}),
+            tool(8, "blood_observe_preview",
+                 {"width": 64, "height": 64, "camera": camera,
+                  "crop": {"x": 24, "y": 24, "width": 16, "height": 16},
+                  "display_width": 64, "display_height": 64,
+                  "include_image": False}),
+            tool(9, "blood_branch_create", {"name": "pick-edit"}),
+            tool(10, "blood_object_set_transform",
+                 {"branch": "pick-edit", "expected_revision": 3,
+                  "object": 0, "transform": moved}),
+            tool(11, "blood_observe_pick",
+                 {"branch": "pick-edit", "width": 64, "height": 64,
+                  "camera": camera, "pixel": [31.5, 31.5]}),
+            tool(12, "blood_observe_pick",
+                 {"width": 64, "height": 64, "camera": camera,
+                  "pixel": [31.5, 31.5]}),
+            tool(13, "blood_scene_undo",
+                 {"branch": "pick-edit", "expected_revision": 4}),
+            tool(14, "blood_observe_pick",
+                 {"branch": "pick-edit", "width": 64, "height": 64,
+                  "camera": camera, "pixel": [31.5, 31.5]}),
+            tool(15, "blood_observe_pick",
+                 {"width": 64, "height": 64, "camera": camera,
+                  "pixel": [31.5, 31.5],
+                  "preview": {"revision": 2, "width": 64, "height": 64,
+                              "crop": {"x": 0, "y": 0, "width": 64,
+                                       "height": 64},
+                              "display_width": 64,
+                              "display_height": 64}}),
+            tool(16, "blood_protocol_discover", {"limit": 512}),
+        ]
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "tools", "blood_mcp.py")],
+            input="\n".join(json.dumps(m) for m in messages) + "\n",
+            text=True, capture_output=True, timeout=120,
+            env={**os.environ, "BLOOD_ENGINE": ENGINE})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        tools = [t["name"] for t in out[1]["result"]["tools"]]
+        self.assertIn("blood_observe_preview", tools)
+        self.assertIn("blood_observe_pick", tools)
+        preview = out[5]["result"]
+        self.assertFalse(preview["isError"], preview)
+        image = preview["content"][0]
+        self.assertEqual(image["type"], "image")
+        self.assertEqual(image["mimeType"], "image/png")
+        self.assertGreater(len(image["data"]), 200)
+        # Pixels are never duplicated in text or structured content.
+        self.assertNotIn(image["data"], preview["content"][1]["text"])
+        self.assertNotIn("image_base64", preview["structuredContent"])
+        self.assertLess(len(preview["content"][1]["text"]),
+                        len(image["data"]) + 4000)
+        meta = preview["structuredContent"]
+        self.assertEqual(meta["preview"]["revision"], 3)
+        self.assertGreater(meta["image_bytes"], 100)
+        self.assertGreater(meta["response_bytes"], meta["image_bytes"])
+        pick = out[6]["result"]["structuredContent"]
+        self.assertEqual(pick["object"], 0)
+        self.assertEqual(pick["state"], "hit")
+        self.assertAlmostEqual(pick["distance"], 6.0, delta=0.05)
+        self.assertIn("face", pick)
+        self.assertIn("normal", pick)
+        self.assertGreater(pick["response_bytes"], 100)
+        self.assertLess(pick["response_bytes"], 2000)
+        zoom = out[7]["result"]["structuredContent"]
+        self.assertEqual(zoom["image_format"], "none")
+        self.assertEqual(zoom["crop"]["width"], 16)
+        self.assertNotIn("image_base64", zoom)
+        # Branch edit moved only the picked object; mainline intact.
+        branch_pick = out[10]["result"]["structuredContent"]
+        self.assertNotEqual(branch_pick["object"], 0)
+        main_pick = out[11]["result"]["structuredContent"]
+        self.assertEqual(main_pick["object"], 0)
+        # Undo on the branch restores the picked object.
+        undo_pick = out[13]["result"]["structuredContent"]
+        self.assertEqual(undo_pick["object"], 0)
+        # Stale preview handle rejects.
+        self.assertTrue(out[14]["result"]["isError"])
+        self.assertEqual(out[15]["result"]["structuredContent"]["total"],
+                         296)
 
 
 class MechanismA19(unittest.TestCase):
@@ -4193,7 +4331,7 @@ class MechanismA19(unittest.TestCase):
         self.assertEqual(out[4]["result"]["failed_anchors"], 0)
         self.assertEqual(len(out[5]["result"]["objects"]), 5)
         self.assertIn("error", out[6])
-        self.assertEqual(out[7]["result"]["total"], 289)
+        self.assertEqual(out[7]["result"]["total"], 296)
 
 
 class ProgressiveDiscoveryB15(unittest.TestCase):
@@ -4290,3 +4428,66 @@ class ProgressiveDiscoveryB15(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+class CharacterHeadA06(unittest.TestCase):
+    """A06 (#402): two distinct heads, expression preview,
+    protected cheek edit, save/reopen through public protocol."""
+    def test_head_create_expression_cheek_edit_reopen(self):
+        def call(i, method, params=None):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params or {}}
+        wide = {"width": 0.19, "height": 0.21, "depth": 0.17,
+                "jaw_width": 0.95, "cheek": 0.9, "asymmetry": 0.6}
+        lines = [
+            call(1, "head.create", {"expected_revision": 0}),
+            call(2, "head.inspect", {"params": wide}),
+            call(3, "head.expression",
+                 {"blink": 1.0, "smile": 0.5, "jaw": 1.0}),
+            call(4, "head.expression", {"blink": 2.0}),
+            call(5, "head.cheek_edit",
+                 {"expected_revision": 1, "object": 0,
+                  "amount": 0.012, "radius": 0.06}),
+            call(6, "project.save"),
+            call(7, "protocol.discover", {"limit": 512}),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertNotIn("error", out[0])
+        head = out[0]["result"]
+        self.assertEqual(head["object"], 0)
+        self.assertEqual(len(head["landmarks"]), 22)
+        self.assertEqual(len(head["eye_loop_left"]), 10)
+        self.assertEqual(len(head["mouth_loop"]), 12)
+        self.assertGreater(out[1]["result"]["front_width"],
+                           head["front_width"] + 0.02)
+        self.assertLess(out[1]["result"]["front_height"],
+                        head["front_height"])
+        expr = out[2]["result"]
+        self.assertLess(expr["max_edge_stretch"], 2.5)
+        self.assertLessEqual(expr["max_weight_error"], 1e-9)
+        self.assertIn("error", out[3])
+        edit = out[4]["result"]
+        self.assertGreater(edit["affected_vertices"], 0)
+        self.assertEqual(edit["protected_drift"], 0)
+        document = out[5]["result"]["document"]
+        self.assertEqual(out[6]["result"]["total"], 296)
+        # Fresh process reopen: edited head mesh persists.
+        lines2 = [
+            call(1, "project.open",
+                 {"expected_revision": 0, "data": document}),
+            call(2, "modeling.shells", {"object": 0}),
+        ]
+        proc2 = run_engine(["serve"],
+                           "\n".join(json.dumps(l) for l in lines2) + "\n")
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        out2 = [json.loads(l) for l in proc2.stdout.splitlines()]
+        self.assertNotIn("error", out2[0])
+        self.assertTrue(out2[1]["result"]["multi_shell_valid"])
+        self.assertEqual(out2[1]["result"]["shells"][0]["euler"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
