@@ -43,6 +43,32 @@ these slices alone.
   geometric normals, direct-light lit/shadowed counts, plus per-pixel
   coverage fraction from the sample set and `RenderStats`
   (valid pixels, mean coverage/RGB, depth range).
+- Sun/sky environment (`sky_lighting.blood`, `blood-sun-sky/1`):
+  general calibrated lighting for any scene — `day`,
+  `golden_hour` and `overcast` presets with authored altitude/
+  azimuth, sun/sky scale, exposure EV, shadow samples/softness
+  and ground albedo. Sun irradiance is calibrated (~7.5 day,
+  ~6.8 golden before altitude attenuation) so an 18% grey card
+  lands near 0.6 display luminance through ACES + sRGB at
+  exposure 1 instead of near-black; `grey_card_display` and
+  `calibrate_exposure_ev` expose/re-target that math. The sky
+  is an analytic HDRI-ish environment (zenith/horizon/ground
+  gradient + sun disc/forward glow, equirect bake) consumed by
+  background, hemisphere GI fill (occlusion-aware diffuse
+  quadrature), layered reflection and GI path misses. Soft
+  shadows come from a deterministic disc of directional sun
+  samples (irradiance conserved as samples grow; partial
+  occlusion = penumbra). Default display is ACES fitted.
+  Protocol: `sky: {preset, altitude_deg, azimuth_deg,
+  sun_scale, sky_scale, exposure_ev, shadow_samples,
+  shadow_softness_deg, ground_albedo}` on `render.image`,
+  `observe.buffers`, `observe.mask`, `observe.preview`,
+  `render.sequence` and `render.compare`; sun samples append
+  to authored lights, explicit `exposure`/`curve` win over sky
+  defaults. Evidence in `sky_lighting_tests.blood` (calibration
+  matrix, warmth/altitude response, disc conservation, mask
+  brightness percentiles, penumbra partial-lit pixels,
+  render.compare delivery gate, GI indirect, determinism).
 - Display: exposure with linear/Reinhard/filmic/ACES-fitted tone
   curves and sRGB encoding (`DisplayTransform`; curve 3 is ACES with
   input/output matrices, `aces_tonemap` in `gi.blood`), exported as
