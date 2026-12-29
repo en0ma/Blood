@@ -5578,50 +5578,64 @@ class VegetationA25(unittest.TestCase):
     """A25 #418 vegetation + #417 renderable traffic assembly."""
 
     def test_assemble_inspect_traffic_and_rejection(self):
-        def call(i, method, params=None):
-            return {"jsonrpc": "2.0", "id": i, "method": method,
-                    "params": params or {}}
-        lines = [
-            call(1, "vegetation.inspect"),
-            call(2, "vegetation.assemble", {"expected_revision": 0}),
-            call(3, "vegetation.assemble",
-                 {"expected_revision": 1, "species": "pine",
-                  "count": 3, "origin": [0, 0, 6]}),
-            call(4, "traffic.assemble",
-                 {"expected_revision": 2, "frame": 120}),
-            call(5, "vegetation.assemble",
-                 {"expected_revision": 3, "species": "bogus"}),
-            call(6, "observe.mask",
-                 {"object": 1, "width": 64, "height": 48}),
-            call(7, "protocol.discover", {"limit": 512}),
-        ]
-        proc = run_engine(
-            ["serve"], "\n".join(json.dumps(x) for x in lines) + "\n")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        out = [json.loads(l) for l in proc.stdout.splitlines()]
-        inspect = out[0]["result"]
-        self.assertEqual(inspect["version"], "blood-vegetation/1")
-        self.assertEqual(inspect["tree_count"], 6)
-        self.assertEqual(len(inspect["trees"]), 6)
-        veg = out[1]["result"]
-        self.assertEqual(len(veg["bark_objects"]), 6)
-        self.assertEqual(len(veg["canopy_objects"]), 6)
-        self.assertGreater(veg["cluster_count"], 60)
-        self.assertEqual(veg["max_root_contact_error_m"], 0)
-        self.assertGreater(veg["faces"], 3000)
-        pine = out[2]["result"]
-        self.assertEqual(pine["tree_count"], 3)
-        traffic = out[3]["result"]
-        self.assertGreater(traffic["active"], 0)
-        self.assertGreater(len(traffic["objects"]), 0)
-        self.assertEqual(traffic["collision_pair_frames"], 0)
-        self.assertIn("error", out[4])
-        self.assertNotIn("error", out[5])
-        self.assertEqual(out[6]["result"]["total"], 344)
-        names = {op["name"] for op in out[6]["result"]["operations"]}
-        self.assertTrue({"vegetation.assemble", "vegetation.inspect",
-                         "traffic.assemble"} <= names)
+        proc = subprocess.Popen([ENGINE, "serve"],
+                                stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        rev = [0]
+        seq = [0]
 
+        def call(method, guard=False, **params):
+            seq[0] += 1
+            if guard:
+                params["expected_revision"] = rev[0]
+            proc.stdin.write(json.dumps(
+                {"jsonrpc": "2.0", "id": seq[0], "method": method,
+                 "params": params}) + "\n")
+            proc.stdin.flush()
+            r = json.loads(proc.stdout.readline())
+            if "result" in r and isinstance(r["result"], dict) \
+                    and "revision" in r["result"]:
+                rev[0] = r["result"]["revision"]
+            return r
+
+        try:
+            inspect = call("vegetation.inspect")["result"]
+            self.assertEqual(inspect["version"], "blood-vegetation/1")
+            self.assertEqual(inspect["tree_count"], 6)
+            self.assertEqual(len(inspect["trees"]), 6)
+            veg = call("vegetation.assemble", guard=True)["result"]
+            self.assertEqual(len(veg["bark_objects"]), 6)
+            self.assertEqual(len(veg["canopy_objects"]), 6)
+            self.assertGreater(veg["cluster_count"], 60)
+            self.assertEqual(veg["max_root_contact_error_m"], 0)
+            self.assertGreater(veg["faces"], 3000)
+            pine = call("vegetation.assemble", guard=True,
+                        species="pine", count=3,
+                        origin=[0, 0, 6])["result"]
+            self.assertEqual(pine["tree_count"], 3)
+            traffic = call("traffic.assemble", guard=True,
+                           frame=120)["result"]
+            self.assertGreater(traffic["active"], 0)
+            self.assertGreater(len(traffic["objects"]), 0)
+            self.assertEqual(traffic["collision_pair_frames"], 0)
+            bogus = call("vegetation.assemble", guard=True,
+                         species="bogus")
+            self.assertIn("error", bogus)
+            mask = call("observe.mask", object=veg["canopy_objects"][0],
+                        width=64, height=48)
+            self.assertNotIn("error", mask)
+            discover = call("protocol.discover", limit=512)["result"]
+            self.assertEqual(discover["total"], 344)
+            names = {op["name"] for op in discover["operations"]}
+            self.assertTrue({"vegetation.assemble",
+                             "vegetation.inspect",
+                             "traffic.assemble"} <= names)
+        finally:
+            try:
+                call("server.shutdown")
+            except Exception:
+                pass
+            proc.wait(timeout=10)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
