@@ -1,0 +1,587 @@
+namespace spatial
+
+// Session-scoped preview handles (#171 M28/B14, connecting #396
+// observation identity with #398 native preview/picking).
+//
+// Before this slice the observe.preview handle was a stateless
+// revision object: any caller could forge one, it survived into a
+// fresh process, and nothing bound it to the scene slot, branch or
+// project generation it was rendered from. Now every preview
+// rendered through a ProtocolSession registers a typed handle in
+// that session, bound to slot uid/name, branch, project
+// generation, revision, frame/crop/display mapping and (when the
+// caller supplies observation_handle) the pinned
+// blood-observation/1 snapshot it was planned against.
+//
+// observe.pick and any mutating operation may carry the handle:
+// unknown (forged, released, evicted or from another process),
+// expired, cross-scene, cross-branch, generation-stale and
+// revision-stale handles reject before any identity is returned
+// or any edit applies, with recovery guidance. Handles are
+// bounded (count cap with oldest-first eviction, TTL in session
+// operations), listed by preview.list and freed by
+// preview.release. Discarding or committing the branch a preview
+// was rendered on releases its handles (rollback closes the
+// candidate). Handles are session state only: they are not
+// persisted in blood-project/1 or the session journal, so a
+// fresh process or a journal restore starts with none and old
+// handles reject as unknown. The legacy stateless handle object
+// (no handle field) still validates revision/mapping in
+// observe.pick for compatibility, but only the session handle
+// proves provenance.
+
+pub fn preview_session_version() -> str { "blood-preview-session/1" }
+pub fn preview_max_handles() -> u64 { 16 }
+pub fn preview_default_ttl_ops() -> u64 { 256 }
+pub fn preview_max_ttl_ops() -> u64 { 4096 }
+
+fn is_preview_op(method: str) -> bool {
+    method == "preview.list" || method == "preview.release"
+}
+
+struct PreviewHandleState {
+    priv token: str
+    priv handle: u64
+    priv slot_uid: u64
+    priv slot_name: str
+    priv branch_name: Option<str>
+    priv generation: u64
+    priv project_id: str
+    priv revision: u64
+    priv width: u64
+    priv height: u64
+    priv crop_x: u64
+    priv crop_y: u64
+    priv crop_width: u64
+    priv crop_height: u64
+    priv display_width: u64
+    priv display_height: u64
+    priv image_bytes: u64
+    priv observation_handle: Option<str>
+    priv created_op: u64
+    priv ttl_ops: u64
+}
+
+pub fn ProtocolSession.preview_handle_count(session: ProtocolSession) -> u64 {
+    session.previews.len()
+}
+
+fn preview_not_found(token: str) -> ProtocolError {
+    protocol_error(rpc_observation_not_found(), "Preview handle not found",
+        "preview handle ${token} is unknown, released or evicted in this session (handles do not survive a fresh process or journal restore); render a fresh observe.preview in this session and retry against its handle")
+}
+
+fn preview_conflict(reason: str) -> ProtocolError {
+    protocol_error(rpc_observation_conflict(), "Preview handle conflict", reason)
+}
+
+fn preview_branch_label(branch_name: Option<str>) -> str {
+    if branch_name is .Some(name) { return name.clone() }
+    "mainline"
+}
+
+fn preview_same_branch(a: Option<str>, b: Option<str>) -> bool {
+    if a.is_none() && b.is_none() { return true }
+    if a is .Some(left) {
+        if b is .Some(right) { return left == right }
+    }
+    false
+}
+
+fn preview_remove_at(mut session: ProtocolSession, at: u64) {
+    let kept: Vec<PreviewHandleState> = []
+    for i in 0..session.previews.len() {
+        if i != at { kept.push(session.previews[i].clone()) }
+    }
+    session.previews = move kept
+}
+
+fn preview_sweep_expired(mut session: ProtocolSession) -> Vec<str> {
+    let evicted: Vec<str> = []
+    let i: u64 = 0
+    while i < session.previews.len() {
+        let entry = session.previews[i].clone()
+        if session.cost.operations > entry.created_op + entry.ttl_ops {
+            evicted.push(entry.token.clone())
+            preview_remove_at(mut session, i)
+        } else { i += 1 }
+    }
+    evicted
+}
+
+// Rollback/commit of a branch closes its preview candidates.
+fn preview_purge_branch(mut session: ProtocolSession, slot_uid: u64,
+                        branch_name: str) -> Vec<str> {
+    let released: Vec<str> = []
+    let i: u64 = 0
+    while i < session.previews.len() {
+        let entry = session.previews[i].clone()
+        let bound = false
+        if entry.branch_name is .Some(name) {
+            if name == branch_name { bound = true }
+        }
+        if entry.slot_uid == slot_uid && bound {
+            released.push(entry.token.clone())
+            preview_remove_at(mut session, i)
+        } else { i += 1 }
+    }
+    released
+}
+
+fn preview_u64(value: Json, key: str) -> u64 {
+    if value.clone().field(key) is .Some(field) {
+        if field.as_u64() is .Some(n) { return n }
+    }
+    0
+}
+
+fn preview_handle_json(entry: PreviewHandleState, session: ProtocolSession) -> Json {
+    let branch_json = Json.Null
+    if entry.branch_name is .Some(name) { branch_json = Json.Text(name.clone()) }
+    let observation_json = Json.Null
+    if entry.observation_handle is .Some(name) {
+        observation_json = Json.Text(name.clone())
+    }
+    let age: u64 = 0
+    if session.cost.operations > entry.created_op {
+        age = session.cost.operations - entry.created_op
+    }
+    Json.Object([
+        JsonField { key: "handle", value: Json.Text(entry.token.clone()) }
+        JsonField { key: "scene", value: Json.Text(entry.slot_name.clone()) }
+        JsonField { key: "branch", value: branch_json }
+        JsonField { key: "generation", value: json_number(entry.generation) }
+        JsonField { key: "project_id", value: Json.Text(entry.project_id.clone()) }
+        JsonField { key: "revision", value: json_number(entry.revision) }
+        JsonField { key: "width", value: json_number(entry.width) }
+        JsonField { key: "height", value: json_number(entry.height) }
+        JsonField { key: "crop", value: Json.Object([
+            JsonField { key: "x", value: json_number(entry.crop_x) }
+            JsonField { key: "y", value: json_number(entry.crop_y) }
+            JsonField { key: "width", value: json_number(entry.crop_width) }
+            JsonField { key: "height", value: json_number(entry.crop_height) }
+        ]) }
+        JsonField { key: "display_width", value: json_number(entry.display_width) }
+        JsonField { key: "display_height", value: json_number(entry.display_height) }
+        JsonField { key: "image_bytes", value: json_number(entry.image_bytes) }
+        JsonField { key: "observation_handle", value: observation_json }
+        JsonField { key: "age_ops", value: json_number(age) }
+        JsonField { key: "ttl_ops", value: json_number(entry.ttl_ops) }
+    ])
+}
+
+// Register a rendered preview result in the session and inject
+// the typed handle into its preview object. Returns the result
+// with exact response_bytes.
+fn preview_register(mut session: ProtocolSession, slot_at: u64,
+                    branch_name: Option<str>, result: Json, ttl_ops: u64,
+                    observation_handle: Option<str>) -> Json {
+    let slot = session.slots[slot_at].clone()
+    let crop = Json.Object([])
+    if result.clone().field("crop") is .Some(value) { crop = value }
+    let evicted = preview_sweep_expired(mut session)
+    while session.previews.len() >= preview_max_handles() {
+        if session.previews.len() == 0 { break }
+        evicted.push(session.previews[0].token.clone())
+        preview_remove_at(mut session, 0)
+    }
+    let handle = session.next_preview_handle
+    session.next_preview_handle += 1
+    let revision = preview_u64(result.clone(), "revision")
+    let width = preview_u64(result.clone(), "width")
+    let height = preview_u64(result.clone(), "height")
+    let digest = project_digest(
+        "preview1|${handle}|${slot.uid}|${slot.generation}|${preview_branch_label(branch_name.clone())}|${revision}|${width}x${height}|${preview_u64(crop.clone(), "x")},${preview_u64(crop.clone(), "y")},${preview_u64(crop.clone(), "width")},${preview_u64(crop.clone(), "height")}|${preview_u64(result.clone(), "display_width")}x${preview_u64(result.clone(), "display_height")}|${session.cost.operations}")
+    let token = "prev-${handle}-${digest[8..24]}"
+    let entry = PreviewHandleState {
+        token: token.clone(), handle: handle, slot_uid: slot.uid,
+        slot_name: slot.name.clone(), branch_name: branch_name.clone(),
+        generation: slot.generation, project_id: slot.project_id.clone(),
+        revision: revision, width: width, height: height,
+        crop_x: preview_u64(crop.clone(), "x"),
+        crop_y: preview_u64(crop.clone(), "y"),
+        crop_width: preview_u64(crop.clone(), "width"),
+        crop_height: preview_u64(crop.clone(), "height"),
+        display_width: preview_u64(result.clone(), "display_width"),
+        display_height: preview_u64(result.clone(), "display_height"),
+        image_bytes: preview_u64(result.clone(), "image_bytes"),
+        observation_handle: observation_handle.clone(),
+        created_op: session.cost.operations, ttl_ops: ttl_ops
+    }
+    session.previews.push(entry)
+    // Inject handle fields into the preview object and top level.
+    let fields: Vec<JsonField> = []
+    match result.clone() {
+        .Object(existing) => {
+            for field in move existing {
+                if field.key == "preview" {
+                    let preview_fields: Vec<JsonField> = []
+                    match field.value.clone() {
+                        .Object(inner) => {
+                            for inner_field in move inner {
+                                preview_fields.push(inner_field)
+                            }
+                        }
+                        _ => {}
+                    }
+                    preview_fields.push(JsonField {
+                        key: "handle", value: Json.Text(token.clone()) })
+                    preview_fields.push(JsonField {
+                        key: "session_scoped", value: Json.Bool(true) })
+                    preview_fields.push(JsonField {
+                        key: "format", value: Json.Text(preview_session_version()) })
+                    preview_fields.push(JsonField {
+                        key: "scene", value: Json.Text(slot.name.clone()) })
+                    let branch_json = Json.Null
+                    if branch_name is .Some(name) {
+                        branch_json = Json.Text(name.clone())
+                    }
+                    preview_fields.push(JsonField {
+                        key: "branch", value: branch_json })
+                    preview_fields.push(JsonField {
+                        key: "generation", value: json_number(slot.generation) })
+                    preview_fields.push(JsonField {
+                        key: "ttl_ops", value: json_number(ttl_ops) })
+                    let observation_json = Json.Null
+                    if observation_handle is .Some(name) {
+                        observation_json = Json.Text(name.clone())
+                    }
+                    preview_fields.push(JsonField {
+                        key: "observation_handle", value: observation_json })
+                    fields.push(JsonField {
+                        key: "preview", value: Json.Object(preview_fields) })
+                } else if field.key != "response_bytes" {
+                    fields.push(field)
+                }
+            }
+        }
+        _ => {}
+    }
+    fields.push(JsonField { key: "preview_handle", value: Json.Text(token.clone()) })
+    fields.push(JsonField {
+        key: "preview_handles", value: json_number(session.previews.len()) })
+    fields.push(JsonField {
+        key: "max_preview_handles", value: json_number(preview_max_handles()) })
+    let evicted_json: Vec<Json> = []
+    for name in evicted { evicted_json.push(Json.Text(name.clone())) }
+    fields.push(JsonField {
+        key: "evicted_preview_handles", value: Json.Array(evicted_json) })
+    fields.push(JsonField { key: "response_bytes", value: json_number(0) })
+    let at = fields.len() - 1
+    for round in 0..6 {
+        let encoded = Json.Object(fields.clone()).encode().len()
+        let current: u64 = 0
+        if fields[at].value.clone().as_u64() is .Some(n) { current = n }
+        if encoded == current { return Json.Object(fields) }
+        fields[at] = JsonField { key: "response_bytes", value: json_number(encoded) }
+        if round == 5 { return Json.Object(fields) }
+    }
+    Json.Object(fields)
+}
+
+// Resolve a handle token against the routed target. Unknown,
+// expired, generation-stale, cross-scene and cross-branch
+// handles reject; revision is checked when require_revision.
+fn preview_lookup(mut session: ProtocolSession, token: str, slot_at: u64,
+                  branch_name: Option<str>, live_revision: u64,
+                  require_revision: bool) -> (Option<u64>, Option<ProtocolError>) {
+    let at: Option<u64> = .None
+    for i in 0..session.previews.len() {
+        if session.previews[i].token == token { at = .Some(i) }
+    }
+    let index = at ?? return (.None, .Some(preview_not_found(token.clone())))
+    let entry = session.previews[index].clone()
+    if session.cost.operations > entry.created_op + entry.ttl_ops {
+        preview_remove_at(mut session, index)
+        return (.None, .Some(preview_conflict(
+            "preview handle ${token} expired after ${entry.ttl_ops} session operations; render a fresh observe.preview at the current revision and retry")))
+    }
+    let generation_ok = false
+    for slot in session.slots {
+        if slot.uid == entry.slot_uid && slot.generation == entry.generation {
+            generation_ok = true
+        }
+    }
+    if !generation_ok {
+        preview_remove_at(mut session, index)
+        return (.None, .Some(preview_conflict(
+            "preview handle ${token} was bound to project generation ${entry.generation} of scene ${entry.slot_name}, which was reopened or replaced; render a fresh observe.preview and retry")))
+    }
+    if session.slots[slot_at].uid != entry.slot_uid {
+        return (.None, .Some(preview_conflict(
+            "preview handle ${token} belongs to scene ${entry.slot_name}, not ${session.slots[slot_at].name}; route to its scene or render a fresh preview")))
+    }
+    if !preview_same_branch(branch_name.clone(), entry.branch_name.clone()) {
+        return (.None, .Some(preview_conflict(
+            "preview handle ${token} is bound to branch ${preview_branch_label(entry.branch_name.clone())}, not ${preview_branch_label(branch_name.clone())}; cross-branch preview use rejects — route to ${preview_branch_label(entry.branch_name.clone())} or render a fresh preview")))
+    }
+    if require_revision && entry.revision != live_revision {
+        return (.None, .Some(preview_conflict(
+            "preview handle ${token} is bound to revision ${entry.revision}; live revision is ${live_revision}. Re-preview and replan; nothing was applied")))
+    }
+    (.Some(index), .None)
+}
+
+// Extract a session handle token from a preview param value:
+// {handle: "prev-..."} or the bare string form. .None means the
+// legacy stateless object (no provenance claim).
+fn preview_token_of(value: Json) -> (Option<str>, Option<ProtocolError>) {
+    match value.clone() {
+        .Object(_) => {
+            if value.clone().field("handle") is .Some(field) {
+                if field.as_text() is .Some(text) {
+                    if text.len() == 0 {
+                        return (.None, .Some(invalid_params(
+                            "preview.handle must be a non-empty preview handle string")))
+                    }
+                    return (.Some(text), .None)
+                }
+                return (.None, .Some(invalid_params(
+                    "preview.handle must be a preview handle string from observe.preview")))
+            }
+            return (.None, .None)
+        }
+        _ => {}
+    }
+    if value.clone().as_text() is .Some(text) {
+        if text.len() == 0 {
+            return (.None, .Some(invalid_params(
+                "preview must be a non-empty preview handle string or handle object")))
+        }
+        return (.Some(text), .None)
+    }
+    (.None, .Some(invalid_params(
+        "preview must be a preview handle object from observe.preview")))
+}
+
+// observe.pick with a session handle: validate provenance and
+// fill any omitted mapping fields from the bound handle, so a
+// caller can pick with {preview: {handle}, pixel, camera} alone.
+// Mapping fields the caller does supply must match the handle.
+fn preview_validate_pick(mut session: ProtocolSession, slot_at: u64,
+                         branch_name: Option<str>, live_revision: u64,
+                         params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if params.clone().field("preview").is_none() {
+        return (.Some(params.clone()), .None)
+    }
+    let value = params.clone().field("preview") ?? Json.Null
+    let token = preview_token_of(value.clone())
+    if token.1 is .Some(e) { return (.None, .Some(e)) }
+    if token.0 is .None { return (.Some(params.clone()), .None) }
+    let name = token.0 ?? return (.Some(params.clone()), .None)
+    let found = preview_lookup(mut session, name.clone(), slot_at,
+        branch_name.clone(), live_revision, true)
+    if found.1 is .Some(e) { return (.None, .Some(e)) }
+    let index = found.0 ?? return (.None, .Some(preview_not_found(name.clone())))
+    let entry = session.previews[index].clone()
+    // Caller-supplied mapping must agree with the bound handle.
+    if value.clone().field("width") is .Some(field) {
+        if field.as_u64() is .Some(n) {
+            if n != entry.width {
+                return (.None, .Some(invalid_params(
+                    "preview.width does not match the session preview handle")))
+            }
+        } else {
+            return (.None, .Some(invalid_params("preview.width must be an integer")))
+        }
+    }
+    if value.clone().field("height") is .Some(field) {
+        if field.as_u64() is .Some(n) {
+            if n != entry.height {
+                return (.None, .Some(invalid_params(
+                    "preview.height does not match the session preview handle")))
+            }
+        } else {
+            return (.None, .Some(invalid_params("preview.height must be an integer")))
+        }
+    }
+    // Rewrite params: full handle object plus filled defaults.
+    let fields: Vec<JsonField> = []
+    match params.clone() {
+        .Object(existing) => {
+            for field in move existing {
+                if field.key != "preview" { fields.push(field) }
+            }
+        }
+        _ => { return (.None, .Some(invalid_params("params must be an object"))) }
+    }
+    let has_width = params.has_field("width")
+    let has_height = params.has_field("height")
+    let has_crop = params.has_field("crop")
+    let has_dw = params.has_field("display_width")
+    let has_dh = params.has_field("display_height")
+    if has_width && preview_u64(params.clone(), "width") != entry.width {
+        return (.None, .Some(invalid_params(
+            "width does not match the session preview handle")))
+    }
+    if has_height && preview_u64(params.clone(), "height") != entry.height {
+        return (.None, .Some(invalid_params(
+            "height does not match the session preview handle")))
+    }
+    if !has_width {
+        fields.push(JsonField { key: "width", value: json_number(entry.width) })
+    }
+    if !has_height {
+        fields.push(JsonField { key: "height", value: json_number(entry.height) })
+    }
+    if !has_crop {
+        fields.push(JsonField { key: "crop", value: Json.Object([
+            JsonField { key: "x", value: json_number(entry.crop_x) }
+            JsonField { key: "y", value: json_number(entry.crop_y) }
+            JsonField { key: "width", value: json_number(entry.crop_width) }
+            JsonField { key: "height", value: json_number(entry.crop_height) }
+        ]) })
+    }
+    if !has_dw {
+        fields.push(JsonField {
+            key: "display_width", value: json_number(entry.display_width) })
+    }
+    if !has_dh {
+        fields.push(JsonField {
+            key: "display_height", value: json_number(entry.display_height) })
+    }
+    fields.push(JsonField { key: "preview", value: Json.Object([
+        JsonField { key: "handle", value: Json.Text(entry.token.clone()) }
+        JsonField { key: "revision", value: json_number(entry.revision) }
+        JsonField { key: "width", value: json_number(entry.width) }
+        JsonField { key: "height", value: json_number(entry.height) }
+        JsonField { key: "crop", value: Json.Object([
+            JsonField { key: "x", value: json_number(entry.crop_x) }
+            JsonField { key: "y", value: json_number(entry.crop_y) }
+            JsonField { key: "width", value: json_number(entry.crop_width) }
+            JsonField { key: "height", value: json_number(entry.crop_height) }
+        ]) }
+        JsonField { key: "display_width", value: json_number(entry.display_width) }
+        JsonField { key: "display_height", value: json_number(entry.display_height) }
+    ]) })
+    (.Some(Json.Object(fields)), .None)
+}
+
+// Mutation guard: an edit planned from a preview carries
+// preview: {handle}; it applies only while the handle still
+// binds the routed scene/branch/generation at the live revision.
+fn preview_mutation_guard(mut session: ProtocolSession, slot_at: u64,
+                          branch_name: Option<str>, live_revision: u64,
+                          params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if params.clone().field("preview").is_none() {
+        return (.Some(params.clone()), .None)
+    }
+    let value = params.clone().field("preview") ?? Json.Null
+    let token = preview_token_of(value.clone())
+    if token.1 is .Some(e) { return (.None, .Some(e)) }
+    if token.0 is .None {
+        return (.None, .Some(invalid_params(
+            "preview guard must carry the session handle from observe.preview (preview.handle); a stateless preview object cannot guard an edit")))
+    }
+    let name = token.0 ?? return (.Some(params.clone()), .None)
+    let found = preview_lookup(mut session, name.clone(), slot_at,
+        branch_name.clone(), live_revision, true)
+    if found.1 is .Some(e) { return (.None, .Some(e)) }
+    let fields: Vec<JsonField> = []
+    match params.clone() {
+        .Object(existing) => {
+            for field in move existing {
+                if field.key != "preview" { fields.push(field) }
+            }
+        }
+        _ => { return (.None, .Some(invalid_params("params must be an object"))) }
+    }
+    (.Some(Json.Object(fields)), .None)
+}
+
+fn execute_preview_op(mut session: ProtocolSession, method: str,
+                      params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if method == "preview.list" {
+        if check_known_fields(params.clone(), []) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        let evicted = preview_sweep_expired(mut session)
+        let handles: Vec<Json> = []
+        for entry in session.previews {
+            handles.push(preview_handle_json(entry.clone(), session))
+        }
+        let evicted_json: Vec<Json> = []
+        for name in evicted { evicted_json.push(Json.Text(name.clone())) }
+        return (.Some(Json.Object([
+            JsonField { key: "format", value: Json.Text(preview_session_version()) }
+            JsonField { key: "handles", value: Json.Array(handles) }
+            JsonField { key: "preview_handles", value: json_number(session.previews.len()) }
+            JsonField { key: "max_preview_handles", value: json_number(preview_max_handles()) }
+            JsonField { key: "evicted_preview_handles", value: Json.Array(evicted_json) }
+        ])), .None)
+    }
+    if method == "preview.release" {
+        if check_known_fields(params.clone(), ["handle"]) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        let token = ""
+        if params.clone().field("handle") is .Some(field) {
+            if field.as_text() is .Some(text) { token = text } else {
+                return (.None, .Some(invalid_params(
+                    "handle must be a preview handle string from observe.preview")))
+            }
+        } else {
+            return (.None, .Some(invalid_params(
+                "handle is required (from observe.preview)")))
+        }
+        let at: Option<u64> = .None
+        for i in 0..session.previews.len() {
+            if session.previews[i].token == token { at = .Some(i) }
+        }
+        let index = at ?? return (.None, .Some(preview_not_found(token.clone())))
+        let entry = session.previews[index].clone()
+        preview_remove_at(mut session, index)
+        let expired = session.cost.operations > entry.created_op + entry.ttl_ops
+        return (.Some(Json.Object([
+            JsonField { key: "released", value: Json.Text(token.clone()) }
+            JsonField { key: "expired", value: Json.Bool(expired) }
+            JsonField { key: "preview_handles", value: json_number(session.previews.len()) }
+        ])), .None)
+    }
+    (.None, .Some(protocol_error(rpc_method_not_found(), "Method not found",
+        "unknown operation: ${method}")))
+}
+
+fn preview_smoke_params(text: str) -> Json {
+    if json_parse(text.clone()) is .Some(v) { return v }
+    Json.Object([])
+}
+
+fn preview_smoke_text(value: Json, key: str) -> str {
+    if value.clone().field(key) is .Some(v) {
+        if v.as_text() is .Some(text) { return text }
+    }
+    ""
+}
+
+pub fn preview_session_smoke() -> bool {
+    if preview_session_version() != "blood-preview-session/1" { return false }
+    if preview_max_handles() != 16 { return false }
+    if !http_role_allows("reader", "preview.list") { return false }
+    if http_role_allows("reader", "preview.release") { return false }
+    if !http_role_allows("editor", "preview.release") { return false }
+    let session = ProtocolSession.new()
+    let created = session.execute("object.create_box",
+        preview_smoke_params(r#"{"expected_revision":0,"size":[2,2,2]}"#))
+    if created.1.is_some() { return false }
+    let preview = session.execute("observe.preview",
+        preview_smoke_params(r#"{"width":32,"height":32,"include_image":false}"#))
+    if preview.1.is_some() { return false }
+    let result = preview.0 ?? return false
+    let token = preview_smoke_text(result.clone(), "preview_handle")
+    if !token.starts_with("prev-1-") { return false }
+    if session.preview_handle_count() != 1 { return false }
+    let pick = session.execute("observe.pick", preview_smoke_params(
+        "{\"pixel\":[15.5,15.5],\"preview\":{\"handle\":\"${token}\"}}"))
+    if pick.1.is_some() { return false }
+    let picked = pick.0 ?? return false
+    if preview_u64(picked.clone(), "object") != 0 { return false }
+    let forged = session.execute("observe.pick", preview_smoke_params(
+        r#"{"pixel":[15.5,15.5],"preview":{"handle":"prev-99-0000000000000000"}}"#))
+    if forged.1.is_none() { return false }
+    let released = session.execute("preview.release", preview_smoke_params(
+        "{\"handle\":\"${token}\"}"))
+    if released.1.is_some() { return false }
+    if session.preview_handle_count() != 0 { return false }
+    true
+}
