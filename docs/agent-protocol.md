@@ -720,6 +720,21 @@ offsets/alignment, support and ground height) and `measure.ratio`
 (physical vs apparent proportions, perspective and orthographic,
 undefined ratios flagged). See `docs/measurement.md`.
 
+### B09 temporal exception inspection (#401)
+
+`animate.exceptions` evaluates an animation on a staged clone
+over a frame range at a rational fps timebase and returns only
+merged exception intervals — contact drift inside declared
+contact intervals, AABB penetration, ground penetration,
+container clipping and centre discontinuities — with peak
+errors in metres, affected object IDs, bounded review frames
+with world-space crop regions, explicit missed-coverage
+accounting for sampled (`stride > 1`) scans, and an optional
+baseline diff returning only added/removed/changed intervals.
+Forward, reverse and stride-permuted evaluation produce the
+identical digest; the live scene is never mutated. Full
+contract, evidence and limitations: `docs/temporal-exceptions.md`.
+
 ### B20 stage-1 proxy ride (proxy_ride.blood, #421)
 
 `blood-proxy-ride/1` is the general native proxy-ride evaluation
