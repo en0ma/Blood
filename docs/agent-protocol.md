@@ -702,3 +702,9 @@ until a named tokenizer ships. Native matrix `delta_tests.blood`
 (incl. a 10,000-object bounded proof), wire measurement
 `tools/delta_benchmark.py` against the #403 baseline, full contract
 and published limitations: `docs/delta.md`.
+
+Spatial measurement (#399, `blood-measure/1`): `measure.surroundings`
+(bounded nearest neighbours, exact clearance with witnesses, signed
+offsets/alignment, support and ground height) and `measure.ratio`
+(physical vs apparent proportions, perspective and orthographic,
+undefined ratios flagged). See `docs/measurement.md`.
