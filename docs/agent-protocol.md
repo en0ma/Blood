@@ -660,6 +660,17 @@ objects, document-plus-prompt input) measured 8/8 at 45 calls /
 pinned baseline. #396–#399 repeat the identical baseline task
 against bounded observations, deltas, previews/picking and
 surroundings measurement.
+
+Character head construction (#402): `head.create` builds an
+editable head object from cage proportions and returns landmark
+vertex IDs, eye/mouth loops and front/profile/three-quarter
+measurements; `head.inspect` and `head.expression`
+(blink/smile/jaw gaps, edge stretch, weight error) preview
+without mutating; `head.cheek_edit` sculpts a cheek in-scene
+while protecting eye/lip landmarks exactly. See
+`docs/character-head.md`. Independent visual review on an
+unfamiliar brief remains open; scripted evidence alone does not
+establish original character creation.
 ### B01 observation identity (observation.blood, #396)
 
 `blood-observation/1` pins one evaluated frame (M05) plus its
