@@ -5625,7 +5625,7 @@ class VegetationA25(unittest.TestCase):
                         width=64, height=48)
             self.assertNotIn("error", mask)
             discover = call("protocol.discover", limit=512)["result"]
-            self.assertEqual(discover["total"], 344)
+            self.assertEqual(discover["total"], 346)
             names = {op["name"] for op in discover["operations"]}
             self.assertTrue({"vegetation.assemble",
                              "vegetation.inspect",
