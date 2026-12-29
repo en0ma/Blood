@@ -1,0 +1,621 @@
+namespace spatial
+
+// Fitted garment shells (production-quality lane 5, Refs #421;
+// general tool, no cyclist-specific shortcut).
+//
+// The stage-2 rider wore intersecting tapered cones: a barrel
+// torso, tube sleeves and tube legs meeting at hard joint
+// intersections, no collar, cuffs, seams or wrinkle structure.
+// This module fits shirt and trousers to any solved
+// InteractionFrame (ride, seated reach, gait) as lofted cloth
+// shells instead:
+//
+//   * torso lofted through authored profile rings (hem, waist,
+//     chest, shoulder slope, neck) with elliptical cross-sections
+//     -- wider than deep, tapered at the waist -- not a cone;
+//   * sleeves and trouser legs lofted as single shells through
+//     the elbow/knee, so the joint is a continuous bend with a
+//     radius profile (thigh, knee, calf, ankle), not two cones
+//     intersecting at the joint;
+//   * wrinkle displacement on the loft rings, strongest where
+//     cloth actually creases: waist, inner elbow, behind the
+//     knee, ankle stacking;
+//   * raised seam piping along side seams, shoulder seams,
+//     trouser outseams and front creases, sleeve seams;
+//   * collar, sleeve cuffs, waistband and ankle cuffs as
+//     elliptical bands with real inner/outer walls;
+//   * joint clearance measured between opposing shells
+//     (leg/leg, sleeve/sleeve, sleeve/leg) and an ease
+//     iteration that tightens the fit until clearance meets the
+//     authored target or the tightest fit is reached -- the
+//     detect/repair loop inside the fit, reported, never hidden.
+//     `garment_clearance_scan` runs the same measurement over a
+//     frame interval and returns only the exception intervals,
+//     for use with measure.surroundings / animate.exceptions
+//     feedback on the assembled scene.
+//
+// Coordinates: metres, x forward, y up, z lateral (as
+// visible_assembly). Honest limits: fitted shells with authored
+// wrinkle structure, not cloth simulation (garment.create/step
+// own XPBD); seams are piping geometry in the garment material,
+// not stitching texture; no buttons, pockets or placket yet;
+// independent visual review remains open (L6).
+
+pub fn garment_fit_version() -> str { "blood-garment-fit/1" }
+
+pub struct GarmentFitSpec {
+    pub ease_m: f64
+    pub wrinkle_amp_m: f64
+    pub wrinkle_freq: f64
+    pub seam_radius_m: f64
+    pub collar_height_m: f64
+    pub cuff_width_m: f64
+    pub joint_clearance_m: f64
+}
+
+pub fn garment_fit_default() -> GarmentFitSpec {
+    GarmentFitSpec {
+        ease_m: 0.012, wrinkle_amp_m: 0.006, wrinkle_freq: 7.0,
+        seam_radius_m: 0.0035, collar_height_m: 0.045,
+        cuff_width_m: 0.035, joint_clearance_m: 0.008 }
+}
+
+pub fn garment_fit_valid(s: GarmentFitSpec) -> bool {
+    s.ease_m.is_finite() && s.ease_m >= 0.0 && s.ease_m <= 0.08
+        && s.wrinkle_amp_m.is_finite() && s.wrinkle_amp_m >= 0.0
+        && s.wrinkle_amp_m <= 0.03
+        && s.wrinkle_freq.is_finite() && s.wrinkle_freq >= 1.0
+        && s.wrinkle_freq <= 24.0
+        && s.seam_radius_m.is_finite() && s.seam_radius_m > 0.0
+        && s.seam_radius_m <= 0.02
+        && s.collar_height_m.is_finite() && s.collar_height_m > 0.0
+        && s.collar_height_m <= 0.15
+        && s.cuff_width_m.is_finite() && s.cuff_width_m > 0.0
+        && s.cuff_width_m <= 0.12
+        && s.joint_clearance_m.is_finite()
+        && s.joint_clearance_m >= 0.0 && s.joint_clearance_m <= 0.1
+}
+
+pub struct GarmentFitReport {
+    pub shirt_vertices: u64
+    pub shirt_faces: u64
+    pub pants_vertices: u64
+    pub pants_faces: u64
+    pub seam_count: u64
+    pub band_count: u64
+    pub min_clearance_m: f64
+    pub worst_pair: u64
+    pub clearance_target_m: f64
+    pub ease_scale: f64
+    pub iterations: u64
+    pub max_wrinkle_m: f64
+    pub digest: u64
+}
+
+pub struct GarmentClearanceScan {
+    pub frames: u64
+    pub min_clearance_m: f64
+    pub worst_frame: u64
+    pub worst_pair: u64
+    pub exception_frames: u64
+    pub intervals: Vec<u64>
+    pub digest: u64
+}
+
+fn gf_v(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+fn gf_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn gf_dist(a: Vec3, b: Vec3) -> f64 { gf_len(a.sub(b)) }
+fn gf_norm(v: Vec3, fallback: Vec3) -> Vec3 {
+    let l = gf_len(v)
+    if l > 0.000001 { return v.scale(1.0 / l) }
+    fallback
+}
+fn gf_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+// Ring axes for a loft direction: lateral (z-ish) and depth
+// (x-ish), so elliptical sections stay wider than deep.
+fn gf_axes(dir: Vec3) -> (Vec3, Vec3) {
+    let d = gf_norm(dir, gf_v(0.0, 1.0, 0.0))
+    let lateral = gf_norm(d.cross(gf_v(1.0, 0.0, 0.0)), gf_v(0.0, 0.0, -1.0))
+    let depth = gf_norm(lateral.cross(d), gf_v(1.0, 0.0, 0.0))
+    (lateral, depth)
+}
+
+// Lofted elliptical shell through profile rings. `radii_z` is
+// the lateral half-width, `radii_x` the depth half-width,
+// `envelope` scales wrinkle displacement per ring. Closed caps
+// at both ends; winding gives positive signed volume.
+fn gf_loft(mut mesh: Mesh, centers: Vec<Vec3>, radii_x: Vec<f64>,
+    radii_z: Vec<f64>, envelope: Vec<f64>, spec: GarmentFitSpec,
+    phase: f64, radial: u64) -> bool {
+    let rings = centers.len()
+    if rings < 2 || radial < 6 || radial > 32 { return false }
+    if radii_x.len() != rings || radii_z.len() != rings
+        || envelope.len() != rings { return false }
+    let base = mesh.vertex_count()
+    for ring in 0..rings {
+        let dir = gf_v(0.0, 1.0, 0.0)
+        if ring == 0 {
+            dir = centers[1].sub(centers[0])
+        } else if ring == rings - 1 {
+            dir = centers[ring].sub(centers[ring - 1])
+        } else {
+            dir = centers[ring + 1].sub(centers[ring - 1])
+        }
+        let axes = gf_axes(dir)
+        let t = ring.to_f64() / (rings - 1).to_f64()
+        for i in 0..radial {
+            let ang = std.f64.TAU * i.to_f64() / radial.to_f64()
+            let wrinkle = spec.wrinkle_amp_m * envelope[ring]
+                * (spec.wrinkle_freq * ang + phase + t * 9.0).sin()
+            let rx = radii_x[ring] + wrinkle
+            let rz = radii_z[ring] + wrinkle
+            if !(rx > 0.0015) || !(rz > 0.0015) { return false }
+            let p = centers[ring]
+                .add(axes.0.scale(rz * ang.cos()))
+                .add(axes.1.scale(rx * ang.sin()))
+            mesh.add_vertex(p)
+        }
+    }
+    for ring in 0..rings - 1 {
+        for i in 0..radial {
+            let n = (i + 1) % radial
+            let a0 = base + ring * radial + i
+            let a1 = base + ring * radial + n
+            let b0 = base + (ring + 1) * radial + i
+            let b1 = base + (ring + 1) * radial + n
+            if mesh.add_face(Face { a: a0, b: b0, c: b1 }).is_none() {
+                return false
+            }
+            if mesh.add_face(Face { a: a0, b: b1, c: a1 }).is_none() {
+                return false
+            }
+        }
+    }
+    let dir0 = gf_norm(centers[1].sub(centers[0]), gf_v(0.0, 1.0, 0.0))
+    let dir1 = gf_norm(centers[rings - 1].sub(centers[rings - 2]),
+        gf_v(0.0, 1.0, 0.0))
+    let cap_a = mesh.add_vertex(centers[0].sub(dir0.scale(radii_x[0] * 0.35)))
+    let cap_b = mesh.add_vertex(
+        centers[rings - 1].add(dir1.scale(radii_x[rings - 1] * 0.35)))
+    for i in 0..radial {
+        let n = (i + 1) % radial
+        if mesh.add_face(Face { a: cap_a, b: base + i, c: base + n })
+            .is_none() { return false }
+        let top = base + (rings - 1) * radial
+        if mesh.add_face(Face { a: cap_b, b: top + n, c: top + i })
+            .is_none() { return false }
+    }
+    true
+}
+
+// Elliptical band with inner and outer walls (collar, cuff,
+// waistband): a real annulus the neck/wrist/waist passes
+// through, not a filled disc.
+fn gf_band(mut mesh: Mesh, center: Vec3, axis: Vec3,
+    radius_x: f64, radius_z: f64, height: f64, radial: u64) -> bool {
+    if radial < 6 || radial > 32 || !(radius_x > 0.01)
+        || !(radius_z > 0.01) || !(height > 0.004) { return false }
+    let d = gf_norm(axis, gf_v(0.0, 1.0, 0.0))
+    let axes = gf_axes(d)
+    let base = mesh.vertex_count()
+    // Rings: 0 outer bottom, 1 outer top, 2 inner top, 3 inner bottom.
+    for ring in 0..4 {
+        let along = if ring == 0 || ring == 3 {
+            0.0 - height * 0.5
+        } else { height * 0.5 }
+        let inner = ring >= 2
+        let scale = if inner { 0.76 } else { 1.0 }
+        let flare = if ring == 1 { 1.05 } else { 1.0 }
+        for i in 0..radial {
+            let ang = std.f64.TAU * i.to_f64() / radial.to_f64()
+            let p = center.add(d.scale(along))
+                .add(axes.0.scale(radius_z * scale * flare * ang.cos()))
+                .add(axes.1.scale(radius_x * scale * flare * ang.sin()))
+            mesh.add_vertex(p)
+        }
+    }
+    for ring in 0..4 {
+        let next = (ring + 1) % 4
+        for i in 0..radial {
+            let n = (i + 1) % radial
+            let a0 = base + ring * radial + i
+            let a1 = base + ring * radial + n
+            let b0 = base + next * radial + i
+            let b1 = base + next * radial + n
+            if mesh.add_face(Face { a: a0, b: b0, c: b1 }).is_none() {
+                return false
+            }
+            if mesh.add_face(Face { a: a0, b: b1, c: a1 }).is_none() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Raised seam piping along a polyline on the shell surface.
+fn gf_seam(mut mesh: Mesh, points: Vec<Vec3>, spec: GarmentFitSpec,
+    radial: u64) -> bool {
+    let radii: Vec<f64> = []
+    let envelope: Vec<f64> = []
+    for i in 0..points.len() {
+        radii.push(spec.seam_radius_m)
+        envelope.push(0.0)
+    }
+    let no_wrinkle = spec
+    no_wrinkle.wrinkle_amp_m = 0.0
+    gf_loft(mut mesh, points, radii.clone(), radii, envelope,
+        no_wrinkle, 0.0, radial)
+}
+
+fn gf_seg_clearance(a0: Vec3, a1: Vec3, ra: f64,
+    b0: Vec3, b1: Vec3, rb: f64) -> f64 {
+    let best = 1.0e18
+    for i in 0..13 {
+        let pa = a0.add(a1.sub(a0).scale(i.to_f64() / 12.0))
+        for j in 0..13 {
+            let pb = b0.add(b1.sub(b0).scale(j.to_f64() / 12.0))
+            let d = gf_dist(pa, pb)
+            if d < best { best = d }
+        }
+    }
+    best - ra - rb
+}
+
+// Opposing-shell clearance for one frame at one ease scale.
+// Pairs: 0 leg/leg, 1 sleeve/sleeve, 2 sleeve/leg.
+fn gf_clearance(body: BodySpec, frame: InteractionFrame,
+    spec: GarmentFitSpec, ease_scale: f64) -> (f64, u64) {
+    let ease = spec.ease_m * ease_scale
+    let r = body.limb_radius
+    let thigh_r = r * 1.34 + ease
+    let shin_r = r * 0.98 + ease
+    let sleeve_r = r * 1.18 + ease
+    let ankle_l = frame.foot_l.add(gf_v(0.0, 0.07, 0.0))
+    let ankle_r = frame.foot_r.add(gf_v(0.0, 0.07, 0.0))
+    let leg = gf_seg_clearance(frame.hip_l, frame.knee_l, thigh_r,
+        frame.hip_r, frame.knee_r, thigh_r)
+        .min(gf_seg_clearance(frame.knee_l, ankle_l, shin_r,
+            frame.knee_r, ankle_r, shin_r))
+        .min(gf_seg_clearance(frame.hip_l, frame.knee_l, thigh_r,
+            frame.knee_r, ankle_r, shin_r))
+        .min(gf_seg_clearance(frame.knee_l, ankle_l, shin_r,
+            frame.hip_r, frame.knee_r, thigh_r))
+    let sleeve = gf_seg_clearance(frame.shoulder_l, frame.elbow_l,
+        sleeve_r, frame.shoulder_r, frame.elbow_r, sleeve_r)
+    let cross = gf_seg_clearance(frame.shoulder_l, frame.elbow_l,
+        sleeve_r, frame.hip_l, frame.knee_l, thigh_r)
+        .min(gf_seg_clearance(frame.shoulder_r, frame.elbow_r,
+            sleeve_r, frame.hip_r, frame.knee_r, thigh_r))
+    let worst = leg
+    let pair: u64 = 0
+    if sleeve < worst { worst = sleeve; pair = 1 }
+    if cross < worst { worst = cross; pair = 2 }
+    (worst, pair)
+}
+
+fn gf_digest(values: Vec<f64>) -> u64 {
+    let hash: u64 = 1469598103934665603
+    for i in 0..values.len() {
+        let q = (values[i] * 1000000.0).round()
+        let bits = if q >= 0.0 { q.to_u64() * 2 }
+            else { (0.0 - q).to_u64() * 2 + 1 }
+        hash = (hash ^ bits).wrapping_mul(1099511628211u64)
+    }
+    hash
+}
+
+/// Fit shirt and trousers to one solved frame. Returns the two
+/// garment meshes (shirt, pants) and the fit report. The ease
+/// iteration tightens the fit until opposing-shell clearance
+/// meets the authored target; the report says how many
+/// iterations that took and what clearance was achieved, so a
+/// frame that cannot meet the target is visible, not hidden.
+pub fn garment_fit_parts(body: BodySpec, frame: InteractionFrame,
+    offset: Vec3, spec: GarmentFitSpec, radial: u64)
+    -> Option<(Mesh, Mesh, GarmentFitReport)> {
+    if !body_spec_valid(body) || !garment_fit_valid(spec)
+        || radial < 6 || radial > 24 { return .None }
+    if !gf_finite(offset) || !gf_finite(frame.pelvis)
+        || !gf_finite(frame.chest) || !gf_finite(frame.hip_l)
+        || !gf_finite(frame.hip_r) || !gf_finite(frame.knee_l)
+        || !gf_finite(frame.knee_r) || !gf_finite(frame.foot_l)
+        || !gf_finite(frame.foot_r) || !gf_finite(frame.shoulder_l)
+        || !gf_finite(frame.shoulder_r) || !gf_finite(frame.elbow_l)
+        || !gf_finite(frame.elbow_r) { return .None }
+
+    // Ease iteration: detect clearance, repair by tightening.
+    let scales: Vec<f64> = [1.0, 0.8, 0.6, 0.45, 0.3]
+    let ease_scale = 1.0
+    let clearance = gf_clearance(body, frame, spec, 1.0)
+    let iterations: u64 = 1
+    for i in 0..scales.len() {
+        ease_scale = scales[i]
+        clearance = gf_clearance(body, frame, spec, ease_scale)
+        iterations = i + 1
+        if clearance.0 >= spec.joint_clearance_m { break }
+    }
+    let ease = spec.ease_m * ease_scale
+    let r = body.limb_radius
+
+    let pelvis = frame.pelvis.sub(offset)
+    let chest = frame.chest.sub(offset)
+    let hip_l = frame.hip_l.sub(offset)
+    let hip_r = frame.hip_r.sub(offset)
+    let knee_l = frame.knee_l.sub(offset)
+    let knee_r = frame.knee_r.sub(offset)
+    let foot_l = frame.foot_l.sub(offset)
+    let foot_r = frame.foot_r.sub(offset)
+    let shoulder_l = frame.shoulder_l.sub(offset)
+    let shoulder_r = frame.shoulder_r.sub(offset)
+    let elbow_l = frame.elbow_l.sub(offset)
+    let elbow_r = frame.elbow_r.sub(offset)
+    let torso_dir = gf_norm(chest.sub(pelvis), gf_v(0.0, 1.0, 0.0))
+    let torso_axes = gf_axes(torso_dir)
+
+    let shirt = Mesh.new()
+    let pants = Mesh.new()
+    let seam_count: u64 = 0
+    let band_count: u64 = 0
+
+    // --- Shirt torso loft: hem, waist, chest, shoulder, neck.
+    let torso_centers: Vec<Vec3> = [
+        pelvis.sub(torso_dir.scale(0.035)),
+        pelvis.add(chest.sub(pelvis).scale(0.22)),
+        pelvis.add(chest.sub(pelvis).scale(0.52)),
+        pelvis.add(chest.sub(pelvis).scale(0.80)),
+        chest.add(torso_dir.scale(0.015)),
+        chest.add(torso_dir.scale(0.075)),
+    ]
+    let torso_rz: Vec<f64> = [
+        body.hip_width * 0.54 + ease,
+        body.hip_width * 0.50 + ease,
+        body.shoulder_width * 0.43 + ease,
+        body.shoulder_width * 0.47 + ease,
+        body.shoulder_width * 0.48 + ease,
+        body.shoulder_width * 0.31 + ease,
+    ]
+    let torso_rx: Vec<f64> = [
+        body.torso_depth * 0.56 + ease,
+        body.torso_depth * 0.50 + ease,
+        body.torso_depth * 0.58 + ease,
+        body.torso_depth * 0.59 + ease,
+        body.torso_depth * 0.52 + ease,
+        body.torso_depth * 0.42 + ease,
+    ]
+    if !gf_loft(mut shirt, torso_centers.clone(), torso_rx,
+        torso_rz.clone(), [0.7, 1.0, 0.45, 0.3, 0.15, 0.0],
+        spec, 0.0, radial) { return .None }
+    // Side seams and shoulder seams.
+    for side in 0..2 {
+        let sign = if side == 0 { 1.0 } else { -1.0 }
+        let points: Vec<Vec3> = []
+        for i in 0..torso_centers.len() {
+            points.push(torso_centers[i].add(
+                torso_axes.0.scale(sign * (torso_rz[i] + 0.001))))
+        }
+        if !gf_seam(mut shirt, points, spec, 6) { return .None }
+        seam_count += 1
+        let shoulder = if side == 0 { shoulder_l } else { shoulder_r }
+        if !gf_seam(mut shirt, [
+            torso_centers[5].add(torso_axes.0.scale(
+                sign * torso_rz[5] * 0.8)),
+            shoulder.add(gf_v(0.0, r * 1.1, 0.0)),
+        ], spec, 6) { return .None }
+        seam_count += 1
+    }
+    // Collar band around the neck base.
+    if !gf_band(mut shirt, chest.add(torso_dir.scale(0.085)),
+        torso_dir, body.torso_depth * 0.40 + ease,
+        body.shoulder_width * 0.30 + ease,
+        spec.collar_height_m, radial) { return .None }
+    band_count += 1
+
+    // --- Sleeves: single loft shoulder -> elbow, cuff band.
+    let shoulders: Vec<Vec3> = [shoulder_l, shoulder_r]
+    let elbows: Vec<Vec3> = [elbow_l, elbow_r]
+    for side in 0..2 {
+        let start = shoulders[side].add(
+            chest.sub(shoulders[side]).scale(0.18))
+        let mid = shoulders[side].add(
+            elbows[side].sub(shoulders[side]).scale(0.5))
+        let end = shoulders[side].add(
+            elbows[side].sub(shoulders[side]).scale(0.94))
+        if !gf_loft(mut shirt, [start, shoulders[side], mid, end],
+            [r * 1.22 + ease, r * 1.28 + ease, r * 1.10 + ease,
+                r * 0.98 + ease],
+            [r * 1.22 + ease, r * 1.28 + ease, r * 1.10 + ease,
+                r * 0.98 + ease],
+            [0.15, 0.3, 0.65, 1.0], spec,
+            side.to_f64() * 2.1, radial) { return .None }
+        let sleeve_dir = gf_norm(end.sub(mid), gf_v(0.0, -1.0, 0.0))
+        if !gf_band(mut shirt, end, sleeve_dir,
+            r * 1.02 + ease, r * 1.02 + ease,
+            spec.cuff_width_m, radial) { return .None }
+        band_count += 1
+        let axes = gf_axes(sleeve_dir)
+        if !gf_seam(mut shirt, [
+            shoulders[side].sub(axes.1.scale(r * 1.28 + ease)),
+            mid.sub(axes.1.scale(r * 1.10 + ease)),
+            end.sub(axes.1.scale(r * 0.98 + ease)),
+        ], spec, 6) { return .None }
+        seam_count += 1
+    }
+
+    // --- Trousers: waist loft + waistband, leg lofts, cuffs.
+    if !gf_loft(mut pants, [
+        pelvis.add(torso_dir.scale(0.055)),
+        pelvis.sub(torso_dir.scale(0.02)),
+        pelvis.sub(torso_dir.scale(0.11)),
+    ], [body.torso_depth * 0.57 + ease,
+        body.torso_depth * 0.58 + ease,
+        body.torso_depth * 0.54 + ease],
+        [body.hip_width * 0.55 + ease,
+        body.hip_width * 0.56 + ease,
+        body.hip_width * 0.53 + ease],
+        [0.2, 0.5, 0.7], spec, 1.3, radial) { return .None }
+    if !gf_band(mut pants, pelvis.add(torso_dir.scale(0.055)),
+        torso_dir, body.torso_depth * 0.58 + ease,
+        body.hip_width * 0.56 + ease,
+        spec.cuff_width_m, radial) { return .None }
+    band_count += 1
+
+    let hips: Vec<Vec3> = [hip_l, hip_r]
+    let knees: Vec<Vec3> = [knee_l, knee_r]
+    let feet: Vec<Vec3> = [foot_l, foot_r]
+    for side in 0..2 {
+        let ankle = feet[side].add(gf_v(0.0, 0.075, 0.0))
+        let thigh_mid = hips[side].add(
+            knees[side].sub(hips[side]).scale(0.5))
+        let calf_mid = knees[side].add(
+            ankle.sub(knees[side]).scale(0.45))
+        let centers: Vec<Vec3> = [
+            hips[side].add(gf_v(0.0, 0.03, 0.0)),
+            thigh_mid, knees[side], calf_mid, ankle,
+        ]
+        let leg_rz: Vec<f64> = [
+            r * 1.36 + ease, r * 1.30 + ease, r * 0.98 + ease,
+            r * 1.02 + ease, r * 0.70 + ease,
+        ]
+        let leg_rx: Vec<f64> = []
+        for i in 0..leg_rz.len() { leg_rx.push(leg_rz[i] * 0.9) }
+        if !gf_loft(mut pants, centers.clone(), leg_rx.clone(),
+            leg_rz.clone(), [0.3, 0.5, 1.0, 0.6, 0.9], spec,
+            side.to_f64() * 3.7, radial) { return .None }
+        let shin_dir = gf_norm(ankle.sub(calf_mid), gf_v(0.0, -1.0, 0.0))
+        if !gf_band(mut pants, ankle, shin_dir,
+            r * 0.78 + ease, r * 0.78 + ease,
+            spec.cuff_width_m, radial) { return .None }
+        band_count += 1
+        // Outseam (outer lateral) and front crease.
+        let out_sign = if hips[side].z >= pelvis.z { 1.0 } else { -1.0 }
+        let out_points: Vec<Vec3> = []
+        let crease_points: Vec<Vec3> = []
+        for i in 0..centers.len() {
+            let dir = gf_v(0.0, -1.0, 0.0)
+            if i + 1 < centers.len() {
+                dir = centers[i + 1].sub(centers[i])
+            } else {
+                dir = centers[i].sub(centers[i - 1])
+            }
+            let axes = gf_axes(dir)
+            // axes.0 is -z-ish; outward is out_sign * +z.
+            out_points.push(centers[i].add(
+                axes.0.scale(0.0 - out_sign * (leg_rz[i] + 0.001))))
+            crease_points.push(centers[i].add(
+                axes.1.scale(leg_rx[i] + 0.001)))
+        }
+        if !gf_seam(mut pants, out_points, spec, 6) { return .None }
+        seam_count += 1
+        if !gf_seam(mut pants, crease_points, spec, 6) { return .None }
+        seam_count += 1
+    }
+
+    let report = GarmentFitReport {
+        shirt_vertices: shirt.vertex_count()
+        shirt_faces: shirt.face_count()
+        pants_vertices: pants.vertex_count()
+        pants_faces: pants.face_count()
+        seam_count: seam_count
+        band_count: band_count
+        min_clearance_m: clearance.0
+        worst_pair: clearance.1
+        clearance_target_m: spec.joint_clearance_m
+        ease_scale: ease_scale
+        iterations: iterations
+        max_wrinkle_m: spec.wrinkle_amp_m
+        digest: gf_digest([
+            shirt.vertex_count().to_f64(), shirt.face_count().to_f64(),
+            pants.vertex_count().to_f64(), pants.face_count().to_f64(),
+            clearance.0, ease_scale, seam_count.to_f64(),
+            band_count.to_f64(),
+        ])
+    }
+    .Some((move shirt, move pants, report))
+}
+
+/// Clearance over a whole interaction interval: fitted clearance
+/// per frame (after the same ease iteration), minimum, worst
+/// frame, and the exception intervals where clearance stays
+/// below the authored target. Bounded: intervals are flattened
+/// [start, end, start, end, ...] frame pairs.
+pub fn garment_clearance_scan(spec: InteractionSpec,
+    locks: Vec<ContactLock>, garment: GarmentFitSpec)
+    -> Option<GarmentClearanceScan> {
+    if !spec.valid() || !garment_fit_valid(garment) { return .None }
+    let effective = locks.clone()
+    if effective.len() == 0 { effective = interaction_default_locks(spec) }
+    let min_clearance = 1.0e18
+    let worst_frame: u64 = 0
+    let worst_pair: u64 = 0
+    let exception_frames: u64 = 0
+    let intervals: Vec<u64> = []
+    let open_start: u64 = 0
+    let open = false
+    for i in 0..spec.frames {
+        let frame = interaction_frame(spec, effective, i)
+            ?? return .None
+        let scales: Vec<f64> = [1.0, 0.8, 0.6, 0.45, 0.3]
+        let fitted = gf_clearance(spec.body, frame, garment, 1.0)
+        for s in 0..scales.len() {
+            fitted = gf_clearance(spec.body, frame, garment, scales[s])
+            if fitted.0 >= garment.joint_clearance_m { break }
+        }
+        if fitted.0 < min_clearance {
+            min_clearance = fitted.0
+            worst_frame = i
+            worst_pair = fitted.1
+        }
+        if fitted.0 < garment.joint_clearance_m {
+            exception_frames += 1
+            if !open { open = true; open_start = i }
+        } else if open {
+            open = false
+            intervals.push(open_start)
+            intervals.push(i - 1)
+        }
+    }
+    if open {
+        intervals.push(open_start)
+        intervals.push(spec.frames - 1)
+    }
+    .Some(GarmentClearanceScan {
+        frames: spec.frames
+        min_clearance_m: min_clearance
+        worst_frame: worst_frame
+        worst_pair: worst_pair
+        exception_frames: exception_frames
+        intervals: intervals
+        digest: gf_digest([
+            spec.frames.to_f64(), min_clearance,
+            worst_frame.to_f64(), exception_frames.to_f64(),
+        ])
+    })
+}
+
+pub fn garment_fit_smoke() -> bool {
+    if garment_fit_version() != "blood-garment-fit/1" { return false }
+    let spec = interaction_default_spec(0)
+    let locks = interaction_default_locks(spec)
+    if interaction_frame(spec, locks, 24) is .Some(frame) {
+        let offset = gf_v(frame.distance_m, 0.0, 0.0)
+        if garment_fit_parts(spec.body, frame, offset,
+            garment_fit_default(), 12) is .Some(parts) {
+            if parts.0.signed_volume() <= 0.0 { return false }
+            if parts.1.signed_volume() <= 0.0 { return false }
+            if parts.2.seam_count < 8 { return false }
+            if parts.2.band_count != 6 { return false }
+            if parts.2.shirt_faces < 400 { return false }
+            if parts.2.pants_faces < 300 { return false }
+        } else { return false }
+    } else { return false }
+    if garment_clearance_scan(spec, [], garment_fit_default())
+        is .Some(scan) {
+        if scan.frames != spec.frames { return false }
+        if scan.intervals.len() % 2 != 0 { return false }
+    } else { return false }
+    true
+}
