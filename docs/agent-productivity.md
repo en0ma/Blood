@@ -1,7 +1,8 @@
 # Agent productivity and creative iteration (M39, #278)
 
 Five read-only descriptor operations (`productivity.blood`,
-`m39-productivity/1`). The agent supplies assemblies, constraints
+`m39-productivity/1`), plus the measured constrained-edit pair
+below (`constrained_edit.blood`, `blood-constrained-edit/1`). The agent supplies assemblies, constraints
 and candidate axes as data; the engine validates, compiles, solves,
 estimates and reports. Nothing mutates the scene: compilation emits
 the registry operations to run, placement solving happens in
@@ -88,12 +89,58 @@ reported as stale, and declared dependencies missing from the merged
 result are dependency conflicts. The result carries a preview digest
 and single-commit readiness under the revision guard.
 
+## constraint.preview / constraint.commit
+
+The #278 next implementation: #399 measurements fed into preview
+constraints on real evaluated geometry. Degrees of freedom are one
+uniform scale about the subject's evaluated bounds center plus one
+translation in the camera right/up plane (axial depth preserved, so
+centering never changes apparent height). Goals, all measured by
+the engine rather than supplied as descriptors:
+
+- `height_fraction` — apparent projected-bounds height within
+  `height_tolerance` (0.01 = one percentage point; the acceptance
+  framing is 40% within 1pp), solved by deterministic iteration
+  because perspective depth extent makes it slightly nonlinear.
+- `center` — projected bounds center fraction within tolerance.
+- `physical_height_ratio` against a named denominator object
+  (exact scale demand; combined with a height goal, the candidate
+  minimizing the worst normalized residual wins and a contradiction
+  reports both residuals).
+- `min_clearance_m` to named candidates — predicted clearance is
+  conservative bounds-to-bounds (a lower bound on exact surface
+  clearance, so meeting it guarantees the exact #399 reading);
+  commit re-checks exact clearance after applying.
+- `min_ground_clearance_m` and `min_margin_fraction` frame margin.
+
+Locked subject, `allow_scale`/`allow_translate`, hard
+`min_scale`/`max_scale`/`max_offset_m` bounds and locked background
+anchors are never overridden: infeasible goals return
+`status: "infeasible"` with named conflicts, residuals (fraction
+and percentage points), closest achievable scale/translation, and
+combined / scale-only / translate-only alternatives.
+`requirements_relaxed` is always `false`.
+
+`constraint.preview` mutates nothing. `constraint.commit` takes the
+same goals under `expected_revision`: feasible goals apply exactly
+one subject transform (descendants follow; `changed_ids` is the
+subject alone), then verify from evaluated geometry — measured
+height/center/ratio within tolerance, exact clearance, locked
+anchors and every unrelated world transform exactly unchanged —
+before reporting `committed`. Infeasible goals commit nothing
+(revision unchanged). Undo is the session `scene.undo`, restoring
+the single step without unrelated edits.
+
 ## Limits
 
 Descriptors are not persisted authored assets; assemblies compile to
 operations but do not execute them, placement solving is
 descriptor-space (it does not move scene geometry or re-render), and
-candidate previews are specifications, not rendered images. The
-unseen-brief direct-vs-declarative comparison, blind preference
+candidate previews are specifications, not rendered images.
+Constrained edits move one subject by uniform scale + camera-plane
+translation only (no rotation, nonuniform scale, depth move, or
+multi-subject solve), apparent size is projected bounds rather than
+silhouette, and clearance preview is conservative bounds distance.
+The unseen-brief direct-vs-declarative comparison, blind preference
 review, and dedicated-hardware timing in #278 remain open; no
 acceptance checkbox is closed by this slice.
