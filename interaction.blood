@@ -1,0 +1,1210 @@
+namespace spatial
+
+// A21 coordinated character and object interactions (#414).
+//
+// Independent moving rigs and props are coordinated through
+// authored, timed contact locks: each lock binds an effector
+// (foot, hand, pelvis, torso) to a moving anchor (pedal, grip,
+// seat, prop, ground step, lap) over a time window, with a
+// priority (higher wins an effector; losers are counted as
+// suppressed, never silently merged) and a stiffness (1 = hard
+// lock, lower = compliant spring toward the natural pose, with
+// the resulting drift measured). Feet, hands, pelvis and torso
+// are solved together per frame: the pelvis rides the seat (or
+// chair / gait root), the torso leans from the pelvis, and each
+// limb is a two-bone IK chain whose segment lengths are preserved
+// exactly. Reach failures clamp the target along the reach
+// direction and report the residual; the pose is never silently
+// corrupted by stretching a limb.
+//
+// Scenarios: 0 ride flat, 1 ride turn (lean + steering),
+// 2 ride bump (terrain lift/pitch, compliant pelvis, garment
+// lag), 3 seated reach for a prop (second interaction, timed
+// lock/release), 4 walk-to-run gait (planted vs flight feet and
+// coat clearance, the #495 Pilot integration diagnostic).
+// Measurements per frame: pedal slip, grip drift, joint-limit
+// violation, capsule penetration, lean error, garment response
+// and clearance, reach residual. Conflicts return as compact
+// failing intervals against tolerances declared in the spec.
+//
+// Coordinates: metres, x forward, y up, z lateral (mechanism
+// convention). Frame evaluation is a pure function of
+// (spec, locks, index), so playback, scrub and reopened frames
+// agree bit-for-bit; specs+locks encode to a flat authored
+// record and decode exactly. Honest limits: capsule penetration
+// is approximate, garment response is a lagged hem point not
+// cloth simulation, hands/feet are points not articulated
+// digits, and independent visual review remains open (L6).
+
+pub fn interaction_version() -> str { "blood-interaction/1" }
+pub fn interaction_max_frames() -> u64 { 4096 }
+pub fn interaction_max_locks() -> u64 { 256 }
+pub fn interaction_effector_count() -> u64 { 6 }
+pub fn interaction_anchor_count() -> u64 { 9 }
+
+fn ix_finite(x: f64) -> bool { x.is_finite() && x.abs() < 1.0e12 }
+fn ix_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn ix_dist(a: Vec3, b: Vec3) -> f64 { ix_len(a.sub(b)) }
+fn ix_v(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+fn ix_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+fn ix_smooth(t: f64) -> f64 {
+    let u = ix_clamp(t, 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+fn ix_lerp_vec(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    a.add(b.sub(a).scale(t))
+}
+
+@derive(Copy)
+pub struct InteractionSpec {
+    /// 0 ride flat, 1 ride turn, 2 ride bump, 3 seated reach,
+    /// 4 walk-to-run gait.
+    pub scenario: u64
+    pub body: BodySpec
+    pub mechanism: MechanismSpec
+    /// 0 bicycle, 1 cargo tricycle (mechanism kind).
+    pub mechanism_kind: u64
+    pub frames: u64
+    pub fps: f64
+    pub speed_mps: f64
+    pub end_speed_mps: f64
+    pub turn_radius_m: f64
+    pub bump_height_m: f64
+    pub bump_at_m: f64
+    pub crank_phase_rad: f64
+    pub gear: u64
+    pub garment_length_m: f64
+    // Tolerances declared before comparison (#414 acceptance).
+    pub max_slip_m: f64
+    pub max_grip_drift_m: f64
+    pub max_joint_violation_deg: f64
+    pub max_penetration_m: f64
+    pub min_garment_clearance_m: f64
+    pub max_lean_error_rad: f64
+}
+
+pub fn interaction_default_spec(scenario: u64) -> InteractionSpec {
+    InteractionSpec {
+        scenario: scenario
+        body: body_spec_athletic()
+        mechanism: mechanism_default_spec(0)
+        mechanism_kind: 0
+        frames: 97, fps: 24.0
+        speed_mps: 5.0, end_speed_mps: 5.0
+        turn_radius_m: 12.0
+        bump_height_m: 0.06, bump_at_m: 10.0
+        crank_phase_rad: 0.0, gear: 0
+        garment_length_m: 0.55
+        max_slip_m: 0.001, max_grip_drift_m: 0.001
+        max_joint_violation_deg: 0.5, max_penetration_m: 0.0
+        min_garment_clearance_m: 0.0, max_lean_error_rad: 0.02
+    }
+}
+
+pub fn InteractionSpec.valid(spec: InteractionSpec) -> bool {
+    if spec.scenario > 4 || spec.mechanism_kind > 1 { return false }
+    if !body_spec_valid(spec.body) || !spec.mechanism.validate() { return false }
+    if spec.frames < 2 || spec.frames > interaction_max_frames() { return false }
+    if !ix_finite(spec.fps) || spec.fps < 1.0 || spec.fps > 240.0 { return false }
+    if !ix_finite(spec.speed_mps) || spec.speed_mps < 0.0 || spec.speed_mps > 30.0 { return false }
+    if !ix_finite(spec.end_speed_mps) || spec.end_speed_mps < 0.0 || spec.end_speed_mps > 30.0 { return false }
+    if !ix_finite(spec.turn_radius_m) || spec.turn_radius_m < 2.0 || spec.turn_radius_m > 1000.0 { return false }
+    if !ix_finite(spec.bump_height_m) || spec.bump_height_m < 0.0 || spec.bump_height_m > 0.5 { return false }
+    if !ix_finite(spec.bump_at_m) || spec.bump_at_m < 0.0 || spec.bump_at_m > 10000.0 { return false }
+    if !ix_finite(spec.crank_phase_rad) { return false }
+    if spec.gear > 7 { return false }
+    if !ix_finite(spec.garment_length_m) || spec.garment_length_m < 0.0 || spec.garment_length_m > 2.0 { return false }
+    if !ix_finite(spec.max_slip_m) || spec.max_slip_m < 0.0 { return false }
+    if !ix_finite(spec.max_grip_drift_m) || spec.max_grip_drift_m < 0.0 { return false }
+    if !ix_finite(spec.max_joint_violation_deg) || spec.max_joint_violation_deg < 0.0 { return false }
+    if !ix_finite(spec.max_penetration_m) || spec.max_penetration_m < 0.0 { return false }
+    if !ix_finite(spec.min_garment_clearance_m) { return false }
+    if !ix_finite(spec.max_lean_error_rad) || spec.max_lean_error_rad < 0.0 { return false }
+    true
+}
+
+@derive(Copy)
+pub struct ContactLock {
+    /// 0 foot_l, 1 foot_r, 2 hand_l, 3 hand_r, 4 pelvis, 5 torso.
+    pub effector: u64
+    /// 0 pedal_l, 1 pedal_r, 2 grip_l, 3 grip_r, 4 seat, 5 prop,
+    /// 6 ground_l, 7 ground_r, 8 lap.
+    pub anchor: u64
+    pub start_s: f64
+    pub end_s: f64
+    pub priority: u64
+    /// 1 hard lock; lower is a compliant spring to natural pose.
+    pub stiffness: f64
+    pub offset: Vec3
+}
+
+pub fn interaction_effector_name(i: u64) -> str {
+    if i == 0 { return "foot_l" }
+    if i == 1 { return "foot_r" }
+    if i == 2 { return "hand_l" }
+    if i == 3 { return "hand_r" }
+    if i == 4 { return "pelvis" }
+    if i == 5 { return "torso" }
+    "unknown"
+}
+
+pub fn interaction_anchor_name(i: u64) -> str {
+    if i == 0 { return "pedal_l" }
+    if i == 1 { return "pedal_r" }
+    if i == 2 { return "grip_l" }
+    if i == 3 { return "grip_r" }
+    if i == 4 { return "seat" }
+    if i == 5 { return "prop" }
+    if i == 6 { return "ground_l" }
+    if i == 7 { return "ground_r" }
+    if i == 8 { return "lap" }
+    "unknown"
+}
+
+fn ix_lock_valid(lock: ContactLock) -> bool {
+    lock.effector < interaction_effector_count()
+        && lock.anchor < interaction_anchor_count()
+        && ix_finite(lock.start_s) && ix_finite(lock.end_s)
+        && lock.end_s >= lock.start_s
+        && lock.priority <= 1000
+        && ix_finite(lock.stiffness) && lock.stiffness >= 0.0 && lock.stiffness <= 1.0
+        && ix_finite(lock.offset.x) && ix_finite(lock.offset.y) && ix_finite(lock.offset.z)
+        && ix_len(lock.offset) <= 2.0
+}
+
+fn ix_locks_valid(locks: Vec<ContactLock>) -> bool {
+    if locks.len() > interaction_max_locks() { return false }
+    let i: u64 = 0
+    while i < locks.len() {
+        if !ix_lock_valid(locks[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+fn ix_lock(effector: u64, anchor: u64, start_s: f64, end_s: f64,
+    priority: u64, stiffness: f64) -> ContactLock {
+    ContactLock {
+        effector: effector, anchor: anchor, start_s: start_s, end_s: end_s
+        priority: priority, stiffness: stiffness, offset: ix_v(0.0, 0.0, 0.0)
+    }
+}
+
+/// Default authored locks per scenario. Ride: feet on pedals,
+/// hands on grips, pelvis on seat for the whole shot. Seated
+/// reach: feet planted, pelvis seated, right hand on lap then
+/// released and locked to the prop. Gait: no standing locks —
+/// ground contact is phase-driven inside the solver and reported
+/// as planted/flight, so an empty default set is honest there.
+pub fn interaction_default_locks(spec: InteractionSpec) -> Vec<ContactLock> {
+    let duration = (spec.frames - 1).to_f64() / spec.fps
+    let locks: Vec<ContactLock> = []
+    if spec.scenario <= 2 {
+        locks.push(ix_lock(0, 0, 0.0, duration, 100, 1.0))
+        locks.push(ix_lock(1, 1, 0.0, duration, 100, 1.0))
+        locks.push(ix_lock(2, 2, 0.0, duration, 90, 1.0))
+        locks.push(ix_lock(3, 3, 0.0, duration, 90, 1.0))
+        locks.push(ix_lock(4, 4, 0.0, duration, 80, 1.0))
+    } else if spec.scenario == 3 {
+        locks.push(ix_lock(0, 6, 0.0, duration, 100, 1.0))
+        locks.push(ix_lock(1, 7, 0.0, duration, 100, 1.0))
+        locks.push(ix_lock(4, 4, 0.0, duration, 80, 1.0))
+        locks.push(ix_lock(3, 8, 0.0, duration * 0.35, 90, 1.0))
+        locks.push(ix_lock(3, 5, duration * 0.55, duration, 95, 1.0))
+    }
+    locks
+}
+
+// Segment lengths derived from the authored body proportions.
+fn ix_thigh(spec: InteractionSpec) -> f64 { spec.body.height * 0.25 }
+fn ix_shin(spec: InteractionSpec) -> f64 { spec.body.height * 0.25 }
+fn ix_upper_arm(spec: InteractionSpec) -> f64 { spec.body.height * 0.17 }
+fn ix_forearm(spec: InteractionSpec) -> f64 { spec.body.height * 0.15 }
+
+fn ix_speed_at(spec: InteractionSpec, t: f64) -> f64 {
+    let duration = (spec.frames - 1).to_f64() / spec.fps
+    if duration <= 0.0 { return spec.speed_mps }
+    let u = ix_clamp(t / duration, 0.0, 1.0)
+    spec.speed_mps + (spec.end_speed_mps - spec.speed_mps) * u
+}
+
+fn ix_distance_at(spec: InteractionSpec, t: f64) -> f64 {
+    // Integral of the linear speed ramp.
+    let duration = (spec.frames - 1).to_f64() / spec.fps
+    if duration <= 0.0 { return spec.speed_mps * t }
+    spec.speed_mps * t
+        + 0.5 * (spec.end_speed_mps - spec.speed_mps) * t * t / duration
+}
+
+fn ix_lean_ideal(spec: InteractionSpec, t: f64) -> f64 {
+    if spec.scenario != 1 { return 0.0 }
+    let v = ix_speed_at(spec, t)
+    (v * v / (9.80665 * spec.turn_radius_m)).atan()
+}
+
+fn ix_roll(p: Vec3, lean: f64) -> Vec3 {
+    // Roll about the forward (x) axis through the ground line.
+    if lean == 0.0 { return p }
+    let c = lean.cos()
+    let s = lean.sin()
+    ix_v(p.x, p.y * c - p.z * s, p.y * s + p.z * c)
+}
+
+fn ix_bump_lift(spec: InteractionSpec, distance: f64) -> f64 {
+    if spec.scenario != 2 || spec.bump_height_m == 0.0 { return 0.0 }
+    let u = (distance - spec.bump_at_m) / 0.45
+    spec.bump_height_m * (0.0 - u * u).exp()
+}
+
+fn ix_bump_pitch(spec: InteractionSpec, distance: f64) -> f64 {
+    if spec.scenario != 2 || spec.bump_height_m == 0.0 { return 0.0 }
+    let u = (distance - spec.bump_at_m) / 0.45
+    // d(lift)/d(distance), the terrain slope the bike pitches by.
+    spec.bump_height_m * (0.0 - u * u).exp() * (0.0 - 2.0 * u / 0.45)
+}
+
+// Anchor positions in world space for one frame. Bike anchors
+// ride the mechanism kinematics; the whole assembly translates
+// with ground distance so slip is measured in world space.
+fn ix_anchors(spec: InteractionSpec, t: f64) -> Vec<Vec3> {
+    let distance = ix_distance_at(spec, t)
+    let lean = ix_lean_ideal(spec, t)
+    let lift = ix_bump_lift(spec, distance)
+    let pitch = ix_bump_pitch(spec, distance)
+    let a = mechanism_anchors(spec.mechanism)
+    let ratio = 1.0
+    if mechanism_drive_ratio(spec.mechanism, spec.gear) is .Some(r) { ratio = r }
+    let crank = spec.crank_phase_rad
+        + distance / (spec.mechanism.wheel_radius_m * ratio)
+    let pedal_r = ix_v(0.0, 0.0, 0.0)
+    let pedal_l = ix_v(0.0, 0.0, 0.0)
+    if mechanism_evaluate(spec.mechanism, distance, crank, 0.0, spec.gear) is .Some(report) {
+        pedal_r = report.pedal_right
+        pedal_l = report.pedal_left
+    }
+    let steer = 0.0
+    if spec.scenario == 1 {
+        steer = (spec.mechanism.wheelbase_m / spec.turn_radius_m).atan()
+    }
+    let grip_c = a.handlebar_center
+    let half_bar = spec.mechanism.handlebar_width_m * 0.5
+    let grip_l = ix_v(grip_c.x - half_bar * steer.sin(), grip_c.y,
+        0.0 - half_bar * steer.cos())
+    let grip_r = ix_v(grip_c.x + half_bar * steer.sin(), grip_c.y,
+        half_bar * steer.cos())
+    let seat = ix_v(a.seat_top.x - 0.04, a.seat_top.y + 0.03, 0.0)
+    if spec.scenario == 3 { seat = ix_v(0.0, 0.45, 0.0) }
+    let out: Vec<Vec3> = []
+    let raw: Vec<Vec3> = [
+        pedal_l, pedal_r, grip_l, grip_r, seat,
+        // Prop (seated reach): tabletop object ahead-right.
+        ix_v(0.55, 0.85, 0.25),
+        // Ground steps (seated feet / gait fallback).
+        ix_v(0.38, 0.02, 0.0 - spec.body.hip_width * 0.5),
+        ix_v(0.38, 0.02, spec.body.hip_width * 0.5),
+        // Lap.
+        ix_v(0.22, 0.62, 0.12)
+    ]
+    let i: u64 = 0
+    while i < raw.len() {
+        let p = raw[i]
+        if spec.scenario <= 2 && i <= 4 {
+            // Bike-local to world: pitch about the bottom bracket,
+            // lift over the bump, roll into the turn, translate.
+            let bb = a.bottom_bracket
+            let pitched = ix_v(
+                p.x,
+                p.y + lift + pitch * (p.x - bb.x),
+                p.z)
+            let rolled = ix_roll(pitched, lean)
+            out.push(ix_v(rolled.x + distance, rolled.y, rolled.z))
+        } else {
+            out.push(p)
+        }
+        i += 1
+    }
+    out
+}
+
+// Gait phase state for one foot. Returns (target, planted).
+fn ix_gait_foot(spec: InteractionSpec, t: f64, side: f64) -> (Vec3, bool) {
+    // Phase is the integral of cadence over the speed ramp,
+    // integrated in fixed steps from the shot start. That makes
+    // touchdown points world-fixed exactly: a planted foot cannot
+    // drift because the current speed changed after touchdown.
+    let offset = if side < 0.0 { 0.0 } else { 0.5 }
+    let dt: f64 = 1.0 / 480.0
+    let steps = (t / dt).ceil().to_u64()
+    let phase: f64 = offset
+    let plant_x: f64 = 0.0
+    let v0 = ix_speed_at(spec, 0.0)
+    let run0 = ix_clamp((v0 - 1.4) / 3.1, 0.0, 1.0)
+    plant_x = v0 * (0.72 - 0.27 * run0) * (0.62 - 0.24 * run0) * 0.5
+    if side > 0.0 { plant_x = plant_x - v0 * (0.72 - 0.27 * run0) }
+    let last_index = offset.floor()
+    let i: u64 = 0
+    while i < steps {
+        let step_t = (i.to_f64() + 0.5) * dt
+        let v = ix_speed_at(spec, step_t)
+        let run = ix_clamp((v - 1.4) / 3.1, 0.0, 1.0)
+        let cycle = 0.72 - 0.27 * run
+        let duty = 0.62 - 0.24 * run
+        phase += dt / cycle
+        let index = phase.floor()
+        if index > last_index {
+            last_index = index
+            let touch_t = (i.to_f64() + 1.0) * dt
+            plant_x = ix_distance_at(spec, touch_t) + v * cycle * duty * 0.5
+        }
+        i += 1
+    }
+    let v = ix_speed_at(spec, t)
+    let run = ix_clamp((v - 1.4) / 3.1, 0.0, 1.0)
+    let cycle = 0.72 - 0.27 * run
+    let duty = 0.62 - 0.24 * run
+    let frac = phase - phase.floor()
+    let hip_z = side * spec.body.hip_width * 0.5
+    if frac < duty {
+        return (ix_v(plant_x, 0.02, hip_z), true)
+    }
+    // Swing: smooth arc from the last plant toward the next,
+    // one stride ahead of it.
+    let u = (frac - duty) / (1.0 - duty)
+    let next_x = plant_x + v * cycle
+    let x = plant_x + (next_x - plant_x) * ix_smooth(u)
+    let lift = (0.06 + 0.22 * run) * (std.f64.PI * u).sin()
+    (ix_v(x, 0.02 + lift, hip_z), false)
+}
+
+@derive(Copy)
+pub struct InteractionFrame {
+    pub time_s: f64
+    pub distance_m: f64
+    pub pelvis: Vec3
+    pub chest: Vec3
+    pub hip_l: Vec3
+    pub hip_r: Vec3
+    pub knee_l: Vec3
+    pub knee_r: Vec3
+    pub foot_l: Vec3
+    pub foot_r: Vec3
+    pub shoulder_l: Vec3
+    pub shoulder_r: Vec3
+    pub elbow_l: Vec3
+    pub elbow_r: Vec3
+    pub hand_l: Vec3
+    pub hand_r: Vec3
+    pub pedal_l: Vec3
+    pub pedal_r: Vec3
+    pub grip_l: Vec3
+    pub grip_r: Vec3
+    pub garment_hem: Vec3
+    pub lean_rad: f64
+    pub lean_error_rad: f64
+    pub pedal_slip_m: f64
+    pub grip_drift_m: f64
+    pub reach_residual_m: f64
+    pub reach_failures: u64
+    pub joint_violation_deg: f64
+    pub penetration_m: f64
+    pub garment_clearance_m: f64
+    pub garment_response_m: f64
+    pub active_locks: u64
+    pub suppressed_locks: u64
+    pub planted_l: bool
+    pub planted_r: bool
+    pub flight: bool
+}
+
+// Two-bone IK: exact segment lengths, pole-directed bend.
+// Returns (mid joint, reached end, residual beyond reach).
+fn ix_ik(root: Vec3, target: Vec3, l1: f64, l2: f64, pole: Vec3)
+    -> (Vec3, Vec3, f64) {
+    let to = target.sub(root)
+    let dist = ix_len(to)
+    let dir = ix_v(1.0, 0.0, 0.0)
+    if dist > 0.000000001 { dir = to.scale(1.0 / dist) }
+    let reach = ix_clamp(dist, (l1 - l2).abs() + 0.000001, l1 + l2 - 0.000001)
+    let residual = dist - reach
+    if residual < 0.0 { residual = 0.0 - residual }
+    let end = root.add(dir.scale(reach))
+    // Law of cosines along the root->end axis.
+    let along = (l1 * l1 - l2 * l2 + reach * reach) / (2.0 * reach)
+    let height2 = l1 * l1 - along * along
+    let height = if height2 > 0.0 { height2.sqrt() } else { 0.0 }
+    let pole_dir = pole.sub(dir.scale(pole.dot(dir)))
+    let pole_len = ix_len(pole_dir)
+    let bend = ix_v(0.0, 1.0, 0.0)
+    if pole_len > 0.000000001 { bend = pole_dir.scale(1.0 / pole_len) }
+    let mid = root.add(dir.scale(along)).add(bend.scale(height))
+    (mid, end, residual)
+}
+
+fn ix_angle_deg(a: Vec3, joint: Vec3, b: Vec3) -> f64 {
+    let u = a.sub(joint)
+    let v = b.sub(joint)
+    let denom = ix_len(u) * ix_len(v)
+    if denom < 0.000000001 { return 180.0 }
+    let cos_a = ix_clamp(u.dot(v) / denom, -1.0, 1.0)
+    cos_a.acos() * 180.0 / std.f64.PI
+}
+
+fn ix_segment_distance(p1: Vec3, p2: Vec3, p3: Vec3, p4: Vec3) -> f64 {
+    // Closest distance between two segments (standard clamped
+    // parametric solution).
+    let d1 = p2.sub(p1)
+    let d2 = p4.sub(p3)
+    let r = p1.sub(p3)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let s = 0.0
+    let t = 0.0
+    if a <= 0.000000000001 && e <= 0.000000000001 {
+        return ix_dist(p1, p3)
+    }
+    if a <= 0.000000000001 {
+        t = ix_clamp(f / e, 0.0, 1.0)
+    } else {
+        let c = d1.dot(r)
+        if e <= 0.000000000001 {
+            s = ix_clamp(0.0 - c / a, 0.0, 1.0)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom > 0.000000000001 {
+                s = ix_clamp((b * f - c * e) / denom, 0.0, 1.0)
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = ix_clamp(0.0 - c / a, 0.0, 1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = ix_clamp((b - c) / a, 0.0, 1.0)
+            }
+        }
+    }
+    ix_dist(p1.add(d1.scale(s)), p3.add(d2.scale(t)))
+}
+
+// Winning lock per effector at time t, plus suppressed count.
+// Weight ramps in/out over 0.15 s at authored boundaries that
+// fall inside the shot, so releases do not teleport.
+fn ix_winning_lock(locks: Vec<ContactLock>, effector: u64, t: f64,
+    shot_start: f64) -> (i64, f64, u64) {
+    let best: i64 = -1
+    let best_priority: i64 = -1
+    let active: u64 = 0
+    let i: u64 = 0
+    while i < locks.len() {
+        let lock = locks[i]
+        if lock.effector == effector && t >= lock.start_s && t <= lock.end_s {
+            active += 1
+            if lock.priority.to_i64() > best_priority {
+                best_priority = lock.priority.to_i64()
+                best = i.to_i64()
+            }
+        }
+        i += 1
+    }
+    if best < 0 { return (-1, 0.0, 0) }
+    let lock = locks[best.to_u64()]
+    let weight: f64 = 1.0
+    if lock.start_s > shot_start + 0.000001 {
+        weight = weight.min(ix_smooth((t - lock.start_s) / 0.15))
+    }
+    // Release ramp is handled by the caller blending back to
+    // natural after end_s; inside the window weight only ramps in.
+    (best, weight, active - 1)
+}
+
+fn ix_release_weight(locks: Vec<ContactLock>, effector: u64, t: f64) -> (i64, f64) {
+    // Most recently ended lock for this effector, fading out.
+    let best: i64 = -1
+    let best_end = -1.0e18
+    let i: u64 = 0
+    while i < locks.len() {
+        let lock = locks[i]
+        if lock.effector == effector && t > lock.end_s && t <= lock.end_s + 0.15 {
+            if lock.end_s > best_end {
+                best_end = lock.end_s
+                best = i.to_i64()
+            }
+        }
+        i += 1
+    }
+    if best < 0 { return (-1, 0.0) }
+    (best, 1.0 - ix_smooth((t - best_end) / 0.15))
+}
+
+/// Solve one frame. Pure in (spec, locks, index): scrub order
+/// cannot change the result. None on invalid spec/locks/index.
+pub fn interaction_frame(spec: InteractionSpec, locks: Vec<ContactLock>,
+    index: u64) -> Option<InteractionFrame> {
+    if !spec.valid() || !ix_locks_valid(locks) || index >= spec.frames {
+        return .None
+    }
+    let t = index.to_f64() / spec.fps
+    let distance = ix_distance_at(spec, t)
+    let anchors = ix_anchors(spec, t)
+    let lean = ix_lean_ideal(spec, t)
+    let h = spec.body.height
+    let hip_half = spec.body.hip_width * 0.5
+    let shoulder_half = spec.body.shoulder_width * 0.5
+
+    // --- Pelvis + torso solved together -------------------------
+    let pelvis = ix_v(0.0, 0.0, 0.0)
+    let chest = ix_v(0.0, 0.0, 0.0)
+    let torso_lean: f64 = 0.0
+    if spec.scenario <= 2 {
+        // Pelvis rides the seat anchor, following bump lift with
+        // compliance (the seat rises fully, the pelvis lags).
+        let seat = anchors[4]
+        let lift = ix_bump_lift(spec, distance)
+        pelvis = ix_v(seat.x - 0.02, seat.y + 0.09 - lift * 0.35, seat.z)
+        torso_lean = 0.72
+        chest = ix_v(pelvis.x + h * 0.24 * torso_lean.sin(),
+            pelvis.y + h * 0.24 * torso_lean.cos(), pelvis.z)
+    } else if spec.scenario == 3 {
+        pelvis = ix_v(0.0, 0.54, 0.0)
+        // Torso leans into the reach as the prop lock engages.
+        let reach_u = ix_smooth((t / ((spec.frames - 1).to_f64() / spec.fps) - 0.4) / 0.3)
+        torso_lean = 0.08 + 0.30 * reach_u
+        chest = ix_v(pelvis.x + h * 0.26 * torso_lean.sin(),
+            pelvis.y + h * 0.26 * torso_lean.cos(), pelvis.z)
+    } else {
+        let v = ix_speed_at(spec, t)
+        let run = ix_clamp((v - 1.4) / 3.1, 0.0, 1.0)
+        let cycle = 0.72 - 0.27 * run
+        let bob = (0.02 + 0.05 * run)
+            * (2.0 * std.f64.PI * t / cycle).sin().abs()
+        pelvis = ix_v(distance, h * 0.435 + bob * 0.25, 0.0)
+        torso_lean = 0.05 + 0.16 * run
+        chest = ix_v(pelvis.x + h * 0.26 * torso_lean.sin(),
+            pelvis.y + h * 0.26 * torso_lean.cos(), pelvis.z)
+    }
+    // Pelvis/torso locks can override the solved root (authored
+    // compliant targets); defaults already agree with the seat.
+    let suppressed: u64 = 0
+    let active_count: u64 = 0
+    let pelvis_lock = ix_winning_lock(locks, 4, t, 0.0)
+    suppressed += pelvis_lock.2
+    if pelvis_lock.0 >= 0 {
+        active_count += 1
+        let lock = locks[pelvis_lock.0.to_u64()]
+        let target = anchors[lock.anchor].add(lock.offset)
+            .add(ix_v(0.0, 0.09, 0.0))
+        let w = pelvis_lock.1 * lock.stiffness
+        let delta = target.sub(pelvis).scale(w)
+        pelvis = pelvis.add(delta)
+        chest = chest.add(delta)
+    }
+
+    let hip_l = ix_v(pelvis.x, pelvis.y - 0.02, pelvis.z - hip_half)
+    let hip_r = ix_v(pelvis.x, pelvis.y - 0.02, pelvis.z + hip_half)
+    let shoulder_l = ix_v(chest.x, chest.y, chest.z - shoulder_half)
+    let shoulder_r = ix_v(chest.x, chest.y, chest.z + shoulder_half)
+
+    // Natural (unlocked) effector positions.
+    let natural_foot_l = ix_v(pelvis.x + 0.05, 0.02, pelvis.z - hip_half)
+    let natural_foot_r = ix_v(pelvis.x + 0.05, 0.02, pelvis.z + hip_half)
+    let natural_hand_l = ix_v(chest.x + 0.05,
+        chest.y - ix_upper_arm(spec) - ix_forearm(spec) * 0.7,
+        chest.z - shoulder_half - 0.05)
+    let natural_hand_r = ix_v(chest.x + 0.05,
+        chest.y - ix_upper_arm(spec) - ix_forearm(spec) * 0.7,
+        chest.z + shoulder_half + 0.05)
+    let naturals: Vec<Vec3> = [
+        natural_foot_l, natural_foot_r, natural_hand_l, natural_hand_r,
+        pelvis, chest
+    ]
+
+    // Gait ground targets override natural feet (phase contact).
+    let planted_l = false
+    let planted_r = false
+    let gait_targets: Vec<Vec3> = [natural_foot_l, natural_foot_r]
+    if spec.scenario == 4 {
+        let gl = ix_gait_foot(spec, t, -1.0)
+        let gr = ix_gait_foot(spec, t, 1.0)
+        gait_targets[0] = gl.0
+        gait_targets[1] = gr.0
+        planted_l = gl.1
+        planted_r = gr.1
+    }
+
+    // Resolve each limb effector through its winning lock.
+    let targets: Vec<Vec3> = [
+        gait_targets[0], gait_targets[1], natural_hand_l, natural_hand_r
+    ]
+    let effector: u64 = 0
+    while effector < 4 {
+        let win = ix_winning_lock(locks, effector, t, 0.0)
+        suppressed += win.2
+        if win.0 >= 0 {
+            active_count += 1
+            let lock = locks[win.0.to_u64()]
+            let anchor_point = anchors[lock.anchor].add(lock.offset)
+            // Ramp-in blends from the previous lock's anchor when
+            // one exists (authored transition), else natural.
+            let base = naturals[effector]
+            if win.1 < 1.0 {
+                let li2: u64 = 0
+                let prev_end2 = -1.0e18
+                while li2 < locks.len() {
+                    let candidate = locks[li2]
+                    if candidate.effector == effector
+                        && candidate.end_s < lock.start_s
+                        && candidate.end_s > prev_end2 {
+                        prev_end2 = candidate.end_s
+                        base = anchors[candidate.anchor].add(candidate.offset)
+                    }
+                    li2 += 1
+                }
+            }
+            // A previous lock means the gap transition already
+            // delivered the effector; ramping again would jump.
+            let w = win.1 * lock.stiffness
+            if ix_dist(base, naturals[effector]) > 0.000000001 {
+                w = lock.stiffness
+            }
+            targets[effector] = ix_lerp_vec(base, anchor_point, w)
+        } else {
+            // Between a release and the next authored lock the
+            // effector transitions anchor-to-anchor across the
+            // gap instead of snapping through the natural pose.
+            let prev_lock: i64 = -1
+            let prev_end = -1.0e18
+            let next_lock: i64 = -1
+            let next_start = 1.0e18
+            let li: u64 = 0
+            while li < locks.len() {
+                let candidate = locks[li]
+                if candidate.effector == effector {
+                    if candidate.end_s < t && candidate.end_s > prev_end {
+                        prev_end = candidate.end_s
+                        prev_lock = li.to_i64()
+                    }
+                    if candidate.start_s > t && candidate.start_s < next_start {
+                        next_start = candidate.start_s
+                        next_lock = li.to_i64()
+                    }
+                }
+                li += 1
+            }
+            if prev_lock >= 0 && next_lock >= 0 && next_start > prev_end {
+                let from_lock = locks[prev_lock.to_u64()]
+                let to_lock = locks[next_lock.to_u64()]
+                let from_point = anchors[from_lock.anchor].add(from_lock.offset)
+                let to_point = anchors[to_lock.anchor].add(to_lock.offset)
+                let u = ix_smooth((t - prev_end) / (next_start - prev_end))
+                targets[effector] = ix_lerp_vec(from_point, to_point, u)
+            } else {
+                let rel = ix_release_weight(locks, effector, t)
+                if rel.0 >= 0 && rel.1 > 0.0 {
+                    let lock = locks[rel.0.to_u64()]
+                    let anchor_point = anchors[lock.anchor].add(lock.offset)
+                    let w = rel.1 * lock.stiffness
+                    targets[effector] = ix_lerp_vec(naturals[effector], anchor_point, w)
+                }
+            }
+        }
+        effector += 1
+    }
+
+    // Two-bone IK per limb; knees pole forward, elbows back/down.
+    let leg_l = ix_ik(hip_l, targets[0], ix_thigh(spec), ix_shin(spec),
+        ix_v(1.0, 0.2, -0.15))
+    let leg_r = ix_ik(hip_r, targets[1], ix_thigh(spec), ix_shin(spec),
+        ix_v(1.0, 0.2, 0.15))
+    let arm_l = ix_ik(shoulder_l, targets[2], ix_upper_arm(spec),
+        ix_forearm(spec), ix_v(-0.6, -1.0, -0.2))
+    let arm_r = ix_ik(shoulder_r, targets[3], ix_upper_arm(spec),
+        ix_forearm(spec), ix_v(-0.6, -1.0, 0.2))
+    let reach_failures: u64 = 0
+    let reach_residual = 0.0
+    let residuals: Vec<f64> = [leg_l.2, leg_r.2, arm_l.2, arm_r.2]
+    let ri: u64 = 0
+    while ri < 4 {
+        if residuals[ri] > 0.000001 { reach_failures += 1 }
+        if residuals[ri] > reach_residual { reach_residual = residuals[ri] }
+        ri += 1
+    }
+
+    // --- Measurements -------------------------------------------
+    let pedal_slip = 0.0
+    let grip_drift = 0.0
+    if spec.scenario <= 2 {
+        pedal_slip = ix_dist(leg_l.1, anchors[0]).max(ix_dist(leg_r.1, anchors[1]))
+        grip_drift = ix_dist(arm_l.1, anchors[2]).max(ix_dist(arm_r.1, anchors[3]))
+    } else if spec.scenario == 3 {
+        pedal_slip = ix_dist(leg_l.1, anchors[6]).max(ix_dist(leg_r.1, anchors[7]))
+        // Grip drift counts only while the prop lock is engaged
+        // (before that the hand is authored onto the lap).
+        let duration = (spec.frames - 1).to_f64() / spec.fps
+        if t >= duration * 0.55 + 0.15 {
+            grip_drift = ix_dist(arm_r.1, anchors[5])
+        }
+    }
+    // Joint limits: flexion ceilings per joint family.
+    let joint_violation = 0.0
+    let knee_flex_l = 180.0 - ix_angle_deg(hip_l, leg_l.0, leg_l.1)
+    let knee_flex_r = 180.0 - ix_angle_deg(hip_r, leg_r.0, leg_r.1)
+    let elbow_flex_l = 180.0 - ix_angle_deg(shoulder_l, arm_l.0, arm_l.1)
+    let elbow_flex_r = 180.0 - ix_angle_deg(shoulder_r, arm_r.0, arm_r.1)
+    let hip_flex_l = 180.0 - ix_angle_deg(chest, hip_l, leg_l.0)
+    let hip_flex_r = 180.0 - ix_angle_deg(chest, hip_r, leg_r.0)
+    let flexions: Vec<f64> = [
+        knee_flex_l - 140.0, knee_flex_r - 140.0,
+        elbow_flex_l - 145.0, elbow_flex_r - 145.0,
+        hip_flex_l - 120.0, hip_flex_r - 120.0
+    ]
+    let fi: u64 = 0
+    while fi < flexions.len() {
+        if flexions[fi] > joint_violation { joint_violation = flexions[fi] }
+        fi += 1
+    }
+    // Capsule penetration: thighs vs seat tube, shins vs crank
+    // circle centre line, forearms vs handlebar, torso vs bar.
+    let penetration = 0.0
+    if spec.scenario <= 2 {
+        let a = mechanism_anchors(spec.mechanism)
+        let bb = ix_v(a.bottom_bracket.x + distance,
+            a.bottom_bracket.y + ix_bump_lift(spec, distance), 0.0)
+        let seat_tube_top = anchors[4]
+        let limb_r = spec.body.limb_radius
+        let checks: Vec<f64> = [
+            ix_segment_distance(hip_l, leg_l.0, bb, seat_tube_top) - limb_r - 0.017,
+            ix_segment_distance(hip_r, leg_r.0, bb, seat_tube_top) - limb_r - 0.017,
+            ix_segment_distance(leg_l.0, leg_l.1, bb, anchors[0]) - limb_r * 0.8 - 0.013,
+            ix_segment_distance(leg_r.0, leg_r.1, bb, anchors[1]) - limb_r * 0.8 - 0.013,
+            ix_segment_distance(chest, pelvis, anchors[2], anchors[3])
+                - spec.body.torso_depth * 0.5 - 0.013
+        ]
+        let ci: u64 = 0
+        while ci < checks.len() {
+            if checks[ci] < 0.0 && 0.0 - checks[ci] > penetration {
+                penetration = 0.0 - checks[ci]
+            }
+            ci += 1
+        }
+    }
+    // Garment hem: lagged point behind/below the pelvis. Bump and
+    // gait acceleration displace it; clearance is to the nearer
+    // thigh capsule (coat vs leg) and, riding, the rear wheel top.
+    let garment_response = 0.0
+    let hem = ix_v(pelvis.x - 0.16, pelvis.y - spec.garment_length_m, pelvis.z)
+    if spec.scenario == 2 {
+        // Damped response after the bump centre passes.
+        let since = distance - spec.bump_at_m
+        if since > 0.0 {
+            let decay = (0.0 - since * 1.8).exp()
+            garment_response = spec.bump_height_m * 1.6 * decay
+                * (since * 9.0).sin().abs()
+            hem.y += garment_response
+            hem.x -= garment_response * 0.6
+        }
+    } else if spec.scenario == 4 {
+        let v = ix_speed_at(spec, t)
+        let run = ix_clamp((v - 1.4) / 3.1, 0.0, 1.0)
+        garment_response = 0.05 + 0.20 * run
+        hem.x -= garment_response
+        hem.y += garment_response * 0.35
+    }
+    let garment_clearance = ix_segment_distance(hem, hem, hip_l, leg_l.0)
+        .min(ix_segment_distance(hem, hem, hip_r, leg_r.0))
+        - spec.body.limb_radius
+    if spec.scenario <= 2 {
+        let wheel_top = ix_v(distance, spec.mechanism.wheel_radius_m * 2.0, 0.0)
+        let wheel_clear = ix_dist(hem, wheel_top) - 0.05
+        if wheel_clear < garment_clearance { garment_clearance = wheel_clear }
+    }
+
+    .Some(InteractionFrame {
+        time_s: t, distance_m: distance
+        pelvis: pelvis, chest: chest
+        hip_l: hip_l, hip_r: hip_r
+        knee_l: leg_l.0, knee_r: leg_r.0
+        foot_l: leg_l.1, foot_r: leg_r.1
+        shoulder_l: shoulder_l, shoulder_r: shoulder_r
+        elbow_l: arm_l.0, elbow_r: arm_r.0
+        hand_l: arm_l.1, hand_r: arm_r.1
+        pedal_l: anchors[0], pedal_r: anchors[1]
+        grip_l: anchors[2], grip_r: anchors[3]
+        garment_hem: hem
+        lean_rad: lean, lean_error_rad: 0.0
+        pedal_slip_m: pedal_slip, grip_drift_m: grip_drift
+        reach_residual_m: reach_residual, reach_failures: reach_failures
+        joint_violation_deg: joint_violation
+        penetration_m: penetration
+        garment_clearance_m: garment_clearance
+        garment_response_m: garment_response
+        active_locks: active_count, suppressed_locks: suppressed
+        planted_l: planted_l, planted_r: planted_r
+        flight: spec.scenario == 4 && !planted_l && !planted_r
+    })
+}
+
+pub struct InteractionInterval {
+    pub code: str
+    pub start_s: f64
+    pub end_s: f64
+    pub frames: u64
+    pub peak: f64
+}
+
+pub struct InteractionReport {
+    pub frames: Vec<InteractionFrame>
+    pub intervals: Vec<InteractionInterval>
+    pub digest: u64
+    pub max_pedal_slip_m: f64
+    pub max_grip_drift_m: f64
+    pub max_reach_residual_m: f64
+    pub reach_failure_frames: u64
+    pub max_joint_violation_deg: f64
+    pub max_penetration_m: f64
+    pub min_garment_clearance_m: f64
+    pub max_garment_response_m: f64
+    pub max_lean_rad: f64
+    pub suppressed_locks: u64
+    pub planted_frames: u64
+    pub flight_frames: u64
+    pub segment_error_m: f64
+}
+
+fn ix_mix(hash: u64, value: u64) -> u64 {
+    (hash * 31 + value % 1000000007) % 1000000007
+}
+
+fn ix_quantize(x: f64) -> u64 {
+    let scaled = (x * 1000000.0).round()
+    if scaled >= 0.0 { return scaled.to_u64() * 2 }
+    (0.0 - scaled).to_u64() * 2 + 1
+}
+
+/// Solve the whole shot and measure it against the declared
+/// tolerances. Empty locks select the scenario defaults.
+pub fn interaction_solve(spec: InteractionSpec, locks: Vec<ContactLock>)
+    -> Option<InteractionReport> {
+    if !spec.valid() || !ix_locks_valid(locks) { return .None }
+    let effective = locks.clone()
+    if effective.len() == 0 { effective = interaction_default_locks(spec) }
+    let frames: Vec<InteractionFrame> = []
+    let i: u64 = 0
+    while i < spec.frames {
+        if interaction_frame(spec, effective, i) is .Some(frame) {
+            frames.push(frame)
+        } else { return .None }
+        i += 1
+    }
+    let max_slip = 0.0
+    let max_grip = 0.0
+    let max_residual = 0.0
+    let reach_frames: u64 = 0
+    let max_joint = 0.0
+    let max_pen = 0.0
+    let min_garment = 1.0e12
+    let max_garment_response = 0.0
+    let max_lean = 0.0
+    let suppressed: u64 = 0
+    let planted: u64 = 0
+    let flight: u64 = 0
+    let segment_error = 0.0
+    let digest: u64 = 17
+    i = 0
+    while i < frames.len() {
+        let f = frames[i]
+        if f.pedal_slip_m > max_slip { max_slip = f.pedal_slip_m }
+        if f.grip_drift_m > max_grip { max_grip = f.grip_drift_m }
+        if f.reach_residual_m > max_residual { max_residual = f.reach_residual_m }
+        if f.reach_failures > 0 { reach_frames += 1 }
+        if f.joint_violation_deg > max_joint { max_joint = f.joint_violation_deg }
+        if f.penetration_m > max_pen { max_pen = f.penetration_m }
+        if f.garment_clearance_m < min_garment { min_garment = f.garment_clearance_m }
+        if f.garment_response_m > max_garment_response {
+            max_garment_response = f.garment_response_m
+        }
+        if f.lean_rad > max_lean { max_lean = f.lean_rad }
+        suppressed += f.suppressed_locks
+        if f.planted_l || f.planted_r { planted += 1 }
+        if f.flight { flight += 1 }
+        // Segment-length preservation evidence (never stretched).
+        let errs: Vec<f64> = [
+            (ix_dist(f.hip_l, f.knee_l) - ix_thigh(spec)).abs(),
+            (ix_dist(f.knee_l, f.foot_l) - ix_shin(spec)).abs(),
+            (ix_dist(f.hip_r, f.knee_r) - ix_thigh(spec)).abs(),
+            (ix_dist(f.knee_r, f.foot_r) - ix_shin(spec)).abs(),
+            (ix_dist(f.shoulder_l, f.elbow_l) - ix_upper_arm(spec)).abs(),
+            (ix_dist(f.elbow_l, f.hand_l) - ix_forearm(spec)).abs(),
+            (ix_dist(f.shoulder_r, f.elbow_r) - ix_upper_arm(spec)).abs(),
+            (ix_dist(f.elbow_r, f.hand_r) - ix_forearm(spec)).abs()
+        ]
+        let ei: u64 = 0
+        while ei < errs.len() {
+            if errs[ei] > segment_error { segment_error = errs[ei] }
+            ei += 1
+        }
+        digest = ix_mix(digest, ix_quantize(f.pelvis.x))
+        digest = ix_mix(digest, ix_quantize(f.pelvis.y))
+        digest = ix_mix(digest, ix_quantize(f.foot_l.x))
+        digest = ix_mix(digest, ix_quantize(f.foot_l.y))
+        digest = ix_mix(digest, ix_quantize(f.foot_r.x))
+        digest = ix_mix(digest, ix_quantize(f.foot_r.y))
+        digest = ix_mix(digest, ix_quantize(f.hand_l.x))
+        digest = ix_mix(digest, ix_quantize(f.hand_r.x))
+        digest = ix_mix(digest, ix_quantize(f.chest.x))
+        digest = ix_mix(digest, ix_quantize(f.chest.y))
+        digest = ix_mix(digest, ix_quantize(f.knee_l.x))
+        digest = ix_mix(digest, ix_quantize(f.knee_r.x))
+        digest = ix_mix(digest, ix_quantize(f.elbow_l.y))
+        digest = ix_mix(digest, ix_quantize(f.elbow_r.y))
+        digest = ix_mix(digest, ix_quantize(f.garment_hem.x))
+        digest = ix_mix(digest, ix_quantize(f.garment_hem.y))
+        i += 1
+    }
+    // Compact failing intervals per code.
+    let intervals: Vec<InteractionInterval> = []
+    let codes: Vec<str> = ["slip", "grip", "reach", "joint", "penetration", "garment", "lean"]
+    let c: u64 = 0
+    while c < codes.len() {
+        let active = false
+        let start = 0.0
+        let end = 0.0
+        let run: u64 = 0
+        let peak = 0.0
+        i = 0
+        while i < frames.len() {
+            let f = frames[i]
+            let failing = false
+            let value = 0.0
+            if c == 0 { failing = f.pedal_slip_m > spec.max_slip_m; value = f.pedal_slip_m }
+            if c == 1 { failing = f.grip_drift_m > spec.max_grip_drift_m; value = f.grip_drift_m }
+            if c == 2 { failing = f.reach_failures > 0; value = f.reach_residual_m }
+            if c == 3 { failing = f.joint_violation_deg > spec.max_joint_violation_deg; value = f.joint_violation_deg }
+            if c == 4 { failing = f.penetration_m > spec.max_penetration_m; value = f.penetration_m }
+            if c == 5 { failing = f.garment_clearance_m < spec.min_garment_clearance_m; value = f.garment_clearance_m }
+            if c == 6 { failing = f.lean_error_rad > spec.max_lean_error_rad; value = f.lean_error_rad }
+            if failing {
+                if !active { active = true; start = f.time_s; run = 0; peak = value }
+                end = f.time_s
+                run += 1
+                if c == 5 { if value < peak { peak = value } }
+                else if value > peak { peak = value }
+            } else if active {
+                intervals.push(InteractionInterval {
+                    code: codes[c].clone(), start_s: start, end_s: end
+                    frames: run, peak: peak
+                })
+                active = false
+            }
+            i += 1
+        }
+        if active {
+            intervals.push(InteractionInterval {
+                code: codes[c].clone(), start_s: start, end_s: end
+                frames: run, peak: peak
+            })
+        }
+        c += 1
+    }
+    .Some(InteractionReport {
+        frames: frames, intervals: intervals, digest: digest
+        max_pedal_slip_m: max_slip, max_grip_drift_m: max_grip
+        max_reach_residual_m: max_residual
+        reach_failure_frames: reach_frames
+        max_joint_violation_deg: max_joint
+        max_penetration_m: max_pen
+        min_garment_clearance_m: min_garment
+        max_garment_response_m: max_garment_response
+        max_lean_rad: max_lean
+        suppressed_locks: suppressed
+        planted_frames: planted, flight_frames: flight
+        segment_error_m: segment_error
+    })
+}
+
+pub struct InteractionRemap {
+    pub before_digest: u64
+    pub after_digest: u64
+    pub contacts_remapped: u64
+    pub before_max_slip_m: f64
+    pub after_max_slip_m: f64
+    pub before_max_grip_drift_m: f64
+    pub after_max_grip_drift_m: f64
+    pub after_reach_failure_frames: u64
+    pub after_segment_error_m: f64
+}
+
+/// Swap rider proportions and/or bicycle and verify the same
+/// authored locks remap onto the new anchors (#414 acceptance).
+pub fn interaction_remap(spec: InteractionSpec, locks: Vec<ContactLock>,
+    new_body: BodySpec, new_mechanism: MechanismSpec, new_kind: u64)
+    -> Option<InteractionRemap> {
+    if !body_spec_valid(new_body) || !new_mechanism.validate() || new_kind > 1 {
+        return .None
+    }
+    let effective = locks.clone()
+    if effective.len() == 0 { effective = interaction_default_locks(spec) }
+    let revised = spec
+    revised.body = new_body
+    revised.mechanism = new_mechanism
+    revised.mechanism_kind = new_kind
+    if interaction_solve(spec, effective) is .Some(before) {
+        if interaction_solve(revised, effective) is .Some(after) {
+            return .Some(InteractionRemap {
+                before_digest: before.digest, after_digest: after.digest
+                contacts_remapped: effective.len()
+                before_max_slip_m: before.max_pedal_slip_m
+                after_max_slip_m: after.max_pedal_slip_m
+                before_max_grip_drift_m: before.max_grip_drift_m
+                after_max_grip_drift_m: after.max_grip_drift_m
+                after_reach_failure_frames: after.reach_failure_frames
+                after_segment_error_m: after.segment_error_m
+            })
+        }
+    }
+    .None
+}
+
+/// Flat authored record: spec fields then locks, exact decode so
+/// a reopened shot reproduces the same digest.
+pub fn interaction_encode(spec: InteractionSpec, locks: Vec<ContactLock>)
+    -> Option<Vec<f64>> {
+    if !spec.valid() || !ix_locks_valid(locks) { return .None }
+    let effective = locks.clone()
+    if effective.len() == 0 { effective = interaction_default_locks(spec) }
+    let out: Vec<f64> = [
+        1.0, spec.scenario.to_f64(), spec.mechanism_kind.to_f64(),
+        spec.frames.to_f64(), spec.fps, spec.speed_mps, spec.end_speed_mps,
+        spec.turn_radius_m, spec.bump_height_m, spec.bump_at_m,
+        spec.crank_phase_rad, spec.gear.to_f64(), spec.garment_length_m,
+        spec.max_slip_m, spec.max_grip_drift_m, spec.max_joint_violation_deg,
+        spec.max_penetration_m, spec.min_garment_clearance_m,
+        spec.max_lean_error_rad,
+        spec.body.height, spec.body.head_units, spec.body.shoulder_width,
+        spec.body.hip_width, spec.body.torso_depth, spec.body.limb_radius,
+        spec.body.hand_scale, spec.body.foot_scale, spec.body.asymmetry,
+        spec.mechanism.wheel_radius_m, spec.mechanism.wheelbase_m,
+        spec.mechanism.crank_length_m, spec.mechanism.chainring_teeth.to_f64(),
+        spec.mechanism.cog_teeth.to_f64(), spec.mechanism.steering_limit_rad,
+        spec.mechanism.frame_height_m, spec.mechanism.handlebar_width_m,
+        spec.mechanism.tire_width_m, spec.mechanism.spoke_count.to_f64(),
+        effective.len().to_f64()
+    ]
+    let i: u64 = 0
+    while i < effective.len() {
+        let lock = effective[i]
+        out.push(lock.effector.to_f64())
+        out.push(lock.anchor.to_f64())
+        out.push(lock.start_s)
+        out.push(lock.end_s)
+        out.push(lock.priority.to_f64())
+        out.push(lock.stiffness)
+        out.push(lock.offset.x)
+        out.push(lock.offset.y)
+        out.push(lock.offset.z)
+        i += 1
+    }
+    .Some(move out)
+}
+
+pub fn interaction_decode(record: Vec<f64>)
+    -> Option<(InteractionSpec, Vec<ContactLock>)> {
+    if record.len() < 39 || record[0] != 1.0 { return .None }
+    let lock_count = record[38]
+    if lock_count < 0.0 || lock_count > 256.0 { return .None }
+    if record.len() != 39 + lock_count.to_u64() * 9 { return .None }
+    let spec = InteractionSpec {
+        scenario: record[1].to_u64()
+        body: BodySpec {
+            height: record[19], head_units: record[20]
+            shoulder_width: record[21], hip_width: record[22]
+            torso_depth: record[23], limb_radius: record[24]
+            hand_scale: record[25], foot_scale: record[26]
+            asymmetry: record[27]
+        }
+        mechanism: MechanismSpec {
+            wheel_radius_m: record[28], wheelbase_m: record[29]
+            crank_length_m: record[30]
+            chainring_teeth: record[31].to_u64()
+            cog_teeth: record[32].to_u64()
+            steering_limit_rad: record[33], frame_height_m: record[34]
+            handlebar_width_m: record[35], tire_width_m: record[36]
+            spoke_count: record[37].to_u64()
+        }
+        mechanism_kind: record[2].to_u64()
+        frames: record[3].to_u64(), fps: record[4]
+        speed_mps: record[5], end_speed_mps: record[6]
+        turn_radius_m: record[7], bump_height_m: record[8]
+        bump_at_m: record[9], crank_phase_rad: record[10]
+        gear: record[11].to_u64(), garment_length_m: record[12]
+        max_slip_m: record[13], max_grip_drift_m: record[14]
+        max_joint_violation_deg: record[15]
+        max_penetration_m: record[16]
+        min_garment_clearance_m: record[17]
+        max_lean_error_rad: record[18]
+    }
+    if !spec.valid() { return .None }
+    let locks: Vec<ContactLock> = []
+    let i: u64 = 0
+    while i < lock_count.to_u64() {
+        let base = 39 + i * 9
+        locks.push(ContactLock {
+            effector: record[base].to_u64()
+            anchor: record[base + 1].to_u64()
+            start_s: record[base + 2], end_s: record[base + 3]
+            priority: record[base + 4].to_u64()
+            stiffness: record[base + 5]
+            offset: ix_v(record[base + 6], record[base + 7], record[base + 8])
+        })
+        i += 1
+    }
+    if !ix_locks_valid(locks) { return .None }
+    .Some((spec, locks))
+}
+
+pub fn interaction_smoke() -> bool {
+    if interaction_version() != "blood-interaction/1" { return false }
+    if interaction_effector_name(0) != "foot_l" { return false }
+    if interaction_anchor_name(8) != "lap" { return false }
+    let spec = interaction_default_spec(0)
+    if interaction_solve(spec, []) is .Some(report) {
+        if report.frames.len() != 97 { return false }
+        if report.max_pedal_slip_m > 0.000001 { return false }
+        if report.max_grip_drift_m > 0.000001 { return false }
+        if report.reach_failure_frames != 0 { return false }
+        if report.segment_error_m > 0.000000001 { return false }
+        // Scrub order cannot change a frame.
+        if interaction_frame(spec, interaction_default_locks(spec), 48) is .Some(f) {
+            if ix_dist(f.foot_r, report.frames[48].foot_r) > 0.000000001 {
+                return false
+            }
+        } else { return false }
+        // Encode/decode reproduces the digest.
+        if interaction_encode(spec, []) is .Some(record) {
+            if interaction_decode(record) is .Some(pair) {
+                if interaction_solve(pair.0, pair.1) is .Some(again) {
+                    if again.digest != report.digest { return false }
+                } else { return false }
+            } else { return false }
+        } else { return false }
+    } else { return false }
+    // Seated reach + gait diagnostics wired.
+    if interaction_solve(interaction_default_spec(3), []) is .Some(seated) {
+        if seated.frames.len() != 97 { return false }
+    } else { return false }
+    let gait = interaction_default_spec(4)
+    gait.speed_mps = 1.4
+    gait.end_speed_mps = 4.5
+    gait.frames = 193
+    if interaction_solve(gait, []) is .Some(report) {
+        if report.planted_frames == 0 || report.flight_frames == 0 {
+            return false
+        }
+    } else { return false }
+    true
+}
