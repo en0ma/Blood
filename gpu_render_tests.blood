@@ -1,0 +1,307 @@
+namespace spatial
+
+// A23 backend foundation matrix (issue #416): honest host
+// device report (no GPU claimed), negotiation rules including
+// synthetic GPU devices (require/prefer/fallback/features/
+// memory/dimension), progressive session stepping/cancel/
+// invalidation, scene preview assembly vs CPU reference under
+// exact tolerances, cancelled preview, partition assembly
+// exactness and retry plans, streaming plans, temporal
+// stability, rejection cases, protocol render.backends /
+// render.preview / render.partition.
+
+fn gr_vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+
+fn gr_scene() -> Scene {
+    let s = Scene.new()
+    if Mesh.box(6.0, 0.2, 6.0) is .Some(m) {
+        assert s.add(move m, Transform.translation(gr_vec(0.0, -0.1, 0.0)), .None).is_some()
+    } else { assert false }
+    if Mesh.box(1.0, 1.0, 1.0) is .Some(m) {
+        assert s.add(move m, Transform.translation(gr_vec(0.0, 0.5, 0.0)), .None).is_some()
+    } else { assert false }
+    s
+}
+
+fn gr_camera() -> RenderCamera {
+    RenderCamera.perspective(gr_vec(0.0, 1.0, 5.0), gr_vec(0.0, 0.4, 0.0),
+                             gr_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 100.0)
+}
+
+fn gr_settings() -> RenderSettings {
+    let settings = RenderSettings.default(24, 18)
+    settings.samples = 2
+    settings.seed = 5
+    settings.environment = false
+    settings.background = gr_vec(0.0, 0.0, 0.0)
+    settings
+}
+
+fn gr_gpu_device(memory: u64, features: u64) -> RenderDevice {
+    RenderDevice {
+        kind: backend_kind_gpu()
+        name: "synthetic-gpu"
+        api: "test"
+        driver: "test-driver"
+        available: true
+        unavailable_reason: ""
+        memory_bytes: memory
+        max_dimension: 4096
+        features: features
+        hardware_ray_tracing: true
+    }
+}
+
+test "backend host devices are honest about gpu" {
+    let devices = host_render_devices()
+    assert devices.len() == 3
+    let gpu_seen = false
+    let cpu_available: u64 = 0
+    for i in 0..devices.len() {
+        if devices[i].kind == backend_kind_gpu() {
+            gpu_seen = true
+            assert !devices[i].available
+            assert devices[i].unavailable_reason.len() > 0
+            assert !devices[i].hardware_ray_tracing
+        }
+        if devices[i].available { cpu_available += 1 }
+    }
+    assert gpu_seen && cpu_available == 2
+    assert render_backend_version() == "a23-render-backend/1"
+}
+
+test "backend negotiation fallback and require rules" {
+    let devices = host_render_devices()
+    // Prefer GPU, fallback allowed: accelerated CPU, reported.
+    let request = BackendRequest.default(64, 64)
+    let found = negotiate_backend(devices.clone(), request)
+    assert found.accepted && found.fallback_used && !found.gpu_available
+    assert found.selected_kind == backend_kind_cpu_accelerated()
+    // Require GPU: rejected, never silently downgraded.
+    request.require_gpu = true
+    let rejected = negotiate_backend(devices.clone(), request)
+    assert !rejected.accepted
+    assert rejected.selected_kind == backend_kind_none()
+    // Prefer GPU, fallback disallowed: rejected.
+    request.require_gpu = false
+    request.allow_fallback = false
+    assert !negotiate_backend(devices.clone(), request).accepted
+    // No GPU preference: CPU selected, no fallback flag.
+    request.prefer_gpu = false
+    request.allow_fallback = true
+    let cpu = negotiate_backend(devices, request)
+    assert cpu.accepted && !cpu.fallback_used
+}
+
+test "backend negotiation synthetic gpu selection" {
+    let devices = host_render_devices()
+    devices.push(gr_gpu_device(8589934592, backend_all_features()))
+    let request = BackendRequest.default(1920, 1080)
+    request.require_gpu = true
+    request.required_features = backend_feature_hardware_ray_tracing()
+        | backend_feature_compute()
+    request.min_memory_bytes = 4294967296
+    let found = negotiate_backend(devices.clone(), request)
+    assert found.accepted && found.gpu_available && !found.fallback_used
+    assert found.selected_kind == backend_kind_gpu()
+    assert found.unsupported_features == 0
+    // Memory floor above the device: GPU unusable, require rejects.
+    request.min_memory_bytes = 17179869184
+    assert !negotiate_backend(devices.clone(), request).accepted
+    // Dimension above the device limit: same.
+    request.min_memory_bytes = 0
+    request.width = 8192
+    assert !negotiate_backend(devices.clone(), request).accepted
+    // Feature nobody provides is reported as a mask.
+    request.width = 64
+    request.require_gpu = false
+    request.required_features = 1048576
+    let missing = negotiate_backend(devices, request)
+    assert !missing.accepted
+    assert missing.unsupported_features == (1048576)
+}
+
+test "preview session stepping progress and completion" {
+    let session = PreviewSession.new(20, 18, 5) ?? assert false
+    assert session.bands.len() == 4
+    assert session.state == preview_state_ready()
+    assert session.progress() == 0.0
+    let first = session.step(1)
+    assert first.len() == 1 && first[0] == 0
+    assert session.state == preview_state_running()
+    assert session.pixels_done == 100
+    assert session.first_preview_pixels == 100
+    let rest = session.step(10)
+    assert rest.len() == 3
+    assert session.state == preview_state_complete()
+    assert session.progress() == 1.0
+    assert session.pixels_done == 360
+    // Stepping a complete session is a no-op.
+    assert session.step(1).len() == 0
+    assert session.steps == 2
+    // Zero budget is a no-op; invalid construction rejected.
+    let fresh = PreviewSession.new(8, 8, 8) ?? assert false
+    assert fresh.step(0).len() == 0
+    assert fresh.state == preview_state_ready()
+    assert PreviewSession.new(0, 8, 1).is_none()
+    assert PreviewSession.new(8, 0, 1).is_none()
+    assert PreviewSession.new(8, 8, 0).is_none()
+}
+
+test "preview session cancel is terminal and idempotent" {
+    let session = PreviewSession.new(10, 10, 2) ?? assert false
+    assert session.step(2).len() == 2
+    assert session.cancel()
+    assert session.state == preview_state_cancelled()
+    assert !session.cancel()
+    assert session.step(3).len() == 0
+    assert session.bands_done == 2
+    // Cancelling a complete session does nothing.
+    let done = PreviewSession.new(4, 4, 4) ?? assert false
+    assert done.step(1).len() == 1
+    assert !done.cancel()
+    assert done.state == preview_state_complete()
+}
+
+test "preview session invalidation resets only overlapping bands" {
+    let session = PreviewSession.new(10, 20, 5) ?? assert false
+    assert session.step(10).len() == 4
+    assert session.state == preview_state_complete()
+    // Rows 6..9 overlap only band 1 (rows 5..10).
+    assert session.invalidate_rows(6, 9) == 1
+    assert session.state == preview_state_running()
+    assert session.bands_done == 3
+    assert session.pixels_done == 150
+    // Re-stepping redoes exactly that band.
+    let redo = session.step(10)
+    assert redo.len() == 1 && redo[0] == 1
+    assert session.state == preview_state_complete()
+    // Out-of-range and empty invalidations reset nothing.
+    assert session.invalidate_rows(20, 30) == 0
+    assert session.invalidate_rows(5, 5) == 0
+    // Clamped invalidation across the last two bands.
+    assert session.invalidate_rows(12, 100) == 2
+    assert session.invalidations == 2
+}
+
+test "scene preview completes exact against cpu reference" {
+    let s = gr_scene()
+    let request = BackendRequest.default(24, 18)
+    let report = s.render_preview(gr_camera(), [], gr_settings(),
+                                  5, 2, 0, 0, request) ?? assert false
+    assert report.accepted && report.fallback_used
+    assert report.selected_kind == backend_kind_cpu_accelerated()
+    assert report.state == preview_state_complete()
+    assert report.bands_total == 4 && report.bands_done == 4
+    assert report.progress == 1.0
+    assert report.pixels_done == report.pixels_total
+    assert report.first_preview_pixels == 24 * 5
+    assert !report.cancelled
+    assert report.compare_ran && report.compare_exact
+    assert report.compare_pass
+    assert report.compare_max_rgb_error == 0.0
+    assert report.compare_object_mismatches == 0
+    // Deterministic: same inputs, same digest and mean.
+    let again = s.render_preview(gr_camera(), [], gr_settings(),
+                                 5, 1, 0, 0, request) ?? assert false
+    assert again.digest == report.digest
+    assert again.mean_rgb.x == report.mean_rgb.x
+    assert again.first_preview_pixels == 24 * 5
+}
+
+test "scene preview cancellation and step budget" {
+    let s = gr_scene()
+    let request = BackendRequest.default(24, 18)
+    let cancelled = s.render_preview(gr_camera(), [], gr_settings(),
+                                     3, 1, 0, 2, request) ?? assert false
+    assert cancelled.cancelled
+    assert cancelled.state == preview_state_cancelled()
+    assert cancelled.bands_done == 2
+    assert cancelled.progress > 0.0 && cancelled.progress < 1.0
+    assert !cancelled.compare_ran
+    // Step budget without cancel: partial, still running state.
+    let partial = s.render_preview(gr_camera(), [], gr_settings(),
+                                   3, 1, 1, 0, request) ?? assert false
+    assert !partial.cancelled && partial.bands_done == 1
+    assert partial.state == preview_state_running()
+    // Required GPU: rejected report, nothing rendered.
+    request.require_gpu = true
+    let rejected = s.render_preview(gr_camera(), [], gr_settings(),
+                                    3, 1, 0, 0, request) ?? assert false
+    assert !rejected.accepted && rejected.pixels_done == 0
+    assert rejected.selected_kind == backend_kind_none()
+    // Invalid banding rejected outright.
+    assert s.render_preview(gr_camera(), [], gr_settings(),
+                            0, 1, 0, 0, BackendRequest.default(24, 18)).is_none()
+}
+
+test "partition assembly exact and retry plan" {
+    let s = gr_scene()
+    let report = s.render_partitioned(gr_camera(), [], gr_settings(),
+                                      4, 1000000, 2000000, 8000000, 0.25)
+        ?? assert false
+    assert report.partitions == 4
+    assert report.rows_min == 4 && report.rows_max == 5
+    assert report.exact_vs_one_shot && report.max_rgb_error == 0.0
+    assert report.stream.fits_resident
+    assert report.stream.usable_bytes == 6000000
+    // Balanced partition shapes across a sweep.
+    for height in 1..40 {
+        for parts in 1..8 {
+            let bands = partition_frame(height, parts)
+            if parts > height {
+                assert bands.len() == 0
+            } else {
+                assert bands.len() == parts
+                let covered: u64 = 0
+                for i in 0..bands.len() {
+                    assert bands[i].y0 == covered
+                    covered = bands[i].y1
+                }
+                assert covered == height
+            }
+        }
+    }
+    assert partition_frame(0, 2).len() == 0
+    assert partition_frame(10, 0).len() == 0
+    // Retry plan: exactly the failed partitions, in order.
+    let bands = partition_frame(18, 4)
+    let retry = retry_partitions(bands.clone(), [3, 1, 1]) ?? assert false
+    assert retry.len() == 2
+    assert retry[0].y0 == bands[1].y0 && retry[1].y0 == bands[3].y0
+    assert retry_partitions(bands, [4]).is_none()
+}
+
+test "stream plan resident and beyond memory" {
+    let resident = stream_plan(100, 200, 1000, 0.1) ?? assert false
+    assert resident.fits_resident && resident.usable_bytes == 900
+    assert resident.geometry_chunks == 1 && resident.texture_chunks == 1
+    assert resident.peak_bytes == 300
+    let streamed = stream_plan(5000, 3000, 2000, 0.0) ?? assert false
+    assert !streamed.fits_resident
+    assert streamed.chunk_bytes == 1000
+    assert streamed.geometry_chunks == 5
+    assert streamed.texture_chunks == 3
+    assert streamed.peak_bytes <= streamed.usable_bytes
+    // Empty streams plan to zero chunks.
+    let empty = stream_plan(0, 0, 1000, 0.5) ?? assert false
+    assert empty.fits_resident && empty.geometry_chunks == 0
+    assert empty.peak_bytes == 0
+    // Rejections.
+    assert stream_plan(1, 1, 0, 0.0).is_none()
+    assert stream_plan(1, 1, 1000, 1.0).is_none()
+    assert stream_plan(1, 1, 1000, -0.1).is_none()
+    assert stream_plan(1, 1, 1000, 0.0 / 0.0).is_none()
+}
+
+test "temporal stability identical and shifted frames" {
+    let s = gr_scene()
+    let a = s.render_image(gr_camera(), [], gr_settings()) ?? assert false
+    let same = temporal_stability(a.clone(), a.clone()) ?? assert false
+    assert same.mean_abs_delta == 0.0 && same.max_abs_delta == 0.0
+    assert same.identity_mismatches == 0
+    assert same.pixels == 24 * 18
+    let other = RenderSettings.default(12, 18)
+    let b = s.render_image(gr_camera(), [], other) ?? assert false
+    assert temporal_stability(a, b).is_none()
+}
