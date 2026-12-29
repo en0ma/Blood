@@ -5686,8 +5686,6 @@ class TrafficA24(unittest.TestCase):
         self.assertIn("error", out[4])
         self.assertEqual(out[5]["result"]["unreachable"], 1)
         self.assertEqual(out[6]["result"]["total"], 343)
-<<<<<<< HEAD
-=======
 
 
 class GpuA23(unittest.TestCase):
@@ -5717,7 +5715,6 @@ class GpuA23(unittest.TestCase):
         names = {op["name"] for op in out[4]["result"]["operations"]}
         self.assertTrue({"render.backends", "render.preview",
                          "render.partition"} <= names)
->>>>>>> origin/main
 
 
 if __name__ == "__main__":
