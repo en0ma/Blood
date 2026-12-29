@@ -1,0 +1,363 @@
+namespace spatial
+
+// B18 (#411): persistent spatial/mechanical relationships between
+// stable anchors on scene objects. Authored relationships live on
+// Scene and serialize in blood-project/1 (omitted when empty, so
+// older documents stay byte-identical). Evaluation is a pure
+// function of the authored scene plus per-relationship drive
+// inputs: sequential playback, random-access scrubbing and a
+// reopened project agree bit-for-bit, and preview never mutates.
+//
+// Kinds: 0 hinge (follower rotates about the driver anchor axis
+// line by the drive angle, clamped to [min_angle, max_angle];
+// rest pose and rest hinge point are captured at add time, so a
+// translated driver carries the follower), 1 distance (follower
+// translates along the anchor line so the anchor separation
+// equals rest_distance; a moving driver drags the follower).
+// Units are metres and radians, world space, right-handed.
+// Residuals are metres: |separation - rest| after evaluation.
+// Higher priority wins a follower; losers report status 3 with
+// their residual measured against the evaluated pose. Cycles in
+// the follower->driver graph report status 5 and apply nothing.
+// Deleted/missing anchors report 1 (driver) / 2 (follower) and
+// apply nothing until deliberately rebound.
+
+pub fn relationship_max_count() -> u64 { 1024 }
+
+@derive(Copy)
+pub struct MechAnchor {
+    pub object: u64
+    pub point: Vec3
+    pub axis: Vec3
+}
+
+@derive(Copy)
+pub struct MechRelationship {
+    pub kind: u64
+    pub driver: MechAnchor
+    pub follower: MechAnchor
+    pub rest_distance: f64
+    pub drive_angle: f64
+    pub min_angle: f64
+    pub max_angle: f64
+    pub priority: u64
+    pub tolerance: f64
+    pub enabled: bool
+    pub rest_world: Transform
+    pub rest_driver_point: Vec3
+    pub rest_separation: f64
+}
+
+@derive(Copy)
+pub struct RelationshipReport {
+    pub id: u64
+    pub kind: u64
+    pub status: u64
+    pub residual: f64
+    pub applied_angle: f64
+    pub clamped: bool
+    pub affected: u64
+    pub within_tolerance: bool
+}
+
+fn rel_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn rel_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+pub fn MechRelationship.valid(r: MechRelationship) -> bool {
+    if r.kind > 1 { return false }
+    if r.driver.object == r.follower.object { return false }
+    if !rel_finite(r.driver.point) || !rel_finite(r.follower.point) { return false }
+    if !rel_finite(r.driver.axis) || rel_len(r.driver.axis) <= 0.0 { return false }
+    if !rel_finite(r.follower.axis) { return false }
+    if !r.rest_distance.is_finite() || r.rest_distance < 0.0 { return false }
+    if !r.drive_angle.is_finite() || !r.min_angle.is_finite() || !r.max_angle.is_finite() { return false }
+    if r.min_angle > r.max_angle { return false }
+    if r.priority > 1000 { return false }
+    if !r.tolerance.is_finite() || r.tolerance <= 0.0 { return false }
+    if !rel_finite(r.rest_driver_point) { return false }
+    if !r.rest_separation.is_finite() || r.rest_separation < 0.0 { return false }
+    true
+}
+
+pub fn Scene.relationship_count(s: Scene) -> u64 { s.relationships.len() }
+
+pub fn Scene.relationship(s: Scene, id: u64) -> Option<MechRelationship> {
+    s.relationships.get_cloned(id)
+}
+
+fn rel_anchor_world(s: Scene, anchor: MechAnchor) -> Option<(Vec3, Vec3)> {
+    if !s.object_exists(anchor.object) { return .None }
+    if s.world(anchor.object) is .Some(world) {
+        let point = world.point(anchor.point)
+        let axis = world.vector(anchor.axis)
+        if rel_finite(point) && rel_finite(axis) && rel_len(axis) > 0.0 {
+            return .Some((point, axis))
+        }
+    }
+    .None
+}
+
+/// Add a relationship, capturing the follower rest pose, driver
+/// hinge point and anchor separation from the current scene.
+/// Rejects stale revision, invalid records, missing/deleted
+/// anchors and duplicates of (kind, driver object, follower
+/// object). Returns the new relationship ID.
+pub fn Scene.add_relationship(mut s: Scene, expected: u64, record: MechRelationship) -> Option<u64> {
+    if expected != s.revision { return .None }
+    if s.relationships.len() >= relationship_max_count() { return .None }
+    let captured = record
+    if rel_anchor_world(s, captured.driver) is .Some(driver) {
+        if rel_anchor_world(s, captured.follower) is .Some(follower) {
+            if s.world(captured.follower.object) is .Some(rest_world) {
+                captured.rest_world = rest_world
+                captured.rest_driver_point = driver.0
+                captured.rest_separation = rel_len(follower.0.sub(driver.0))
+                if captured.kind == 0 { captured.rest_distance = captured.rest_separation }
+                if !captured.valid() { return .None }
+                for i in 0..s.relationships.len() {
+                    let other = s.relationships[i]
+                    if other.kind == captured.kind
+                        && other.driver.object == captured.driver.object
+                        && other.follower.object == captured.follower.object {
+                        return .None
+                    }
+                }
+                let id = s.relationships.len()
+                s.relationships.push(captured)
+                s.revision += 1
+                return .Some(id)
+            }
+        }
+    }
+    .None
+}
+
+pub fn Scene.remove_relationship(mut s: Scene, expected: u64, id: u64) -> bool {
+    if expected != s.revision || id >= s.relationships.len() { return false }
+    let next: Vec<MechRelationship> = []
+    for i in 0..s.relationships.len() {
+        if i != id { next.push(s.relationships[i]) }
+    }
+    s.relationships = move next
+    s.revision += 1
+    true
+}
+
+/// Deliberate rebinding after a target was deleted or topology
+/// changed: replace one anchor (which: 0 driver, 1 follower),
+/// recapture rest state, reject stale revision or missing object.
+pub fn Scene.rebind_relationship(mut s: Scene, expected: u64, id: u64, which: u64, anchor: MechAnchor) -> bool {
+    if expected != s.revision || id >= s.relationships.len() || which > 1 { return false }
+    let record = s.relationships[id]
+    if which == 0 { record.driver = anchor } else { record.follower = anchor }
+    if record.driver.object == record.follower.object { return false }
+    if rel_anchor_world(s, record.driver) is .Some(driver) {
+        if rel_anchor_world(s, record.follower) is .Some(follower) {
+            if s.world(record.follower.object) is .Some(rest_world) {
+                record.rest_world = rest_world
+                record.rest_driver_point = driver.0
+                record.rest_separation = rel_len(follower.0.sub(driver.0))
+                if record.kind == 0 { record.rest_distance = record.rest_separation }
+                if !record.valid() { return false }
+                s.relationships[id] = record
+                s.revision += 1
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn rel_in_cycle(s: Scene, start: u64) -> bool {
+    // Follow follower->driver edges from start's follower object.
+    let cursor = s.relationships[start].follower.object
+    for step in 0..s.relationships.len() + 1 {
+        let next: Option<u64> = .None
+        for i in 0..s.relationships.len() {
+            if s.relationships[i].enabled && s.relationships[i].follower.object == cursor {
+                next = .Some(s.relationships[i].driver.object)
+            }
+        }
+        if next is .Some(driver) {
+            if driver == s.relationships[start].follower.object { return true }
+            cursor = driver
+        } else { return false }
+    }
+    true
+}
+
+fn rel_set_world(mut s: Scene, object: u64, world: Transform) -> bool {
+    if world.inverse().is_none() { return false }
+    if s.objects[object].parent is .Some(parent) {
+        if s.world(parent) is .Some(parent_world) {
+            if parent_world.inverse() is .Some(inv) {
+                s.objects[object].local = inv.compose(world)
+                s.mark_dirty(object)
+                return true
+            }
+        }
+        return false
+    }
+    s.objects[object].local = world
+    s.mark_dirty(object)
+    true
+}
+
+fn rel_drive_for(drives: Vec<(u64, f64)>, id: u64, fallback: f64) -> f64 {
+    for i in 0..drives.len() {
+        if drives[i].0 == id && drives[i].1.is_finite() { return drives[i].1 }
+    }
+    fallback
+}
+
+/// Evaluate all relationships on a clone. Drives override the
+/// authored drive_angle per relationship ID (hinge). Returns the
+/// evaluated scene and one report per relationship, in ID order.
+pub fn Scene.evaluate_relationships(s: Scene, drives: Vec<(u64, f64)>) -> (Scene, Vec<RelationshipReport>) {
+    let staged = s.clone()
+    let reports: Vec<RelationshipReport> = []
+    for i in 0..s.relationships.len() {
+        reports.push(RelationshipReport {
+            id: i, kind: s.relationships[i].kind, status: 0, residual: 0.0,
+            applied_angle: 0.0, clamped: false,
+            affected: s.relationships[i].follower.object, within_tolerance: false
+        })
+    }
+    // Order: priority descending, ID ascending (insertion sort).
+    let order: Vec<u64> = []
+    for i in 0..s.relationships.len() { order.push(i) }
+    for i in 1..order.len() {
+        let key = order[i]
+        let j = i
+        while j > 0 {
+            let prev = order[j - 1]
+            let before = s.relationships[prev].priority > s.relationships[key].priority
+                || (s.relationships[prev].priority == s.relationships[key].priority && prev < key)
+            if before { break }
+            order[j] = prev
+            j -= 1
+        }
+        order[j] = key
+    }
+    let driven: Vec<u64> = []
+    for step in 0..order.len() {
+        let id = order[step]
+        let record = s.relationships[id]
+        let report = reports[id]
+        if !record.enabled {
+            report.status = 4
+            reports[id] = report
+            continue
+        }
+        if rel_in_cycle(s, id) {
+            report.status = 5
+            reports[id] = report
+            continue
+        }
+        let conflict = false
+        for i in 0..driven.len() {
+            if driven[i] == record.follower.object { conflict = true }
+        }
+        let driver = rel_anchor_world(staged, record.driver)
+        if driver.is_none() {
+            report.status = 1
+            reports[id] = report
+            continue
+        }
+        let follower = rel_anchor_world(staged, record.follower)
+        if follower.is_none() {
+            report.status = 2
+            reports[id] = report
+            continue
+        }
+        let driver_point = driver ?? (Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+        let follower_point = follower ?? (Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+        if conflict {
+            report.status = 3
+            report.residual = (rel_len(follower_point.0.sub(driver_point.0)) - record.rest_distance).abs()
+            report.within_tolerance = report.residual <= record.tolerance
+            reports[id] = report
+            continue
+        }
+        if record.kind == 0 {
+            let requested = rel_drive_for(drives, id, record.drive_angle)
+            let applied = requested.max(record.min_angle).min(record.max_angle)
+            report.applied_angle = applied
+            report.clamped = applied != requested
+            let carried = record.rest_world
+            carried.origin = carried.origin.add(driver_point.0.sub(record.rest_driver_point))
+            if carried.hinge(driver_point.0, driver_point.1, applied) is .Some(world) {
+                if rel_set_world(mut staged, record.follower.object, world) {
+                    driven.push(record.follower.object)
+                } else { report.status = 6 }
+            } else { report.status = 6 }
+        } else {
+            if staged.world(record.follower.object) is .Some(world) {
+                let delta = follower_point.0.sub(driver_point.0)
+                let separation = rel_len(delta)
+                let direction = driver_point.1
+                if delta.unit() is .Some(unit) { direction = unit }
+                let shift = direction.scale(record.rest_distance - separation)
+                let moved = world
+                moved.origin = moved.origin.add(shift)
+                if rel_set_world(mut staged, record.follower.object, moved) {
+                    driven.push(record.follower.object)
+                } else { report.status = 6 }
+            } else { report.status = 6 }
+        }
+        if rel_anchor_world(staged, record.driver) is .Some(now_driver) {
+            if rel_anchor_world(staged, record.follower) is .Some(now_follower) {
+                report.residual = (rel_len(now_follower.0.sub(now_driver.0)) - record.rest_distance).abs()
+            }
+        }
+        report.within_tolerance = report.status == 0 && report.residual <= record.tolerance
+        reports[id] = report
+    }
+    (staged, reports)
+}
+
+/// Commit evaluated follower transforms as authored locals in one
+/// revision step. Returns previous locals for undo, or None on
+/// stale revision. Relationships that did not apply (missing,
+/// conflict, cycle, disabled) leave their follower untouched.
+pub fn Scene.commit_relationships(mut s: Scene, expected: u64, drives: Vec<(u64, f64)>) -> Option<(Vec<RelationshipReport>, Vec<TransformEdit>)> {
+    if expected != s.revision { return .None }
+    let evaluated = s.evaluate_relationships(drives)
+    let previous: Vec<TransformEdit> = []
+    for i in 0..evaluated.1.len() {
+        let report = evaluated.1[i]
+        if report.status == 0 {
+            if s.local(report.affected) is .Some(local) {
+                if evaluated.0.local(report.affected) is .Some(next) {
+                    previous.push(TransformEdit { object: report.affected, local: local })
+                    s.objects[report.affected].local = next
+                    s.mark_dirty(report.affected)
+                }
+            }
+        }
+    }
+    if previous.len() > 0 {
+        s.revision += 1
+        s.geometry_revision += 1
+        s.placement_revision += 1
+    }
+    .Some((evaluated.1, previous))
+}
+
+/// Undo a commit by restoring previous locals (one revision step).
+pub fn Scene.undo_relationship_commit(mut s: Scene, expected: u64, previous: Vec<TransformEdit>) -> bool {
+    if expected != s.revision { return false }
+    for i in 0..previous.len() {
+        if previous[i].object >= s.objects.len() { return false }
+    }
+    for i in 0..previous.len() {
+        s.objects[previous[i].object].local = previous[i].local
+        s.mark_dirty(previous[i].object)
+    }
+    if previous.len() > 0 {
+        s.revision += 1
+        s.geometry_revision += 1
+        s.placement_revision += 1
+    }
+    true
+}
