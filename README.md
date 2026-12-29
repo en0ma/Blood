@@ -101,6 +101,7 @@ version is pinned deliberately and upgraded in isolation.
 - `docs/agent-alpha.md` — install/connect on-ramp
 - `docs/agent-authoring.md`, `docs/agent-protocol.md` — agent interface, implemented protocol, branches/idempotency and cooperative background jobs with cost reporting (Gate A, M12/M28)
 - `docs/measurement.md` — B04/B05 spatial measurement (#399): surroundings, support/clearance/alignment, physical vs apparent ratios
+- `docs/relationships.md` — persistent hinge/distance mechanical relationships, residuals, priority conflicts, rebind (B18 #411)
 - `docs/agent-benchmark.md` — B16 external-agent usability baseline (#403): scripted occluded-target task, measured calls/bytes/correctness, published failures
 - `docs/animation.md` — curves, tangents, layers, clips and parameter bindings (M06)
 - `docs/primitives.md`, `docs/semantic-world.md`, `docs/core-boundary.md`
