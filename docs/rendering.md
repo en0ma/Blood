@@ -337,3 +337,15 @@ and gate delivery on the published tolerances.
   and the bounded grazing-ray divergence).
 - PNG encoder uses stored (uncompressed) zlib blocks: correct but
   larger than a filtered/deflated encoder would produce.
+
+## Backend negotiation and progressive preview (A23, #416)
+
+`render.backends`, `render.preview` and `render.partition`
+(format `a23-render-backend/1`) are the GPU/interactive
+foundation: honest device reporting (no GPU backend compiled
+in; the GPU slot reports unavailable with its reason),
+capability negotiation that rejects a required-but-absent GPU
+instead of silently downgrading, progressive band preview
+with cancellation and exact comparison against the CPU
+reference, balanced frame partitioning with retry plans, and
+geometry/texture streaming plans. See `docs/gpu-rendering.md`.
