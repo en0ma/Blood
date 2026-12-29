@@ -1,0 +1,544 @@
+namespace spatial
+
+// B08/B11 (#400): persistent surface regions.
+//
+// A region is durable authored state on one object, separate from
+// ephemeral observation handles: a named anchor (evaluated face +
+// barycentric u/v + local point), a geodesic radius over the
+// evaluated surface, per-vertex distances/weights kept inside the
+// engine, the faces and boundary loop they imply, and the topology
+// revision they were computed against. When topology changes the
+// region reports stale and sculpting through it rejects; rebinding
+// (explicit anchor, or nearest-point with ambiguity rejection)
+// recomputes it and records provenance. Regions persist in
+// blood-project/1 (omitted when empty).
+//
+// Modes: 0 geodesic (edge-length Dijkstra), 1 normal-continuity
+// (edges whose incident face normals disagree by more than 60
+// degrees are blocked, so growth stops at sharp creases),
+// 2 curvature-weighted (edge cost scaled by angle defect),
+// 3 thickness-aware (edge cost scaled where the surface is thin,
+// measured by an inward ray; open surfaces cost unscaled and are
+// reported as unbounded thickness, never invented).
+
+pub fn region_version() -> str { "blood-region/1" }
+
+pub struct SurfaceRegion {
+    pub name: str
+    pub anchor_face: u64
+    pub anchor_u: f64
+    pub anchor_v: f64
+    pub anchor_point: Vec3
+    pub radius: f64
+    pub mode: u64
+    pub protected: bool
+    pub vertices: Vec<u64>
+    pub weights: Vec<f64>
+    pub distances: Vec<f64>
+    pub faces: Vec<u64>
+    pub boundary: Vec<SelectionEdge>
+    pub authored_faces: Vec<u64>
+    pub provenance: u64
+    priv topology: u64
+}
+
+pub struct RegionReport {
+    pub name: str
+    pub stale: bool
+    pub protected: bool
+    pub mode: u64
+    pub provenance: u64
+    pub anchor_face: u64
+    pub anchor_point: Vec3
+    pub radius: f64
+    pub vertices: u64
+    pub faces: u64
+    pub authored_faces: u64
+    pub boundary_edges: u64
+    pub boundary_length: f64
+    pub area: f64
+    pub max_distance: f64
+    pub mean_curvature: f64
+    pub max_curvature: f64
+    pub normal_min_dot: f64
+    pub thickness_min: f64
+    pub thickness_bounded: bool
+}
+
+pub struct RegionSculptReport {
+    pub entry: u64
+    pub affected: u64
+    pub protected_vertices: u64
+    pub max_displacement: f64
+    pub clearance: f64
+}
+
+fn region_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+fn region_contains(ids: Vec<u64>, id: u64) -> bool {
+    for i in 0..ids.len() { if ids[i] == id { return true } }
+    false
+}
+
+// Angle defect at one evaluated vertex: 2*pi minus incident corner
+// angles (pi minus for boundary vertices is not distinguished; the
+// signed defect is reported as measured). Zero when isolated.
+fn Scene.region_curvature(s: Scene, object: u64, vertex: u64) -> f64 {
+    let total = 0.0
+    let incident: u64 = 0
+    for f in 0..s.evaluated_face_count(object) {
+        if s.generator_face(object, f) is .Some(face) {
+            if face.a == vertex || face.b == vertex || face.c == vertex {
+                if s.evaluated_triangle(object, f) is .Some(t) {
+                    let p = t.a
+                    let q = t.b
+                    let r = t.c
+                    if face.b == vertex { p = t.b; q = t.c; r = t.a }
+                    if face.c == vertex { p = t.c; q = t.a; r = t.b }
+                    let e1 = q.sub(p)
+                    let e2 = r.sub(p)
+                    let denom = region_len(e1) * region_len(e2)
+                    if denom > 0.0 {
+                        let cosang = (e1.dot(e2) / denom).max(-1.0).min(1.0)
+                        total += cosang.acos()
+                        incident += 1
+                    }
+                }
+            }
+        }
+    }
+    if incident == 0 { return 0.0 }
+    2.0 * std.f64.PI - total
+}
+
+// Inward thickness at a vertex: distance along -normal to the first
+// other evaluated triangle. .None on open surfaces.
+fn Scene.region_thickness(s: Scene, object: u64, vertex: u64) -> Option<f64> {
+    if s.evaluated_vertex(object, vertex) is .Some(p) {
+        if s.vertex_normal(object, vertex) is .Some(n) {
+            let best: Option<f64> = .None
+            for f in 0..s.evaluated_face_count(object) {
+                if s.generator_face(object, f) is .Some(face) {
+                    if face.a == vertex || face.b == vertex || face.c == vertex { continue }
+                    if s.evaluated_triangle(object, f) is .Some(t) {
+                        let ray = Ray { origin: p, direction: n.scale(-1.0) }
+                        if t.intersect(ray) is .Some(hit) {
+                            if hit.t > 0.000001 {
+                                if best.is_none() { best = .Some(hit.t) }
+                                else if best is .Some(b) { if hit.t < b { best = .Some(hit.t) } }
+                            }
+                        }
+                    }
+                }
+            }
+            return best
+        }
+    }
+    .None
+}
+
+fn Scene.region_face_normal(s: Scene, object: u64, face: u64) -> Option<Vec3> {
+    if s.evaluated_triangle(object, face) is .Some(t) {
+        return t.normal().unit()
+    }
+    .None
+}
+
+// Compute a region value without storing it. Anchor distance is the
+// barycentric distance to the face corners, so a mid-face anchor
+// grows symmetrically instead of snapping to one vertex.
+fn Scene.compute_region(s: Scene, object: u64, name: str, face: u64,
+                        u: f64, v: f64, radius: f64, mode: u64,
+                        protected: bool, provenance: u64) -> Option<SurfaceRegion> {
+    if object >= s.object_count() || mode > 3 { return .None }
+    if !radius.is_finite() || radius <= 0.0 || radius > 1000000.0 { return .None }
+    if !u.is_finite() || !v.is_finite() || u < 0.0 || v < 0.0 || u + v > 1.0 { return .None }
+    if name.len() == 0 || name.len() > 128 { return .None }
+    let count = s.evaluated_vertex_count(object)
+    let face_count = s.evaluated_face_count(object)
+    if count == 0 || count > 262144 || face_count == 0 || face_count > 524288 { return .None }
+    if face >= face_count { return .None }
+    let anchor_face = s.generator_face(object, face) ?? return .None
+    let tri = s.evaluated_triangle(object, face) ?? return .None
+    let anchor_point = tri.a.scale(1.0 - u - v).add(tri.b.scale(u)).add(tri.c.scale(v))
+    // Positions once; Dijkstra is O(V^2) selection with edge relax
+    // over faces, bounded by the caps above.
+    let positions: Vec<Vec3> = []
+    for i in 0..count {
+        if s.evaluated_vertex(object, i) is .Some(p) { positions.push(p) }
+        else { return .None }
+    }
+    let dist: Vec<f64> = []
+    let done: Vec<bool> = []
+    for i in 0..count { dist.push(1.0e30); done.push(false) }
+    let corners = [anchor_face.a, anchor_face.b, anchor_face.c]
+    let corner_pts = [tri.a, tri.b, tri.c]
+    for k in 0..3 {
+        let d = region_len(corner_pts[k].sub(anchor_point))
+        if d < dist[corners[k]] { dist[corners[k]] = d }
+    }
+    // Per-vertex mode weights, computed lazily only for modes 2/3.
+    let vertex_cost: Vec<f64> = []
+    for i in 0..count {
+        let w = 1.0
+        if mode == 2 { w = 1.0 + s.region_curvature(object, i).abs() }
+        if mode == 3 {
+            if s.region_thickness(object, i) is .Some(t) {
+                if t > 0.0 { w = 1.0 + radius / (radius + t) }
+            }
+        }
+        vertex_cost.push(w)
+    }
+    let anchor_normal = s.region_face_normal(object, face)
+    for step in 0..count {
+        let current = count
+        let best = 1.0e30
+        for i in 0..count {
+            if !done[i] && dist[i] < best { best = dist[i]; current = i }
+        }
+        if current >= count || best > radius { break }
+        done[current] = true
+        for f in 0..face_count {
+            if s.generator_face(object, f) is .Some(fc) {
+                if fc.a != current && fc.b != current && fc.c != current { continue }
+                if mode == 1 {
+                    // Block growth across sharp creases: the face
+                    // being crossed must stay within 60 degrees of
+                    // the anchor face normal.
+                    if anchor_normal is .Some(an) {
+                        if s.region_face_normal(object, f) is .Some(fnorm) {
+                            if fnorm.dot(an) < 0.5 { continue }
+                        } else { continue }
+                    } else { return .None }
+                }
+                let ids = [fc.a, fc.b, fc.c]
+                for k in 0..3 {
+                    let other = ids[k]
+                    if other == current || done[other] { continue }
+                    let edge = region_len(positions[other].sub(positions[current]))
+                    let cost = edge * 0.5 * (vertex_cost[current] + vertex_cost[other])
+                    let nd = dist[current] + cost
+                    if nd < dist[other] { dist[other] = nd }
+                }
+            }
+        }
+    }
+    let vertices: Vec<u64> = []
+    let weights: Vec<f64> = []
+    let distances: Vec<f64> = []
+    for i in 0..count {
+        if dist[i] <= radius {
+            vertices.push(i)
+            distances.push(dist[i])
+            let t = dist[i] / radius
+            let fall = 1.0 - t * t
+            weights.push(fall * fall)
+        }
+    }
+    if vertices.len() == 0 { return .None }
+    let faces: Vec<u64> = []
+    for f in 0..face_count {
+        if s.generator_face(object, f) is .Some(fc) {
+            if region_contains(vertices.clone(), fc.a)
+                || region_contains(vertices.clone(), fc.b)
+                || region_contains(vertices.clone(), fc.c) {
+                faces.push(f)
+            }
+        }
+    }
+    // Boundary: edges with exactly one incident region face.
+    let boundary: Vec<SelectionEdge> = []
+    for i in 0..faces.len() {
+        if s.generator_face(object, faces[i]) is .Some(fc) {
+            let ids = [fc.a, fc.b, fc.c]
+            for k in 0..3 {
+                let a = ids[k]
+                let b = ids[(k + 1) % 3]
+                let incident: u64 = 0
+                for j in 0..faces.len() {
+                    if s.generator_face(object, faces[j]) is .Some(other) {
+                        let has_a = other.a == a || other.b == a || other.c == a
+                        let has_b = other.a == b || other.b == b || other.c == b
+                        if has_a && has_b { incident += 1 }
+                    }
+                }
+                if incident == 1 {
+                    let edge = SelectionEdge { a: a, b: b }
+                    if a > b { edge = SelectionEdge { a: b, b: a } }
+                    let seen = false
+                    for e in 0..boundary.len() {
+                        if boundary[e].a == edge.a && boundary[e].b == edge.b { seen = true }
+                    }
+                    if !seen { boundary.push(edge) }
+                }
+            }
+        }
+    }
+    // Authored provenance: subdivision splits each cage face into
+    // 4^level consecutive evaluated faces, so parents are exact.
+    let level: u64 = 0
+    if s.subdivision_level(object) is .Some(found) { level = found }
+    let divisor: u64 = 1
+    if level == 1 { divisor = 4 }
+    if level == 2 { divisor = 16 }
+    let authored: Vec<u64> = []
+    for i in 0..faces.len() {
+        let parent = faces[i] / divisor
+        if !region_contains(authored.clone(), parent) { authored.push(parent) }
+    }
+    .Some(SurfaceRegion {
+        name: name.clone(), anchor_face: face, anchor_u: u, anchor_v: v,
+        anchor_point: anchor_point, radius: radius, mode: mode,
+        protected: protected, vertices: vertices, weights: weights,
+        distances: distances, faces: faces, boundary: boundary,
+        authored_faces: authored, provenance: provenance,
+        topology: s.topology_revision(object)
+    })
+}
+
+pub fn Scene.create_region(mut s: Scene, expected: u64, object: u64,
+                           name: str, face: u64, u: f64, v: f64,
+                           radius: f64, mode: u64, protected: bool) -> Option<u64> {
+    if expected != s.revision() || s.geometry_owner(object) != object { return .None }
+    if object >= s.object_count() || s.objects[object].regions.len() >= 256 { return .None }
+    for i in 0..s.objects[object].regions.len() {
+        if s.objects[object].regions[i].name == name { return .None }
+    }
+    if s.compute_region(object, name, face, u, v, radius, mode, protected, 0) is .Some(reg) {
+        let id = s.objects[object].regions.len()
+        s.objects[object].regions.push(move reg)
+        s.revision += 1
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn Scene.region_count(s: Scene, object: u64) -> u64 {
+    if object >= s.object_count() { return 0 }
+    s.objects[object].regions.len()
+}
+
+pub fn Scene.region(s: Scene, object: u64, id: u64) -> Option<SurfaceRegion> {
+    if object >= s.object_count() || id >= s.objects[object].regions.len() { return .None }
+    let value = s.objects[object].regions[id].clone()
+    if value.topology != s.topology_revision(object) { return .None }
+    .Some(move value)
+}
+
+pub fn Scene.region_report(s: Scene, object: u64, id: u64) -> Option<RegionReport> {
+    if object >= s.object_count() || id >= s.objects[object].regions.len() { return .None }
+    let reg = s.objects[object].regions[id].clone()
+    let stale = reg.topology != s.topology_revision(object)
+    let area = 0.0
+    let boundary_length = 0.0
+    let max_distance = 0.0
+    let curvature_sum = 0.0
+    let curvature_max = 0.0
+    let normal_min_dot = 1.0
+    let thickness_min = 0.0
+    let thickness_bounded = false
+    if !stale {
+        for i in 0..reg.faces.len() {
+            if s.evaluated_triangle(object, reg.faces[i]) is .Some(t) {
+                area += 0.5 * region_len(t.normal())
+            }
+        }
+        for i in 0..reg.boundary.len() {
+            let e = reg.boundary[i]
+            if s.evaluated_vertex(object, e.a) is .Some(p) {
+                if s.evaluated_vertex(object, e.b) is .Some(q) {
+                    boundary_length += region_len(q.sub(p))
+                }
+            }
+        }
+        for i in 0..reg.distances.len() {
+            if reg.distances[i] > max_distance { max_distance = reg.distances[i] }
+        }
+        let anchor_normal = s.region_face_normal(object, reg.anchor_face)
+        for i in 0..reg.vertices.len() {
+            let vertex = reg.vertices[i]
+            let defect = s.region_curvature(object, vertex).abs()
+            curvature_sum += defect
+            if defect > curvature_max { curvature_max = defect }
+            if anchor_normal is .Some(an) {
+                if s.vertex_normal(object, vertex) is .Some(n) {
+                    let d = n.dot(an)
+                    if d < normal_min_dot { normal_min_dot = d }
+                }
+            }
+            if s.region_thickness(object, vertex) is .Some(t) {
+                if !thickness_bounded || t < thickness_min { thickness_min = t }
+                thickness_bounded = true
+            }
+        }
+    }
+    let mean_curvature = 0.0
+    if reg.vertices.len() > 0 {
+        mean_curvature = curvature_sum / reg.vertices.len().to_f64()
+    }
+    .Some(RegionReport {
+        name: reg.name.clone(), stale: stale, protected: reg.protected,
+        mode: reg.mode, provenance: reg.provenance,
+        anchor_face: reg.anchor_face, anchor_point: reg.anchor_point,
+        radius: reg.radius, vertices: reg.vertices.len(),
+        faces: reg.faces.len(), authored_faces: reg.authored_faces.len(),
+        boundary_edges: reg.boundary.len(), boundary_length: boundary_length,
+        area: area, max_distance: max_distance,
+        mean_curvature: mean_curvature, max_curvature: curvature_max,
+        normal_min_dot: normal_min_dot, thickness_min: thickness_min,
+        thickness_bounded: thickness_bounded
+    })
+}
+
+// Explicit rebinding after remeshing/subdivision/mirroring: the
+// caller names the new anchor; name/radius/mode/protected survive.
+pub fn Scene.rebind_region(mut s: Scene, expected: u64, object: u64, id: u64,
+                           face: u64, u: f64, v: f64) -> bool {
+    if expected != s.revision() || s.geometry_owner(object) != object { return false }
+    if object >= s.object_count() || id >= s.objects[object].regions.len() { return false }
+    let old = s.objects[object].regions[id].clone()
+    if s.compute_region(object, old.name.clone(), face, u, v, old.radius,
+                        old.mode, old.protected, 1) is .Some(reg) {
+        s.objects[object].regions[id] = move reg
+        s.revision += 1
+        return true
+    }
+    false
+}
+
+// Nearest-point rebinding: finds the closest evaluated face point
+// to the stored anchor. Two distinct faces within 1e-9 of the best
+// distance are ambiguous (mirrored/duplicated surface) and reject
+// unchanged rather than guessing.
+pub fn Scene.rebind_region_nearest(mut s: Scene, expected: u64, object: u64, id: u64) -> bool {
+    if expected != s.revision() || s.geometry_owner(object) != object { return false }
+    if object >= s.object_count() || id >= s.objects[object].regions.len() { return false }
+    let old = s.objects[object].regions[id].clone()
+    let best_face = s.evaluated_face_count(object)
+    let best_dist = 1.0e30
+    let second_dist = 1.0e30
+    let best_point = old.anchor_point
+    for f in 0..s.evaluated_face_count(object) {
+        if s.evaluated_triangle(object, f) is .Some(t) {
+            let c = t.closest_point(old.anchor_point)
+            let d = region_len(c.sub(old.anchor_point))
+            if d < best_dist {
+                second_dist = best_dist
+                best_dist = d
+                best_face = f
+                best_point = c
+            } else if d < second_dist {
+                second_dist = d
+            }
+        }
+    }
+    if best_face >= s.evaluated_face_count(object) { return false }
+    // Ambiguity: a disjoint face equally near the anchor is a
+    // duplicated/mirrored surface; adjacent faces are one surface.
+    if s.generator_face(object, best_face) is .Some(a) {
+        for f in 0..s.evaluated_face_count(object) {
+            if f == best_face { continue }
+            if s.generator_face(object, f) is .Some(b) {
+                let shared = a.a == b.a || a.a == b.b || a.a == b.c
+                    || a.b == b.a || a.b == b.b || a.b == b.c
+                    || a.c == b.a || a.c == b.b || a.c == b.c
+                if shared { continue }
+                if s.evaluated_triangle(object, f) is .Some(t) {
+                    let d = region_len(t.closest_point(old.anchor_point).sub(old.anchor_point))
+                    if d <= best_dist + 0.000000001 { return false }
+                }
+            }
+        }
+    }
+    // Barycentric coordinates of the closest point.
+    if s.evaluated_triangle(object, best_face) is .Some(t) {
+        let e1 = t.b.sub(t.a)
+        let e2 = t.c.sub(t.a)
+        let w = best_point.sub(t.a)
+        let denom = e1.dot(e1) * e2.dot(e2) - e1.dot(e2) * e1.dot(e2)
+        if denom == 0.0 { return false }
+        let u = (w.dot(e1) * e2.dot(e2) - w.dot(e2) * e1.dot(e2)) / denom
+        let v = (w.dot(e2) * e1.dot(e1) - w.dot(e1) * e1.dot(e2)) / denom
+        let cu = u.max(0.0).min(1.0)
+        let cv = v.max(0.0).min(1.0 - cu)
+        return s.rebind_region(expected, object, id, best_face, cu, cv)
+    }
+    false
+}
+
+// Scoped sculpt: displacement direction * strength * region weight,
+// exactly zero on protected-region vertices. Stored as a sculpt
+// stack layer (kind 10), so deform.remove undoes it and evaluated
+// positions, save/open and replay all see the same layer.
+pub fn Scene.sculpt_region(mut s: Scene, expected: u64, object: u64, id: u64,
+                           protected_id: Option<u64>, direction: Vec3,
+                           strength: f64) -> Option<RegionSculptReport> {
+    if expected != s.revision() || s.geometry_owner(object) != object { return .None }
+    if !strength.is_finite() || strength == 0.0 { return .None }
+    let dir = direction.unit() ?? return .None
+    let reg = s.region(object, id) ?? return .None
+    if reg.protected { return .None }
+    let protected_vertices: Vec<u64> = []
+    if protected_id is .Some(pid) {
+        if pid == id { return .None }
+        if s.region(object, pid) is .Some(guard) {
+            protected_vertices = guard.vertices.clone()
+        } else { return .None }
+    }
+    if s.objects[object].subdivision != 0 { return .None }
+    let count = s.evaluated_vertex_count(object)
+    if count == 0 || count > 262144 { return .None }
+    let deltas: Vec<Vec3> = []
+    for i in 0..count { deltas.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 }) }
+    let affected: u64 = 0
+    let max_displacement = 0.0
+    for i in 0..reg.vertices.len() {
+        let vertex = reg.vertices[i]
+        if region_contains(protected_vertices.clone(), vertex) { continue }
+        let amount = strength * reg.weights[i]
+        if amount == 0.0 { continue }
+        deltas[vertex] = dir.scale(amount)
+        affected += 1
+        if amount.abs() > max_displacement { max_displacement = amount.abs() }
+    }
+    if affected == 0 { return .None }
+    // Clearance: smallest Euclidean gap between a displaced vertex
+    // and a protected vertex (0 when no guard was supplied).
+    let clearance: f64 = 0.0
+    if protected_vertices.len() > 0 {
+        clearance = 1.0e30
+        for i in 0..reg.vertices.len() {
+            let vertex = reg.vertices[i]
+            if region_contains(protected_vertices.clone(), vertex) { continue }
+            if reg.weights[i] == 0.0 { continue }
+            if s.evaluated_vertex(object, vertex) is .Some(p) {
+                for j in 0..protected_vertices.len() {
+                    if s.evaluated_vertex(object, protected_vertices[j]) is .Some(q) {
+                        let d = region_len(q.sub(p))
+                        if d < clearance { clearance = d }
+                    }
+                }
+            }
+        }
+        if clearance >= 1.0e29 { clearance = 0.0 }
+    }
+    let entry = s.objects[object].modifiers.len()
+    s.objects[object].modifiers.push(Modifier {
+        deformation: Deformer { origin: reg.anchor_point, axis: dir, rate: strength },
+        twist: false, enabled: true
+    })
+    s.objects[object].fields.push(.None)
+    s.objects[object].modes.push(DeformationMode {
+        kind: 10, direction: dir, amount: 1.0, aux: reg.anchor_point,
+        grid: 0, target: 0
+    })
+    s.objects[object].lattices.push([])
+    s.objects[object].deltas.push(move deltas)
+    s.objects[object].attachments.push([])
+    s.touch_stack(object)
+    .Some(RegionSculptReport {
+        entry: entry, affected: affected,
+        protected_vertices: protected_vertices.len(),
+        max_displacement: max_displacement, clearance: clearance
+    })
+}
