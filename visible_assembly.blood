@@ -1,0 +1,682 @@
+namespace spatial
+
+// Visible posed assembly (Cyclist stage 2, issue #421; general
+// tools, no cyclist-specific shortcut).
+//
+// Stage 1 (#421 proxy ride) and the interaction solver (#414)
+// produced numbers only: joint positions, contact errors, digests.
+// Nothing an agent or a human could look at. This module turns a
+// solved interaction frame into ordinary editable scene geometry:
+//
+//   * `posed_body_parts` builds a visible body from any solved
+//     InteractionFrame (ride, seated reach, gait) as five part
+//     meshes in a fixed order -- shirt, pants, skin, shoes, hair --
+//     tapered segment shells between the solved joints, a head
+//     ellipsoid with a hair cap, hands with fingers curled toward
+//     the grip, shoes on the pedals, and the garment hem as a
+//     flared shell to the measured hem point. Segment radii come
+//     from the authored BodySpec, so a physique revision changes
+//     the visible body, not just the numbers.
+//   * `visible_assembly_build` assembles a ride frame in a Scene:
+//     the editable mechanism (#412) with wheels and crank rotated
+//     by the signed rolling angles, the posed rider translated so
+//     the rear axle is at the origin, authored materials (skin
+//     albedo from the human-look model, #419), and an optional
+//     road strip whose dashes move with travel distance. It
+//     returns every object ID plus the contact measurements, so
+//     the same assembly can be rendered, inspected, edited,
+//     saved and reopened through the public protocol.
+//
+// Coordinates: metres, x forward, y up, z lateral. Forward
+// rolling/pedalling is clockwise about +Z, so wheel and crank
+// angles are negative for forward travel (the convention stage 1
+// established visually; mechanism/interaction now agree).
+//
+// Honest limits: segment shells intersect at joints instead of
+// forming one welded skin; the head is an ellipsoid with a hair
+// cap, not the #402 cage head with eyes/teeth; hands are palm and
+// finger shells, not articulated digits; the garment is a flared
+// shell to the lagged hem point, not cloth simulation; steering
+// moves the grip anchors but the frame/fork mesh is not yet
+// steered as a separate object; no street, traffic or vegetation
+// (stages 3-4). Independent visual review remains open (L6) --
+// rendered frames are evidence for that review, not a substitute.
+
+pub fn visible_assembly_version() -> str { "blood-visible-assembly/1" }
+pub fn visible_assembly_part_count() -> u64 { 5 }
+
+pub fn visible_assembly_part_name(i: u64) -> str {
+    if i == 0 { return "shirt" }
+    if i == 1 { return "pants" }
+    if i == 2 { return "skin" }
+    if i == 3 { return "shoes" }
+    if i == 4 { return "hair" }
+    "unknown"
+}
+
+fn va_v(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+fn va_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn va_dist(a: Vec3, b: Vec3) -> f64 { va_len(a.sub(b)) }
+fn va_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+// Tapered tube shell between two points appended to `mesh`
+// (same construction as the body segment shells, #413).
+fn va_tube(mut mesh: Mesh, a: Vec3, b: Vec3, ra: f64, rb: f64,
+    radial: u64) -> bool {
+    let axis = b.sub(a)
+    let len = va_len(axis)
+    if !(len > 0.000001) || radial < 3 || radial > 32 { return false }
+    if !(ra > 0.0) || !(rb > 0.0) { return false }
+    let dir = axis.scale(1.0 / len)
+    let seed = va_v(0.0, 0.0, 1.0)
+    if dir.dot(seed).abs() > 0.9 { seed = va_v(1.0, 0.0, 0.0) }
+    let u = dir.cross(seed)
+    let ul = va_len(u)
+    if !(ul > 0.000001) { return false }
+    let u = u.scale(1.0 / ul)
+    let v = dir.cross(u)
+    let base = mesh.vertex_count()
+    for ring in 0..3 {
+        let t = ring.to_f64() * 0.5
+        let center = a.add(axis.scale(t))
+        let radius = ra + (rb - ra) * t
+        let bulge = 1.0 + 0.12 * (1.0 - (2.0 * t - 1.0) * (2.0 * t - 1.0))
+        for i in 0..radial {
+            let ang = std.f64.TAU * i.to_f64() / radial.to_f64()
+            let off = u.scale(ang.cos()).add(v.scale(ang.sin()))
+                .scale(radius * bulge)
+            mesh.add_vertex(center.add(off))
+        }
+    }
+    for ring in 0..2 {
+        for i in 0..radial {
+            let n = (i + 1) % radial
+            let a0 = base + ring * radial + i
+            let a1 = base + ring * radial + n
+            let b0 = base + (ring + 1) * radial + i
+            let b1 = base + (ring + 1) * radial + n
+            if mesh.add_face(Face { a: a0, b: b1, c: b0 }).is_none() {
+                return false
+            }
+            if mesh.add_face(Face { a: a0, b: a1, c: b1 }).is_none() {
+                return false
+            }
+        }
+    }
+    let cap_a = mesh.add_vertex(a.sub(dir.scale(ra * 0.6)))
+    let cap_b = mesh.add_vertex(b.add(dir.scale(rb * 0.6)))
+    for i in 0..radial {
+        let n = (i + 1) % radial
+        if mesh.add_face(Face { a: cap_a, b: base + n, c: base + i })
+            .is_none() { return false }
+        let top = base + 2 * radial
+        if mesh.add_face(Face { a: cap_b, b: top + i, c: top + n })
+            .is_none() { return false }
+    }
+    true
+}
+
+// Axis-aligned ellipsoid shell (head / hair cap), closed manifold
+// with single pole vertices.
+fn va_ellipsoid(mut mesh: Mesh, center: Vec3, rx: f64, ry: f64,
+    rz: f64, radial: u64, rings: u64) -> bool {
+    if radial < 4 || rings < 2 { return false }
+    if !(rx > 0.0) || !(ry > 0.0) || !(rz > 0.0) { return false }
+    let top = mesh.add_vertex(va_v(center.x, center.y + ry, center.z))
+    let base = mesh.vertex_count()
+    for ring in 1..rings {
+        let phi = std.f64.PI * ring.to_f64() / rings.to_f64()
+        for i in 0..radial {
+            let ang = std.f64.TAU * i.to_f64() / radial.to_f64()
+            mesh.add_vertex(va_v(
+                center.x + rx * phi.sin() * ang.cos(),
+                center.y + ry * phi.cos(),
+                center.z + rz * phi.sin() * ang.sin()))
+        }
+    }
+    let bottom = mesh.add_vertex(va_v(center.x, center.y - ry, center.z))
+    for i in 0..radial {
+        let n = (i + 1) % radial
+        if mesh.add_face(Face { a: top, b: base + n, c: base + i })
+            .is_none() { return false }
+        let last = base + (rings - 2) * radial
+        if mesh.add_face(Face { a: last + i, b: last + n, c: bottom })
+            .is_none() { return false }
+    }
+    for ring in 0..rings - 2 {
+        for i in 0..radial {
+            let n = (i + 1) % radial
+            let a0 = base + ring * radial + i
+            let a1 = base + ring * radial + n
+            let b0 = base + (ring + 1) * radial + i
+            let b1 = base + (ring + 1) * radial + n
+            if mesh.add_face(Face { a: a0, b: b1, c: b0 }).is_none() {
+                return false
+            }
+            if mesh.add_face(Face { a: a0, b: a1, c: b1 }).is_none() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Head centre for a solved frame: above the chest along the
+/// torso direction, so the head follows the authored lean instead
+/// of floating upright over a leaned torso.
+pub fn posed_head_center(body: BodySpec, frame: InteractionFrame) -> Vec3 {
+    let torso = frame.chest.sub(frame.pelvis)
+    let len = va_len(torso)
+    let dir = va_v(0.0, 1.0, 0.0)
+    if len > 0.000001 { dir = torso.scale(1.0 / len) }
+    let head = body_head_height(body)
+    frame.chest.add(dir.scale(head * 0.78))
+}
+
+/// Visible body part meshes for one solved frame, in the fixed
+/// part order (shirt, pants, skin, shoes, hair). `offset` is
+/// subtracted from every joint first, so a ride frame can be
+/// assembled at the origin while its measurements stay in world
+/// coordinates. None on an invalid body, radial count, or
+/// non-finite joint.
+pub fn posed_body_parts(body: BodySpec, frame: InteractionFrame,
+    offset: Vec3, radial: u64) -> Option<Vec<Mesh>> {
+    if !body_spec_valid(body) || radial < 6 || radial > 24 {
+        return .None
+    }
+    if !va_finite(offset) || !va_finite(frame.pelvis)
+        || !va_finite(frame.chest) || !va_finite(frame.foot_l)
+        || !va_finite(frame.foot_r) || !va_finite(frame.hand_l)
+        || !va_finite(frame.hand_r) {
+        return .None
+    }
+    let pelvis = frame.pelvis.sub(offset)
+    let chest = frame.chest.sub(offset)
+    let hip_l = frame.hip_l.sub(offset)
+    let hip_r = frame.hip_r.sub(offset)
+    let knee_l = frame.knee_l.sub(offset)
+    let knee_r = frame.knee_r.sub(offset)
+    let foot_l = frame.foot_l.sub(offset)
+    let foot_r = frame.foot_r.sub(offset)
+    let shoulder_l = frame.shoulder_l.sub(offset)
+    let shoulder_r = frame.shoulder_r.sub(offset)
+    let elbow_l = frame.elbow_l.sub(offset)
+    let elbow_r = frame.elbow_r.sub(offset)
+    let hand_l = frame.hand_l.sub(offset)
+    let hand_r = frame.hand_r.sub(offset)
+    let hem = frame.garment_hem.sub(offset)
+    let head_center = posed_head_center(body, frame).sub(offset)
+    let head = body_head_height(body)
+    let r = body.limb_radius
+
+    let shirt = Mesh.new()
+    let pants = Mesh.new()
+    let skin = Mesh.new()
+    let shoes = Mesh.new()
+    let hair = Mesh.new()
+
+    // Shirt: torso, shoulder bar, upper arms.
+    if !va_tube(mut shirt, pelvis, chest,
+        body.hip_width * 0.44, body.shoulder_width * 0.40, radial) {
+        return .None
+    }
+    // Flattened chest volume: width across shoulders, shallow
+    // front-to-back, so the torso reads as a body not a barrel.
+    let chest_mid = pelvis.add(chest.sub(pelvis).scale(0.72))
+    if !va_ellipsoid(mut shirt, chest_mid, body.torso_depth * 0.62,
+        body.torso_depth * 0.95, body.shoulder_width * 0.44,
+        radial, 7) { return .None }
+    let pelvis_mid = pelvis.add(chest.sub(pelvis).scale(0.08))
+    if !va_ellipsoid(mut pants, pelvis_mid, body.torso_depth * 0.58,
+        body.torso_depth * 0.72, body.hip_width * 0.52,
+        radial, 7) { return .None }
+    if !va_tube(mut shirt, shoulder_l, shoulder_r, r * 1.25, r * 1.25,
+        radial) { return .None }
+    if !va_tube(mut shirt, shoulder_l, elbow_l, r * 1.2, r * 0.9,
+        radial) { return .None }
+    if !va_tube(mut shirt, shoulder_r, elbow_r, r * 1.2, r * 0.9,
+        radial) { return .None }
+
+    // Pants: hip bar, thighs, garment shell to the measured hem.
+    if !va_tube(mut pants, hip_l, hip_r, r * 1.35, r * 1.35, radial) {
+        return .None
+    }
+    if !va_tube(mut pants, hip_l, knee_l, r * 1.45, r * 0.95, radial) {
+        return .None
+    }
+    if !va_tube(mut pants, hip_r, knee_r, r * 1.45, r * 0.95, radial) {
+        return .None
+    }
+    // No garment cone to the hem point: rendered frames showed it
+    // as a cloak covering seat and rear wheel. The hem stays a
+    // measured diagnostic; clothing follows the legs instead.
+    let _hem_measured = va_dist(pelvis, hem)
+
+    // Skin: neck, head, forearms, hands with curled fingers, shins.
+    let neck_base = chest.add(head_center.sub(chest).scale(0.35))
+    if !va_tube(mut skin, neck_base,
+        head_center.sub(va_v(0.0, head * 0.28, 0.0)),
+        r * 0.85, r * 0.8, radial) { return .None }
+    if !va_ellipsoid(mut skin, head_center,
+        head * 0.42, head * 0.5, head * 0.37, radial, 7) {
+        return .None
+    }
+    // Face (forward is +x): nose, ears in skin; eyes, brows and
+    // mouth in the dark hair part so they read at render size.
+    if !va_tube(mut skin,
+        head_center.add(va_v(head * 0.36, head * 0.02, 0.0)),
+        head_center.add(va_v(head * 0.52, -head * 0.10, 0.0)),
+        r * 0.28, r * 0.20, 6) { return .None }
+    for side in 0..2 {
+        let zsign = if side == 0 { -1.0 } else { 1.0 }
+        if !va_ellipsoid(mut skin,
+            head_center.add(va_v(-head * 0.02, 0.0,
+                zsign * head * 0.37)),
+            head * 0.10, head * 0.14, head * 0.05, 6, 5) {
+            return .None
+        }
+        if !va_ellipsoid(mut hair,
+            head_center.add(va_v(head * 0.38, head * 0.08,
+                zsign * head * 0.17)),
+            head * 0.055, head * 0.07, head * 0.055, 6, 5) {
+            return .None
+        }
+        if !va_tube(mut hair,
+            head_center.add(va_v(head * 0.40, head * 0.20,
+                zsign * head * 0.08)),
+            head_center.add(va_v(head * 0.38, head * 0.21,
+                zsign * head * 0.26)),
+            r * 0.10, r * 0.10, 6) { return .None }
+    }
+    if !va_tube(mut hair,
+        head_center.add(va_v(head * 0.40, -head * 0.28, -head * 0.12)),
+        head_center.add(va_v(head * 0.40, -head * 0.28, head * 0.12)),
+        r * 0.09, r * 0.09, 6) { return .None }
+    let hands: Vec<Vec3> = [hand_l, hand_r]
+    let elbows: Vec<Vec3> = [elbow_l, elbow_r]
+    let knees: Vec<Vec3> = [knee_l, knee_r]
+    let feet: Vec<Vec3> = [foot_l, foot_r]
+    for side in 0..2 {
+        if !va_tube(mut skin, elbows[side], hands[side],
+            r * 0.85, r * 0.55, radial) { return .None }
+        // Palm wrapping the grip: flattened ellipsoid over the
+        // bar, four fingers curling down and back under it, thumb
+        // on the near side.
+        let palm = hands[side].add(va_v(0.02, 0.015, 0.0))
+        if !va_ellipsoid(mut skin, palm, 0.055 * body.hand_scale,
+            0.032 * body.hand_scale, 0.045 * body.hand_scale,
+            radial, 6) { return .None }
+        for f in 0..4 {
+            let spread = (f.to_f64() - 1.5) * 0.021 * body.hand_scale
+            let start = palm.add(va_v(0.045, -0.01, spread))
+            let mid = start.add(va_v(0.01, -0.055 * body.hand_scale, 0.0))
+            let end = mid.add(va_v(-0.045, -0.02 * body.hand_scale, 0.0))
+            if !va_tube(mut skin, start, mid, r * 0.16, r * 0.14, 6) {
+                return .None
+            }
+            if !va_tube(mut skin, mid, end, r * 0.14, r * 0.11, 6) {
+                return .None
+            }
+        }
+        let thumb_z = if side == 0 { 0.04 } else { -0.04 }
+        if !va_tube(mut skin,
+            palm.add(va_v(-0.02, 0.0, thumb_z * body.hand_scale)),
+            palm.add(va_v(0.035, -0.035, thumb_z * 0.4 * body.hand_scale)),
+            r * 0.18, r * 0.13, 6) { return .None }
+        // Trouser leg to the ankle (skin shins read as bare legs
+        // under a skirt in the first render).
+        if !va_tube(mut pants, knees[side],
+            feet[side].add(va_v(0.0, 0.06, 0.0)),
+            r * 0.92, r * 0.58, radial) { return .None }
+        // Shoe: sole slab on the pedal, heel, tapered toe cap.
+        let heel = feet[side].add(va_v(-0.085 * body.foot_scale, 0.035, 0.0))
+        let toe = feet[side].add(va_v(0.165 * body.foot_scale, 0.025, 0.0))
+        if !va_tube(mut shoes, heel, toe, r * 0.66, r * 0.46, radial) {
+            return .None
+        }
+        if !va_ellipsoid(mut shoes,
+            feet[side].add(va_v(0.03, 0.012, 0.0)),
+            0.14 * body.foot_scale, 0.018, 0.045 * body.foot_scale,
+            radial, 5) { return .None }
+    }
+
+    // Hair cap: shifted back so the face stays exposed.
+    let hair_center = head_center.add(va_v(-head * 0.13, head * 0.16, 0.0))
+    if !va_ellipsoid(mut hair, hair_center,
+        head * 0.43, head * 0.48, head * 0.39, radial, 7) {
+        return .None
+    }
+
+    let parts: Vec<Mesh> = []
+    parts.push(move shirt)
+    parts.push(move pants)
+    parts.push(move skin)
+    parts.push(move shoes)
+    parts.push(move hair)
+    .Some(parts)
+}
+
+pub struct VisibleAssemblyReport {
+    pub object_ids: Vec<u64>
+    pub mechanism_ids: Vec<u64>
+    pub rider_ids: Vec<u64>
+    pub ground_ids: Vec<u64>
+    pub frame: u64
+    pub time_s: f64
+    pub distance_m: f64
+    pub wheel_angle_rad: f64
+    pub crank_angle_rad: f64
+    pub pedal_slip_m: f64
+    pub grip_drift_m: f64
+    pub reach_residual_m: f64
+    pub reach_failures: u64
+    pub joint_violation_deg: f64
+    pub penetration_m: f64
+    pub vertex_count: u64
+    pub face_count: u64
+    pub bounds_min: Vec3
+    pub bounds_max: Vec3
+    pub head_center: Vec3
+    pub pelvis: Vec3
+    pub digest: u64
+}
+
+fn va_identity(origin: Vec3) -> Transform {
+    Transform {
+        x: va_v(1.0, 0.0, 0.0), y: va_v(0.0, 1.0, 0.0),
+        z: va_v(0.0, 0.0, 1.0), origin: origin }
+}
+
+fn va_rot_z(origin: Vec3, angle: f64) -> Transform {
+    let c = angle.cos()
+    let s = angle.sin()
+    Transform {
+        x: va_v(c, s, 0.0), y: va_v(0.0 - s, c, 0.0),
+        z: va_v(0.0, 0.0, 1.0), origin: origin }
+}
+
+fn va_material(base: Vec3, roughness: f64, metallic: f64) -> Material {
+    Material { base: base, roughness: roughness,
+        metallic: metallic, emission: va_v(0.0, 0.0, 0.0) }
+}
+
+fn va_digest(values: Vec<f64>) -> u64 {
+    let hash: u64 = 1469598103934665603
+    for i in 0..values.len() {
+        let q = (values[i] * 1000000.0).round()
+        let bits = if q >= 0.0 { q.to_u64() * 2 }
+            else { (0.0 - q).to_u64() * 2 + 1 }
+        hash = (hash ^ bits).wrapping_mul(1099511628211u64)
+    }
+    hash
+}
+
+/// Assemble one ride frame as visible editable scene objects.
+/// Ride scenarios only (0 flat, 1 turn, 2 bump): the mechanism is
+/// part of the assembly. The rider is translated by the frame's
+/// travel distance so the rear axle sits at the origin; contact
+/// measurements in the report are the solver's world-space values.
+/// Empty locks select the scenario defaults. Materials are created
+/// in the scene and assigned per part; every object stays an
+/// ordinary editable mesh. None on invalid spec/locks/frame/radial
+/// -- and nothing is added to the scene in that case, because all
+/// validation and mesh building happens before the first add.
+pub fn visible_assembly_build(mut s: Scene, spec: InteractionSpec,
+    locks: Vec<ContactLock>, frame_index: u64, radial: u64,
+    include_ground: bool) -> Option<VisibleAssemblyReport> {
+    if spec.scenario > 2 || !spec.valid() { return .None }
+    let effective = locks.clone()
+    if effective.len() == 0 { effective = interaction_default_locks(spec) }
+    let frame = interaction_frame(spec, effective, frame_index) ?? return .None
+    let offset = va_v(frame.distance_m, 0.0, 0.0)
+    let parts = posed_body_parts(spec.body, frame, offset, radial)
+        ?? return .None
+    // Signed rolling angles: forward travel is clockwise about +Z.
+    let ratio = mechanism_drive_ratio(spec.mechanism, spec.gear)
+        ?? return .None
+    let wheel_angle = 0.0 - frame.distance_m / spec.mechanism.wheel_radius_m
+    let crank_angle = spec.crank_phase_rad + wheel_angle / ratio
+    let anchors = mechanism_anchors(spec.mechanism)
+
+    // Materials first (skin albedo from the human-look model).
+    let skin_albedo = human_skin_albedo(human_look_default())
+    let material_specs: Vec<Material> = [
+        va_material(va_v(0.02, 0.42, 0.58), 0.85, 0.0),   // shirt
+        va_material(va_v(0.11, 0.12, 0.20), 0.9, 0.0),    // pants
+        va_material(skin_albedo, 0.65, 0.0),              // skin
+        va_material(va_v(0.9, 0.85, 0.8), 0.8, 0.0),      // shoes
+        va_material(va_v(0.09, 0.05, 0.03), 0.75, 0.0),   // hair
+        va_material(va_v(0.72, 0.07, 0.07), 0.38, 0.08),  // frame (paint)
+        va_material(va_v(0.12, 0.12, 0.13), 0.7, 0.2),    // wheels
+        va_material(va_v(0.7, 0.72, 0.75), 0.3, 0.9),     // crank
+        va_material(va_v(0.15, 0.15, 0.17), 0.95, 0.0),   // road
+        va_material(va_v(0.14, 0.30, 0.14), 1.0, 0.0),    // verge
+        va_material(va_v(0.9, 0.9, 0.85), 0.8, 0.0),      // dashes
+        va_material(va_v(0.42, 0.41, 0.38), 0.95, 0.0),   // sidewalk
+        va_material(va_v(0.20, 0.25, 0.34), 0.9, 0.0),    // buildings
+        va_material(va_v(0.05, 0.15, 0.06), 1.0, 0.0),    // hedge
+        va_material(va_v(0.10, 0.14, 0.20), 0.35, 0.1),   // windows
+    ]
+    let material_ids: Vec<u64> = []
+    for i in 0..material_specs.len() {
+        if s.add_material(material_specs[i]) is .Some(id) {
+            material_ids.push(id)
+        } else { return .None }
+    }
+
+    // Mechanism, then rotate wheels/crank to the frame.
+    let mechanism_ids = mechanism_build_scene(mut s, spec.mechanism,
+        spec.mechanism_kind) ?? return .None
+    let wheel_origins: Vec<Vec3> = []
+    if spec.mechanism_kind == 1 {
+        wheel_origins.push(va_v(anchors.rear_axle.x, anchors.rear_axle.y, -0.38))
+        wheel_origins.push(va_v(anchors.rear_axle.x, anchors.rear_axle.y, 0.38))
+    } else {
+        wheel_origins.push(anchors.rear_axle)
+    }
+    wheel_origins.push(anchors.front_axle)
+    for i in 0..wheel_origins.len() {
+        let id = mechanism_ids[1 + i]
+        if !s.set_local(id, va_rot_z(wheel_origins[i], wheel_angle)) {
+            return .None
+        }
+        if !s.assign_material(id, material_ids[6]) { return .None }
+    }
+    if !s.assign_material(mechanism_ids[0], material_ids[5]) {
+        return .None
+    }
+    let crank_id = mechanism_ids[mechanism_ids.len() - 1]
+    if !s.set_local(crank_id, va_rot_z(anchors.bottom_bracket, crank_angle)) {
+        return .None
+    }
+    if !s.assign_material(crank_id, material_ids[7]) { return .None }
+
+    // Rider parts.
+    // Parts pop in reverse order (hair first); IDs are collected
+    // then reversed back into documented part order.
+    let rider_ids_reversed: Vec<u64> = []
+    let part_count = parts.len()
+    for i in 0..part_count {
+        let part = parts.pop() ?? return .None
+        if s.add(move part, va_identity(va_v(0.0, 0.0, 0.0)), .None)
+            is .Some(id) {
+            rider_ids_reversed.push(id)
+            if !s.assign_material(id, material_ids[part_count - 1 - i]) {
+                return .None
+            }
+        } else { return .None }
+    }
+    let rider_ids: Vec<u64> = []
+    for i in 0..rider_ids_reversed.len() {
+        rider_ids.push(rider_ids_reversed[rider_ids_reversed.len() - 1 - i])
+    }
+
+    // Road strip: dashes shifted by travel so the world moves
+    // past the rider between frames.
+    let ground_ids: Vec<u64> = []
+    if include_ground {
+        let cx = spec.mechanism.wheelbase_m * 0.5
+        if Mesh.box(9.0, 0.05, 9.0) is .Some(verge) {
+            if s.add(move verge, va_identity(va_v(cx, -0.055, 0.0)), .None)
+                is .Some(id) {
+                ground_ids.push(id)
+                if !s.assign_material(id, material_ids[9]) { return .None }
+            } else { return .None }
+        } else { return .None }
+        if Mesh.box(9.0, 0.05, 3.4) is .Some(road) {
+            if s.add(move road, va_identity(va_v(cx, -0.025, 0.0)), .None)
+                is .Some(id) {
+                ground_ids.push(id)
+                if !s.assign_material(id, material_ids[8]) { return .None }
+            } else { return .None }
+        } else { return .None }
+        // Street context behind the rider: sidewalk, hedge row
+        // and muted building masses, so frames read as a street
+        // rather than a road strip in empty sky. Set dressing
+        // only; subject bounds exclude ground objects.
+        if Mesh.box(9.0, 0.09, 1.1) is .Some(walk) {
+            if s.add(move walk, va_identity(va_v(cx, 0.0, -2.25)), .None)
+                is .Some(id) {
+                ground_ids.push(id)
+                if !s.assign_material(id, material_ids[11]) { return .None }
+            } else { return .None }
+        } else { return .None }
+        for i in 0..6 {
+            let hedge = Mesh.new()
+            let hx = cx + (i.to_f64() - 2.5) * 1.45
+            if !va_ellipsoid(mut hedge, va_v(hx, 0.38, -2.85),
+                0.72, 0.38, 0.42, 10, 6) { return .None }
+            if s.add(move hedge, va_identity(va_v(0.0, 0.0, 0.0)), .None)
+                is .Some(id) {
+                ground_ids.push(id)
+                if !s.assign_material(id, material_ids[13]) { return .None }
+            } else { return .None }
+        }
+        let heights: Vec<f64> = [2.6, 3.8, 3.1, 4.4, 2.9]
+        for i in 0..5 {
+            let h = heights[i]
+            if Mesh.box(1.55, h, 0.8) is .Some(block) {
+                let origin = va_v(cx + (i.to_f64() - 2.0) * 1.75,
+                    h * 0.5, -3.9)
+                if s.add(move block, va_identity(origin), .None)
+                    is .Some(id) {
+                    ground_ids.push(id)
+                    if !s.assign_material(id, material_ids[12]) {
+                        return .None
+                    }
+                } else { return .None }
+            } else { return .None }
+        }
+        // Window strips on the building fronts.
+        for i in 0..5 {
+            let h = heights[i]
+            for row in 0..3 {
+                let wy = 0.7 + row.to_f64() * 0.85
+                if wy < h - 0.35 {
+                    if Mesh.box(1.15, 0.42, 0.04) is .Some(win) {
+                        let origin = va_v(
+                            cx + (i.to_f64() - 2.0) * 1.75, wy, -3.48)
+                        if s.add(move win, va_identity(origin), .None)
+                            is .Some(id) {
+                            ground_ids.push(id)
+                            if !s.assign_material(id, material_ids[14]) {
+                                return .None
+                            }
+                        } else { return .None }
+                    } else { return .None }
+                }
+            }
+        }
+        let shift = 0.0 - (frame.distance_m % 1.5)
+        for i in 0..7 {
+            for side in 0..2 {
+                let z = if side == 0 { -0.85 } else { 0.85 }
+                if Mesh.box(0.7, 0.012, 0.09) is .Some(dash) {
+                    let origin = va_v(cx + shift + (i.to_f64() - 3.0) * 1.5,
+                        0.006, z)
+                    if s.add(move dash, va_identity(origin), .None)
+                        is .Some(id) {
+                        ground_ids.push(id)
+                        if !s.assign_material(id, material_ids[10]) {
+                            return .None
+                        }
+                    } else { return .None }
+                } else { return .None }
+            }
+        }
+    }
+
+    // Bounds and counts over mechanism + rider (ground excluded:
+    // it is set dressing, not the subject).
+    let subject_ids: Vec<u64> = []
+    for i in 0..mechanism_ids.len() { subject_ids.push(mechanism_ids[i]) }
+    for i in 0..rider_ids.len() { subject_ids.push(rider_ids[i]) }
+    let lo = va_v(1.0e18, 1.0e18, 1.0e18)
+    let hi = va_v(-1.0e18, -1.0e18, -1.0e18)
+    let vertex_count: u64 = 0
+    let face_count: u64 = 0
+    for i in 0..subject_ids.len() {
+        vertex_count += s.evaluated_vertex_count(subject_ids[i])
+        face_count += s.evaluated_face_count(subject_ids[i])
+        if s.bounds(subject_ids[i]) is .Some(b) {
+            lo = va_v(lo.x.min(b.min.x), lo.y.min(b.min.y), lo.z.min(b.min.z))
+            hi = va_v(hi.x.max(b.max.x), hi.y.max(b.max.y), hi.z.max(b.max.z))
+        } else { return .None }
+    }
+    let object_ids: Vec<u64> = []
+    for i in 0..subject_ids.len() { object_ids.push(subject_ids[i]) }
+    for i in 0..ground_ids.len() { object_ids.push(ground_ids[i]) }
+    let head_center = posed_head_center(spec.body, frame).sub(offset)
+    let pelvis = frame.pelvis.sub(offset)
+    let digest = va_digest([
+        frame_index.to_f64(), frame.distance_m, wheel_angle, crank_angle,
+        frame.pedal_slip_m, frame.grip_drift_m, lo.x, lo.y, lo.z,
+        hi.x, hi.y, hi.z, vertex_count.to_f64(), face_count.to_f64(),
+        head_center.x, head_center.y, pelvis.x, pelvis.y,
+    ])
+    .Some(VisibleAssemblyReport {
+        object_ids: object_ids
+        mechanism_ids: mechanism_ids
+        rider_ids: rider_ids
+        ground_ids: ground_ids
+        frame: frame_index
+        time_s: frame.time_s
+        distance_m: frame.distance_m
+        wheel_angle_rad: wheel_angle
+        crank_angle_rad: crank_angle
+        pedal_slip_m: frame.pedal_slip_m
+        grip_drift_m: frame.grip_drift_m
+        reach_residual_m: frame.reach_residual_m
+        reach_failures: frame.reach_failures
+        joint_violation_deg: frame.joint_violation_deg
+        penetration_m: frame.penetration_m
+        vertex_count: vertex_count
+        face_count: face_count
+        bounds_min: lo
+        bounds_max: hi
+        head_center: head_center
+        pelvis: pelvis
+        digest: digest
+    })
+}
+
+pub fn visible_assembly_smoke() -> bool {
+    if visible_assembly_version() != "blood-visible-assembly/1" {
+        return false
+    }
+    let spec = interaction_default_spec(0)
+    let s = Scene.new()
+    if visible_assembly_build(mut s, spec, [], 24, 12, true)
+        is .Some(report) {
+        if report.rider_ids.len() != visible_assembly_part_count() { return false }
+        if report.mechanism_ids.len() != 4 { return false }
+        if report.pedal_slip_m > 0.000001 { return false }
+        if report.grip_drift_m > 0.000001 { return false }
+        if report.wheel_angle_rad >= 0.0 { return false }
+        if report.bounds_max.y < 1.4 { return false }
+        if report.face_count == 0 { return false }
+    } else { return false }
+    true
+}
