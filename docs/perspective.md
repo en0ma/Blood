@@ -167,3 +167,4 @@ smoke exits 193 and 246 wire the native and protocol surfaces.
 - No rendered-fixture visual review or dedicated-hardware timing
   yet (#169/#172 evidence remains open).
 
+
