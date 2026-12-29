@@ -778,3 +778,19 @@ array). `ride.frame` evaluates one frame, `ride.sequence` the
 whole span; both read-only, defaulting to the stage-1 dimensions
 (15 s, 24 fps, 360 frames) with every dimension overridable.
 Full contract and limits: `docs/proxy-ride.md`.
+
+### Cyclist stage-2 visible assembly (visible_assembly.blood, #421)
+
+`blood-visible-assembly/1` turns a solved interaction frame into
+visible editable geometry — general tools, no cyclist shortcut.
+`interaction.posed` (read-only) previews the posed rider part
+meshes (shirt/pants/skin/shoes/hair counts, head/pelvis, contact
+measurements, signed wheel/crank angles) without touching the
+scene. `interaction.assemble` (mutating, revision-guarded)
+builds the ride assembly in the scene: mechanism with wheels and
+crank rotated to the frame, posed rider parts with authored
+materials, optional road strip; returns object IDs, bounds,
+counts, contact measurements and digest, rear axle at origin.
+Forward pedalling is clockwise about +Z (negative angles), the
+convention mechanism/interaction/proxy-ride now share. Full
+contract and limits: `docs/visible-assembly.md`.
