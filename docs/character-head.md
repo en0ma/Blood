@@ -78,3 +78,4 @@ view measurements), `head.inspect`, `head.expression`
 - No independent visual review against an unfamiliar brief yet;
   scripted tests here cannot establish original character
   creation. That acceptance item stays open.
+
