@@ -1,0 +1,447 @@
+namespace spatial
+
+// M05 evaluation depth (#108), slice 3: partial (targeted)
+// evaluation and measured derived-cache accounting, supplying
+// #396 with evaluated identity it can bind observations to.
+//
+// Partial evaluation evaluates only the dependency closure of the
+// requested targets. It is transactional like evaluate_scene: a
+// stale revision, non-finite time, empty/oversized/unknown target
+// list, dependency cycle, missing producer, invalid light/camera/
+// environment/object or failed rebuild returns .None with the live
+// scene bit-identical (stamps and counters included).
+//
+// Implementation note, stated plainly: the staged pass reuses the
+// proven incremental evaluator, then restores stamps and evaluation
+// counters for every node outside the closure before committing.
+// Observable semantics are therefore exact -- outside nodes stay
+// dirty, keep their counters, and recompute on the next full or
+// partial pass that includes them; derived geometry for an outside
+// dirty generator may refresh in the staged copy, but its stamp is
+// not recorded, so invalidation is never lost or double-counted.
+
+pub fn evaluation3_version() -> str { "m05-evaluation/3" }
+
+pub fn evaluation_partial_max_targets() -> u64 { 64 }
+
+@derive(Copy)
+pub struct EvalTarget {
+    pub kind: u64
+    pub id: u64
+}
+
+/// Measured derived-cache accounting: exact record counts read from
+/// the cached structures themselves (not estimates of counts), plus
+/// a byte total at documented fixed per-record sizes. A cold cache
+/// reports zeros; presence flags say which caches are warm.
+@derive(Copy)
+pub struct EvalCacheAccounting {
+    pub geometry_warm: bool
+    pub hierarchy_warm: bool
+    pub query_warm: bool
+    pub geometry_faces: u64
+    pub geometry_nodes: u64
+    pub geometry_indices: u64
+    pub hierarchy_nodes: u64
+    pub hierarchy_accelerations: u64
+    pub hierarchy_placements: u64
+    pub query_faces: u64
+    pub query_nodes: u64
+    pub records: u64
+    pub bytes: u64
+}
+
+pub fn Scene.cache_accounting(s: Scene) -> EvalCacheAccounting {
+    let geometry_faces: u64 = 0
+    let geometry_nodes: u64 = 0
+    let geometry_indices: u64 = 0
+    if s.cached_bvh is .Some(bvh) {
+        geometry_faces = bvh.faces.len()
+        geometry_nodes = bvh.nodes.len()
+        geometry_indices = bvh.indices.len()
+    }
+    let hierarchy_nodes: u64 = 0
+    let hierarchy_accelerations: u64 = 0
+    let hierarchy_placements: u64 = 0
+    if s.cached_tlas is .Some(tree) {
+        hierarchy_nodes = tree.nodes.len()
+        hierarchy_accelerations = tree.accelerations.len()
+        hierarchy_placements = tree.placements.len()
+    }
+    let query_faces: u64 = 0
+    let query_nodes: u64 = 0
+    if s.cached_query is .Some(index) {
+        query_faces = index.face_count()
+        query_nodes = index.node_count()
+    }
+    let records = geometry_faces + geometry_nodes + geometry_indices
+        + hierarchy_nodes + hierarchy_accelerations + hierarchy_placements
+        + query_faces + query_nodes
+    // Per-record byte sizes match the frame estimate in
+    // evaluation2.blood so frame and accounting totals reconcile.
+    let bytes = geometry_faces * 64 + geometry_nodes * 64
+        + geometry_indices * 8 + hierarchy_nodes * 64
+        + hierarchy_accelerations * 128 + hierarchy_placements * 64
+        + query_faces * 96 + query_nodes * 64
+    EvalCacheAccounting {
+        geometry_warm: s.cached_bvh.is_some()
+        hierarchy_warm: s.cached_tlas.is_some()
+        query_warm: s.cached_query.is_some()
+        geometry_faces: geometry_faces
+        geometry_nodes: geometry_nodes
+        geometry_indices: geometry_indices
+        hierarchy_nodes: hierarchy_nodes
+        hierarchy_accelerations: hierarchy_accelerations
+        hierarchy_placements: hierarchy_placements
+        query_faces: query_faces
+        query_nodes: query_nodes
+        records: records
+        bytes: bytes
+    }
+}
+
+pub struct EvalPartialOutcome {
+    pub version: str
+    pub generation: u64
+    pub revision: u64
+    pub geometry_revision: u64
+    pub placement_revision: u64
+    pub time: f64
+    pub seed: u64
+    pub digest: u64
+    pub project_identity: str
+    pub active_camera: Option<u64>
+    pub targets: u64
+    pub required_nodes: Vec<u64>
+    pub evaluated_nodes: Vec<u64>
+    pub required: u64
+    pub evaluated: u64
+    pub skipped_required: u64
+    pub outside_dirty: u64
+    pub objects_evaluated: u64
+    pub lights_evaluated: u64
+    pub cameras_evaluated: u64
+    pub environment_evaluated: u64
+    pub entries: Vec<EvalFrameEntry>
+    pub cache: EvalCacheAccounting
+}
+
+fn ev3_mix(acc: u64, value: u64) -> u64 {
+    let x = acc.wrapping_add(value.wrapping_add(2654435769u64))
+    x.wrapping_mul(1099511628211u64)
+}
+
+/// Evaluate only the dependency closure of `targets` at `time`.
+/// Targets are (kind, id) pairs, kinds 0..8 as in
+/// Scene.evaluation_node_index; duplicates collapse. Bounded to
+/// evaluation_partial_max_targets() distinct targets.
+pub fn Scene.evaluate_partial(
+    mut s: Scene, expected: u64, time: f64, seed: u64,
+    targets: Vec<EvalTarget>
+) -> Option<EvalPartialOutcome> {
+    if expected != s.revision || !time.is_finite() { return .None }
+    if targets.len() == 0 || targets.len() > evaluation_partial_max_targets() {
+        return .None
+    }
+    if s.evaluation_missing_producers() > 0 { return .None }
+    let graph = s.evaluation_graph()
+    if graph.cycle.len() > 0 { return .None }
+    // Resolve and dedupe targets; unknown targets reject atomically.
+    let target_nodes: Vec<u64> = []
+    for i in 0..targets.len() {
+        if s.evaluation_node_index(targets[i].kind, targets[i].id) is .Some(node) {
+            let seen = false
+            for j in 0..target_nodes.len() {
+                if target_nodes[j] == node { seen = true }
+            }
+            if !seen { target_nodes.push(node) }
+        } else { return .None }
+    }
+    // Dependency closure of the targets.
+    let required: Vec<bool> = []
+    for i in 0..graph.nodes.len() { required.push(false) }
+    for i in 0..target_nodes.len() { required[target_nodes[i]] = true }
+    let changed = true
+    for pass in 0..graph.nodes.len() + 1 {
+        if !changed { break }
+        changed = false
+        for i in 0..graph.nodes.len() {
+            if !required[i] { continue }
+            for j in 0..graph.nodes[i].dependencies.len() {
+                let dep = graph.nodes[i].dependencies[j]
+                if !required[dep] {
+                    required[dep] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    // Dirty set exactly as evaluate_scene_in_place computes it:
+    // graph dirtiness plus time-driven bindings/cloners, propagated.
+    let time_changed = !s.eval_has_time || s.eval_time != time
+    let node_dirty: Vec<bool> = []
+    for i in 0..graph.nodes.len() { node_dirty.push(graph.nodes[i].dirty) }
+    for k in 0..graph.order.len() {
+        let node = graph.order[k]
+        if time_changed && graph.nodes[node].kind == 5 {
+            node_dirty[node] = true
+        }
+        if time_changed && graph.nodes[node].kind == 3 {
+            for b in 0..s.bindings.len() {
+                if s.bindings[b].object == graph.nodes[node].id {
+                    node_dirty[node] = true
+                }
+            }
+        }
+        if !node_dirty[node] {
+            for j in 0..graph.nodes[node].dependencies.len() {
+                if node_dirty[graph.nodes[node].dependencies[j]] {
+                    node_dirty[node] = true
+                    break
+                }
+            }
+        }
+    }
+    // Pre-state for outside-closure restoration.
+    let object_stamps_before = s.eval_object_stamps.clone()
+    let material_stamps_before = s.eval_material_stamps.clone()
+    let object_counts_before = s.eval_object_counts.clone()
+    let light_stamps_before = s.eval_light_stamps.clone()
+    let camera_stamps_before = s.eval_camera_stamps.clone()
+    let light_counts_before = s.eval_light_counts.clone()
+    let camera_counts_before = s.eval_camera_counts.clone()
+    let env_stamp_before = s.eval_env_stamp
+    let env_has_before = s.eval_env_has_stamp
+    let env_count_before = s.eval_env_count
+    let generator_counts_before: Vec<u64> = []
+    for i in 0..s.generators.len() {
+        generator_counts_before.push(s.generators[i].evaluations)
+    }
+    let composition_counts_before: Vec<u64> = []
+    for i in 0..s.compositions.len() {
+        composition_counts_before.push(s.compositions[i].evaluations)
+    }
+    let eval_time_before = s.eval_time
+    let eval_has_time_before = s.eval_has_time
+    let dirty_objects_before = s.dirty_objects.clone()
+    // Staged incremental pass; failure leaves the live scene intact.
+    let staged = s.clone()
+    if staged.evaluate_scene_in_place(staged.revision, time, false).is_none() {
+        return .None
+    }
+    // Restore stamps/counters outside the closure so their
+    // invalidation survives this partial pass exactly.
+    let object_base = s.splines.len() + s.generators.len() + s.compositions.len()
+    let material_base = object_base + s.objects.len()
+    let cloner_base = material_base + s.materials.len()
+    let light_base = cloner_base + s.cloners.len()
+    let camera_base = light_base + s.lights.len()
+    let generator_base = s.splines.len()
+    let composition_base = generator_base + s.generators.len()
+    for i in 0..s.objects.len() {
+        if !required[object_base + i] {
+            if i < object_stamps_before.len() {
+                if i < staged.eval_object_stamps.len() {
+                    staged.eval_object_stamps[i] = object_stamps_before[i]
+                }
+            } else if i < staged.eval_object_stamps.len() {
+                // No prior stamp: poison it so the node stays dirty.
+                staged.eval_object_stamps[i] = staged.eval_object_stamp(i) ^ 18446744073709551615u64
+            }
+            if i < staged.eval_object_counts.len() {
+                staged.eval_object_counts[i] = if i < object_counts_before.len() {
+                    object_counts_before[i]
+                } else { 0 }
+            }
+        }
+    }
+    for i in 0..s.materials.len() {
+        if !required[material_base + i] && i < staged.eval_material_stamps.len() {
+            if i < material_stamps_before.len() {
+                staged.eval_material_stamps[i] = material_stamps_before[i]
+            } else {
+                staged.eval_material_stamps[i] = staged.eval_material_stamp(i) ^ 18446744073709551615u64
+            }
+        }
+    }
+    for i in 0..s.generators.len() {
+        if !required[generator_base + i] {
+            staged.generators[i].evaluations = generator_counts_before[i]
+        }
+    }
+    for i in 0..s.compositions.len() {
+        if !required[composition_base + i] {
+            staged.compositions[i].evaluations = composition_counts_before[i]
+        }
+    }
+    for i in 0..s.lights.len() {
+        if !required[light_base + i] {
+            if i < staged.eval_light_stamps.len() {
+                if i < light_stamps_before.len() {
+                    staged.eval_light_stamps[i] = light_stamps_before[i]
+                } else {
+                    staged.eval_light_stamps[i] = staged.eval_light_stamp(i) ^ 18446744073709551615u64
+                }
+            }
+            if i < staged.eval_light_counts.len() {
+                staged.eval_light_counts[i] = if i < light_counts_before.len() {
+                    light_counts_before[i]
+                } else { 0 }
+            }
+        }
+    }
+    for i in 0..s.cameras.len() {
+        if !required[camera_base + i] {
+            if i < staged.eval_camera_stamps.len() {
+                if i < camera_stamps_before.len() {
+                    staged.eval_camera_stamps[i] = camera_stamps_before[i]
+                } else {
+                    staged.eval_camera_stamps[i] = staged.eval_camera_stamp(i) ^ 18446744073709551615u64
+                }
+            }
+            if i < staged.eval_camera_counts.len() {
+                staged.eval_camera_counts[i] = if i < camera_counts_before.len() {
+                    camera_counts_before[i]
+                } else { 0 }
+            }
+        }
+    }
+    let env_node = camera_base + s.cameras.len()
+    if s.environment.is_some() && !required[env_node] {
+        staged.eval_env_stamp = env_stamp_before
+        staged.eval_env_has_stamp = env_has_before
+        staged.eval_env_count = env_count_before
+    }
+    // Evaluation time only advances when every time-driven dirty
+    // node was inside the closure; otherwise cloners/bindings
+    // outside would silently read as clean at the new time.
+    let time_outside = false
+    for i in 0..graph.nodes.len() {
+        if node_dirty[i] && !required[i]
+            && (graph.nodes[i].kind == 5 || graph.nodes[i].kind == 3) {
+            // Conservative: any dirty object/cloner outside keeps
+            // the old evaluation time.
+            time_outside = true
+        }
+    }
+    if time_outside && time_changed {
+        staged.eval_time = eval_time_before
+        staged.eval_has_time = eval_has_time_before
+    }
+    // dirty_objects keeps entries for objects outside the closure.
+    let kept_dirty: Vec<u64> = []
+    for i in 0..dirty_objects_before.len() {
+        let object = dirty_objects_before[i]
+        if object >= s.objects.len() || !required[object_base + object] {
+            kept_dirty.push(object)
+        }
+    }
+    staged.dirty_objects = move kept_dirty
+    // Outcome accounting from the pre-pass dirty set.
+    let required_nodes: Vec<u64> = []
+    let evaluated_nodes: Vec<u64> = []
+    let outside_dirty: u64 = 0
+    let objects_evaluated: u64 = 0
+    let lights_evaluated: u64 = 0
+    let cameras_evaluated: u64 = 0
+    let environment_evaluated: u64 = 0
+    for k in 0..graph.order.len() {
+        let node = graph.order[k]
+        if required[node] {
+            required_nodes.push(node)
+            if node_dirty[node] {
+                evaluated_nodes.push(node)
+                if graph.nodes[node].kind == 3 { objects_evaluated += 1 }
+                if graph.nodes[node].kind == 6 { lights_evaluated += 1 }
+                if graph.nodes[node].kind == 7 { cameras_evaluated += 1 }
+                if graph.nodes[node].kind == 8 { environment_evaluated += 1 }
+            }
+        } else if node_dirty[node] {
+            outside_dirty += 1
+        }
+    }
+    // Entries for object targets, from the staged evaluated state.
+    let snapshot = staged.evaluated_snapshot()
+    let entries: Vec<EvalFrameEntry> = []
+    for i in 0..targets.len() {
+        if targets[i].kind != 3 { continue }
+        let object = targets[i].id
+        let duplicate = false
+        for j in 0..entries.len() {
+            if entries[j].object == object { duplicate = true }
+        }
+        if duplicate { continue }
+        let e = snapshot.entries[object]
+        let bounds_min = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let bounds_max = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let has_bounds = false
+        if staged.bounds(object) is .Some(b) {
+            bounds_min = b.min
+            bounds_max = b.max
+            has_bounds = true
+        }
+        entries.push(EvalFrameEntry {
+            object: e.object
+            vertices: e.vertices
+            faces: e.faces
+            material: e.material
+            visible: e.visible
+            origin: e.origin
+            bounds_min: bounds_min
+            bounds_max: bounds_max
+            has_bounds: has_bounds
+            checksum: e.checksum
+            evaluations: staged.object_evaluations(object)
+        })
+    }
+    // Identity digest over generation/revision/time/seed, the
+    // required closure and target entries: the handle #396 binds.
+    let digest = ev3_mix(1469598103934665603u64, staged.checkpoint_generation)
+    digest = ev3_mix(digest, staged.revision)
+    digest = ev3_mix(digest, staged.geometry_revision)
+    digest = ev3_mix(digest, staged.placement_revision)
+    digest = ev3_mix(digest, seed)
+    for i in 0..required_nodes.len() {
+        digest = ev3_mix(digest, required_nodes[i] + 1)
+        digest = ev3_mix(digest, graph.nodes[required_nodes[i]].kind)
+        digest = ev3_mix(digest, graph.nodes[required_nodes[i]].id)
+    }
+    for i in 0..entries.len() {
+        digest = ev3_mix(digest, entries[i].object + 1)
+        digest = ev3_mix(digest, entries[i].checksum)
+    }
+    digest = ev3_mix(digest, staged.project_identity.len())
+    for i in 0..staged.project_identity.len() {
+        digest = ev3_mix(digest, staged.project_identity.byte(i).to_u64())
+    }
+    let outcome = EvalPartialOutcome {
+        version: evaluation3_version()
+        generation: staged.checkpoint_generation
+        revision: staged.revision
+        geometry_revision: staged.geometry_revision
+        placement_revision: staged.placement_revision
+        time: time
+        seed: seed
+        digest: digest
+        project_identity: staged.project_identity.clone()
+        active_camera: staged.active_camera
+        targets: target_nodes.len()
+        required_nodes: move required_nodes
+        evaluated_nodes: move evaluated_nodes
+        required: 0
+        evaluated: 0
+        skipped_required: 0
+        outside_dirty: outside_dirty
+        objects_evaluated: objects_evaluated
+        lights_evaluated: lights_evaluated
+        cameras_evaluated: cameras_evaluated
+        environment_evaluated: environment_evaluated
+        entries: move entries
+        cache: staged.cache_accounting()
+    }
+    outcome.required = outcome.required_nodes.len()
+    outcome.evaluated = outcome.evaluated_nodes.len()
+    outcome.skipped_required = outcome.required - outcome.evaluated
+    s = move staged
+    .Some(move outcome)
+}
