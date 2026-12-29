@@ -1,0 +1,419 @@
+namespace spatial
+
+// Production lighting foundation: general sun/sky environment,
+// calibrated exposure, soft sun shadows and hemisphere GI fill.
+//
+// Why this exists: a directional light at intensity ~3 through
+// the PBR BRDF (diffuse albedo / pi) renders saturated mid-tone
+// materials near-black under the display transform, and a flat
+// background gives no sky, no fill and no golden-hour warmth.
+// Every number here is derived from one calibration target so
+// the default look is right without hand-tuning per scene:
+//
+//   An 18% grey card facing the sun (cosine 0.7) plus sky fill,
+//   through ACES fitted + sRGB at exposure 1, lands near 0.60
+//   display luminance; a 50% card lands near 0.80 and does not
+//   clip. Sun irradiance is therefore ~7 (day) / ~6.5 (golden,
+//   altitude-attenuated), NOT ~1-3. `grey_card_display` and
+//   `calibrate_exposure_ev` expose that math so agents can
+//   verify or re-target it instead of guessing intensities.
+//
+// The sky is an analytic HDRI-ish environment: zenith/horizon/
+// ground gradient (the existing Environment record, so diffuse
+// quadrature, mirror reflection and GI path misses all consume
+// it), plus a sun disc + forward-scatter glow in `sample_sky`
+// for background pixels, and an equirect bake for HDRI export.
+// Soft shadows: the sun is sampled as a deterministic disc of
+// directional lights (sunflower distribution over the authored
+// angular radius); each sample is shadow-ray tested by the
+// existing direct-light path, so penumbrae emerge from partial
+// occlusion and total irradiance is conserved as samples grow.
+// GI fill: hemisphere irradiance from the same sky (occlusion-
+// aware through environment diffuse quadrature in the still
+// path; analytic `hemisphere_fill` for agents/tests), with
+// ground bounce tinted by the authored ground albedo.
+//
+// Presets are starting points, not locked looks: altitude,
+// azimuth, sun/sky scale, exposure EV, shadow samples/softness
+// and ground albedo are all authored fields. Nothing here is
+// specific to any one scene or film.
+
+pub fn sky_lighting_version() -> str { "blood-sun-sky/1" }
+pub fn sky_preset_day() -> u64 { 0 }
+pub fn sky_preset_golden_hour() -> u64 { 1 }
+pub fn sky_preset_overcast() -> u64 { 2 }
+pub fn sky_max_shadow_samples() -> u64 { 16 }
+
+@derive(Copy)
+pub struct SunSky {
+    /// 0 day, 1 golden_hour, 2 overcast.
+    pub preset: u64
+    /// Sun altitude above horizon, degrees -5..90. Below-horizon
+    /// sun still lights the sky (twilight) but direct sun fades.
+    pub altitude_deg: f64
+    /// Sun azimuth, degrees clockwise from north (-Z); east +X.
+    pub azimuth_deg: f64
+    /// Multiplier on calibrated sun irradiance, 0..4.
+    pub sun_scale: f64
+    /// Multiplier on sky radiance / fill, 0..4.
+    pub sky_scale: f64
+    /// Exposure offset in stops, -4..4 (0 = calibrated).
+    pub exposure_ev: f64
+    /// Directional disc samples for soft shadows, 1..16.
+    pub shadow_samples: u64
+    /// Sun disc angular radius for penumbrae, degrees 0..3.
+    /// The real sun is ~0.27; larger values soften contact
+    /// shadows at production scale.
+    pub shadow_softness_deg: f64
+    /// Ground albedo tinting bounce/fill, channels 0..1.
+    pub ground_albedo: Vec3
+}
+
+fn sky_finite(v: f64) -> bool { v.is_finite() }
+fn sky_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+fn sky_lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+fn sky_mix(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    Vec3 { x: sky_lerp(a.x, b.x, t), y: sky_lerp(a.y, b.y, t),
+        z: sky_lerp(a.z, b.z, t) }
+}
+fn sky_vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+
+pub fn SunSky.day() -> SunSky {
+    SunSky { preset: 0, altitude_deg: 48.0, azimuth_deg: -110.0,
+        sun_scale: 1.0, sky_scale: 0.9, exposure_ev: 0.0,
+        shadow_samples: 9, shadow_softness_deg: 0.6,
+        ground_albedo: sky_vec(0.32, 0.30, 0.26) }
+}
+
+pub fn SunSky.golden_hour() -> SunSky {
+    SunSky { preset: 1, altitude_deg: 12.0, azimuth_deg: -115.0,
+        sun_scale: 1.0, sky_scale: 1.1, exposure_ev: 0.0,
+        shadow_samples: 9, shadow_softness_deg: 0.9,
+        ground_albedo: sky_vec(0.36, 0.28, 0.20) }
+}
+
+pub fn SunSky.overcast() -> SunSky {
+    SunSky { preset: 2, altitude_deg: 55.0, azimuth_deg: -40.0,
+        sun_scale: 1.0, sky_scale: 0.9, exposure_ev: 0.0,
+        shadow_samples: 9, shadow_softness_deg: 2.5,
+        ground_albedo: sky_vec(0.30, 0.30, 0.28) }
+}
+
+pub fn SunSky.valid(sky: SunSky) -> bool {
+    if sky.preset > 2 { return false }
+    if !sky_finite(sky.altitude_deg) || sky.altitude_deg < -5.0
+        || sky.altitude_deg > 90.0 { return false }
+    if !sky_finite(sky.azimuth_deg) { return false }
+    if !sky_finite(sky.sun_scale) || sky.sun_scale < 0.0
+        || sky.sun_scale > 4.0 { return false }
+    if !sky_finite(sky.sky_scale) || sky.sky_scale < 0.0
+        || sky.sky_scale > 4.0 { return false }
+    if !sky_finite(sky.exposure_ev) || sky.exposure_ev < -4.0
+        || sky.exposure_ev > 4.0 { return false }
+    if sky.shadow_samples == 0
+        || sky.shadow_samples > sky_max_shadow_samples() {
+        return false
+    }
+    if !sky_finite(sky.shadow_softness_deg)
+        || sky.shadow_softness_deg < 0.0
+        || sky.shadow_softness_deg > 3.0 { return false }
+    let g = sky.ground_albedo
+    sky_finite(g.x) && sky_finite(g.y) && sky_finite(g.z)
+        && g.x >= 0.0 && g.x <= 1.0 && g.y >= 0.0 && g.y <= 1.0
+        && g.z >= 0.0 && g.z <= 1.0
+}
+
+/// Direction TO the sun. North is -Z, east +X, +Y up, matching
+/// the geographic solar position convention in lighting_design.
+pub fn SunSky.direction(sky: SunSky) -> Vec3 {
+    let alt = sky.altitude_deg * std.f64.PI / 180.0
+    let az = sky.azimuth_deg * std.f64.PI / 180.0
+    let horizontal = alt.cos()
+    Vec3 { x: horizontal * az.sin(), y: alt.sin(),
+        z: -horizontal * az.cos() }
+}
+
+/// Sun colour temperature from altitude: ~2400K at the horizon
+/// (deep gold) rising to ~6500K high sun; overcast stays cool.
+pub fn SunSky.sun_kelvin(sky: SunSky) -> f64 {
+    if sky.preset == 2 { return 7000.0 }
+    let t = sky_clamp(sky.altitude_deg / 45.0, 0.0, 1.0)
+    sky_lerp(2400.0, 6500.0, t)
+}
+
+pub fn SunSky.sun_color(sky: SunSky) -> Vec3 {
+    // Planckian colour softened toward white so saturated
+    // materials keep their hue under golden light instead of
+    // collapsing to orange monochrome.
+    if kelvin_to_rgb(sky.sun_kelvin()) is .Some(raw) {
+        return sky_mix(raw, sky_vec(1.0, 1.0, 1.0), 0.35)
+    }
+    sky_vec(1.0, 1.0, 1.0)
+}
+
+/// Calibrated direct-sun irradiance (before colour). Altitude
+/// attenuation models air mass without killing golden hour:
+/// factor 0.55 + 0.45*sin(altitude), fading to zero below the
+/// horizon. Overcast sun is a weak directional component; most
+/// light arrives as sky fill.
+pub fn SunSky.sun_intensity(sky: SunSky) -> f64 {
+    if !sky.valid() { return 0.0 }
+    let base = if sky.preset == 0 { 7.5 }
+        else if sky.preset == 1 { 6.8 } else { 2.2 }
+    let sin_alt = (sky.altitude_deg * std.f64.PI / 180.0).sin()
+    let air = if sin_alt <= 0.0 {
+        sky_clamp(1.0 + sin_alt * 4.0, 0.0, 1.0) * 0.25
+    } else {
+        0.55 + 0.45 * sin_alt
+    }
+    base * air * sky.sun_scale
+}
+
+/// Sky gradient as an Environment record: zenith/horizon/ground
+/// radiance, intensity = sky_scale. Golden horizon is warm,
+/// zenith stays blue so shade reads cool against warm sun.
+pub fn SunSky.environment(sky: SunSky) -> Environment {
+    let zenith = sky_vec(0.16, 0.32, 0.64)
+    let horizon = sky_vec(0.52, 0.64, 0.80)
+    if sky.preset == 1 {
+        // Warmth grows as the sun drops.
+        let warm = sky_clamp(1.0 - sky.altitude_deg / 30.0, 0.0, 1.0)
+        zenith = sky_mix(sky_vec(0.20, 0.36, 0.66),
+            sky_vec(0.10, 0.22, 0.50), warm)
+        horizon = sky_mix(sky_vec(0.62, 0.62, 0.72),
+            sky_vec(0.98, 0.55, 0.27), warm)
+    } else if sky.preset == 2 {
+        zenith = sky_vec(0.42, 0.48, 0.56)
+        horizon = sky_vec(0.62, 0.66, 0.70)
+    }
+    let ground = sky_vec(
+        sky.ground_albedo.x * 0.55 + horizon.x * 0.10,
+        sky.ground_albedo.y * 0.55 + horizon.y * 0.10,
+        sky.ground_albedo.z * 0.55 + horizon.z * 0.10)
+    Environment { zenith: zenith, horizon: horizon, ground: ground,
+        intensity: sky.sky_scale }
+}
+
+/// Full sky radiance in a direction: gradient + sun disc +
+/// forward-scatter glow. This is the HDRI-ish background and
+/// the source GI path misses gather.
+pub fn SunSky.sample_sky(sky: SunSky, direction: Vec3) -> Option<Vec3> {
+    if !sky.valid() { return .None }
+    if direction.unit() is .Some(dir) {
+        if sky.environment().sample(dir) is .Some(base) {
+            let cos_sun = dir.dot(sky.direction()).max(0.0)
+            let disc = cos_sun.pow(600.0)
+            let glow = cos_sun.pow(8.0)
+            let sun = sky.sun_color().scale(
+                sky.sun_intensity() * (0.30 * disc + 0.045 * glow))
+            let result = base.add(sun)
+            if result.x.is_finite() && result.y.is_finite()
+                && result.z.is_finite() {
+                return .Some(result)
+            }
+        }
+    }
+    .None
+}
+
+/// Equirectangular HDRI bake: u wraps azimuth, v is pole to
+/// pole. Bounded so one call stays transport-sized.
+pub fn SunSky.bake_equirect(sky: SunSky, width: u64, height: u64)
+    -> Option<Vec<Vec3>> {
+    if !sky.valid() || width == 0 || height == 0
+        || width > 256 || height > 128 { return .None }
+    let out: Vec<Vec3> = []
+    for y in 0..height {
+        let v = (y.to_f64() + 0.5) / height.to_f64()
+        let theta = v * std.f64.PI
+        for x in 0..width {
+            let u = (x.to_f64() + 0.5) / width.to_f64()
+            let phi = (u - 0.5) * std.f64.TAU
+            let dir = Vec3 {
+                x: theta.sin() * phi.sin()
+                y: theta.cos()
+                z: -theta.sin() * phi.cos() }
+            if sky.sample_sky(dir) is .Some(rgb) {
+                out.push(rgb)
+            } else {
+                return .None
+            }
+        }
+    }
+    .Some(move out)
+}
+
+/// Soft-shadow sun: deterministic sunflower disc of directional
+/// samples over the authored angular radius. Intensities sum to
+/// the calibrated sun irradiance (conserved as samples grow);
+/// each sample shadow-tests independently in direct lighting,
+/// so partial occlusion yields a penumbra instead of a hard
+/// binary edge. One sample / zero softness is the hard sun.
+pub fn SunSky.lights(sky: SunSky) -> Vec<RenderLight> {
+    let out: Vec<RenderLight> = []
+    if !sky.valid() { return out }
+    let center = sky.direction()
+    let count = sky.shadow_samples
+    let each = sky.sun_intensity() / count.to_f64()
+    let color = sky.sun_color()
+    if count == 1 || sky.shadow_softness_deg == 0.0 {
+        out.push(RenderLight.directional(center, color,
+            sky.sun_intensity()))
+        return out
+    }
+    let axis = if center.y.abs() < 0.9 {
+        sky_vec(0.0, 1.0, 0.0)
+    } else {
+        sky_vec(1.0, 0.0, 0.0)
+    }
+    if axis.cross(center).unit() is .Some(tangent) {
+        let bitangent = center.cross(tangent)
+        let radius = (sky.shadow_softness_deg
+            * std.f64.PI / 180.0).tan()
+        for i in 0..count {
+            let r = radius * ((i.to_f64() + 0.5)
+                / count.to_f64()).sqrt()
+            let theta = i.to_f64() * 2.399963229728653
+            let offset = tangent.scale(r * theta.cos())
+                .add(bitangent.scale(r * theta.sin()))
+            if center.add(offset).unit() is .Some(dir) {
+                out.push(RenderLight.directional(dir, color, each))
+            }
+        }
+    }
+    if out.len() == 0 {
+        out.push(RenderLight.directional(center, color,
+            sky.sun_intensity()))
+    }
+    out
+}
+
+/// Analytic hemisphere irradiance (sky above, ground bounce
+/// below) for a surface normal: the GI fill term. Matches the
+/// magnitude of the occlusion-aware environment diffuse
+/// quadrature used in rendering, without tracing.
+pub fn SunSky.hemisphere_irradiance(sky: SunSky, normal: Vec3) -> Vec3 {
+    let env = sky.environment()
+    if normal.unit() is .Some(n) {
+        let up = 0.5 + 0.5 * n.y
+        let sky_avg = sky_mix(env.horizon, env.zenith, 0.62)
+        let mixed = sky_mix(env.ground, sky_avg, up)
+        // Diffuse outgoing = albedo/pi * irradiance, and the
+        // quadrature returns ~0.96 * albedo * mean radiance, so
+        // irradiance here is pi * mean radiance by construction.
+        return mixed.scale(std.f64.PI * env.intensity)
+    }
+    sky_vec(0.0, 0.0, 0.0)
+}
+
+pub fn SunSky.hemisphere_fill(sky: SunSky, material: Material,
+    normal: Vec3) -> Vec3 {
+    if !material.valid() { return sky_vec(0.0, 0.0, 0.0) }
+    let irradiance = sky.hemisphere_irradiance(normal)
+    Vec3 {
+        x: material.base.x * irradiance.x
+        y: material.base.y * irradiance.y
+        z: material.base.z * irradiance.z
+    }.scale((1.0 - material.metallic) / std.f64.PI)
+}
+
+/// ACES fitted display transform at the authored exposure.
+pub fn SunSky.display_transform(sky: SunSky) -> DisplayTransform {
+    DisplayTransform { exposure: (2.0f64).pow(sky.exposure_ev),
+        curve: 3, srgb: true }
+}
+
+/// Render settings carrying this sky: ACES, calibrated
+/// exposure, sky background/fill enabled.
+pub fn SunSky.render_settings(sky: SunSky, width: u64, height: u64)
+    -> RenderSettings {
+    let settings = RenderSettings.default(width, height)
+    settings.exposure = (2.0f64).pow(sky.exposure_ev)
+    settings.curve = 3
+    settings.srgb = true
+    settings.environment = true
+    settings.sky = .Some(sky)
+    if sky.environment().sample(sky_vec(0.0, 0.25, -1.0))
+        is .Some(bg) {
+        settings.background = bg
+    }
+    settings
+}
+
+/// Display luminance of a grey card of the given albedo facing
+/// the sun at the given cosine, sun + sky fill, through this
+/// sky's ACES transform. The calibration oracle: presets keep
+/// 18% grey near 0.55-0.65 and 50% grey below clipping.
+pub fn SunSky.grey_card_display(sky: SunSky, albedo: f64,
+    cosine: f64) -> Option<f64> {
+    if !sky.valid() || !sky_finite(albedo) || albedo < 0.0
+        || albedo > 1.0 || !sky_finite(cosine) || cosine < 0.0
+        || cosine > 1.0 { return .None }
+    let material = Material { base: sky_vec(albedo, albedo, albedo),
+        roughness: 0.85, metallic: 0.0,
+        emission: sky_vec(0.0, 0.0, 0.0) }
+    let sun = sky.sun_color().scale(
+        albedo * sky.sun_intensity() * cosine / std.f64.PI)
+    let fill = sky.hemisphere_fill(material, sky_vec(0.0, 1.0, 0.0))
+    if sky.display_transform().apply(sun.add(fill)) is .Some(rgb) {
+        return .Some(0.2126 * rgb.x + 0.7152 * rgb.y
+            + 0.0722 * rgb.z)
+    }
+    .None
+}
+
+/// Solve the exposure EV that puts an 18% grey card (cosine
+/// 0.7) at the target display luminance, by bisection over the
+/// authored EV range. Feedback, not guessing: agents measure
+/// the card, then apply the returned EV.
+pub fn SunSky.calibrate_exposure_ev(sky: SunSky, target: f64)
+    -> Option<f64> {
+    if !sky.valid() || !sky_finite(target) || target <= 0.0
+        || target >= 1.0 { return .None }
+    let lo = -4.0
+    let hi = 4.0
+    for step in 0..48 {
+        let mid = (lo + hi) * 0.5
+        let probe = sky
+        probe.exposure_ev = mid
+        if probe.grey_card_display(0.18, 0.7) is .Some(value) {
+            if value < target { lo = mid } else { hi = mid }
+        } else {
+            return .None
+        }
+    }
+    .Some((lo + hi) * 0.5)
+}
+
+pub fn sky_lighting_smoke() -> bool {
+    let golden = SunSky.golden_hour()
+    if !golden.valid() || !SunSky.day().valid()
+        || !SunSky.overcast().valid() { return false }
+    if golden.sun_color().x <= golden.sun_color().z { return false }
+    if golden.lights().len() != 9 { return false }
+    let total = 0.0
+    for light in golden.lights() {
+        if !light.valid() { return false }
+        total += light.intensity
+    }
+    if (total - golden.sun_intensity()).abs() > 0.000001 {
+        return false
+    }
+    if golden.grey_card_display(0.18, 0.7) is .Some(grey) {
+        if grey < 0.45 || grey > 0.75 { return false }
+    } else { return false }
+    if golden.grey_card_display(0.5, 0.7) is .Some(card) {
+        if card < 0.65 || card > 0.97 { return false }
+    } else { return false }
+    if golden.calibrate_exposure_ev(0.6) is .Some(ev) {
+        if ev < -1.5 || ev > 1.5 { return false }
+    } else { return false }
+    if golden.sample_sky(golden.direction()) is .Some(disc) {
+        if disc.x < 0.8 { return false }
+    } else { return false }
+    true
+}
