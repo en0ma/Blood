@@ -46,7 +46,7 @@ and `{"kind": "none"}` clears it. `material.inspect` reports the
 stored detail. Invalid kind/amounts reject with the scene unchanged.
 
 The visible assembly (`interaction.assemble`) assigns detail to all
-15 materials (fabric shirt/pants/shoes, skin, hair, paint frame,
+19 materials (fabric shirt/pants/shoes, skin, hair, paint frame,
 rubber wheels, metal crank, asphalt road, foliage verge/hedge, paint
 dashes/windows, concrete sidewalk/buildings) with per-part seeds, and
 reports `materials` IDs for inspection.
