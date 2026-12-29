@@ -216,3 +216,60 @@ full; camera-scoped compact under 1/8 of full; two exact schemas
 under 1/32 of full). The identical-task repeat with progressive
 discovery belongs to the #403 comparison run; scripted discovery
 alone does not close #403's unfamiliar-brief/model evidence.
+
+## Identical-task repeat through bounded interfaces (#403)
+
+`tools/agent_benchmark_repeat.py` reruns the baseline scene,
+prompt, spec and eight checks through the interfaces that
+landed after the baseline: progressive discovery (#115),
+bounded observation (#396), deltas (#397), preview/pick
+(#398) and measurement (#399). Setup is identical and excluded
+the same way. The known baseline failure probes (unknown
+object, partial transform, mask `camera_id`) are not repeated
+— paying again for published failures would measure the
+probes, not the task; the stale-replay rejection is a
+correctness check and is repeated. Measured on the
+321-operation registry:
+
+| Phase | Baseline calls/bytes | Repeat calls/bytes |
+| --- | ---: | ---: |
+| discovery | 3 / 304,038 | 2 / 14,005 |
+| find occluded | 6 / 12,219 | 2 / 7,169 |
+| proportions | 4 / 8,239 | 1 / 1,237 |
+| edit + protect | 7 / 2,957 | 5 / 4,921 |
+| second camera | 3 / 16,431 | 3 / 19,400 |
+| undo/redo | 4 / 1,251 | 4 / 2,191 |
+| save + fresh-process reopen | 7 / 21,184 | 4 / 24,039 |
+| **Task total** | **34 / 366,319** | **21 / 72,962** |
+| Work excluding discovery | 31 / 62,281 | 19 / 58,957 |
+
+8/8 checks, 1 expected error (stale replay), attempts 1,
+model/tokens/reviewer `null`. Against the pinned #408
+baseline that is −13 calls (ratio 0.618) and −293,357 bytes
+(ratio 0.199, an 80.1% byte saving) at the same score — an
+identical-task improvement under the native
+`benchmark_identical_repeat` verdict, which requires strictly
+fewer calls **and** bytes at the same score and reports the
+discovery/work split separately.
+
+Published honestly, the split matters: almost all of the byte
+saving is discovery (303,770 schema bytes → compact schemas
+for exactly the 17 operations the task needs). Work excluding
+discovery falls 31 → 19 calls but only 62,281 → 58,957 bytes
+(−5.3%), and three phases cost *more* bytes than the baseline:
+edit + protect (observation entity + delta pin/read responses
+carry identity/conventions the baseline inspect pair did not),
+second camera (snapshot + preview + pick vs mask + render),
+and save/reopen (a snapshot overview replaces four small
+reads). Every snapshot/entity result repeats the full identity
+and conventions block; that repetition, plus image and saved
+document bytes paid in both runs, is now the dominant work
+cost. Apparent ratio here is bounds-projected
+(`measure.ratio`, 0.770) where the baseline projected segment
+spans (0.803); both pass the same 0.05 tolerance around 0.8,
+and the physical ratio is exactly 2.0 in both.
+
+No acceptance checkbox on #403 closes on this run alone: a
+real external-model unfamiliar-brief run with model/prompt/
+attempts/tokens/reviewer recorded remains open, as does the
+#410 generator authoring-cost comparison.
