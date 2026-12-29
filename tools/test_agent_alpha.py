@@ -5780,6 +5780,45 @@ class VegetationA25(unittest.TestCase):
             except Exception:
                 pass
             proc.wait(timeout=10)
+class PbrDetailPQ2(unittest.TestCase):
+    """Procedural PBR detail (#419/#421): material.create/update/
+    inspect detail, rejection, assembled rider materials detailed."""
+
+    def test_detail_lifecycle_and_assembly(self):
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params}
+        lines = [
+            call(1, "material.create",
+                 {"expected_revision": 0, "base": [0.02, 0.42, 0.58],
+                  "roughness": 0.85,
+                  "detail": {"kind": "fabric", "seed": 17}}),
+            call(2, "material.inspect", {"material": 0}),
+            call(3, "material.update",
+                 {"expected_revision": 2, "material": 0,
+                  "detail": {"kind": "fabric", "scale": 900}}),
+            call(4, "material.create",
+                 {"expected_revision": 4,
+                  "detail": {"kind": "marble"}}),
+            call(5, "interaction.assemble",
+                 {"expected_revision": 4, "frame": 12}),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        created = out[0]["result"]
+        self.assertEqual(created["detail"]["kind"], "fabric")
+        self.assertEqual(created["detail"]["seed"], 17)
+        self.assertEqual(out[1]["result"]["detail"]["version"],
+                         "blood-pbr-detail/1")
+        updated = out[2]["result"]
+        self.assertEqual(updated["detail"]["scale"], 900)
+        self.assertEqual(updated["detail"]["seed"], 17)
+        self.assertIn("error", out[3])  # unknown kind rejects
+        assembled = out[4]["result"]
+        self.assertEqual(len(assembled["materials"]), 15)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

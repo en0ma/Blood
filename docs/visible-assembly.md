@@ -25,9 +25,12 @@ these tools together, not a special case inside them.
   the assembly in the scene: mechanism objects with wheels and
   crank rotated to the frame, five rider part objects
   (shirt/pants/skin/shoes/hair) with authored materials (skin
-  albedo from the human-look model, #419), and an optional road
+  albedo from the human-look model, #419) carrying procedural PBR
+  detail on all 15 materials (fabric/skin/hair/paint/rubber/metal/
+  asphalt/foliage/concrete, `docs/pbr-detail.md`), and an optional road
   strip whose dashes shift with travel distance so the world
-  moves past the rider between frames. Returns every object ID,
+  moves past the rider between frames. Returns every object and
+  material ID,
   bounds, counts, contact measurements and a deterministic
   digest. The rear axle sits at the origin; measurements stay in
   solver world coordinates.
