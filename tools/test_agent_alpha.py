@@ -5371,7 +5371,7 @@ class GpuA23(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = [json.loads(l) for l in proc.stdout.splitlines()]
         self.assertFalse(out[0]["result"]["gpu_available"])
-        self.assertIn("error", out[1])
+        self.assertFalse(out[1]["result"]["accepted"])
         self.assertNotIn("error", out[2])
         self.assertNotIn("error", out[3])
         self.assertEqual(out[4]["result"]["total"], 332)
