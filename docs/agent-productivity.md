@@ -144,3 +144,4 @@ silhouette, and clearance preview is conservative bounds distance.
 The unseen-brief direct-vs-declarative comparison, blind preference
 review, and dedicated-hardware timing in #278 remain open; no
 acceptance checkbox is closed by this slice.
+
