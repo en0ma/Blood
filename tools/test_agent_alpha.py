@@ -3073,7 +3073,7 @@ class Animation3M06(unittest.TestCase):
         rotation = out[7]["result"]["rotation"]
         self.assertAlmostEqual(rotation[2], 0.3826834323650898,
                                places=12)
-        self.assertAlmostEqual(rotation[3], 0.9238795327112867,
+        self.assertAlmostEqual(rotation[3], 0.9238795325112867,
                                places=12)
         # Spring position at 0.5 s is identical after the seek.
         sequential = out[8 + 13]["result"]["constraint_list"][0]
