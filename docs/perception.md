@@ -183,8 +183,12 @@ mask-centroid motion).
 ## Visibility witnesses and surface picks (M11 slice 3)
 
 `perception3.blood` gives #398/#399 witnesses from one evaluated
-state, through `observe.witnesses` and `observe.pick` (plain camera;
-reader-role allowed):
+state, through `observe.witnesses` and the plain `x`/`y` form of
+`observe.pick` (plain camera; reader-role allowed). `observe.pick`
+is unioned with B07 (#398): the `pixel`/`preview` form maps a
+preview display pixel through crop/resize and physical-camera
+undistortion, while the `x`/`y` form below is the plain
+pixel-center pick with surfaces behind the chief hit:
 
 - **Occluder witnesses** attribute every occluded subject pixel to
   the object provably in front of it: pixel count, fractions of the
