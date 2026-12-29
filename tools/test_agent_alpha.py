@@ -5780,6 +5780,70 @@ class VegetationA25(unittest.TestCase):
             except Exception:
                 pass
             proc.wait(timeout=10)
+class SunSkyLighting(unittest.TestCase):
+    """Sun/sky production lighting: golden-hour render through
+    public protocol, subject brightness asserted (not just
+    coverage), invalid sky rejected, discover total unchanged."""
+
+    def test_golden_hour_render_and_rejection(self):
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params}
+        cam = {"projection": "perspective", "eye": [0.55, 1.05, 4.2],
+               "target": [0.55, 0.8, 0], "up": [0, 1, 0],
+               "focal_mm": 50, "sensor_width_mm": 36,
+               "near": 0.1, "far": 100}
+        lines = [
+            call(1, "interaction.assemble",
+                 {"expected_revision": 0, "frame": 12}),
+            call(2, "render.image",
+                 {"width": 128, "height": 86, "samples": 2,
+                  "camera": cam, "sky": {"preset": "golden_hour"}}),
+            call(3, "render.image",
+                 {"width": 32, "height": 24, "camera": cam,
+                  "lights": [{"kind": "directional",
+                              "direction": [-0.45, 0.8, 0.5],
+                              "intensity": 3.2,
+                              "color": [1, 0.88, 0.72]}]}),
+            call(4, "render.image",
+                 {"width": 16, "height": 16, "camera": cam,
+                  "sky": {"preset": "noon"}}),
+            call(5, "observe.mask",
+                 {"width": 64, "height": 43, "camera": cam,
+                  "object": 0, "sky": {"preset": "day"}}),
+            call(6, "protocol.discover", {"limit": 512}),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertNotIn("error", out[1])
+        self.assertNotIn("error", out[2])
+        self.assertIn("error", out[3])
+        self.assertNotIn("error", out[4])
+        self.assertEqual(out[5]["result"]["total"], 346)
+        golden = out[1]["result"].get("image_base64", "")
+        self.assertGreater(len(golden), 1000)
+        # Brightness regression: golden-hour sky frame must not
+        # be near-black, and must beat the legacy dim-sun frame
+        # in mean linear radiance.
+        self.assertGreater(
+            out[1]["result"]["mean_rgb"][1],
+            out[2]["result"]["mean_rgb"][1])
+        try:
+            import io as _io
+            from PIL import Image as _Image
+            _img = _Image.open(_io.BytesIO(
+                __import__("base64").b64decode(golden))).convert("RGB")
+            _px = list(_img.getdata())
+            _bright = sum(1 for r, g, b in _px
+                          if r + g + b > 240) / len(_px)
+            self.assertGreater(_bright, 0.25)
+            _warm = sum(1 for r, g, b in _px if r > b + 20) / len(_px)
+            self.assertGreater(_warm, 0.05)
+        except ImportError:
+            pass
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
