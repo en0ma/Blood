@@ -2602,6 +2602,40 @@ class McpAdapter(unittest.TestCase):
         self.assertEqual(out3[2]["result"]["bindings"], 1)
 
 
+    def test_workflow_bake_fresh_process_and_sculpt(self):
+        def serve(steps):
+            lines = [json.dumps(dict(jsonrpc="2.0", id=i, method=op, params=args))
+                     for i, (op, args) in enumerate(steps, 1)]
+            result = run_engine(["serve"], "\n".join(lines) + "\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            out = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertEqual(len(out), len(steps))
+            for item in out:
+                self.assertIn("result", item, item)
+            return [item["result"] for item in out]
+
+        # External map identifiers are opaque fixture values, not image bytes.
+        bake = dict(source=0, recipe_digest="test:recipe", map_digest="test:map")
+        probe = ("workflow.inspect", dict(object=1, profile="static_prop", bake=bake))
+        first = serve([
+            ("object.create_box", dict(expected_revision=0, size=[2, 2, 2])),
+            ("object.create_box", dict(expected_revision=1, size=[1, 1, 1])),
+            ("uv.unwrap", dict(expected_revision=2, object=1, method=1)),
+            probe, ("project.save", {})])
+        self.assertEqual(first[3]["bake"]["status"], "baseline_required")
+        bake["baseline"] = first[3]["bake"]["current"]
+        document = first[4]["document"]
+        second = serve([
+            ("project.open", dict(expected_revision=0, data=document)),
+            probe, ("deform.sculpt", dict(expected_revision=4, object=0,
+                                          brush="grab", center=[1, 1, 1],
+                                          radius=0.5, strength=0.1)),
+            probe, ("scene.undo", dict(expected_revision=5)), probe])
+        self.assertEqual(second[1]["bake"]["status"], "unchanged")
+        self.assertEqual(second[3]["bake"]["changed"], ["source_surface"])
+        self.assertIn("stale_bake", second[3]["blockers"])
+        self.assertEqual(second[5]["bake"], second[1]["bake"])
+
     def test_workflow_repair_and_fresh_process(self):
         with open(os.path.join(ROOT, "examples", "workflow.jsonl")) as f:
             requests = [json.loads(line) for line in f]
