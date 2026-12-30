@@ -6086,5 +6086,30 @@ class GarmentFitPQ5(unittest.TestCase):
 
 
 
+class RenderSpeedR8(unittest.TestCase):
+    """R8 adaptive sampling + guided denoise + profile fields."""
+
+    def test_adaptive_denoise_fields_and_rejection(self):
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method, "params": params}
+        lines = [
+            call(1, "object.create_box", {"expected_revision": 0, "size": [2, 2, 2], "origin": [0, 0, -5]}),
+            call(2, "render.image", {"width": 48, "height": 36, "samples": 16, "seed": 7,
+                                     "format": "ppm", "adaptive_samples": True,
+                                     "adaptive_threshold": 0.05, "denoise": True,
+                                     "lights": [{"kind": "directional", "direction": [0.3, 0.4, 1], "intensity": 7.5}]}),
+            call(3, "render.image", {"width": 16, "height": 12, "samples": 4, "adaptive_threshold": 2}),
+        ]
+        proc = run_engine(["serve"], "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        result = out[1]["result"]
+        self.assertLess(result["adaptive_samples_used"], result["adaptive_samples_fixed"])
+        self.assertGreater(result["adaptive_saved_fraction"], 0.2)
+        self.assertTrue(result["denoised"])
+        self.assertIn("render_profile_total_rays", result)
+        self.assertIn("error", out[2])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
