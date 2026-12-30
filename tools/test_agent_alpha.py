@@ -5993,8 +5993,12 @@ class ArchitectureA22(unittest.TestCase):
         self.assertEqual(out[1]["result"]["floating"], 0)
         self.assertTrue(out[2]["result"]["edited_changed"])
         asm = out[3]["result"]
-        self.assertGreater(asm["modules_rendered"], 100)
-        self.assertGreater(asm["faces"], 1000)
+        self.assertGreater(asm["modules_rendered"], 300)
+        self.assertGreater(asm["faces"], 3000)
+        # R4 realism families: facade/accent per plot + 10 shared
+        # (glass, trim, paving, curb, interior, emissive,
+        # furniture, lit/sign, grime, foliage).
+        self.assertEqual(len(asm["materials"]), 2 * 4 + 10)
         self.assertGreater(len(asm["objects"]), 8)
         self.assertIn("error", out[4])
         self.assertEqual(out[5]["result"]["total"], 356)
