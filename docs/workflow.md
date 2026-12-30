@@ -145,3 +145,12 @@ original workflow report.
 Run `blood test -k B25` and
 `python3 tools/test_agent_alpha.py McpAdapter.test_workflow_bake_fresh_process_and_sculpt`
 to exercise the checks, including a fresh process, a source sculpt and undo.
+
+### Test facial loops before detailing
+
+For a frontal character cage, use `retopo.apertures` on selected face spans,
+hide the preserved source, then drive the returned controls with
+`rig.blend_weight` and `rig.pose`. Call `retopo.gaps` after each change.
+Inspect the face reported by `stretch_face` and review a render alongside
+the measurements. The [facial loop trial](trials/apertures/README.md)
+includes guide selection, constraints, a replay and limits of the tests.
