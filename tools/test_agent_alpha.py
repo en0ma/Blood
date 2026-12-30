@@ -6138,5 +6138,34 @@ class RealismR1(unittest.TestCase):
                         <= names)
 
 
+
+class SkinHairR6(unittest.TestCase):
+    """Skin/hair presets + assembled rider graphs (R6)."""
+
+    def test_skin_hair_presets_and_assembly(self):
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params}
+        lines = [
+            call(1, "material.presets", {}),
+            call(2, "material.preset",
+                 {"expected_revision": 0, "preset": "skin"}),
+            call(3, "material.inspect", {"material": 0}),
+            call(4, "material.preset",
+                 {"expected_revision": 1, "preset": "hair"}),
+            call(5, "interaction.assemble",
+                 {"expected_revision": 2, "frame": 12}),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        names = json.dumps(out[0])
+        self.assertIn("skin", names)
+        self.assertIn("hair", names)
+        self.assertNotIn("error", out[1])
+        self.assertNotIn("error", out[3])
+        self.assertEqual(len(out[4]["result"]["materials"]), 19)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
