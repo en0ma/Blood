@@ -1,0 +1,230 @@
+namespace spatial
+
+// Production smooth surfaces (issue #421 quality lane; general
+// engine tool, no cyclist shortcut).
+//
+// Blood already had Loop subdivision and angle-limited smooth
+// shading, but no agent-facing way to apply both together or to
+// measure whether a surface still reads faceted. Assemblies were
+// therefore shipped flat-shaded at cage resolution: every tube was
+// a visible hexagonal prism and every ellipsoid a faceted shell,
+// while the feedback tools reported visibility/contact only.
+//
+// This module closes that loop:
+//   * `smooth_surface_apply` sets subdivision level, smooth
+//     shading and smoothing angle on a bounded object set as one
+//     validated operation (all objects checked before any edit).
+//   * `smooth_surface_inspect` measures the evaluated surface:
+//     adjacent-face normal angles across shared edges (mean, p95,
+//     max, fraction sharper than the smoothing angle). A faceted
+//     cage shows large angles on most edges; after subdivision +
+//     smoothing the evaluated angles collapse. Agents detect,
+//     repair with apply, and re-inspect the same numbers.
+//
+// Angles are degrees. Sharp fraction counts shared edges whose
+// normal angle exceeds the object's smoothing angle, i.e. edges
+// that will still shade as a crease. Intentional creases (box
+// edges, frame joints) legitimately remain sharp; the metric
+// reports them instead of hiding them.
+
+pub fn smooth_surface_version() -> str { "blood-smooth-surface/1" }
+
+pub struct SmoothSurfaceReport {
+    pub object: u64
+    pub subdivision: u64
+    pub smooth: bool
+    pub angle_deg: f64
+    pub evaluated_vertices: u64
+    pub evaluated_faces: u64
+    pub shared_edges: u64
+    pub mean_angle_deg: f64
+    pub p95_angle_deg: f64
+    pub max_angle_deg: f64
+    pub sharp_fraction: f64
+}
+
+fn ss_edge_key(a: u64, b: u64) -> u64 {
+    // Order-independent pairing hash; collisions only merge two
+    // distinct edges in the metric, bounded by the face cap below.
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.wrapping_mul(1000003u64) ^ hi.wrapping_mul(9176u64)
+        ^ (lo + hi).wrapping_mul(2654435761u64))
+}
+
+/// Measure evaluated facet angles for one object. None for a
+/// missing/deleted object or an evaluated mesh beyond the bounded
+/// inspection cap (2M faces); degenerate faces are skipped and
+/// counted nowhere, never invented.
+pub fn smooth_surface_inspect(s: Scene, object: u64)
+    -> Option<SmoothSurfaceReport> {
+    if object >= s.object_count() || s.object_deleted(object) {
+        return .None
+    }
+    let faces = s.evaluated_face_count(object)
+    if faces > 2000000 { return .None }
+    let angle_deg = (s.smoothing_angle(object) ?? std.f64.PI)
+        * 180.0 / std.f64.PI
+    // First face normal per shared edge, keyed by edge hash in
+    // parallel arrays (bounded linear probe; meshes here are
+    // assembly-scale, and the cap above bounds worst case work
+    // through the hash buckets below).
+    let bucket_count: u64 = 8192
+    let bucket_keys: Vec<u64> = []
+    let bucket_normals: Vec<Vec3> = []
+    let bucket_used: Vec<bool> = []
+    for _i in 0..bucket_count {
+        bucket_keys.push(0)
+        bucket_normals.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+        bucket_used.push(false)
+    }
+    let angles: Vec<f64> = []
+    for face in 0..faces {
+        let f = s.evaluated_face(object, face) ?? continue
+        let t = s.world_triangle(object, face) ?? continue
+        let n = t.normal().unit() ?? continue
+        let corners: Vec<u64> = [f.a, f.b, f.c]
+        for e in 0..3 {
+            let key = ss_edge_key(corners[e], corners[(e + 1) % 3])
+            let slot = key % bucket_count
+            let probes: u64 = 0
+            let placed = false
+            while probes < 64 && !placed {
+                let idx = (slot + probes) % bucket_count
+                if !bucket_used[idx] {
+                    bucket_used[idx] = true
+                    bucket_keys[idx] = key
+                    bucket_normals[idx] = n
+                    placed = true
+                } else if bucket_keys[idx] == key {
+                    let other = bucket_normals[idx]
+                    let dot = n.dot(other).max(-1.0).min(1.0)
+                    angles.push(dot.acos() * 180.0 / std.f64.PI)
+                    // Keep first normal: third+ faces on one edge
+                    // (non-manifold shells) each compare to it.
+                    placed = true
+                }
+                probes += 1
+            }
+        }
+    }
+    let shared = angles.len()
+    let mean = 0.0
+    let max_a = 0.0
+    let sharp: u64 = 0
+    // 1-degree histogram for an exact-enough p95 without sorting.
+    let hist: Vec<u64> = []
+    for _i in 0..181 { hist.push(0) }
+    for i in 0..shared {
+        mean += angles[i]
+        if angles[i] > max_a { max_a = angles[i] }
+        if angles[i] > angle_deg { sharp += 1 }
+        let bin = angles[i].floor().to_u64()
+        if bin > 180 { bin = 180 }
+        hist[bin] += 1
+    }
+    if shared > 0 { mean = mean / shared.to_f64() }
+    let p95 = 0.0
+    if shared > 0 {
+        let target = (shared.to_f64() * 0.95).ceil().to_u64()
+        if target < 1 { target = 1 }
+        let seen: u64 = 0
+        for bin in 0..181 {
+            seen += hist[bin]
+            if seen >= target { p95 = bin.to_f64(); break }
+        }
+    }
+    .Some(SmoothSurfaceReport {
+        object: object
+        subdivision: s.subdivision_level(object) ?? 0
+        smooth: s.smooth_shading(object)
+        angle_deg: angle_deg
+        evaluated_vertices: s.evaluated_vertex_count(object)
+        evaluated_faces: faces
+        shared_edges: shared
+        mean_angle_deg: mean
+        p95_angle_deg: p95
+        max_angle_deg: max_a
+        sharp_fraction: if shared > 0 {
+            sharp.to_f64() / shared.to_f64()
+        } else { 0.0 }
+    })
+}
+
+/// Apply subdivision + smooth shading + angle to every object in
+/// `objects`. Validates the whole set first (live objects, level
+/// 0..2, angle 0..180 degrees, at most 256 objects, no duplicates)
+/// so a rejected call changes nothing. Returns per-object reports
+/// measured after the edit, so callers see the facet angles they
+/// just bought. Subdivision failure on any object (e.g. a mesh
+/// Loop cannot refine) rejects before mutation of that object;
+/// earlier objects in the set keep their edit and are reported by
+/// the caller re-inspecting -- set order is the caller's choice.
+pub fn smooth_surface_apply(mut s: Scene, objects: Vec<u64>,
+    level: u64, angle_deg: f64) -> Option<Vec<SmoothSurfaceReport>> {
+    if objects.len() == 0 || objects.len() > 256 { return .None }
+    if level > 2 { return .None }
+    if !angle_deg.is_finite() || angle_deg < 0.0 || angle_deg > 180.0 {
+        return .None
+    }
+    for i in 0..objects.len() {
+        if objects[i] >= s.object_count()
+            || s.object_deleted(objects[i]) { return .None }
+        for j in i + 1..objects.len() {
+            if objects[j] == objects[i] { return .None }
+        }
+    }
+    let angle = angle_deg * std.f64.PI / 180.0
+    for i in 0..objects.len() {
+        let id = objects[i]
+        if (s.subdivision_level(id) ?? 0) != level {
+            if !s.set_subdivision_level(s.revision(), id, level) {
+                return .None
+            }
+        }
+        if !s.set_smoothing_angle(s.revision(), id, angle) {
+            return .None
+        }
+        if !s.set_smooth_shading(s.revision(), id, true) {
+            return .None
+        }
+    }
+    let reports: Vec<SmoothSurfaceReport> = []
+    for i in 0..objects.len() {
+        reports.push(smooth_surface_inspect(s, objects[i])
+            ?? return .None)
+    }
+    .Some(reports)
+}
+
+pub fn smooth_surface_smoke() -> bool {
+    if smooth_surface_version() != "blood-smooth-surface/1" {
+        return false
+    }
+    let s = Scene.new()
+    let basis = Transform {
+        x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        y: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        z: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    if Mesh.box(1.0, 1.0, 1.0) is .Some(m) {
+        if s.add(move m, basis, .None) is .Some(id) {
+            if smooth_surface_inspect(s, id) is .Some(before) {
+                if before.max_angle_deg < 89.0 { return false }
+            } else { return false }
+            if smooth_surface_apply(mut s, [id], 1, 60.0)
+                is .Some(reports) {
+                if reports.len() != 1 || !reports[0].smooth {
+                    return false
+                }
+                if reports[0].subdivision != 1 { return false }
+                if reports[0].evaluated_faces != 48 { return false }
+            } else { return false }
+            if smooth_surface_apply(mut s, [id], 3, 60.0).is_some() {
+                return false
+            }
+            return true
+        }
+    }
+    false
+}

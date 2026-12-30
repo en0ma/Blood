@@ -131,3 +131,14 @@ independent visual review (L6), which remains open; they are not
 a substitute for it.
 
 
+
+## Smooth surfaces (PQ1)
+
+`surface.inspect` measures faceting: subdivision level,
+smooth-shading state and adjacent-face normal angles
+(mean/p95/max, sharp fraction) per object. `surface.smooth`
+applies subdivision level 0..2 plus a smoothing angle to a
+bounded object set and returns the post-edit measurement.
+Detect faceting, repair, re-inspect. Rider parts and hedges
+ship subdivided and smooth-shaded; mechanism tubing is
+12-sided (6 for thin spokes) and smooth-shaded.
