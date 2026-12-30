@@ -84,12 +84,26 @@ in-engine estimates.
 `architecture.assemble` (mutating, revision-guarded) turns the
 module block into editable scene objects: one merged mesh per
 material family — facade and accent per plot (seeded hues,
-weathering-darkened), glass, trim/metal, paving, curb, interior,
-emissive lamps, furniture — with detailed storefronts, windows,
-signs, awnings and lamps, plus an optional world `offset`. It
-returns object/material IDs, modules rendered/skipped, face
-count, block digest, width and bounds, so agents can render,
-mask, pick and measure the street with the usual feedback tools
-(`tools/architecture_feedback_loop.py`). Box-module geometry is
-still stylised, not photoreal; independent visual review remains
-open.
+weathering-darkened), reflective/transmissive glass, lit windows
+and raised sign letters, trim/metal, paving, curb, interior,
+emissive lamp heads, furniture, grime and foliage — plus an
+optional world `offset`. The facade assembles as piers and
+spandrels around real openings: storefront glazing recesses
+0.38 m behind the facade plane with reveal depth, mullion grid,
+transom, stallriser and display plinths, interior counter/
+shelves/lights visible through transmissive glass; upper
+windows recess with reveals, lintels, cross mullions, deep
+sills and grime streaks below; sign bands carry raised seeded
+letter blocks; awnings are sloped striped canopies with a front
+valance; pilasters, string courses and cornice dentils break
+the flat wall; lamps get arms, heads and bases; bench/planter/
+bike-rack/bin get slats, foliage, hoops and lids. Every family
+carries procedural PBR detail (concrete/paint/metal/foliage)
+so no surface renders as flat clay, and weathering authors
+grime-streak modules (none at zero weathering). It returns
+object/material IDs, modules rendered/skipped, face count,
+block digest, width and bounds, so agents can render, mask,
+pick and measure the street with the usual feedback tools
+(`tools/architecture_feedback_loop.py`). Geometry is still
+box-module stylised, not photoreal; independent visual review
+remains open.
