@@ -75,3 +75,23 @@ refabricing cannot drift who the character is.
   a rendered street shot; moving-character temporal evidence is
   the blink/camera sweep, not full facial-pose playback.
 - Dedicated-hardware timing remains open.
+
+
+## Skin/hair realism (R6, blood-skin-hair/1)
+
+General renderer wiring, any character: `skin_layers` /
+`hair_layers` turn look params into layered-BRDF channels —
+skin BSSRDF subsurface (per-channel radius, red longest,
+melanin absorbs), hemoglobin scatter colour, oil clearcoat,
+pore displacement; hair anisotropic highlight, sheen, slight
+subsurface. `skin_shade_graph` / `hair_shade_graph` attach to
+any material; presets `skin` and `hair` join `material.presets`.
+Visible assembly attaches these graphs to skin/lips/hair and
+grooms hair in clumps. `skin_hair_inspect` reports groom clump
+density/radius and defect flags (no SSS, coarse pores, sparse
+groom, cap look, isotropic hair) from physical priors — no
+reference image needed. Limits: strand shells are clumps not
+simulated groom; SSS is the local BSSRDF factor, not full
+path-traced diffusion; L6 visual review open.
+
+
