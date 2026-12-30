@@ -159,3 +159,9 @@ For eyelids, the optional `globe` guide adds an eye and a thick lid margin.
 Check signed clearance at intermediate weights as well as closure. The
 [two-head trial](trials/lids/README.md) includes a deliberate penetration,
 the repair and close-up renders.
+
+For a contoured socket, add the optional brow, fold and lower offsets to
+a fitted close patch. Compare the boundary angles, stretch and clearance
+with a straight control, then inspect the corners in a close-up. The
+[imported head trial](trials/socket/README.md) shows why a wider patch
+can look smoother even when the mean boundary angle is higher.
