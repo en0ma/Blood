@@ -147,10 +147,13 @@ pub fn SunSky.sun_kelvin(sky: SunSky) -> f64 {
 
 pub fn SunSky.sun_color(sky: SunSky) -> Vec3 {
     // Planckian colour softened toward white so saturated
-    // materials keep their hue under golden light instead of
-    // collapsing to orange monochrome.
+    // materials keep their hue, but softening shrinks at low
+    // altitude: a fixed 0.35 mix washed golden hour pale
+    // (combined-render defect). Low sun keeps its gold.
     if kelvin_to_rgb(sky.sun_kelvin()) is .Some(raw) {
-        return sky_mix(raw, sky_vec(1.0, 1.0, 1.0), 0.35)
+        let soften = sky_lerp(0.08, 0.35,
+            sky_clamp(sky.altitude_deg / 45.0, 0.0, 1.0))
+        return sky_mix(raw, sky_vec(1.0, 1.0, 1.0), soften)
     }
     sky_vec(1.0, 1.0, 1.0)
 }
@@ -185,7 +188,7 @@ pub fn SunSky.environment(sky: SunSky) -> Environment {
         zenith = sky_mix(sky_vec(0.20, 0.36, 0.66),
             sky_vec(0.10, 0.22, 0.50), warm)
         horizon = sky_mix(sky_vec(0.62, 0.62, 0.72),
-            sky_vec(0.98, 0.55, 0.27), warm)
+            sky_vec(1.15, 0.52, 0.20), warm)
     } else if sky.preset == 2 {
         zenith = sky_vec(0.42, 0.48, 0.56)
         horizon = sky_vec(0.62, 0.66, 0.70)
@@ -389,6 +392,93 @@ pub fn SunSky.calibrate_exposure_ev(sky: SunSky, target: f64)
     .Some((lo + hi) * 0.5)
 }
 
+/// Exposure gain for authored EV: 2^EV. EV is an offset that
+/// always multiplies any authored display exposure (protocol
+/// decode), never silently ignored.
+pub fn SunSky.exposure_gain(sky: SunSky) -> f64 {
+    (2.0f64).pow(sky.exposure_ev)
+}
+
+/// Physical-prior report (no reference image needed): sun/sky
+/// chromaticity, warm ratios and defect flags an agent can
+/// repair. Flags: 1 washed golden sun, 2 cool horizon at
+/// golden hour, 3 zenith not cooler than horizon, 4 sun too
+/// weak vs sky fill, 5 grey card outside calibrated band.
+@derive(Copy)
+pub struct SkyPriors {
+    pub sun_kelvin: f64
+    pub sun_warm_ratio: f64
+    pub horizon_warm_ratio: f64
+    pub zenith_warm_ratio: f64
+    pub sun_sky_luminance_ratio: f64
+    pub grey_card: f64
+    pub defects: u64
+    pub conformance: f64
+}
+fn sky_warm(c: Vec3) -> f64 { c.x / c.z.max(0.000001) }
+fn sky_lum(c: Vec3) -> f64 { 0.2126*c.x + 0.7152*c.y + 0.0722*c.z }
+pub fn SunSky.priors(sky: SunSky) -> Option<SkyPriors> {
+    if !sky.valid() { return .None }
+    let env = sky.environment()
+    let grey = sky.grey_card_display(0.18, 0.7) ?? return .None
+    let defects: u64 = 0
+    let checks: u64 = 5
+    let failed: u64 = 0
+    if sky.preset == 1 && sky.altitude_deg < 25.0
+        && sky_warm(sky.sun_color()) < 1.45 {
+        defects += 1; failed += 1
+    }
+    if sky.preset == 1 && sky.altitude_deg < 25.0
+        && sky_warm(env.horizon) < 1.35 {
+        defects += 2; failed += 1
+    }
+    if sky_warm(env.zenith) >= sky_warm(env.horizon) {
+        defects += 4; failed += 1
+    }
+    let ratio = sky.sun_intensity()
+        / (sky_lum(env.horizon) * env.intensity).max(0.000001)
+    if sky.preset != 2 && ratio < 3.0 {
+        defects += 8; failed += 1
+    }
+    if grey < 0.45 || grey > 0.75 {
+        defects += 16; failed += 1
+    }
+    .Some(SkyPriors {
+        sun_kelvin: sky.sun_kelvin(),
+        sun_warm_ratio: sky_warm(sky.sun_color()),
+        horizon_warm_ratio: sky_warm(env.horizon),
+        zenith_warm_ratio: sky_warm(env.zenith),
+        sun_sky_luminance_ratio: ratio,
+        grey_card: grey, defects: defects,
+        conformance: 1.0 - failed.to_f64() / checks.to_f64(),
+    })
+}
+
+/// Fresnel sky reflection for glass/dielectric surfaces:
+/// reflected sky radiance (sun disc/glow included) weighted
+/// by Schlick F0=0.04 (IOR 1.5) and gloss. Grazing views
+/// reflect strongly; head-on stays mostly transmissive.
+pub fn SunSky.glass_reflection(sky: SunSky, normal: Vec3,
+    view: Vec3, roughness: f64) -> Vec3 {
+    let zero = sky_vec(0.0, 0.0, 0.0)
+    if !sky.valid() || !roughness.is_finite()
+        || roughness < 0.0 || roughness > 1.0 { return zero }
+    if normal.unit() is .Some(n) {
+        if view.unit() is .Some(v) {
+            let nv = n.dot(v)
+            if nv <= 0.0 { return zero }
+            let dir = n.scale(2.0 * nv).sub(v)
+            if sky.sample_sky(dir) is .Some(incoming) {
+                let x = 1.0 - nv.min(1.0)
+                let fresnel = 0.04 + 0.96 * x*x*x*x*x
+                let gloss = 1.0 - roughness
+                return incoming.scale(fresnel * gloss * gloss)
+            }
+        }
+    }
+    zero
+}
+
 pub fn sky_lighting_smoke() -> bool {
     let golden = SunSky.golden_hour()
     if !golden.valid() || !SunSky.day().valid()
@@ -421,5 +511,19 @@ pub fn sky_lighting_smoke() -> bool {
     } else { return false }
     let settings = golden.render_settings(32, 24)
     if settings.curve != 3 || !settings.valid() { return false }
+    if golden.priors() is .Some(priors) {
+        if priors.defects != 0 || priors.conformance != 1.0 {
+            return false
+        }
+        if priors.sun_warm_ratio < 1.45 { return false }
+    } else { return false }
+    let ev = golden
+    ev.exposure_ev = 1.0
+    if ev.exposure_gain() != 2.0 { return false }
+    let head_on = golden.glass_reflection(
+        sky_vec(0.0, 0.0, 1.0), sky_vec(0.0, 0.0, 1.0), 0.05)
+    let grazing = golden.glass_reflection(
+        sky_vec(0.0, 0.0, 1.0), sky_vec(0.98, 0.0, 0.2), 0.05)
+    if grazing.x <= head_on.x { return false }
     true
 }
