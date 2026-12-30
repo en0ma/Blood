@@ -6045,7 +6045,17 @@ class SunSkyLighting(unittest.TestCase):
             call(5, "observe.mask",
                  {"width": 64, "height": 43, "camera": cam,
                   "object": 0, "sky": {"preset": "day"}}),
-            call(6, "protocol.discover", {"limit": 512}),
+            call(6, "render.image",
+                 {"width": 32, "height": 24, "samples": 1,
+                  "camera": cam, "exposure": 1,
+                  "sky": {"preset": "golden_hour",
+                          "exposure_ev": -2}}),
+            call(7, "render.image",
+                 {"width": 32, "height": 24, "samples": 1,
+                  "camera": cam, "exposure": 1,
+                  "sky": {"preset": "golden_hour",
+                          "exposure_ev": 1}}),
+            call(8, "protocol.discover", {"limit": 512}),
         ]
         proc = run_engine(["serve"],
                           "\n".join(json.dumps(l) for l in lines) + "\n")
@@ -6055,7 +6065,13 @@ class SunSkyLighting(unittest.TestCase):
         self.assertNotIn("error", out[2])
         self.assertIn("error", out[3])
         self.assertNotIn("error", out[4])
-        self.assertEqual(out[5]["result"]["total"], 364)
+        self.assertEqual(out[7]["result"]["total"], 364)
+        # R7: EV multiplies authored exposure; display mean moves.
+        self.assertEqual(out[5]["result"]["exposure"], 0.25)
+        self.assertEqual(out[6]["result"]["exposure"], 2)
+        self.assertGreater(
+            out[6]["result"]["display_mean_rgb"][1],
+            out[5]["result"]["display_mean_rgb"][1] + 0.03)
         golden = out[1]["result"].get("image_base64", "")
         self.assertGreater(len(golden), 1000)
         # Brightness regression: golden-hour sky frame must not
