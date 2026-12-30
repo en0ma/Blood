@@ -64,3 +64,36 @@ distributed partitioning across workers. None of that is
 claimed here; no acceptance checkbox closes on this slice.
 
 
+
+## R8 CPU render speed (blood-render-speed/1)
+
+Profile first: per spatial sample the still renderer traces 1
+primary ray, shadow rays per light, 32 hemisphere occlusion
+rays for environment diffuse, 1 environment-reflection ray and
+1 mirror ray (`Scene.render_profile` reports the analytic ray
+budget plus measured BVH bounds/object tests per primary ray on
+a bounded camera grid). At production size that fixed cost
+dominates, so R8 cuts sample count, not shading quality:
+
+- **Adaptive sampling** (`render.image` params
+  `adaptive_samples`, `adaptive_min_samples`,
+  `adaptive_threshold`; native `Scene.render_image_adaptive`):
+  `samples` is the maximum budget; each pixel takes pilot
+  samples then doubling batches only while relative standard
+  error exceeds the threshold. Flat sky/wall pixels stop early,
+  edges keep the budget. Deterministic per seed. Result fields
+  report samples used/fixed, mean samples, saved fraction,
+  early-stopped pixels and mean variance. Still path only (no
+  GI/temporal/physical camera yet).
+- **Guided denoise** (`denoise`, `denoise_radius`,
+  `denoise_strength`; native `RenderImage.denoise_guided`):
+  bilateral filter guided by center-ray object id, normal and
+  depth — no bleed across silhouettes; strength 0 is identity.
+- Measure with `tools/render_speed_measure.py [engine] [w h
+  samples]` (default 768x432x8, fixed vs adaptive+denoise wall
+  time through the public protocol).
+
+No GPU backend is claimed; `gpu_available` stays false until a
+real backend lands. Remaining: adaptive on GI/temporal/physical
+paths, environment-diffuse ray reduction, dedicated-hardware
+p95, L6 visual review.
