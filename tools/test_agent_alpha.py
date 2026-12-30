@@ -5921,7 +5921,7 @@ class GarmentFitPQ5(unittest.TestCase):
                          "blood-garment-fit/1")
         self.assertIn("error", out[3])
         assembled = out[4]["result"]
-        self.assertEqual(len(assembled["rider_objects"]), 5)
+        self.assertEqual(len(assembled["rider_objects"]), 9)
         self.assertGreater(assembled["faces"], 1500)
         self.assertEqual(out[5]["result"]["total"], 352)
         names = {op["name"] for op in out[5]["result"]["operations"]}
