@@ -1,0 +1,297 @@
+namespace spatial
+
+// R8 render speed (Refs #416 #421): general CPU acceleration for
+// any scene, no GPU claim. Profile first: the still renderer
+// traces, per spatial sample, 1 primary ray, shadow rays per
+// light, 32 hemisphere occlusion rays for environment diffuse,
+// 1 environment-reflection ray and 1 mirror ray. At production
+// size that fixed cost dominates, so this slice attacks sample
+// count, not shading quality:
+// - adaptive sampling: pilot samples per pixel, then doubling
+//   batches only while relative standard error exceeds the
+//   caller's threshold; flat sky/wall pixels stop early, edges
+//   and glossy detail keep the full budget. Deterministic for a
+//   fixed seed (same Halton sequence as the fixed path).
+// - AOV-guided denoise: bilateral filter over rgb guided by
+//   center-ray object id, normal and depth, so denoising never
+//   bleeds across silhouettes; strength 0 is identity.
+// - profile: measured BVH traversal (bounds/object tests per
+//   primary ray on a camera grid) plus the analytic ray budget,
+//   so an agent can predict cost before committing to 1080p.
+
+pub fn render_speed_version() -> str { "blood-render-speed/1" }
+
+@derive(Copy)
+pub struct AdaptiveRenderReport {
+    pub max_samples: u64
+    pub min_samples: u64
+    pub threshold: f64
+    pub pixels: u64
+    pub samples_used: u64
+    pub samples_fixed: u64
+    pub mean_samples: f64
+    pub saved_fraction: f64
+    pub early_stopped_pixels: u64
+    pub mean_variance: f64
+    pub denoised: bool
+    pub denoise_mean_abs_change: f64
+}
+
+@derive(Copy)
+pub struct RenderProfile {
+    pub width: u64
+    pub height: u64
+    pub samples: u64
+    pub lights: u64
+    pub environment: bool
+    pub reflections: bool
+    pub primary_rays: u64
+    pub shadow_rays: u64
+    pub environment_rays: u64
+    pub reflection_rays: u64
+    pub total_rays: u64
+    pub bvh_nodes: u64
+    pub grid_rays: u64
+    pub mean_bounds_tests: f64
+    pub mean_object_tests: f64
+    pub mean_local_queries: f64
+    pub hit_fraction: f64
+}
+
+fn rs_halton(index: u64, base: u64) -> f64 {
+    let result = 0.0
+    let fraction = 1.0
+    let i = index
+    for step in 0..32 {
+        if i == 0 { break }
+        fraction = fraction / base.to_f64()
+        result += fraction * (i % base).to_f64()
+        i = i / base
+    }
+    result
+}
+
+fn rs_offset(seed: u64, sample: u64, samples: u64) -> (f64, f64) {
+    if samples <= 1 { return (0.5, 0.5) }
+    let index = sample + 1 + (seed % 251) * 64
+    let u = rs_halton(index, 2) + (seed % 97).to_f64() / 97.0
+    let v = rs_halton(index, 3) + (seed % 89).to_f64() / 89.0
+    (u - u.floor(), v - v.floor())
+}
+
+fn rs_luminance(c: Vec3) -> f64 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
+
+/// Analytic ray budget + measured BVH traversal on a bounded
+/// camera grid (at most 32x32 primary rays). Read-only.
+pub fn Scene.render_profile(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderProfile> {
+    if !camera.valid() || !settings.valid() { return .None }
+    let active = render_active_lights(s, lights)
+    let pixels = settings.width * settings.height
+    let primary = pixels * settings.samples
+    let strata = if settings.samples >= 64 { 8 } else if settings.samples >= 16 { 4 } else if settings.samples >= 4 { 2 } else { 1 }
+    let shadow = primary * active.len() * strata * strata
+    let environment_rays = if settings.environment { primary * 33 } else { 0 }
+    let reflection_rays = if settings.reflections { primary } else { 0 }
+    let tree = s.object_hierarchy()
+    let nodes: u64 = 0
+    let grid: u64 = 0
+    let bounds: u64 = 0
+    let objects: u64 = 0
+    let local: u64 = 0
+    let hits: u64 = 0
+    if tree is .Some(accel) {
+        nodes = accel.node_count()
+        let gw = if settings.width < 32 { settings.width } else { 32 }
+        let gh = if settings.height < 32 { settings.height } else { 32 }
+        for gy in 0..gh {
+            for gx in 0..gw {
+                let x = (gx.to_f64() + 0.5) * settings.width.to_f64() / gw.to_f64()
+                let y = (gy.to_f64() + 0.5) * settings.height.to_f64() / gh.to_f64()
+                if camera.ray(settings.width, settings.height, x, y) is .Some(ray) {
+                    let measured = accel.trace_measured(ray, camera.near, camera.far)
+                    grid += 1
+                    bounds += measured.stats.bounds_tests
+                    objects += measured.stats.object_tests
+                    local += measured.stats.local_queries
+                    if measured.hit.is_some() { hits += 1 }
+                }
+            }
+        }
+    }
+    let denom = if grid > 0 { grid.to_f64() } else { 1.0 }
+    .Some(RenderProfile {
+        width: settings.width, height: settings.height, samples: settings.samples
+        lights: active.len(), environment: settings.environment, reflections: settings.reflections
+        primary_rays: primary, shadow_rays: shadow, environment_rays: environment_rays
+        reflection_rays: reflection_rays
+        total_rays: primary + shadow + environment_rays + reflection_rays
+        bvh_nodes: nodes, grid_rays: grid
+        mean_bounds_tests: bounds.to_f64() / denom
+        mean_object_tests: objects.to_f64() / denom
+        mean_local_queries: local.to_f64() / denom
+        hit_fraction: hits.to_f64() / denom
+    })
+}
+
+/// AOV-guided bilateral denoise. Neighbours contribute only when
+/// they share the center pixel's object id (background matches
+/// background), normal agrees and depth is close, weighted by
+/// spatial distance. strength in 0..1 blends toward filtered;
+/// 0 returns the image unchanged. Returns (image, mean abs
+/// luminance change) or .None on invalid input.
+pub fn RenderImage.denoise_guided(image: RenderImage, radius: u64, strength: f64) -> Option<(RenderImage, f64)> {
+    if radius == 0 || radius > 4 || !strength.is_finite() || strength < 0.0 || strength > 1.0 { return .None }
+    if image.width == 0 || image.height == 0 || image.pixels.len() != image.width * image.height { return .None }
+    if strength == 0.0 { return .Some((image.clone(), 0.0)) }
+    let out = image.clone()
+    let change = 0.0
+    let r = radius.to_i64()
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let index = y * image.width + x
+            let center = image.pixels[index]
+            if !center.valid { continue }
+            let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            let weight_sum = 0.0
+            let dy = -r
+            for step_y in 0..(2 * radius + 1) {
+                let ny = y.to_i64() + dy + step_y.to_i64()
+                if ny < 0 || ny >= image.height.to_i64() { continue }
+                let dx = -r
+                for step_x in 0..(2 * radius + 1) {
+                    let nx = x.to_i64() + dx + step_x.to_i64()
+                    if nx < 0 || nx >= image.width.to_i64() { continue }
+                    let n = image.pixels[ny.to_u64() * image.width + nx.to_u64()]
+                    if n.valid != center.valid { continue }
+                    if center.valid && n.object != center.object { continue }
+                    if center.valid {
+                        if n.normal.dot(center.normal) < 0.85 { continue }
+                        let depth_scale = center.depth.max(0.001)
+                        if (n.depth - center.depth).abs() / depth_scale > 0.05 { continue }
+                    }
+                    let dist2 = ((dx + step_x.to_i64()) * (dx + step_x.to_i64()) + (dy + step_y.to_i64()) * (dy + step_y.to_i64())).to_f64()
+                    let w = 1.0 / (1.0 + dist2)
+                    sum = sum.add(n.rgb.scale(w))
+                    weight_sum += w
+                }
+            }
+            if weight_sum > 0.0 {
+                let filtered = sum.scale(1.0 / weight_sum)
+                let blended = center.rgb.scale(1.0 - strength).add(filtered.scale(strength))
+                change += (rs_luminance(blended) - rs_luminance(center.rgb)).abs()
+                out.pixels[index].rgb = blended
+            }
+        }
+    }
+    let mean_change = change / image.pixels.len().to_f64()
+    .Some((move out, mean_change))
+}
+
+/// Adaptive still render: settings.samples is the maximum budget.
+/// Each pixel takes min_samples pilot samples, then doubling
+/// batches until relative standard error of luminance <=
+/// threshold or the budget is spent. AOVs/coverage come from the
+/// same center ray as the fixed path (one 1-sample render), rgb
+/// is the adaptive mean. Optional guided denoise afterwards.
+pub fn Scene.render_image_adaptive(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, min_samples: u64, threshold: f64, denoise_radius: u64, denoise_strength: f64) -> Option<(RenderImage, AdaptiveRenderReport)> {
+    if !camera.valid() || !settings.valid() { return .None }
+    if min_samples == 0 || min_samples > settings.samples { return .None }
+    if !threshold.is_finite() || threshold <= 0.0 || threshold > 1.0 { return .None }
+    if denoise_radius > 4 || !denoise_strength.is_finite() || denoise_strength < 0.0 || denoise_strength > 1.0 { return .None }
+    if denoise_strength > 0.0 && denoise_radius == 0 { return .None }
+    let base_settings = settings
+    base_settings.samples = 1
+    let image = s.render_image(camera, lights.clone(), base_settings) ?? return .None
+    let tree = s.object_hierarchy()
+    let active = render_active_lights(s, lights)
+    let strata = if settings.samples >= 64 { 8 } else if settings.samples >= 16 { 4 } else if settings.samples >= 4 { 2 } else { 1 }
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let samples_used: u64 = 0
+    let early: u64 = 0
+    let variance_sum = 0.0
+    for y in 0..settings.height {
+        for x in 0..settings.width {
+            let index = y * settings.width + x
+            let sum = zero
+            let lum_sum = 0.0
+            let lum_sq = 0.0
+            let hits: u64 = 0
+            let lit_total: u64 = 0
+            let shadowed_total: u64 = 0
+            let taken: u64 = 0
+            let batch = min_samples
+            for round in 0..8 {
+                if taken >= settings.samples { break }
+                let target = if taken + batch < settings.samples { taken + batch } else { settings.samples }
+                for sample in taken..target {
+                    let offset = rs_offset(settings.seed, sample, settings.samples)
+                    if camera.ray(settings.width, settings.height, x.to_f64() + offset.0, y.to_f64() + offset.1) is .Some(ray) {
+                        let shade = s.render_shade_ray_tree(tree, ray, camera, active.clone(), settings, strata)
+                        sum = sum.add(shade.0)
+                        let lum = rs_luminance(shade.0)
+                        lum_sum += lum
+                        lum_sq += lum * lum
+                        if shade.1 { hits += 1 }
+                        lit_total += shade.2
+                        shadowed_total += shade.3
+                    }
+                    taken += 1
+                }
+                if taken >= settings.samples { break }
+                let n = taken.to_f64()
+                let mean = lum_sum / n
+                let variance = (lum_sq / n - mean * mean).max(0.0)
+                let stderr = (variance / n).sqrt()
+                if stderr <= threshold * (mean.abs() + 0.01) { break }
+                batch = batch * 2
+            }
+            if taken < settings.samples { early += 1 }
+            samples_used += taken
+            let n = taken.to_f64()
+            let mean = lum_sum / n
+            variance_sum += (lum_sq / n - mean * mean).max(0.0)
+            image.pixels[index].rgb = sum.scale(1.0 / n)
+            image.pixels[index].lit = lit_total
+            image.pixels[index].shadowed = shadowed_total
+            image.coverage[index] = hits.to_f64() / n
+        }
+    }
+    image.samples = settings.samples
+    let pixels = settings.width * settings.height
+    let fixed = pixels * settings.samples
+    let denoised = false
+    let denoise_change = 0.0
+    if denoise_strength > 0.0 {
+        if image.clone().denoise_guided(denoise_radius, denoise_strength) is .Some(result) {
+            image = result.0
+            denoise_change = result.1
+            denoised = true
+        } else { return .None }
+    }
+    .Some((move image, AdaptiveRenderReport {
+        max_samples: settings.samples, min_samples: min_samples, threshold: threshold
+        pixels: pixels, samples_used: samples_used, samples_fixed: fixed
+        mean_samples: samples_used.to_f64() / pixels.to_f64()
+        saved_fraction: 1.0 - samples_used.to_f64() / fixed.to_f64()
+        early_stopped_pixels: early
+        mean_variance: variance_sum / pixels.to_f64()
+        denoised: denoised, denoise_mean_abs_change: denoise_change
+    }))
+}
+
+pub fn render_speed_smoke() -> bool {
+    if render_speed_version() != "blood-render-speed/1" { return false }
+    let s = Scene.new()
+    let settings = RenderSettings.default(16, 12)
+    settings.samples = 8
+    let camera = RenderCamera.perspective(Vec3 { x: 0.0, y: 0.0, z: 4.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 50.0, 36.0, 0.1, 100.0)
+    if s.render_profile(camera, [], settings) is .Some(profile) {
+        if profile.primary_rays != 16 * 12 * 8 { return false }
+        if profile.total_rays <= profile.primary_rays { return false }
+    } else { return false }
+    if s.render_image_adaptive(camera, [], settings, 2, 0.05, 1, 0.5) is .Some(result) {
+        if result.1.samples_used > result.1.samples_fixed { return false }
+        if !result.1.denoised { return false }
+    } else { return false }
+    true
+}
