@@ -1,0 +1,100 @@
+# Production workflows and readiness checks
+
+Start with the intended use of the asset. A rigid prop needs no skinning.
+An animated game asset needs deformation and runtime checks. For a close-up,
+also review silhouette, expression and final playback. The two reader operations
+below are available through JSON-RPC and as MCP tools
+`blood_workflow_discover` and `blood_workflow_inspect`.
+
+## Run the repair example
+
+From a checkout with the pinned compiler and Clang installed, run
+
+```sh
+blood build
+./app script examples/workflow.jsonl
+python3 tools/test_agent_alpha.py McpAdapter.test_workflow_repair_and_fresh_process
+```
+
+[The script](../examples/workflow.jsonl) creates an eight-vertex limb proxy
+with one deliberately wrong weight and a separate rigid stand. It stores
+their intended uses, sweeps the child joint, forks a repair branch, tests a
+partial repair, tests two more smoothing iterations and checks the original
+before committing. The transport test also saves the project and opens it
+in a new MCP process with no previous conversation or resubmitted profiles.
+
+| Before | After three smoothing iterations |
+| --- | --- |
+| ![One corner forms a spike](workflow-before.png) | ![The spike disappears, but the shape still needs review](workflow-after.png) |
+
+| Response ID | Adjacent weight difference | Peak edge length ratio | Sweep | JSON-RPC bytes |
+| --- | ---: | ---: | --- | ---: |
+| 7, original | 2.000 | 4.713 | Failed both | 1432 |
+| 10, one iteration | 0.800 | 2.419 | Failed stretch | 1339 |
+| 12, three iterations | 0.192 | 1.269 | Passed | 1335 |
+| 16, committed | 0.192 | 1.269 | Passed | 1335 |
+
+Bytes include the newline from the script output. The limits are 1.5 for
+both measures and zero detected flips. They are example defaults. Select
+appropriate limits before evaluating your own asset. The weight difference
+is the sum of absolute changes across joint influences along a bind edge.
+A hard boundary can be intentional. Stretch is relative to bind length.
+
+To reproduce the first render, pipe the first seven lines of the script
+followed by these three requests into a fresh `./app serve`. Decode the
+last result's `image_base64` as a PNG. For the second render, use all 16
+lines and replace the two expected revisions with 8 and 9. Posing here is
+a separate visualization step. Inspection leaves the authored pose unchanged.
+
+```jsonl
+{"jsonrpc":"2.0","id":17,"method":"object.set_visible","params":{"expected_revision":5,"object":0,"visible":false}}
+{"jsonrpc":"2.0","id":18,"method":"rig.pose","params":{"expected_revision":6,"rig":0,"joint":1,"rotation":[0,0,-1]}}
+{"jsonrpc":"2.0","id":19,"method":"observe.preview","params":{"width":192,"height":192,"samples":4,"camera":{"eye":[-0.4,1,4],"target":[-0.4,1,0],"focal_mm":50,"sensor_width_mm":36},"lights":[{"kind":"directional","direction":[-0.4,0.85,0.45],"intensity":5,"color":[1,0.9,0.75]}]}}
+```
+
+## Choose a route
+
+Call `workflow.discover` with no parameters for the profile list, then
+supply `profile` for a short guide and registered operation names. Use
+`protocol.discover` for the exact schemas. These routes are suggestions.
+
+| Profile | Starting point | When to change course |
+| --- | --- | --- |
+| static_prop | Hard-surface blockout and edge review | Sculpt organic props. Add UVs if textured. |
+| game_character | Block out, sculpt, retopologize and transfer detail | Start with a compatible cage if available. Confirm the runtime budget and test bends before committing to detailed maps. |
+| cinematic_character | Fit a base mesh and test expressions | Sculpt unfamiliar anatomy first. Review the silhouette at shot distance and test motion in playback. |
+
+A stage in a guide does not imply an available automatic tool for that stage.
+The operation list contains available entry points. Use a different route
+when appropriate and run the same checks afterward.
+
+## Inspect and revise
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"workflow.discover","params":{"profile":"game_character"}}
+{"jsonrpc":"2.0","id":2,"method":"workflow.inspect","params":{"object":0,"profile":"game_character","joint":1,"max_gradient":1.5,"max_stretch":1.5}}
+```
+
+Use a live source object. An entity with matching numeric `scene_id` in
+`intent.store` can carry a role such as `workflow.game_character`. The
+stored role survives project reopen. Missing or conflicting roles require an
+explicit profile. An override is reported and never rewrites intent.
+Use `expected_revision` to reject stale reads.
+
+- A character without a rig returns a blocker. Select a rig explicitly if
+  several share the source. Supply a joint to test motion. Omitted joints
+  remain unchecked. A static prop rejects rig parameters.
+- A source cage that no longer matches the captured bind positions or output
+  connectivity needs review before rebinding. Preserve the original weights.
+- The sweep delegates to `rig.validate` with its joint, axis, angle and sample
+  limits. Replay on the same scene and branch at the indicated revision.
+  Edge witnesses are bind vertex pairs. The first maximum step is indexed
+  from zero through the sample count. A gradient is independent of pose.
+- Treat causes as hypotheses. Inspect the reported region. Try a candidate
+  on a branch, repeat checks on the same pose and protected controls, then
+  commit, discard or undo. Global smoothing can destroy necessary motion.
+- A passing sweep still returns `review_required`. This example tests a
+  synthetic failure, not character quality. A single joint cannot certify
+  combined poses. UV coverage warnings do not measure UV quality. Texture
+  bake freshness, full dependency invalidation, visual approval, runtime
+  delivery and independent unfamiliar-brief trials remain outside this check.

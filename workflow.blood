@@ -1,0 +1,270 @@
+namespace spatial
+
+// B25 (#539). Guides describe options. Inspection recomputes scoped facts on
+// the routed scene, never writes a stage flag or claims artistic acceptance.
+fn wf_profile(params: Json) -> Option<str> {
+    if params.field_clone("profile") is .Some(v) {
+        if v.as_text() is .Some(p) {
+            if p == "static_prop" || p == "game_character" || p == "cinematic_character" {
+                return .Some(p)
+            }
+        }
+    }
+    .None
+}
+
+fn wf_strings(values: Vec<str>) -> Json {
+    let out: Vec<Json> = []
+    for v in values { out.push(Json.Text(v.clone())) }
+    Json.Array(move out)
+}
+
+fn execute_workflow_discover(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params, ["expected_revision", "profile"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, false) is .Some(e) { return (.None, .Some(e)) }
+    if params.field_clone("profile").is_none() {
+        return (.Some(result_with_revision(s, [
+            jf("profiles", wf_strings(["static_prop", "game_character", "cinematic_character"]))
+            jf("decisions", wf_strings(["deforming or rigid", "camera distance", "runtime or final render", "required actions"]))
+            jf("next", Json.Text("workflow.discover"))
+        ])), .None)
+    }
+    let profile = wf_profile(params) ?? return (.None, .Some(invalid_params("unknown profile, list with workflow.discover")))
+    let route = "hard_surface"
+    let why = "Rigid asset with controlled edges. For organic props sculpt the primary forms instead."
+    let steps: Vec<str> = ["blockout", "edge and silhouette review", "UV if textured", "material", "delivery"]
+    let tools: Vec<str> = ["object.create_box", "boolean.create", "object.inspect", "uv.report", "observe.preview", "io.export"]
+    if profile == "game_character" {
+        route = "sculpt_first"
+        why = "Explore organic forms before building a runtime cage. Reuse a compatible base mesh when available."
+        steps = ["camera and triangle budget", "blockout", "sculpt", "guided retopology", "UV", "detail bake", "skin", "stress poses", "runtime review"]
+        tools = ["deform.sculpt", "modeling.bridge_loops", "uv.report", "rig.create", "rig.validate", "io.export"]
+    }
+    if profile == "cinematic_character" {
+        route = "base_mesh"
+        why = "Reuse deformation loops for close-ups. Sculpt first if the anatomy differs. Preserve silhouette in geometry."
+        steps = ["shot references", "fit cage", "test poses", "sculpt layers", "UV and shading", "skin and correctives", "playback review"]
+        tools = ["guide.compare", "region.sculpt", "rig.create", "rig.validate", "rig.blend_shape", "observe.preview"]
+    }
+    return (.Some(result_with_revision(s, [
+        jf("profile", Json.Text(profile))
+        jf("prerequisites", wf_strings(["live source mesh for inspection", "current binding and joint ID for motion checks"]))
+        jf("suggested_route", Json.Text(route))
+        jf("rationale", Json.Text(why))
+        jf("stages", wf_strings(steps))
+        jf("operations", wf_strings(tools))
+        jf("recovery", wf_strings(["branch.create", "workflow.inspect", "branch.commit", "scene.undo"]))
+        jf("scope", Json.Text("Stages are guidance. Inspect checks geometry and selected rig evidence only."))
+        jf("next", Json.Text("workflow.inspect"))
+    ])), .None)
+}
+
+fn wf_sweep(s: Scene, rig: u64, joint: u64, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    let limits = sim_opt_number(params, "max_gradient", 1.5)
+    let stretch = sim_opt_number(params, "max_stretch", 1.5)
+    if !limits.1 || limits.0 < 0.0 || limits.0 > 2.0 || !stretch.1 || stretch.0 < 1.0 {
+        return (.None, .Some(invalid_params("max_gradient must be in [0,2] and max_stretch >= 1")))
+    }
+    // Delegate all pose decoding and numeric work to the public validator.
+    let fields: Vec<JsonField> = [jf("rig", json_number(rig)), jf("joint", json_number(joint)), jf("expected_revision", json_number(s.revision()))]
+    for key in ["angle", "axis", "samples"] {
+        if params.field_clone(key) is .Some(v) { fields.push(jf(key, move v)) }
+    }
+    let replay = Json.Object(move fields)
+    let result = execute_validate_rig(s, replay)
+    if result.1 is .Some(e) { return (.None, .Some(e)) }
+    if result.0 is .Some(report) {
+        let gradient = intent_num(report, "max_weight_gradient", -1.0)
+        let ratio = intent_num(report, "max_edge_stretch", -1.0)
+        let flips = intent_num(report, "flipped_faces", -1.0)
+        if gradient < 0.0 || ratio < 0.0 || flips < 0.0 {
+            return (.None, .Some(rejected("incomplete rig evidence")))
+        }
+        let failures: Vec<str> = []
+        let causes: Vec<str> = []
+        let actions: Vec<str> = []
+        if gradient > limits.0 {
+            failures.push("max_weight_gradient")
+            causes.push("abrupt influence boundary, possibly intentional")
+            actions.push("rig.smooth_weights")
+        }
+        if ratio > stretch.0 { failures.push("max_edge_stretch") }
+        if flips > 0.0 { failures.push("flipped_faces") }
+        let status = "passed"
+        if failures.len() > 0 {
+            status = "failed"
+            actions.push("rig.inspect")
+            causes.push("joint placement or insufficient deformation loops")
+        }
+        return (.Some(Json.Object([
+            jf("status", Json.Text(status))
+            jf("measurements", move report)
+            jf("limits", Json.Object([jf("max_weight_gradient", Json.Number(limits.0)), jf("max_edge_stretch", Json.Number(stretch.0)), jf("flipped_faces", json_number(0))]))
+            jf("violations", wf_strings(failures))
+            jf("possible_causes", wf_strings(causes))
+            jf("candidate_operations", wf_strings(actions))
+            jf("replay", Json.Object([jf("method", Json.Text("rig.validate")), jf("params", move replay)]))
+        ])), .None)
+    }
+    (.None, .Some(rejected("missing rig evidence")))
+}
+
+// #281 role workflow.<profile> on an entity bound to this source survives
+// save/reopen. Do not infer animation requirements from incidental names.
+fn wf_stored_profile(s: Scene, object: u64) -> str {
+    if !s.intent_stored() { return "" }
+    let asset = intent_stored_asset(s).0
+    let found = ""
+    for entity in intent_arr(asset, "entities") {
+        if intent_field(entity, "scene_id").as_u64() == .Some(object) {
+            for role in intent_entity_roles(asset, intent_text(entity, "id")) {
+                for name in ["static_prop", "game_character", "cinematic_character"] {
+                    if role == "workflow.${name}" {
+                        if found != "" && found != name { return "ambiguous" }
+                        found = name.clone()
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+// add_rig captures authored positions and copies connectivity into the
+// output. Pose updates change output positions, never the bind cage.
+fn wf_binding_current(s: Scene, id: u64, source: u64) -> bool {
+    let output = s.rig_output(id) ?? return false
+    if !s.object_exists(output) { return false }
+    let bind = s.rig_bind_vertices(id) ?? return false
+    let mesh = s.objects[source].mesh.clone()
+    let posed = s.objects[output].mesh.clone()
+    if mesh.vertex_count() != bind.len() || posed.vertex_count() != bind.len() ||
+        mesh.face_count() != posed.face_count() { return false }
+    for i in 0..bind.len() {
+        let v = mesh.vertex(i) ?? return false
+        if v.x != bind[i].x || v.y != bind[i].y || v.z != bind[i].z { return false }
+    }
+    for i in 0..mesh.face_count() {
+        let a = mesh.face(i) ?? return false
+        let b = posed.face(i) ?? return false
+        if a.a != b.a || a.b != b.b || a.c != b.c { return false }
+    }
+    true
+}
+
+fn execute_workflow_inspect(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params, ["expected_revision", "profile", "object", "rig", "joint", "axis", "angle", "samples", "max_gradient", "max_stretch"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, false) is .Some(e) { return (.None, .Some(e)) }
+    let object = required_object(s, params, "object") ?? return (.None, .Some(invalid_params("object must be a live source object")))
+    let stored = wf_stored_profile(s, object)
+    let profile = stored.clone()
+    if params.has_field("profile") {
+        profile = wf_profile(params) ?? return (.None, .Some(invalid_params("unknown workflow profile")))
+    }
+    if profile == "" || profile == "ambiguous" { return (.None, .Some(invalid_params("supply profile or store a unique workflow role with intent.store"))) }
+    let character = profile != "static_prop"
+    let sweep = !params.field_clone("joint").is_none()
+    if !character && (sweep || !params.field_clone("rig").is_none()) {
+        return (.None, .Some(invalid_params("static_prop has no rig stage")))
+    }
+    if !sweep {
+        for key in ["axis", "angle", "samples", "max_gradient", "max_stretch"] {
+            if !params.field_clone(key).is_none() { return (.None, .Some(invalid_params("sweep settings require joint"))) }
+        }
+    }
+    let faces = s.evaluated_face_count(object)
+    let vertices = s.evaluated_vertex_count(object)
+    let blockers: Vec<str> = []
+    let unknown: Vec<str> = ["visual_acceptance"]
+    let next = "observe.preview"
+    let evidence = Json.Null
+    let binding = "not_applicable"
+    let selected = Json.Null
+    let warnings: Vec<str> = []
+    if stored != "" && profile != stored { warnings.push("profile_override") }
+    if profile == "game_character" {
+        unknown.push("runtime_delivery")
+        unknown.push("texture_bake_freshness")
+        let owner = s.geometry_owner(object)
+        if owner >= s.object_count() { return (.None, .Some(rejected("missing geometry owner"))) }
+        for face in 0..s.objects[owner].mesh.face_count() {
+            if s.face_uv(object, face).is_none() {
+                warnings.push("missing_or_stale_uv")
+                break
+            }
+        }
+    }
+    if profile == "cinematic_character" { unknown.push("shot_playback") }
+    if character {
+        let requested = !params.field_clone("rig").is_none()
+        let rig = s.rig_count()
+        let count: u64 = 0
+        for id in 0..s.rig_count() {
+            if s.rig_source(id) == .Some(object) {
+                rig = id
+                count += 1
+            }
+        }
+        if requested {
+            rig = decode_rig_id(s, params) ?? return (.None, .Some(invalid_params("unknown rig")))
+            if s.rig_source(rig) != .Some(object) { return (.None, .Some(invalid_params("rig is bound to another source"))) }
+        }
+        if count == 0 {
+            binding = "missing"
+            blockers.push("missing_rig")
+            next = "rig.create"
+        } else if count > 1 && !requested {
+            binding = "ambiguous"
+            unknown.push("choose_rig")
+            next = "rig.inspect"
+        } else {
+            selected = json_number(rig)
+            binding = "bound"
+            if !wf_binding_current(s, rig, object) {
+                binding = "stale"
+                blockers.push("stale_binding")
+                next = "rig.rebind"
+            } else if !sweep {
+                unknown.push("joint_sweep")
+                next = "rig.inspect"
+            } else {
+                let joint_value = params.field_clone("joint") ?? return (.None, .Some(invalid_params("missing joint")))
+                let joint = joint_value.as_u64() ?? return (.None, .Some(invalid_params("joint must be an integer")))
+                let checked = wf_sweep(s, rig, joint, params)
+                if checked.1 is .Some(e) { return (.None, .Some(e)) }
+                if checked.0 is .Some(measured) {
+                    if measured.field_clone("status") is .Some(status) {
+                        if status.as_text() == .Some("failed") {
+                            blockers.push("joint_sweep")
+                            next = "branch.create"
+                        }
+                    }
+                    evidence = move measured
+                }
+            }
+        }
+    }
+    if faces == 0 || vertices == 0 {
+        blockers.push("empty_geometry")
+        next = "object.inspect"
+    }
+    let state = "review_required"
+    if blockers.len() > 0 { state = "blocked" }
+    return (.Some(result_with_revision(s, [
+        jf("format", Json.Text("blood-workflow/1"))
+        jf("profile", Json.Text(profile))
+        jf("object", json_number(object))
+        jf("stored_profile", Json.Text(stored))
+        jf("warnings", wf_strings(warnings))
+        jf("intent_digest", Json.Text(s.intent_digest_stored()))
+        jf("vertices", json_number(vertices))
+        jf("faces", json_number(faces))
+        jf("binding", Json.Text(binding))
+        jf("rig", move selected)
+        jf("sweep", move evidence)
+        jf("state", Json.Text(state))
+        jf("blockers", wf_strings(blockers))
+        jf("unchecked", wf_strings(unknown))
+        jf("next", Json.Text(next))
+    ])), .None)
+}
