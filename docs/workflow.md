@@ -98,3 +98,42 @@ Use `expected_revision` to reject stale reads.
   combined poses. UV coverage warnings do not measure UV quality. Texture
   bake freshness, full dependency invalidation, visual approval, runtime
   delivery and independent unfamiliar-brief trials remain outside this check.
+
+## Invalidate an external bake after an edit
+
+For an external projection bake, keep the original input record alongside
+the approved map. Pass the low-resolution target as `object`, and the high
+surface as `bake.source`. The caller must supply current digests of the
+external map bytes and the complete recipe. Include cage parameters,
+projection settings, normal and tangent conventions and any other inputs
+outside the two evaluated surfaces in the recipe digest. No image transfer
+is needed. Example request after unwrapping target 1, using fixture IDs:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"workflow.inspect","params":{"profile":"static_prop","object":1,"bake":{"source":0,"recipe_digest":"test:recipe","map_digest":"test:map"}}}
+```
+
+1. At bake time, capture `result.bake.current`. Confirm that the baker saw
+   that same scene revision. The first response says `baseline_required`.
+2. After an edit or a fresh open, send the saved record as `bake.baseline`
+   with the current input digests. Compare inside the same asset lineage.
+   The record is external to the project and contains object IDs by digest.
+3. On `stale`, inspect `changed` for source or target geometry, target UVs,
+   recipe or map differences. Restore an unintended change or review a new
+   bake before replacing the baseline. A map-only change needs review even
+   when the geometry is identical.
+4. On `unknown`, resolve the reported coverage gap. Missing UVs, subdivided
+   targets and surfaces above 262,144 evaluated vertices or triangles per
+   object cannot establish freshness. An invalid baseline rejects the request.
+
+`unchanged` only means these inputs match. Blood reads evaluated positions,
+connectivity, world transforms and the target's per-corner UVs. Moving both
+objects together conservatively invalidates world-space inputs. It does not
+read the external files, verify image quality or execute a bake. The compact
+fingerprints are change indicators, not authentication. A caller that forgets
+to update external digests can miss changes. Omitting `bake` preserves the
+original workflow report.
+
+Run `blood test -k B25` and
+`python3 tools/test_agent_alpha.py McpAdapter.test_workflow_bake_fresh_process_and_sculpt`
+to exercise the checks, including a fresh process, a source sculpt and undo.
