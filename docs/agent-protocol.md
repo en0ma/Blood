@@ -796,3 +796,17 @@ melanin, hair_length, hair_strands, gaze_yaw_deg; materials
 from the #419 look. Forward pedalling is clockwise about +Z (negative angles), the
 convention mechanism/interaction/proxy-ride now share. Full
 contract and limits: `docs/visible-assembly.md`.
+
+### Fitted garment shells (garment_fit.blood)
+
+`blood-garment-fit/1` fits shirt and trousers to any solved
+interaction frame as lofted cloth shells: elliptical torso
+profile, single-shell sleeves/legs through elbow/knee,
+wrinkle displacement, seam piping, collar/cuff/waistband
+bands. `garment.fit` (read-only) fits one frame and reports
+joint clearance after an ease iteration that tightens the
+fit until opposing-shell clearance meets the authored
+target; `garment.clearance` scans an interval and returns
+only exception intervals. The posed rider
+(`interaction.assemble`) wears these shells. Full contract
+and limits: `docs/garment-fit.md`.
