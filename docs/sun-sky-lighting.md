@@ -64,6 +64,27 @@ subject brightness via `observe.mask` + preview pixels, and
 iterates exposure EV until the subject mean lands in target
 range — detect → repair → re-render, with evidence JSON.
 
+## R7: EV, warmth, glass, priors
+
+- `sky.exposure_ev` always multiplies authored `exposure`
+  (previously silently ignored when exposure was authored).
+  `render.image` reports `exposure` and `display_mean_rgb`
+  (post-transform; `mean_rgb` is linear radiance and does
+  not move with EV — measure display mean for feedback).
+- Golden-hour sun softening shrinks at low altitude and the
+  warm horizon is stronger, so golden hour reads gold, not
+  washed pale.
+- `SunSky.priors()` (native): sun/horizon/zenith warm ratios,
+  sun/sky luminance ratio, grey card, defect flags
+  (washed sun / cool horizon / zenith not cooler / weak sun /
+  grey outside band) and conformance — steer without a
+  reference image.
+- Glass: architecture glass carries a transmission record
+  (0.85, IOR 1.5) and scene transmission composites in the
+  render path (refraction + Fresnel reflection);
+  `SunSky.glass_reflection(normal, view, roughness)` exposes
+  the Fresnel sky term generally.
+
 ## Limits
 
 Analytic sky, not measured HDRI capture; no volumetric clouds/
