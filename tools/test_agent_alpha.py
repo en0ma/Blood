@@ -49,6 +49,25 @@ class ServeTransport(unittest.TestCase):
             self.assertEqual(reopened[1], dict(first[10], revision=reopened[0]["revision"]))
             self.assertEqual(reopened[3]["patches"][0], first[3]["patches"][0])
             self.assertEqual(reopened[3]["patches"][1:], first[10]["patches"][1:])
+            for head in ("base", "wide"):
+                with open(os.path.join(ROOT, "docs", "trials", "lids", head + ".jsonl")) as f:
+                    trial = [json.loads(line) for line in f]
+                saved = os.path.join(tmp, head + ".json")
+                poses = serve(trial + [dict(jsonrpc="2.0", id=11, method="project.save_file",
+                                             params=dict(path=saved))])
+                self.assertEqual([p["globe"] for p in poses[1]["patches"]], [3, 4])
+                for stage in (3, 6, 9):
+                    for patch in poses[stage]["patches"]:
+                        self.assertGreater(patch["globe_clearance"], 0)
+                        self.assertEqual(patch["penetrating_faces"], 0)
+                check = serve([dict(jsonrpc="2.0", id=12, method="project.open_file",
+                                    params=dict(path=saved, expected_revision=0)), trial[-1],
+                               dict(trial[4], params=dict(expected_revision=18, rig=0, shape=0, weight=0)),
+                               trial[-1]])
+                self.assertEqual(check[1], dict(poses[9], revision=check[0]["revision"]))
+                self.assertEqual(check[3]["patches"][0], poses[3]["patches"][0])
+                self.assertEqual(check[3]["patches"][1], poses[9]["patches"][1])
+
 
     def test_guided_cage_fresh_process(self):
         import gzip
