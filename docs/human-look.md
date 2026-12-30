@@ -94,3 +94,4 @@ reference image needed. Limits: strand shells are clumps not
 simulated groom; SSS is the local BSSRDF factor, not full
 path-traced diffusion; L6 visual review open.
 
+
