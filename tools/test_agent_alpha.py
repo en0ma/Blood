@@ -23,6 +23,49 @@ def run_engine(args, stdin=""):
 
 
 class ServeTransport(unittest.TestCase):
+    def test_socket_profiles(self):
+        def serve(commands):
+            proc = run_engine(["serve"], "".join(json.dumps(c) + "\n" for c in commands))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            replies = [json.loads(line) for line in proc.stdout.splitlines()]
+            self.assertEqual(len(replies), len(commands))
+            return [reply["result"] for reply in replies]
+
+        for name, count in (("grid", 24), ("broad", 28), ("base", 16)):
+            with open(os.path.join(ROOT, "docs", "trials", "socket", name + ".jsonl")) as f:
+                trial = [json.loads(line) for line in f]
+            commands = trial[:4]
+            for k in range(1, 21):
+                for eye in range(2):
+                    params = dict(trial[4 + eye]["params"], weight=k / 20,
+                                  expected_revision=11 + 2 * k + eye)
+                    commands.append(dict(trial[4 + eye], params=params, id=len(commands) + 1))
+                commands.append(dict(trial[3], id=len(commands) + 1))
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "socket.json")
+                fitted = serve(commands + [dict(jsonrpc="2.0", id=65, method="project.save_file",
+                                                params=dict(path=path))])
+                restored = serve([dict(jsonrpc="2.0", id=66, method="project.open_file",
+                                       params=dict(path=path, expected_revision=0)), trial[3]])
+                self.assertEqual(restored[1], dict(fitted[-2], revision=restored[0]["revision"]))
+            self.assertEqual([p["count"] for p in fitted[1]["patches"]], [count, count])
+            if name == "grid":
+                self.assertEqual(trial[0]["method"], "io.import")
+                self.assertEqual(fitted[0]["faces"], 1440)
+            for patch in commands[1]["params"]["patches"]:
+                del patch["socket"]
+            straight = serve(commands)
+            for current, reference in zip(fitted[3:-1:3], straight[3::3]):
+                self.assertEqual(current["opposed_or_degenerate"], 0)
+                self.assertLess(current["max_edge_stretch"], 2)
+                for p, old in zip(current["patches"], reference["patches"]):
+                    self.assertLess(p["boundary_mean_deg"], old["boundary_mean_deg"])
+                    self.assertLess(p["boundary_peak_deg"], old["boundary_peak_deg"])
+                    self.assertGreater(p["globe_clearance"], 0)
+                    self.assertEqual(p["crossed_pairs"], 0)
+            for p in fitted[-2]["patches"]:
+                self.assertLess(p["max_gap"], 1e-8)
+
     def test_apertures_fresh_process(self):
         with open(os.path.join(ROOT, "docs", "trials", "apertures", "face.jsonl")) as f:
             steps = [json.loads(line) for line in f]
