@@ -99,6 +99,10 @@ Use `expected_revision` to reject stale reads.
   bake freshness, full dependency invalidation, visual approval, runtime
   delivery and independent unfamiliar-brief trials remain outside this check.
 
+## Transfer sculpt detail
+
+Use [uv.bake](trials/bake/README.md) to inspect a high surface against a UV cage. Request maps only when needed. Check `complete` before accepting a transfer, then pass the returned `workflow_bake` record as `bake` to `workflow.inspect` to detect later edits.
+
 ## Invalidate an external bake after an edit
 
 For an external projection bake, keep the original input record alongside

@@ -1,0 +1,231 @@
+namespace spatial
+
+// #536. Rasterize the target in UV space, then project through the
+// evaluated source alone. Keep per-texel arrays out of protocol reports.
+@derive(Copy)
+struct BakeCell {
+    face: u64
+    bary: Vec3
+    overlap: bool
+}
+
+fn bake_edge(a: Uv, b: Uv, p: Uv) -> f64 {
+    (b.u-a.u)*(p.v-a.v) - (b.v-a.v)*(p.u-a.u)
+}
+
+// Half-open edges: shared UV diagonals belong to exactly one triangle,
+// including on mirrored islands. Reversed duplicates still overlap.
+fn bake_inside(w: f64, a: Uv, b: Uv, sign: f64) -> bool {
+    if w.abs() > 1.0e-12 { return w > 0.0 }
+    (b.v-a.v)*sign > 0.0 || (b.v == a.v && (b.u-a.u)*sign < 0.0)
+}
+
+fn bake_coverage(s: Scene, target: u64, size: u64) -> Option<Vec<BakeCell>> {
+    let count = s.evaluated_face_count(target)
+    let empty = BakeCell { face: count, bary: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, overlap: false }
+    let cells: Vec<BakeCell> = []
+    for _ in 0..size*size { cells.push(empty) }
+    let work: u64 = 0
+    let n = size.to_f64()
+    for i in 0..count {
+        let uv = s.face_uv(target, i) ?? return .None
+        if !uv.valid() { return .None }
+        let a = uv.a
+        let b = uv.b
+        let c = uv.c
+        for p in [a,b,c] {
+            if p.u < 0.0 || p.u > 1.0 || p.v < 0.0 || p.v > 1.0 { return .None }
+        }
+        let area = bake_edge(a,b,c)
+        if area.abs() <= 1.0e-12 { return .None }
+        let sign = if area > 0.0 { 1.0 } else { -1.0 }
+        let x0 = (n*a.u.min(b.u).min(c.u)).floor().to_u64()
+        let x1 = (n*a.u.max(b.u).max(c.u)).ceil().to_u64()
+        let y0 = (n*a.v.min(b.v).min(c.v)).floor().to_u64()
+        let y1 = (n*a.v.max(b.v).max(c.v)).ceil().to_u64()
+        work += (x1-x0)*(y1-y0)
+        if work > 8388608 { return .None }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = Uv { u: (x.to_f64()+0.5)/n, v: (y.to_f64()+0.5)/n }
+                let u = bake_edge(b,c,p)/area
+                let v = bake_edge(c,a,p)/area
+                let w = bake_edge(a,b,p)/area
+                if bake_inside(u,b,c,sign) && bake_inside(v,c,a,sign) && bake_inside(w,a,b,sign) {
+                    let k = (size-1-y)*size+x
+                    if cells[k].face == count {
+                        cells[k] = BakeCell { face: i, bary: Vec3 { x: u, y: v, z: w }, overlap: false }
+                    } else { cells[k].overlap = true }
+                }
+            }
+        }
+    }
+    .Some(move cells)
+}
+
+@derive(Copy)
+struct BakeSample {
+    code: u64
+    source_face: u64
+    bary: Vec3
+    normal: Vec3
+    displacement: f64
+}
+
+fn bake_failure(code: u64) -> BakeSample {
+    BakeSample { code: code, source_face: 0, bary: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, displacement: 0.0 }
+}
+
+fn bake_project(s: Scene, tree: ObjectAcceleration, pose: Transform, target: u64, cell: BakeCell, distance: f64) -> Option<BakeSample> {
+    if cell.overlap { return .Some(bake_failure(2)) }
+    let t = s.world_triangle(target, cell.face) ?? return .None
+    let uv = s.face_uv(target, cell.face) ?? return .None
+    let n = t.normal().unit() ?? return .None
+    let tangents = SurfaceTangents.from_face(t,uv) ?? return .None
+    let frame = tangents.frame(n) ?? return .None
+    let p = t.a.scale(cell.bary.x).add(t.b.scale(cell.bary.y)).add(t.c.scale(cell.bary.z))
+    // Compare the outermost intersections from both ends of the cage.
+    // Never quietly choose one layer of a thin fold.
+    let offset = n.scale(distance)
+    let front = Ray { origin: p.add(offset), direction: n.scale(-1.0) }
+    let back = Ray { origin: p.sub(offset), direction: n }
+    let far = 2.0*distance + 1.0e-10
+    let hit = tree.trace(pose, front, 0.0, far) ?? return .Some(bake_failure(1))
+    let opposite = tree.trace(pose, back, 0.0, far) ?? return .Some(bake_failure(1))
+    if (hit.hit.t + opposite.hit.t - 2.0*distance).abs() > 1.0e-9 {
+        return .Some(bake_failure(3))
+    }
+    let high = s.world_triangle(tree.object, hit.face) ?? return .None
+    let h = high.normal().unit() ?? return .None
+    if n.dot(h) <= 0.0 { return .Some(bake_failure(4)) }
+    .Some(BakeSample {
+        code: 255, source_face: hit.face,
+        bary: Vec3 { x: 1.0-hit.hit.u-hit.hit.v, y: hit.hit.u, z: hit.hit.v },
+        normal: Vec3 { x: frame.tangent.dot(h), y: frame.bitangent.dot(h), z: frame.normal.dot(h) },
+        displacement: distance-hit.hit.t
+    })
+}
+
+fn bake_byte(value: f64) -> u8 {
+    ((value*0.5+0.5).max(0.0).min(1.0)*255.0+0.5).floor().to_u64().to_u8()
+}
+
+fn bake_witness(k: u64, size: u64, cell: BakeCell, sample: BakeSample) -> Json {
+    let result: Vec<JsonField> = [jf("x", ju(k%size)), jf("y", ju(k/size)), jf("code", ju(sample.code))]
+    if sample.code != 0 {
+        result.push(jf("target_face", ju(cell.face)))
+        result.push(jf("target_barycentric", jv3(cell.bary)))
+    }
+    if sample.code == 255 {
+        result.push(jf("source_face", ju(sample.source_face)))
+        result.push(jf("source_barycentric", jv3(sample.bary)))
+        result.push(jf("tangent_normal", jv3(sample.normal)))
+        result.push(jf("displacement_m", jn(sample.displacement)))
+    }
+    Json.Object(move result)
+}
+
+fn bake_invalid(reason: str) -> (Option<Json>, Option<ProtocolError>) {
+    (.None, .Some(invalid_params(reason)))
+}
+
+fn execute_uv_bake(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if check_known_fields(params, ["expected_revision","source","object","size","distance","retry_distance","maps","x","y"]) is .Some(e) { return (.None, .Some(e)) }
+    if revision_guard(s, params, false) is .Some(e) { return (.None, .Some(e)) }
+    let source = required_object(s, params, "source") ?? return bake_invalid("source must be a live high surface")
+    let target = required_object(s, params, "object") ?? return bake_invalid("object must be a live target cage")
+    if source == target { return bake_invalid("source and target must differ") }
+    let resolution = sim_opt_u64(params,"size",64)
+    let size = resolution.0
+    if !resolution.1 || size < 1 || size > 256 { return bake_invalid("size must be 1..256") }
+    let maps = opt_bool(params,"maps",false) ?? return bake_invalid("maps must be boolean")
+    let distance = opt_number(params,"distance",0.0) ?? return bake_invalid("distance must be a number")
+    if distance < 0.000001 || distance > 1000.0 { return bake_invalid("distance must be 0.000001..1000 metres") }
+    let retry = opt_number(params,"retry_distance",distance) ?? return bake_invalid("retry_distance must be a number")
+    if retry < distance || retry > 1000.0 { return bake_invalid("retry_distance must be between distance and 1000 metres") }
+    let x = sim_opt_u64(params,"x",size)
+    let y = sim_opt_u64(params,"y",size)
+    let probe = params.has_field("x") || params.has_field("y")
+    if probe && (!x.1 || !y.1 || x.0 >= size || y.0 >= size) { return bake_invalid("supply both x and y inside the map") }
+    for id in [source,target] {
+        let faces = s.evaluated_face_count(id)
+        if !s.evaluation_valid(id) || faces == 0 || faces > 262144 { return bake_invalid("each evaluated mesh needs 1..262144 triangles") }
+    }
+    if s.objects[s.geometry_owner(target)].subdivision != 0 { return bake_invalid("target UVs require an unsubdivided cage") }
+    let cells = bake_coverage(s,target,size) ?? return bake_invalid("need current nondegenerate UVs in [0,1] within raster budget")
+    let pose = s.world(source) ?? return bake_invalid("source has no world transform")
+    if pose.inverse().is_none() { return bake_invalid("source transform is singular") }
+    let tree = s.object_acceleration(source) ?? return bake_invalid("source evaluation failed")
+    let normals: Vec<u8> = []
+    let heights: Vec<u8> = []
+    let counts: Vec<u64> = []
+    for _ in 0..256 { counts.push(0) }
+    let retried: u64 = 0
+    let recovered: u64 = 0
+    let peak: f64 = 0.0
+    let failures: Vec<Json> = []
+    let point = Json.Null
+    let count = s.evaluated_face_count(target)
+    for k in 0..cells.len() {
+        let cell = cells[k]
+        let sample = bake_failure(0)
+        if cell.face != count {
+            sample = bake_project(s,tree,pose,target,cell,distance) ?? return bake_invalid("degenerate projection frame")
+        }
+        if sample.code == 1 && retry > distance {
+            retried += 1
+            sample = bake_project(s,tree,pose,target,cell,retry) ?? return bake_invalid("degenerate projection frame")
+            if sample.code == 255 { recovered += 1 }
+        }
+        let code = sample.code
+        if code > 0 && code < 255 && counts[code] == 0 {
+            failures.push(bake_witness(k,size,cell,sample))
+        }
+        counts[code] += 1
+        if probe && k == y.0*size+x.0 { point = bake_witness(k,size,cell,sample) }
+        peak = peak.max(sample.displacement.abs())
+        if maps {
+            normals.push(bake_byte(sample.normal.x))
+            normals.push(bake_byte(sample.normal.y))
+            normals.push(bake_byte(sample.normal.z))
+            // RG is unsigned big-endian with neutral 32768, B is validity.
+            let value = (32768.0+32767.0*(sample.displacement/retry).max(-1.0).min(1.0)+0.5).floor().to_u64()
+            heights.push((value/256).to_u8())
+            heights.push((value%256).to_u8())
+            heights.push(code.to_u8())
+        }
+    }
+    let covered = size*size-counts[0]
+    let fields: Vec<JsonField> = [
+        jf("format",js("blood-surface-bake/1")), jf("source",ju(source)), jf("object",ju(target)),
+        jf("size",ju(size)), jf("distance_m",jn(distance)), jf("covered",ju(covered)),
+        jf("range_m",jn(retry)), jf("retried",ju(retried)), jf("recovered",ju(recovered)),
+        jf("hits",ju(counts[255])), jf("misses",ju(counts[1])), jf("overlaps",ju(counts[2])),
+        jf("ambiguous",ju(counts[3])), jf("backfaces",ju(counts[4])), jf("peak_abs_m",jn(peak)),
+        jf("complete",jb(covered > 0 && counts[255] == covered)), jf("failures",Json.Array(move failures))
+    ]
+    if probe { fields.push(jf("probe",move point)) }
+    if maps {
+        let png = png_encode_rgb8(size,size,normals) ?? return bake_invalid("normal encoding failed")
+        let packed = png_encode_rgb8(size,size,heights) ?? return bake_invalid("displacement encoding failed")
+        // Reuse the same surface witnesses as workflow.inspect. The caller
+        // keeps this record with the maps and must refresh changed digests.
+        let seed: u64 = 14695981039346656037u64
+        let recipe = rd4_hex_u64(wf_feed(seed,Json.Array([js("blood-surface-bake/1"),ju(size),jn(distance),jn(retry)])))
+        let hash = seed
+        for byte in png { hash = (hash ^ byte.to_u64()).wrapping_mul(1099511628211u64) }
+        for byte in packed { hash = (hash ^ byte.to_u64()).wrapping_mul(1099511628211u64) }
+        let image = rd4_hex_u64(hash)
+        let request = Json.Object([jf("source",ju(source)),jf("recipe_digest",js(recipe)),jf("map_digest",js(image))])
+        let record = wf_bake(s,target,request)
+        if record.0.field_clone("current") is .Some(baseline) {
+            fields.push(jf("workflow_bake",Json.Object([
+                jf("source",ju(source)),jf("recipe_digest",js(recipe)),jf("map_digest",js(image)),jf("baseline",move baseline)
+            ])))
+        }
+        fields.push(jf("normal_png",js(base64_encode(png))))
+        fields.push(jf("displacement_png",js(base64_encode(packed))))
+    }
+    (.Some(result_with_revision(s,move fields)),.None)
+}
