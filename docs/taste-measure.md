@@ -13,3 +13,4 @@ return measured value and signed distance outside the range.
 Unknown codes reject. No presets and no beauty score — the
 agent declares taste, Blood measures exactly, pairing with
 `solve.light/palette/material` to repair.
+
