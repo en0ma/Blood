@@ -47,3 +47,4 @@ Single-layer cloth, capsule (not mesh) collision, no
 self-collision, no tearing (`garment.create` / `garment.step`
 own tearing garments). Independent visual review remains
 open; no production-quality claim is made from these numbers.
+
