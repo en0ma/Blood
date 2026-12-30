@@ -6304,7 +6304,7 @@ class ClothDrapeR5(unittest.TestCase):
         self.assertIn("error", out[3])
         assembled = out[4]["result"]
         self.assertEqual(len(assembled["rider_objects"]), 9)
-        self.assertEqual(out[5]["result"]["total"], 360)
+        self.assertEqual(out[5]["result"]["total"], 365)
         names = {op["name"] for op in out[5]["result"]["operations"]}
         self.assertIn("garment.drape", names)
 
