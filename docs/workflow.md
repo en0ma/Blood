@@ -99,6 +99,10 @@ Use `expected_revision` to reject stale reads.
   bake freshness, full dependency invalidation, visual approval, runtime
   delivery and independent unfamiliar-brief trials remain outside this check.
 
+## Build a cage from a sculpt
+
+For a tubular segment, [preview the guide rings](trials/cage/README.md) with `retopo.preview`. Resolve missed or ambiguous spokes before `retopo.create`. Check a stored vertex with `retopo.inspect`, then run `uv.report`, `uv.bake` and a new bind and pose test. The strip has two open ends.
+
 ## Transfer sculpt detail
 
 Use [uv.bake](trials/bake/README.md) to inspect a high surface against a UV cage. Request maps only when needed. Check `complete` before accepting a transfer, then pass the returned `workflow_bake` record as `bake` to `workflow.inspect` to detect later edits.

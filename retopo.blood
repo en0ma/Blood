@@ -1,0 +1,235 @@
+namespace spatial
+
+// #535. Guided annular strips. Ring order and spoke order define stable
+// vertex IDs. Insertions between guide stations never rotate existing rings.
+struct CageGuide {
+    source: u64
+    frames: Vec<CurveFrame>
+    sides: u64
+    radius: f64
+}
+
+fn cage_guide(s: Scene, params: Json) -> Option<CageGuide> {
+    let source = required_object(s,params,"source") ?? return .None
+    let sides = sim_opt_u64(params,"sides",12)
+    let budget = sim_opt_u64(params,"max_faces",8192)
+    let radius = opt_number(params,"radius",0.0) ?? return .None
+    if !sides.1 || sides.0 < 3 || sides.0 > 128 || !budget.1 || budget.0 > 32768 { return .None }
+    if radius < 1.0e-6 || radius > 1000.0 { return .None }
+    let guide = intent_field(params,"guide").as_array() ?? return .None
+    if guide.len() < 2 || guide.len() > 256 { return .None }
+    let centers: Vec<Vec3> = []
+    for item in guide {
+        let center = decode_vec3(item.clone()) ?? return .None
+        centers.push(center)
+    }
+    let cuts: Vec<Json> = []
+    if params.has_field("cuts") {
+        cuts = intent_field(params,"cuts").as_array() ?? return .None
+        if cuts.len()+1 != centers.len() { return .None }
+    }
+    let up = opt_vec3(params,"up",Vec3 { x: 0.0, y: 1.0, z: 0.0 }) ?? return .None
+    let fixed = opt_vec3(params,"axis",Vec3 { x: 1.0, y: 0.0, z: 0.0 }) ?? return .None
+    let frames: Vec<CurveFrame> = []
+    let previous = centers[1].sub(centers[0]).unit() ?? return .None
+    for i in 0..centers.len() {
+        let tangent = previous
+        if i+1 < centers.len() {
+            let delta = centers[i+1].sub(centers[i])
+            let next = delta.unit() ?? return .None
+            tangent = previous.add(next).unit() ?? return .None
+            previous = next
+        }
+        if params.has_field("axis") {
+            tangent = fixed.unit() ?? return .None
+            if tangent.dot(previous) <= 0.0 { return .None }
+        }
+        if i == 0 {
+            let first = CurveFrame.new(centers[i],tangent,up) ?? return .None
+            frames.push(first)
+        } else {
+            let last = frames[frames.len()-1]
+            let frame = last.transport(centers[i],tangent) ?? return .None
+            let extra: u64 = 0
+            if cuts.len() > 0 { extra = cuts[i-1].clone().as_u64() ?? return .None }
+            if extra > 64 || 2*sides.0*(frames.len()+extra) > budget.0 { return .None }
+            for j in 0..extra {
+                let f = last.interpolate(frame,(j+1).to_f64()/(extra+1).to_f64()) ?? return .None
+                frames.push(f)
+            }
+            frames.push(frame)
+        }
+    }
+    .Some(CageGuide { source: source, frames: move frames, sides: sides.0, radius: radius })
+}
+
+fn cage_spoke(frame: CurveFrame, j: u64, sides: u64) -> Vec3 {
+    let angle = std.f64.TAU*j.to_f64()/sides.to_f64()
+    frame.normal.scale(angle.cos()).add(frame.binormal.scale(angle.sin()))
+}
+
+// A valid spoke crosses the source once, exiting from the interior.
+// Probe from the opposite end to catch a second sheet within the radius.
+fn cage_snap(s: Scene, tree: ObjectAcceleration, pose: Transform, p: Vec3, d: Vec3, radius: f64) -> (Option<SceneHit>, str) {
+    let out = Ray { origin: p, direction: d }
+    let back = Ray { origin: p.add(d.scale(radius)), direction: d.scale(-1.0) }
+    let hit = tree.trace(pose,out,0.0,radius) ?? return (.None,"miss")
+    let other = tree.trace(pose,back,0.0,radius) ?? return (.None,"miss")
+    if (hit.hit.t + other.hit.t - radius).abs() > 1.0e-8 { return (.None,"multiple_surfaces") }
+    let t = s.world_triangle(tree.object,hit.face) ?? return (.None,"miss")
+    if hit.hit.t <= 1.0e-9 || t.normal().dot(d) <= 0.0 { return (.None,"backface") }
+    (.Some(hit),"")
+}
+
+struct CageBuild {
+    mesh: Mesh
+    uv: Vec<FaceUv>
+    faces: Vec<Option<f64>>
+    u: Vec<Option<f64>>
+    v: Vec<Option<f64>>
+    failures: Vec<Json>
+    misses: u64
+    folds: u64
+    backwards: u64
+    inverted: u64
+}
+
+fn cage_build(s: Scene, guide: CageGuide) -> Option<CageBuild> {
+    let source = guide.source
+    if s.evaluated_face_count(source) == 0 || s.evaluated_face_count(source) > 262144 || s.evaluated_vertex_count(source) > 262144 { return .None }
+    let pose = s.world(source) ?? return .None
+    if pose.inverse().is_none() { return .None }
+    let tree = s.object_acceleration(source) ?? return .None
+    let b = CageBuild { mesh: Mesh.new(), uv: [], faces: [], u: [], v: [], failures: [],
+        misses: 0, folds: 0, backwards: 0, inverted: 0 }
+    let sides = guide.sides
+    let rings = guide.frames.len()
+    for i in 0..rings {
+        let f = guide.frames[i]
+        for j in 0..sides {
+            let dir = cage_spoke(f,j,sides)
+            let result = cage_snap(s,tree,pose,f.origin,dir,guide.radius)
+            if result.0 is .Some(hit) {
+                b.mesh.add_vertex(hit.hit.point)
+                b.faces.push(.Some(hit.face.to_f64()))
+                b.u.push(.Some(hit.hit.u))
+                b.v.push(.Some(hit.hit.v))
+            } else {
+                if result.1 == "miss" { b.misses += 1 }
+                else if result.1 == "multiple_surfaces" { b.folds += 1 }
+                else { b.backwards += 1 }
+                if b.failures.len() < 4 {
+                    b.failures.push(Json.Object([jf("ring",ju(i)),jf("spoke",ju(j)),jf("reason",js(result.1))]))
+                }
+            }
+        }
+    }
+    if b.failures.len() > 0 { return .Some(move b) }
+    for i in 0..rings-1 {
+        let v0 = i.to_f64()/(rings-1).to_f64()
+        let v1 = (i+1).to_f64()/(rings-1).to_f64()
+        for j in 0..sides {
+            let a = i*sides+j
+            let next = i*sides+(j+1)%sides
+            let start = b.mesh.face_count()
+            if !b.mesh.add_quad(a,next,next+sides,a+sides) { return .None }
+            let u0 = j.to_f64()/sides.to_f64()
+            let u1 = (j+1).to_f64()/sides.to_f64()
+            let p = Uv { u: u0, v: v0 }
+            let q = Uv { u: u1, v: v0 }
+            let r = Uv { u: u1, v: v1 }
+            let t = Uv { u: u0, v: v1 }
+            b.uv.push(FaceUv { a:p,b:q,c:r,assigned:true })
+            b.uv.push(FaceUv { a:p,b:r,c:t,assigned:true })
+            for k in 0..2 {
+                let tri = b.mesh.triangle(start+k) ?? return .None
+                let frame = guide.frames[i+k]
+                let radial = cage_spoke(frame,j,sides).add(cage_spoke(frame,(j+1)%sides,sides))
+                if tri.normal().dot(radial) <= 0.0 {
+                    b.inverted += 1
+                    if b.failures.len() < 4 {
+                        b.failures.push(Json.Object([jf("ring",ju(i)),jf("spoke",ju(j)),jf("reason",js("inverted")),jf("face",ju(start+k))]))
+                    }
+                }
+            }
+        }
+    }
+    .Some(move b)
+}
+
+fn cage_invalid(reason: str) -> (Option<Json>,Option<ProtocolError>) {
+    (.None,.Some(invalid_params(reason)))
+}
+
+fn cage_key(s: Scene, source: u64, object: u64) -> Option<str> {
+    let high = wf_surface_key(s,source) ?? return .None
+    let low = wf_surface_key(s,object) ?? return .None
+    .Some("retopo_face_${high}_${low}")
+}
+
+fn execute_cage(mut s: Scene, params: Json, create: bool) -> (Option<Json>,Option<ProtocolError>) {
+    if check_known_fields(params,["expected_revision","source","guide","axis","up","cuts","sides","radius","max_faces"]) is .Some(e) { return (.None,.Some(e)) }
+    if revision_guard(s,params,create) is .Some(e) { return (.None,.Some(e)) }
+    let guide = cage_guide(s,params) ?? return cage_invalid("check live source, guide stations, axis/up, per-span cuts, sides, radius and max_faces budget")
+    let b = cage_build(s,guide) ?? return (.None,.Some(rejected("invalid source, projection limit or degenerate cage")))
+    let ready = b.failures.len() == 0
+    let rings = guide.frames.len()
+    let fields: Vec<JsonField> = [
+        jf("format",js("blood-guided-cage/1")), jf("source",ju(guide.source)), jf("ready",jb(ready)),
+        jf("rings",ju(rings)), jf("sides",ju(guide.sides)), jf("planned_faces",ju(2*(rings-1)*guide.sides)),
+        jf("snapped",ju(b.mesh.vertex_count())),jf("misses",ju(b.misses)),jf("ambiguous",ju(b.folds)),
+        jf("backfaces",ju(b.backwards)), jf("inverted",ju(b.inverted)), jf("failures",Json.Array(move b.failures)),
+        jf("boundary_loops",ju(2)), jf("unchecked",wf_strings(["self_intersection","silhouette","deformation"]))
+    ]
+    if create {
+        if !ready { return (.None,.Some(rejected("unresolved cage projections or inverted triangles; call retopo.preview for witnesses"))) }
+        let zero = Vec3 { x:0.0,y:0.0,z:0.0 }
+        let id = s.add(move b.mesh,Transform.translation(zero),.None) ?? return (.None,.Some(rejected("cannot add cage")))
+        s.assign_generator_uv(id,move b.uv)
+        let key = cage_key(s,guide.source,id) ?? return (.None,.Some(rejected("cannot fingerprint cage")))
+        if !s.set_scalar_attribute(s.revision(),id,key,0,b.faces) ||
+           !s.set_scalar_attribute(s.revision(),id,"retopo_u",0,b.u) ||
+           !s.set_scalar_attribute(s.revision(),id,"retopo_v",0,b.v) {
+            return (.None,.Some(rejected("cannot store correspondence")))
+        }
+        fields.push(jf("object",ju(id)))
+        fields.push(jf("uv",js("new_strip")))
+        fields.push(jf("not_transferred",wf_strings(["weights","selections","materials","source_uv"])))
+    }
+    (.Some(result_with_revision(s,move fields)),.None)
+}
+
+fn cage_scalar(attrs: AttributeSet, name: str, index: u64) -> Option<f64> {
+    let a = attrs.scalar(name) ?? return .None
+    if a.domain != 0 || index >= a.values.len() { return .None }
+    a.values[index]
+}
+
+fn execute_cage_inspect(s: Scene, params: Json) -> (Option<Json>,Option<ProtocolError>) {
+    if check_known_fields(params,["expected_revision","source","object","vertex"]) is .Some(e) { return (.None,.Some(e)) }
+    if revision_guard(s,params,false) is .Some(e) { return (.None,.Some(e)) }
+    let source = required_object(s,params,"source") ?? return cage_invalid("need live source")
+    let id = required_object(s,params,"object") ?? return cage_invalid("need live cage")
+    let index = intent_field(params,"vertex").as_u64() ?? return cage_invalid("need vertex index")
+    if id == source || index >= s.evaluated_vertex_count(id) { return cage_invalid("invalid cage or vertex") }
+    for obj in [source,id] {
+        if s.evaluated_vertex_count(obj)>262144 || s.evaluated_face_count(obj)>262144 { return cage_invalid("surface exceeds inspection budget") }
+    }
+    let key = cage_key(s,source,id) ?? return (.None,.Some(rejected("unavailable surface")))
+    let attrs = s.object_attributes(id) ?? return cage_invalid("need authored cage")
+    let stale: (Option<Json>,Option<ProtocolError>) = (.Some(result_with_revision(s,[jf("status",js("stale_or_missing"))])),.None)
+    let face = cage_scalar(attrs,key,index) ?? return stale
+    let u = cage_scalar(attrs,"retopo_u",index) ?? return stale
+    let v = cage_scalar(attrs,"retopo_v",index) ?? return stale
+    if face < 0.0 || face >= s.evaluated_face_count(source).to_f64() || face.floor() != face || u < 0.0 || v < 0.0 || u+v > 1.0 { return stale }
+    let tri = s.world_triangle(source,face.to_u64()) ?? return stale
+    let point = tri.a.scale(1.0-u-v).add(tri.b.scale(u)).add(tri.c.scale(v))
+    let pose = s.world(id) ?? return stale
+    let vertex = s.evaluated_vertex(id,index) ?? return stale
+    let delta = point.sub(pose.point(vertex))
+    if delta.dot(delta) > 1.0e-16 { return stale }
+    (.Some(result_with_revision(s,[
+        jf("status",js("current")),jf("object",ju(id)),jf("vertex",ju(index)),jf("source",ju(source)),
+        jf("source_face",ju(face.to_u64())),jf("barycentric",jv3(Vec3 { x:1.0-u-v,y:u,z:v })),jf("point",jv3(point))
+    ])),.None)
+}
