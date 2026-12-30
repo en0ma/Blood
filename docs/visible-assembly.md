@@ -44,7 +44,7 @@ fps, speeds, locks) plus `frame` (default 24) and `radial`
 `interaction.assemble` adds `include_ground` (default true).
 Head/face/hair controls on both: `blink` 0..1, `smile` -1..1,
 `jaw` 0..1 (expression deltas on the #402 cage), `melanin`
-0..1, `hair_length` 0..1, `hair_strands` 0..240 (groomed strand
+0..1, `hair_length` 0..1, `hair_strands` 0..720 (default 360) (groomed strand
 shells), `gaze_yaw_deg` -45..45. Responses add `head_faces`,
 `hair_strands`, `eyelid_gap_m`, `lip_gap_m` and
 `identity_digest` (look revisions preserve it). Out-of-range
