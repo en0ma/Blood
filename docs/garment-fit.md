@@ -59,3 +59,4 @@ texture. No buttons, pockets or placket yet. Clearance is
 sampled segment distance minus shell radii, not exact
 surface distance. Independent visual review (L6) and
 dedicated-hardware timing remain open.
+
