@@ -5864,13 +5864,17 @@ class VegetationA25(unittest.TestCase):
 
         try:
             inspect = call("vegetation.inspect")["result"]
-            self.assertEqual(inspect["version"], "blood-vegetation/1")
+            self.assertEqual(inspect["version"], "blood-vegetation/2")
+            self.assertGreater(inspect["cards_per_cluster"], 3)
+            self.assertGreater(inspect["canopy_irregularity"], 0.15)
             self.assertEqual(inspect["tree_count"], 6)
             self.assertEqual(len(inspect["trees"]), 6)
             veg = call("vegetation.assemble", guard=True)["result"]
             self.assertEqual(len(veg["bark_objects"]), 6)
             self.assertEqual(len(veg["canopy_objects"]), 6)
             self.assertGreater(veg["cluster_count"], 60)
+            self.assertGreater(veg["leaf_card_count"], 1000)
+            self.assertGreater(veg["canopy_irregularity"], 0.15)
             self.assertEqual(veg["max_root_contact_error_m"], 0)
             self.assertGreater(veg["faces"], 3000)
             pine = call("vegetation.assemble", guard=True,
