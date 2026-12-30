@@ -1,0 +1,633 @@
+namespace spatial
+
+// XPBD cloth drape (realism lane R5, Refs #421; general tool,
+// no cyclist-specific shortcut).
+//
+// garment_fit (blood-garment-fit/1) lofts fitted shells with
+// authored wrinkle displacement: the wrinkles are a sine wave,
+// not cloth behaviour, so a hem never sags, folds never form
+// where cloth is compressed, and nothing responds to gravity.
+// This module drapes cloth with an XPBD solver instead:
+//
+//   * a particle grid (flat panel or closed ring) with
+//     structural, shear and bending distance constraints,
+//     XPBD compliance so stiffness is timestep-independent;
+//   * gravity (plus optional wind), damping, pinned rows;
+//   * capsule colliders with a cloth-thickness margin --
+//     body segments (torso, thigh, arm) are capsules, so the
+//     same solver drapes a shirt hem over hips, a coat over
+//     shoulders, a curtain over a rail or a cloth over a table
+//     edge represented as capsules;
+//   * folds emerge from excess cloth: a ring whose rest
+//     circumference exceeds the body it hangs on buckles into
+//     folds instead of shrinking onto the surface;
+//   * feedback an agent can repair from without a reference:
+//     minimum clearance to colliders, contact count, worst
+//     collider, max/mean stretch, fold count at the hem,
+//     hem sag and residual speed. Penetration is reported,
+//     never hidden.
+//
+// `garment_drape_hem` applies it to any solved interaction
+// frame: a shirt-hem ring pinned at the waist, draped over
+// torso/thigh capsules, appended to the fitted shirt in the
+// visible assembly. Coordinates: metres, x forward, y up,
+// z lateral. Honest limits: single-layer cloth, capsule (not
+// mesh) collision, no self-collision, no tearing; visual
+// review remains open (L6).
+
+pub fn cloth_drape_version() -> str { "blood-cloth-drape/1" }
+
+pub struct DrapeSpec {
+    pub gravity_mps2: f64
+    pub wind: Vec3
+    pub steps: u64
+    pub iterations: u64
+    pub dt_s: f64
+    pub compliance: f64
+    pub bend_compliance: f64
+    pub damping: f64
+    pub thickness_m: f64
+    pub excess: f64
+}
+
+pub fn drape_default() -> DrapeSpec {
+    DrapeSpec {
+        gravity_mps2: 9.81,
+        wind: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        steps: 90, iterations: 8, dt_s: 0.016,
+        compliance: 0.00000001, bend_compliance: 0.001,
+        damping: 0.15, thickness_m: 0.006, excess: 0.16 }
+}
+
+pub fn drape_valid(s: DrapeSpec) -> bool {
+    s.gravity_mps2.is_finite() && s.gravity_mps2 >= 0.0
+        && s.gravity_mps2 <= 30.0
+        && s.wind.x.is_finite() && s.wind.y.is_finite()
+        && s.wind.z.is_finite()
+        && s.wind.dot(s.wind) <= 400.0
+        && s.steps >= 1 && s.steps <= 480
+        && s.iterations >= 1 && s.iterations <= 32
+        && s.dt_s.is_finite() && s.dt_s > 0.0 && s.dt_s <= 0.05
+        && s.compliance.is_finite() && s.compliance >= 0.0
+        && s.compliance <= 0.001
+        && s.bend_compliance.is_finite()
+        && s.bend_compliance >= 0.0 && s.bend_compliance <= 0.01
+        && s.damping.is_finite() && s.damping >= 0.0
+        && s.damping < 1.0
+        && s.thickness_m.is_finite() && s.thickness_m >= 0.0
+        && s.thickness_m <= 0.05
+        && s.excess.is_finite() && s.excess >= 0.0
+        && s.excess <= 0.8
+}
+
+pub struct DrapeCapsule {
+    pub a: Vec3
+    pub b: Vec3
+    pub radius: f64
+}
+
+pub struct DrapeReport {
+    pub particles: u64
+    pub faces: u64
+    pub contacts: u64
+    pub min_clearance_m: f64
+    pub worst_collider: u64
+    pub max_stretch: f64
+    pub mean_stretch: f64
+    pub fold_count: u64
+    pub hem_sag_m: f64
+    pub residual_speed_mps: f64
+    pub digest: u64
+}
+
+fn drp_v(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+fn drp_len(v: Vec3) -> f64 { v.dot(v).sqrt() }
+fn drp_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+// Closest point on segment ab to p, and distance to it.
+fn drp_seg_closest(p: Vec3, a: Vec3, b: Vec3) -> (Vec3, f64) {
+    let ab = b.sub(a)
+    let denom = ab.dot(ab)
+    let t = 0.0
+    if denom > 0.000000000001 {
+        t = p.sub(a).dot(ab) / denom
+        if t < 0.0 { t = 0.0 }
+        if t > 1.0 { t = 1.0 }
+    }
+    let q = a.add(ab.scale(t))
+    (q, drp_len(p.sub(q)))
+}
+
+fn drp_digest(values: Vec<f64>) -> u64 {
+    let hash: u64 = 1469598103934665603
+    for i in 0..values.len() {
+        let q = (values[i] * 1000000.0).round()
+        let bits = if q >= 0.0 { q.to_u64() * 2 }
+            else { (0.0 - q).to_u64() * 2 + 1 }
+        hash = (hash ^ bits).wrapping_mul(1099511628211u64)
+    }
+    hash
+}
+
+// One XPBD distance constraint projection. compliance is the
+// XPBD alpha (inverse stiffness); alpha_tilde = alpha / dt^2.
+fn drp_solve_distance(mut pos: Vec<Vec3>, pinned: Vec<bool>,
+    i: u64, j: u64, rest: f64, alpha_tilde: f64,
+    mut lambda: Vec<f64>, slot: u64) {
+    if pinned[i] && pinned[j] { return }
+    let delta = pos[j].sub(pos[i])
+    let dist = drp_len(delta)
+    if dist < 0.000000001 { return }
+    let c = dist - rest
+    let wi = if pinned[i] { 0.0 } else { 1.0 }
+    let wj = if pinned[j] { 0.0 } else { 1.0 }
+    let denom = wi + wj + alpha_tilde
+    if denom < 0.000000000001 { return }
+    let dlambda = (0.0 - c - alpha_tilde * lambda[slot]) / denom
+    lambda[slot] = lambda[slot] + dlambda
+    let n = delta.scale(1.0 / dist)
+    if !pinned[i] {
+        pos[i] = pos[i].sub(n.scale(dlambda * wi))
+    }
+    if !pinned[j] {
+        pos[j] = pos[j].add(n.scale(dlambda * wj))
+    }
+}
+
+
+// Push each particle out of its deepest-penetrating collider
+// only. Sequential push-out of overlapping capsules (torso and
+// thigh overlap at the hip) ping-pongs particles between
+// surfaces and stretches cloth; deepest-only converges.
+fn drp_collide(mut pos: Vec<Vec3>, pinned: Vec<bool>,
+    colliders: Vec<DrapeCapsule>, thickness: f64,
+    max_move: f64) {
+    for i in 0..pos.len() {
+        if pinned[i] { continue }
+        let worst_clearance = 1.0e18
+        let worst: u64 = 0
+        let worst_hit = pos[i]
+        let worst_dist = 0.0
+        for k in 0..colliders.len() {
+            let hit = drp_seg_closest(pos[i], colliders[k].a,
+                colliders[k].b)
+            let clearance = hit.1 - colliders[k].radius
+                - thickness
+            if clearance < worst_clearance {
+                worst_clearance = clearance
+                worst = k
+                worst_hit = hit.0
+                worst_dist = hit.1
+            }
+        }
+        if colliders.len() > 0 && worst_clearance < 0.0 {
+            let n = if worst_dist > 0.000001 {
+                pos[i].sub(worst_hit).scale(1.0 / worst_dist)
+            } else { drp_v(0.0, 1.0, 0.0) }
+            // Bounded correction: a particle deep inside a
+            // collider ejects gradually over iterations instead
+            // of teleporting to the surface and stretching its
+            // constraints past recognition.
+            let move_m = 0.0 - worst_clearance
+            if move_m > max_move { move_m = max_move }
+            pos[i] = pos[i].add(n.scale(move_m))
+        }
+    }
+}
+
+// Core solver over an initial particle grid. `cols` particles
+// per row, `rows` rows; ring=true wraps columns. Rest lengths
+// come from the initial grid scaled by (1+excess) horizontally
+// so excess cloth buckles into folds instead of shrinking.
+fn drp_solve(initial: Vec<Vec3>, cols: u64, rows: u64, ring: bool,
+    pinned: Vec<bool>, colliders: Vec<DrapeCapsule>,
+    spec: DrapeSpec) -> Option<(Vec<Vec3>, DrapeReport)> {
+    let count = cols * rows
+    if cols < 3 || cols > 96 || rows < 2 || rows > 64
+        || initial.len() != count || pinned.len() != count
+        || colliders.len() > 32 || !drape_valid(spec) {
+        return .None
+    }
+    for i in 0..count {
+        if !drp_finite(initial[i]) { return .None }
+    }
+    for i in 0..colliders.len() {
+        if !drp_finite(colliders[i].a) || !drp_finite(colliders[i].b)
+            || !(colliders[i].radius > 0.0)
+            || colliders[i].radius > 2.0 { return .None }
+    }
+    // Constraint list: (i, j, rest, is_bend).
+    let ci: Vec<u64> = []
+    let cj: Vec<u64> = []
+    let crest: Vec<f64> = []
+    let cbend: Vec<bool> = []
+    let col_pairs = if ring { cols } else { cols - 1 }
+    for row in 0..rows {
+        for col in 0..col_pairs {
+            let next = (col + 1) % cols
+            let i = row * cols + col
+            let j = row * cols + next
+            ci.push(i); cj.push(j)
+            crest.push(drp_len(initial[j].sub(initial[i]))
+                * (1.0 + spec.excess))
+            cbend.push(false)
+        }
+        if row + 1 < rows {
+            for col in 0..cols {
+                let i = row * cols + col
+                let j = (row + 1) * cols + col
+                ci.push(i); cj.push(j)
+                crest.push(drp_len(initial[j].sub(initial[i])))
+                cbend.push(false)
+                // Shear diagonals.
+                let next = (col + 1) % cols
+                if ring || col + 1 < cols {
+                    let k = (row + 1) * cols + next
+                    ci.push(i); cj.push(k)
+                    let diag = initial[k].sub(initial[i])
+                    let scaled = 1.0 + spec.excess
+                    crest.push((diag.x * diag.x * scaled * scaled
+                        + diag.y * diag.y + diag.z * diag.z
+                        * scaled * scaled).sqrt())
+                    cbend.push(false)
+                }
+            }
+        }
+        if row + 2 < rows {
+            for col in 0..cols {
+                let i = row * cols + col
+                let j = (row + 2) * cols + col
+                ci.push(i); cj.push(j)
+                crest.push(drp_len(initial[j].sub(initial[i])))
+                cbend.push(true)
+            }
+        }
+        // Horizontal bending (skip-one) resists fold collapse
+        // without preventing folds.
+        let bend_pairs = if ring { cols } else { cols - 2 }
+        for col in 0..bend_pairs {
+            let i = row * cols + col
+            let j = row * cols + (col + 2) % cols
+            ci.push(i); cj.push(j)
+            crest.push(drp_len(initial[j].sub(initial[i]))
+                * (1.0 + spec.excess))
+            cbend.push(true)
+        }
+    }
+    let pos = initial.clone()
+    let prev = initial.clone()
+    let vel: Vec<Vec3> = []
+    for i in 0..count { vel.push(drp_v(0.0, 0.0, 0.0)) }
+    let accel = drp_v(spec.wind.x,
+        spec.wind.y - spec.gravity_mps2, spec.wind.z)
+    // Project the initial guess out of colliders first: cloth
+    // authored intersecting the body starts outside it, then
+    // bounded correction during the solve keeps it there
+    // without teleporting particles.
+    for round in 0..24 {
+        drp_collide(mut pos, pinned, colliders,
+            spec.thickness_m, 1.0)
+    }
+    let alpha = spec.compliance / (spec.dt_s * spec.dt_s)
+    let alpha_bend = spec.bend_compliance
+        / (spec.dt_s * spec.dt_s)
+    for step in 0..spec.steps {
+        for i in 0..count {
+            if pinned[i] {
+                prev[i] = pos[i]
+            } else {
+                prev[i] = pos[i]
+                vel[i] = vel[i].add(accel.scale(spec.dt_s))
+                pos[i] = pos[i].add(vel[i].scale(spec.dt_s))
+            }
+        }
+        let lambda: Vec<f64> = []
+        for i in 0..ci.len() { lambda.push(0.0) }
+        for iter in 0..spec.iterations {
+            for c in 0..ci.len() {
+                let a = if cbend[c] { alpha_bend } else { alpha }
+                drp_solve_distance(mut pos, pinned, ci[c], cj[c],
+                    crest[c], a, mut lambda, c)
+            }
+            drp_collide(mut pos, pinned, colliders,
+                spec.thickness_m, 0.009)
+        }
+        // Final collision rounds so constraint projection
+        // cannot leave cloth inside a collider at step end;
+        // rounds because torso/thigh capsules overlap.
+        for round in 0..4 {
+            for c in 0..ci.len() {
+                let a = if cbend[c] { alpha_bend } else { alpha }
+                drp_solve_distance(mut pos, pinned, ci[c], cj[c],
+                    crest[c], a, mut lambda, c)
+            }
+            drp_collide(mut pos, pinned, colliders,
+                spec.thickness_m, 0.009)
+        }
+        for i in 0..count {
+            if pinned[i] {
+                vel[i] = drp_v(0.0, 0.0, 0.0)
+            } else {
+                vel[i] = pos[i].sub(prev[i])
+                    .scale((1.0 - spec.damping) / spec.dt_s)
+            }
+        }
+    }
+    // Feedback: clearance, contacts, stretch, folds, sag.
+    let min_clearance = 1.0e18
+    let worst: u64 = 0
+    let contacts: u64 = 0
+    for i in 0..count {
+        if pinned[i] { continue }
+        for k in 0..colliders.len() {
+            let hit = drp_seg_closest(pos[i], colliders[k].a,
+                colliders[k].b)
+            let clearance = hit.1 - colliders[k].radius
+                - spec.thickness_m
+            if clearance < min_clearance {
+                min_clearance = clearance
+                worst = k
+            }
+            if clearance < 0.001 { contacts += 1 }
+        }
+    }
+    if colliders.len() == 0 { min_clearance = 0.0 }
+    let max_stretch = 0.0
+    let sum_stretch = 0.0
+    let structural: u64 = 0
+    for c in 0..ci.len() {
+        if cbend[c] || crest[c] < 0.000001 { continue }
+        let stretch = drp_len(pos[cj[c]].sub(pos[ci[c]]))
+            / crest[c] - 1.0
+        if stretch > max_stretch {
+            max_stretch = stretch
+        }
+        sum_stretch += stretch.abs()
+        structural += 1
+    }
+    // Folds at the hem row: sign changes of radial deviation
+    // from the hem centroid (ring) or of height deviation from
+    // the hem mean (panel).
+    let hem_base = (rows - 1) * cols
+    let centroid = drp_v(0.0, 0.0, 0.0)
+    for col in 0..cols {
+        centroid = centroid.add(pos[hem_base + col])
+    }
+    centroid = centroid.scale(1.0 / cols.to_f64())
+    let mean_r = 0.0
+    for col in 0..cols {
+        mean_r += drp_len(pos[hem_base + col].sub(centroid))
+    }
+    mean_r = mean_r / cols.to_f64()
+    let folds: u64 = 0
+    let prev_sign: f64 = 0.0
+    for col in 0..cols {
+        let dev = drp_len(pos[hem_base + col].sub(centroid))
+            - mean_r
+        let sign: f64 = if dev > 0.002 { 1.0 }
+            else if dev < -0.002 { -1.0 } else { 0.0 }
+        if sign != 0.0 && prev_sign != 0.0 && sign != prev_sign {
+            folds += 1
+        }
+        if sign != 0.0 { prev_sign = sign }
+    }
+    let initial_hem_y = 0.0
+    let final_hem_y = 0.0
+    for col in 0..cols {
+        initial_hem_y += initial[hem_base + col].y
+        final_hem_y += pos[hem_base + col].y
+    }
+    let sag = (initial_hem_y - final_hem_y) / cols.to_f64()
+    let speed = 0.0
+    for i in 0..count { speed += drp_len(vel[i]) }
+    speed = speed / count.to_f64()
+    let digest_values: Vec<f64> = [
+        count.to_f64(), min_clearance, max_stretch,
+        folds.to_f64(), sag, contacts.to_f64(),
+    ]
+    for col in 0..cols {
+        digest_values.push(pos[hem_base + col].x)
+        digest_values.push(pos[hem_base + col].y)
+        digest_values.push(pos[hem_base + col].z)
+    }
+    let report = DrapeReport {
+        particles: count
+        faces: 0
+        contacts: contacts
+        min_clearance_m: min_clearance
+        worst_collider: worst
+        max_stretch: max_stretch
+        mean_stretch: if structural > 0 {
+            sum_stretch / structural.to_f64()
+        } else { 0.0 }
+        fold_count: folds
+        hem_sag_m: sag
+        residual_speed_mps: speed
+        digest: drp_digest(digest_values)
+    }
+    .Some((pos, report))
+}
+
+// Append a draped grid to a mesh, double-sided so the inside
+// of a hem reads as cloth, not a hole.
+fn drp_append_grid(mut mesh: Mesh, pos: Vec<Vec3>, cols: u64,
+    rows: u64, ring: bool) -> u64 {
+    // Ring hems are single-sided outward: duplicate reversed
+    // faces break scene validation / Loop subdivision when the
+    // hem is appended to the fitted shirt. Flat panels keep
+    // both sides (curtain/coat read from either side).
+    let double_sided = !ring
+    let base = mesh.vertex_count()
+    for i in 0..pos.len() { mesh.add_vertex(pos[i]) }
+    let faces: u64 = 0
+    let col_pairs = if ring { cols } else { cols - 1 }
+    for row in 0..rows - 1 {
+        for col in 0..col_pairs {
+            let next = (col + 1) % cols
+            let a = base + row * cols + col
+            let b = base + row * cols + next
+            let c = base + (row + 1) * cols + col
+            let d = base + (row + 1) * cols + next
+            if mesh.add_face(Face { a: a, b: c, c: d }).is_some() {
+                faces += 1
+            }
+            if mesh.add_face(Face { a: a, b: d, c: b }).is_some() {
+                faces += 1
+            }
+            if double_sided {
+                if mesh.add_face(Face { a: a, b: d, c: c })
+                    .is_some() { faces += 1 }
+                if mesh.add_face(Face { a: a, b: b, c: d })
+                    .is_some() { faces += 1 }
+            }
+        }
+    }
+    faces
+}
+
+/// Drape a flat panel: pinned along the top row, hanging from
+/// `origin` along `right` (width) and `down` (height), over
+/// capsule colliders. General curtain / coat / tablecloth tool.
+pub fn drape_panel(origin: Vec3, right: Vec3, down: Vec3,
+    width_m: f64, height_m: f64, cols: u64, rows: u64,
+    colliders: Vec<DrapeCapsule>, spec: DrapeSpec)
+    -> Option<(Mesh, DrapeReport)> {
+    if !drp_finite(origin) || !drp_finite(right) || !drp_finite(down)
+        || !(width_m > 0.02) || width_m > 10.0
+        || !(height_m > 0.02) || height_m > 10.0
+        || drp_len(right) < 0.5 || drp_len(down) < 0.5 {
+        return .None
+    }
+    let r = right.scale(1.0 / drp_len(right))
+    let d = down.scale(1.0 / drp_len(down))
+    let initial: Vec<Vec3> = []
+    let pinned: Vec<bool> = []
+    for row in 0..rows {
+        for col in 0..cols {
+            let u = if cols > 1 {
+                col.to_f64() / (cols - 1).to_f64()
+            } else { 0.0 }
+            let v = if rows > 1 {
+                row.to_f64() / (rows - 1).to_f64()
+            } else { 0.0 }
+            initial.push(origin.add(r.scale(u * width_m))
+                .add(d.scale(v * height_m)))
+            pinned.push(row == 0)
+        }
+    }
+    let solved = drp_solve(initial, cols, rows, false, pinned,
+        colliders, spec) ?? return .None
+    let mesh = Mesh.new()
+    let faces = drp_append_grid(mut mesh, solved.0, cols, rows,
+        false)
+    let report = solved.1
+    report.faces = faces
+    .Some((move mesh, report))
+}
+
+/// Drape a shirt-hem ring over one solved frame: pinned at the
+/// waist ellipse, hanging over torso and thigh capsules.
+/// Returns the hem mesh to append to the fitted shirt.
+pub fn garment_drape_hem(body: BodySpec, frame: InteractionFrame,
+    offset: Vec3, spec: DrapeSpec, cols: u64, rows: u64)
+    -> Option<(Mesh, DrapeReport)> {
+    if !body_spec_valid(body) || !drp_finite(offset)
+        || !drp_finite(frame.pelvis) || !drp_finite(frame.chest)
+        || !drp_finite(frame.hip_l) || !drp_finite(frame.hip_r)
+        || !drp_finite(frame.knee_l) || !drp_finite(frame.knee_r) {
+        return .None
+    }
+    let pelvis = frame.pelvis.sub(offset)
+    let chest = frame.chest.sub(offset)
+    let hip_l = frame.hip_l.sub(offset)
+    let hip_r = frame.hip_r.sub(offset)
+    let knee_l = frame.knee_l.sub(offset)
+    let knee_r = frame.knee_r.sub(offset)
+    let torso = chest.sub(pelvis)
+    let torso_len = drp_len(torso)
+    if torso_len < 0.05 { return .None }
+    let up = torso.scale(1.0 / torso_len)
+    // Waist ring centre just above the pelvis, axes matching
+    // garment_fit (lateral wider than depth).
+    let waist = pelvis.add(up.scale(0.045))
+    let lateral = drp_v(0.0, 0.0, 1.0)
+    let depth = drp_v(1.0, 0.0, 0.0)
+    let rz = body.hip_width * 0.66 + 0.016
+    let rx = body.torso_depth * 0.58 + 0.014
+    let hem_drop = 0.15
+    let initial: Vec<Vec3> = []
+    let pinned: Vec<bool> = []
+    for row in 0..rows {
+        let v = if rows > 1 {
+            row.to_f64() / (rows - 1).to_f64()
+        } else { 0.0 }
+        // Slight outward flare in the initial guess; the solver
+        // decides where gravity and colliders put the cloth.
+        // Lateral flare clears hip + thigh radius at the hem;
+        // a ring at waist width intersects the thigh capsules.
+        let flare_z = 1.0 + v * 0.18
+        let flare_x = 1.0 + v * 0.18
+        for col in 0..cols {
+            let ang = std.f64.TAU * col.to_f64() / cols.to_f64()
+            initial.push(waist
+                .sub(up.scale(v * hem_drop))
+                .add(lateral.scale(rz * flare_z * ang.cos()))
+                .add(depth.scale(rx * flare_x * ang.sin())))
+            pinned.push(row == 0)
+        }
+    }
+    let colliders: Vec<DrapeCapsule> = [
+        DrapeCapsule { a: pelvis,
+            b: chest, radius: body.hip_width * 0.46 },
+        // Thigh colliders start partway down: at the hip crease
+        // torso and thigh capsules overlap and cloth pinned at
+        // the waist cannot be outside both.
+        DrapeCapsule { a: hip_l.add(knee_l.sub(hip_l).scale(0.4)),
+            b: knee_l,
+            radius: body.limb_radius * 1.15 },
+        DrapeCapsule { a: hip_r.add(knee_r.sub(hip_r).scale(0.4)),
+            b: knee_r,
+            radius: body.limb_radius * 1.15 },
+    ]
+    let solved = drp_solve(initial, cols, rows, true, pinned,
+        colliders, spec) ?? return .None
+    let mesh = Mesh.new()
+    let faces = drp_append_grid(mut mesh, solved.0, cols, rows,
+        true)
+    let report = solved.1
+    report.faces = faces
+    .Some((move mesh, report))
+}
+
+/// Append a draped mesh into a garment mesh (same material).
+pub fn drape_append_mesh(mut mesh: Mesh, src: Mesh) -> bool {
+    let base = mesh.vertex_count()
+    for i in 0..src.vertex_count() {
+        if src.vertex(i) is .Some(v) {
+            mesh.add_vertex(v)
+        } else { return false }
+    }
+    for i in 0..src.face_count() {
+        if src.face(i) is .Some(f) {
+            // Degenerate draped faces are skipped, not fatal:
+            // cloth folding onto itself must not fail assembly.
+            mesh.add_face(Face {
+                a: base + f.a, b: base + f.b, c: base + f.c })
+        } else { return false }
+    }
+    true
+}
+
+pub fn cloth_drape_smoke() -> bool {
+    if cloth_drape_version() != "blood-cloth-drape/1" {
+        return false
+    }
+    // Panel over a horizontal capsule: cloth must contact it,
+    // not penetrate, and stretch stays bounded.
+    let rail = DrapeCapsule {
+        a: drp_v(-0.5, 0.55, -0.04), b: drp_v(0.5, 0.55, -0.04),
+        radius: 0.05 }
+    if drape_panel(drp_v(-0.3, 1.0, 0.0), drp_v(1.0, 0.0, 0.0),
+        drp_v(0.0, -1.0, 0.0), 0.6, 0.7, 13, 10, [rail],
+        drape_default()) is .Some(panel) {
+        if panel.1.contacts == 0 { return false }
+        if panel.1.min_clearance_m < -0.002 { return false }
+        if panel.1.max_stretch > 0.25 { return false }
+        if panel.0.face_count() == 0 { return false }
+    } else { return false }
+    // Garment hem on a solved frame.
+    let spec = interaction_default_spec(0)
+    let locks = interaction_default_locks(spec)
+    if interaction_frame(spec, locks, 24) is .Some(frame) {
+        let offset = drp_v(frame.distance_m, 0.0, 0.0)
+        if garment_drape_hem(spec.body, frame, offset,
+            drape_default(), 24, 6) is .Some(hem) {
+            if hem.1.particles != 144 { return false }
+            if hem.1.min_clearance_m < -0.002 { return false }
+            if hem.1.max_stretch > 0.30 { return false }
+        } else { return false }
+    } else { return false }
+    true
+}
