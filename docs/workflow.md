@@ -165,3 +165,8 @@ a fitted close patch. Compare the boundary angles, stretch and clearance
 with a straight control, then inspect the corners in a close-up. The
 [imported head trial](trials/socket/README.md) shows why a wider patch
 can look smoother even when the mean boundary angle is higher.
+
+For eye motion, set socket.follow, use rig.pose on each returned gaze_joint
+and keep blinking with the original shape controls. Inspect posed clearance
+and lid_midpoint. The [gaze trial](trials/gaze/README.md) shows how to use
+socket.repair, check unresolved corners and test combined poses.

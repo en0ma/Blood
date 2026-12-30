@@ -23,6 +23,65 @@ def run_engine(args, stdin=""):
 
 
 class ServeTransport(unittest.TestCase):
+    def test_live_gaze(self):
+        def serve(commands):
+            proc = run_engine(["serve"], "".join(json.dumps(c) + "\n" for c in commands))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            replies = [json.loads(line) for line in proc.stdout.splitlines()]
+            self.assertEqual(len(replies), len(commands))
+            return [reply["result"] for reply in replies]
+
+        for name in ("grid", "broad"):
+            with open(os.path.join(ROOT, "docs", "trials", "gaze", name + ".jsonl")) as f:
+                trial = [json.loads(line) for line in f]
+            commands = trial[:4]
+            rev = 15
+            for x in (-0.24, 0, 0.24):
+                for y in (-0.32, 0, 0.32):
+                    for weight in (0, 0.5, 1):
+                        for eye in range(2):
+                            for method, args in [
+                                    ("rig.pose", dict(joint=2 + eye, rotation=[x, y, 0])),
+                                    ("rig.blend_weight", dict(shape=eye, weight=weight))]:
+                                commands.append(dict(jsonrpc="2.0", id=len(commands)+1, method=method,
+                                                     params=dict(expected_revision=rev, rig=0, **args)))
+                                rev += 1
+                        commands.append(dict(trial[3], id=len(commands)+1))
+            results = serve(commands)
+            for i, patch in enumerate(results[1]["patches"]):
+                self.assertEqual(patch["gaze_joint"], i + 2)
+                corner = patch["corner"]
+                if name == "grid":
+                    self.assertGreater(corner["before_deg"], 30)
+                    self.assertFalse(corner["pinched"])
+                    self.assertLessEqual(corner["after_deg"], 30)
+                    self.assertLess(corner["after_deg"], corner["before_deg"])
+                else:
+                    self.assertEqual(corner["passes"], 0)
+                    self.assertEqual(corner["before_deg"], corner["after_deg"])
+            for k, report in enumerate(results[8::5]):
+                self.assertEqual(report["opposed_or_degenerate"], 0)
+                self.assertLess(report["max_edge_stretch"], 2)
+                for patch in report["patches"]:
+                    self.assertGreater(patch["globe_clearance"], 0)
+                    self.assertEqual(patch["crossed_pairs"], 0)
+                    if k % 3 == 2:
+                        self.assertLess(patch["max_gap"], 1e-8)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "eye.json")
+                first = serve(trial[:9] + [dict(jsonrpc="2.0", id=101, method="project.save_file",
+                                                params=dict(path=path))])
+                up = first[8]["patches"][0]
+                self.assertGreater(up["lid_midpoint"][1], first[3]["patches"][0]["lid_midpoint"][1])
+                self.assertGreater(up["gaze_direction"][0], 0.3)
+                reopened = serve([dict(jsonrpc="2.0", id=102, method="project.open_file",
+                                       params=dict(path=path, expected_revision=0)), trial[3],
+                                  dict(trial[9], params=dict(trial[9]["params"], expected_revision=20)),
+                                  trial[3]])
+                self.assertEqual(reopened[1], dict(first[8], revision=20))
+                self.assertLess(reopened[3]["patches"][0]["gaze_direction"][0], -0.3)
+                self.assertEqual(reopened[3]["patches"][1], first[8]["patches"][1])
+
     def test_socket_profiles(self):
         def serve(commands):
             proc = run_engine(["serve"], "".join(json.dumps(c) + "\n" for c in commands))
