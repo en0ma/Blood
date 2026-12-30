@@ -1,0 +1,347 @@
+namespace spatial
+
+// #535. Replace a front-facing disk with connected annular bands.
+// Selection is in authored face IDs. The original mesh is never edited.
+struct Aperture {
+    faces: Vec<u64>
+    border: Vec<u64>
+    center: Vec3
+    rx: f64
+    ry: f64
+    rings: u64
+    lift: f64
+    close: bool
+}
+
+fn ap_read(m: Mesh, spec: Json) -> Option<Aperture> {
+    if check_known_fields(spec,["spans","anchor","center","radii","rings","lift","control"]).is_some() { return .None }
+    let xy = decode_vec2(intent_field(spec,"center")) ?? return .None
+    let radii = decode_vec2(intent_field(spec,"radii")) ?? return .None
+    let anchor = intent_field(spec,"anchor").as_u64() ?? return .None
+    let rings = sim_opt_u64(spec,"rings",3)
+    let control = intent_text(spec,"control")
+    let lift = opt_number(spec,"lift",0.0) ?? return .None
+    if radii.0 <= 0.0 || radii.1 <= 0.0 || !rings.1 || rings.0 < 1 || rings.0 > 8 { return .None }
+    if control != "close" && control != "lift" { return .None }
+    if (control == "close" && spec.has_field("lift")) || (control == "lift" && (lift <= 0.0 || lift > radii.0)) { return .None }
+    let spans = intent_field(spec,"spans").as_array() ?? return .None
+    let faces: Vec<u64> = []
+    let points: Vec<u64> = []
+    let edges: Vec<SelectionEdge> = []
+    let top = -std.f64.MAX
+    for item in spans {
+        let pair = item.clone().as_array() ?? return .None
+        if pair.len() != 2 { return .None }
+        let start = pair[0].clone().as_u64() ?? return .None
+        let count = pair[1].clone().as_u64() ?? return .None
+        if start >= m.face_count() || count == 0 || count > 256 || faces.len()+count > 256 { return .None }
+        for i in start..start+count {
+            for id in faces { if id == i { return .None } }
+            let f = m.face(i) ?? return .None
+            let t = m.triangle(i) ?? return .None
+            if t.normal().z <= 0.0 { return .None }
+            top = top.max(t.a.z).max(t.b.z).max(t.c.z)
+            let ids = [f.a,f.b,f.c]
+            for k in 0..3 {
+                let a = ids[k]
+                let b = ids[(k+1)%3]
+                let seen = false
+                for v in points { if v == a { seen = true } }
+                if !seen { points.push(a) }
+                let info = m.edge_info(a,b)
+                if info.forward != 1 || info.reverse != 1 { return .None }
+                let outer = true
+                for j in 0..edges.len() {
+                    if edges[j].a == b && edges[j].b == a {
+                        edges[j] = edges[edges.len()-1]
+                        edges.pop() ?? return .None
+                        outer = false
+                        break
+                    }
+                }
+                if outer { edges.push(SelectionEdge { a:a,b:b }) }
+            }
+            faces.push(i)
+        }
+    }
+    // Euler characteristic one and a single oriented cycle, with
+    // quarter landmarks at the right, top, left and bottom of the rim.
+    let n = edges.len()
+    if n < 8 || n > 128 || n%4 != 0 || 2*points.len() != faces.len()+n+2 { return .None }
+    let border: Vec<u64> = []
+    let current = anchor
+    for _ in 0..n {
+        for v in border { if v == current { return .None } }
+        border.push(current)
+        let next = m.vertex_count()
+        for edge in edges {
+            if edge.a == current {
+                if next != m.vertex_count() { return .None }
+                next = edge.b
+            }
+        }
+        if next == m.vertex_count() { return .None }
+        current = next
+    }
+    if current != anchor { return .None }
+    .Some(Aperture { faces:move faces,border:move border,center:Vec3 { x:xy.0,y:xy.1,z:top+0.01 },
+        rx:radii.0,ry:radii.1,rings:rings.0,lift:lift,close:control=="close" })
+}
+
+fn ap_point(m: Mesh, a: Aperture, j: u64, fraction: f64) -> Option<Vec3> {
+    let theta = std.f64.TAU*j.to_f64()/a.border.len().to_f64()
+    let edge = m.vertex(a.border[j]) ?? return .None
+    let x = a.center.x + a.rx*theta.cos()
+    let y = a.center.y + a.ry*theta.sin()
+    let ray = Ray { origin:Vec3 { x:edge.x+(x-edge.x)*fraction,y:edge.y+(y-edge.y)*fraction,z:a.center.z },
+        direction:Vec3 { x:0.0,y:0.0,z:-1.0 } }
+    let found: Option<Vec3> = .None
+    for id in a.faces {
+        let t = m.triangle(id) ?? return .None
+        if t.intersect(ray) is .Some(hit) {
+            if found is .Some(p) { if (p.z-hit.point.z).abs() > 1.0e-8 { return .None } }
+            found = .Some(hit.point)
+        }
+    }
+    found
+}
+
+struct ApertureBuild {
+    mesh: Mesh
+    starts: Vec<u64>
+    marks: Vec<Option<f64>>
+    jaw: Vec<f64>
+}
+
+fn ap_build(m: Mesh, patches: Vec<Aperture>) -> Option<ApertureBuild> {
+    let removed: Vec<bool> = []
+    let used: Vec<bool> = []
+    let mapping: Vec<u64> = []
+    let owner: Vec<u64> = []
+    for _ in 0..m.face_count() { removed.push(false) }
+    for _ in 0..m.vertex_count() { used.push(false)
+        owner.push(0) }
+    let mouth = patches.len()
+    for i in 0..patches.len() {
+        if !patches[i].close {
+            if mouth != patches.len() { return .None }
+            mouth = i
+        }
+        for id in patches[i].faces {
+            if removed[id] { return .None }
+            removed[id] = true
+            let f = m.face(id) ?? return .None
+            for v in [f.a,f.b,f.c] {
+                if owner[v] != 0 && owner[v] != i+1 { return .None }
+                owner[v] = i+1
+            }
+        }
+    }
+    for i in 0..m.face_count() {
+        if removed[i] { continue }
+        let f = m.face(i) ?? return .None
+        used[f.a] = true
+        used[f.b] = true
+        used[f.c] = true
+    }
+    let b = ApertureBuild { mesh: Mesh.new(),starts:[],marks:[],jaw:[] }
+    for v in 0..m.vertex_count() {
+        mapping.push(b.mesh.vertex_count())
+        if !used[v] { continue }
+        let p = m.vertex(v) ?? return .None
+        b.mesh.add_vertex(p)
+        b.marks.push(.None)
+        let w: f64 = 0.0
+        if mouth < patches.len() {
+            let lip = patches[mouth].center
+            let scale = patches[mouth].rx
+            w = ((lip.y-p.y)/scale).max(0.0).min(1.0)*(p.z/scale).max(0.0).min(1.0)
+        }
+        b.jaw.push(w)
+    }
+    for i in 0..m.face_count() {
+        if removed[i] { continue }
+        let f = m.face(i) ?? return .None
+        if b.mesh.add_face(Face { a:mapping[f.a],b:mapping[f.b],c:mapping[f.c] }).is_none() { return .None }
+    }
+    for i in 0..patches.len() {
+        let a = patches[i]
+        let n = a.border.len()
+        let previous: Vec<u64> = []
+        for v in a.border {
+            if !used[v] { return .None }
+            previous.push(mapping[v])
+        }
+        b.starts.push(b.mesh.vertex_count())
+        for r in 1..a.rings+1 {
+            let t = r.to_f64()/a.rings.to_f64()
+            let ring: Vec<u64> = []
+            for j in 0..n {
+                let p = ap_point(m,a,j,t) ?? return .None
+                ring.push(b.mesh.add_vertex(p))
+                if r == a.rings { b.marks.push(.Some(i.to_f64())) } else { b.marks.push(.None) }
+                let w = b.jaw[mapping[a.border[j]]]
+                if !a.close {
+                    let lower = (-(std.f64.TAU*j.to_f64()/n.to_f64()).sin()).max(0.0)
+                    w = (1.0-t)*w+t*lower*lower
+                }
+                b.jaw.push(w)
+            }
+            for j in 0..n {
+                let k = (j+1)%n
+                let first = b.mesh.face_count()
+                // Keep each corner connected to both outer neighbours so closing
+                // the slit cannot flatten a triangle on the corner spoke.
+                if j == 0 || j == n/2 {
+                    if !b.mesh.add_quad(previous[k],ring[k],ring[j],previous[j]) { return .None }
+                } else if !b.mesh.add_quad(previous[j],previous[k],ring[k],ring[j]) { return .None }
+                for f in first..first+2 {
+                    let tri = b.mesh.triangle(f) ?? return .None
+                    if tri.normal().z <= 1.0e-14 { return .None }
+                }
+            }
+            previous = move ring
+        }
+    }
+    .Some(move b)
+}
+
+fn ap_install(mut s: Scene, source: u64, patches: Vec<Aperture>, pivot: Vec3, move b: ApertureBuild) -> Option<Json> {
+    let pose = s.world(source) ?? return .None
+    let zero = char_zero()
+    let skeleton = Skeleton.new()
+    if skeleton.add_joint(.None,identity_transform(zero),JointLimit.none()).is_none() { return .None }
+    if skeleton.add_joint(.Some(0),identity_transform(pivot),JointLimit.none()).is_none() { return .None }
+    let weights: Vec<Vec<SkinInfluence>> = []
+    for w in b.jaw {
+        weights.push([SkinInfluence { joint:0,weight:1.0-w },SkinInfluence { joint:1,weight:w }])
+    }
+    let bind = s.add(move b.mesh,pose,.None) ?? return .None
+    if !s.set_scalar_attribute(s.revision(),bind,"aperture_rim",0,b.marks) { return .None }
+    if !s.set_visible(s.revision(),bind,false) { return .None }
+    let rig = s.add_rig(s.revision(),bind,skeleton,SkinWeights.new(move weights),rig_skin_dual_quaternion()) ?? return .None
+    let output = s.rig_output(rig) ?? return .None
+    let fields: Vec<Json> = []
+    for i in 0..patches.len() {
+        let a = patches[i]
+        let n = a.border.len()
+        let deltas: Vec<Vec3> = []
+        for _ in 0..b.jaw.len() { deltas.push(zero) }
+        let rim = b.starts[i]+(a.rings-1)*n
+        for j in 0..n {
+            let p = s.vertex(bind,rim+j) ?? return .None
+            let q = s.vertex(bind,rim+(n-j)%n) ?? return .None
+            let delta = q.sub(p).scale(0.5)
+            if !a.close {
+                let c = (std.f64.TAU*j.to_f64()/n.to_f64()).cos()
+                delta = Vec3 { x:0.25*a.lift*c,y:a.lift*c*c,z:0.0 }
+            }
+            for r in 0..a.rings {
+                let t = (r+1).to_f64()/a.rings.to_f64()
+                deltas[b.starts[i]+r*n+j] = delta.scale(t)
+            }
+        }
+        let shape = s.add_blend_shape(s.revision(),rig,BlendShape { deltas:move deltas,driver_joint:.None,driver_angle:1.0 }) ?? return .None
+        fields.push(Json.Object([jf("shape",ju(shape)),jf("rim_start",ju(rim)),jf("count",ju(n)),jf("rings",ju(a.rings))]))
+    }
+    .Some(result_with_revision(s,[jf("source",ju(source)),jf("bind",ju(bind)),jf("output",ju(output)),
+        jf("rig",ju(rig)),jf("jaw_joint",ju(1)),jf("patches",Json.Array(move fields)),
+        jf("not_transferred",wf_strings(["uv","materials","weights","selections"]))]))
+}
+
+fn execute_apertures(mut s: Scene, params: Json) -> (Option<Json>,Option<ProtocolError>) {
+    if check_known_fields(params,["object","patches","pivot","expected_revision"]) is .Some(e) { return (.None,.Some(e)) }
+    if revision_guard(s,params,true) is .Some(e) { return (.None,.Some(e)) }
+    let source = required_object(s,params,"object") ?? return cage_invalid("need authored source")
+    let pivot = decode_vec3(intent_field(params,"pivot")) ?? return cage_invalid("need local pivot")
+    let raw = intent_field(params,"patches").as_array() ?? return cage_invalid("need array of patches")
+    let m = s.objects[source].mesh.clone()
+    if raw.len() == 0 || raw.len() > 4 || m.face_count() > 16384 || m.vertex_count() > 16384 ||
+       s.geometry_owner(source) != source || s.objects[source].subdivision != 0 || s.modifier_count(source) != 0 || s.displacement(source).is_some() {
+        return cage_invalid("use 1..4 patches on an authored, unmodified cage up to 16384 vertices and triangles")
+    }
+    let patches: Vec<Aperture> = []
+    for item in raw {
+        let a = ap_read(m,item) ?? return cage_invalid("check front-facing face spans, anchor, control, radii and ring count")
+        patches.push(a)
+    }
+    let b = ap_build(m,patches) ?? return (.None,.Some(rejected("overlap, missing snap or inverted band; adjust the patch or rim")))
+    let result = ap_install(mut s,source,patches,pivot,move b) ?? return (.None,.Some(rejected("failed to install rig and controls")))
+    (.Some(result),.None)
+}
+
+// Inspect the installed rig, never a reconstruction of the recipe.
+fn ap_report(s: Scene, rig: u64) -> Option<Json> {
+    let bind = s.rig_source(rig) ?? return .None
+    let output = s.rig_output(rig) ?? return .None
+    if !wf_binding_current(s,rig,bind) { return .None }
+    let attrs = s.object_attributes(bind) ?? return .None
+    let marks = attrs.scalar("aperture_rim") ?? return .None
+    let mesh = s.objects[bind].mesh
+    let posed = s.objects[output].mesh
+    if marks.domain != 0 || marks.values.len() != mesh.vertex_count() { return .None }
+    let results: Vec<Json> = []
+    let marked: u64 = 0
+    for i in 0..4 {
+        let ids: Vec<u64> = []
+        for j in 0..marks.values.len() {
+            if marks.values[j] is .Some(v) {
+                if v == i.to_f64() { ids.push(j) }
+            } else if i == 0 { marked += 1 }
+        }
+        let n = ids.len()
+        if n == 0 { continue }
+        if n < 8 || n > 128 || n%4 != 0 || results.len() != i { return .None }
+        marked += n
+        let gap: f64 = 0.0
+        let peak: f64 = 0.0
+        let crossed: u64 = 0
+        let lift: f64 = 0.0
+        for j in 0..n {
+            if !mesh.edge_info(ids[j],ids[(j+1)%n]).boundary() { return .None }
+            let p = posed.vertex(ids[j]) ?? return .None
+            if j == 0 || j == n/2 {
+                let base = mesh.vertex(ids[j]) ?? return .None
+                lift += 0.5*(p.y-base.y)
+            } else if j < n/2 {
+                let q = posed.vertex(ids[n-j]) ?? return .None
+                let d = char_length(p.sub(q))
+                if j == n/4 { gap = d }
+                peak = peak.max(d)
+                if p.y+1.0e-8 < q.y { crossed += 1 }
+            }
+        }
+        results.push(Json.Object([jf("index",ju(i)),jf("center_gap",jn(gap)),jf("max_gap",jn(peak)),
+            jf("mean_corner_lift",jn(lift)),jf("crossed_pairs",ju(crossed))]))
+    }
+    if results.len() == 0 || marked != mesh.vertex_count() { return .None }
+    let reversed: u64 = 0
+    let worst: f64 = 0.0
+    let witness: u64 = 0
+    for i in 0..mesh.face_count() {
+        let t = mesh.triangle(i) ?? return .None
+        let q = posed.triangle(i) ?? return .None
+        if t.normal().dot(q.normal()) <= 0.0 { reversed += 1 }
+        let a = [t.a,t.b,t.c]
+        let b = [q.a,q.b,q.c]
+        for j in 0..3 {
+            let length = char_length(a[j].sub(a[(j+1)%3]))
+            if length <= 0.0 { return .None }
+            let stretch = char_length(b[j].sub(b[(j+1)%3]))/length
+            if stretch > worst {
+                worst = stretch
+                witness = i
+            }
+        }
+    }
+    .Some(result_with_revision(s,[jf("rig",ju(rig)),jf("output",ju(output)),jf("patches",Json.Array(move results)),
+        jf("max_edge_stretch",jn(worst)),jf("stretch_face",ju(witness)),jf("opposed_or_degenerate",ju(reversed))]))
+}
+
+fn execute_ap_report(s: Scene, params: Json) -> (Option<Json>,Option<ProtocolError>) {
+    if check_known_fields(params,["expected_revision","rig"]) is .Some(e) { return (.None,.Some(e)) }
+    if revision_guard(s,params,false) is .Some(e) { return (.None,.Some(e)) }
+    let rig = rig_id_field(s,params,"rig") ?? return cage_invalid("need live rig")
+    let report = ap_report(s,rig) ?? return (.None,.Some(rejected("missing rim attributes, invalid boundary or stale binding")))
+    (.Some(move report),.None)
+}
