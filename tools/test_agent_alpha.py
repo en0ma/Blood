@@ -325,6 +325,25 @@ class ServeTransport(unittest.TestCase):
                 with open(path) as f:
                     return json.load(f)["payload"]["scene"]["objects"][2]["vertices"]
             self.assertEqual(head_vertices(loose), head_vertices(attached))
+            evidence_dir = os.environ.get("BLOOD_KITE_EVIDENCE")
+            if evidence_dir:
+                os.makedirs(evidence_dir, exist_ok=True)
+                with open(os.path.join(folder, "camera.jsonl")) as f:
+                    render = json.load(f)["params"]
+                for label, path in (("loose", loose), ("bound", attached)):
+                    for angle, x in (("front", 0), ("oblique", 0.38)):
+                        for frame in (0, 19, 22):
+                            view = dict(camera, eye=[x, *camera["eye"][1:]])
+                            params = dict(render, camera=view, width=320, height=320, format="png")
+                            opened = serve([rpc("project.open_file", expected_revision=0, path=path)])[0]
+                            results = serve([rpc("project.open_file", expected_revision=0, path=path),
+                                             rpc("animate.evaluate", expected_revision=opened["revision"],
+                                                 animation=0, time=frame/24),
+                                             rpc("render.image", **params)])
+                            with open(os.path.join(evidence_dir, f"{label}-{angle}-{frame:02}.png"), "wb") as f:
+                                f.write(base64.b64decode(results[-1]["image_base64"]))
+                if os.environ.get("BLOOD_KITE_RENDER_ONLY") == "1":
+                    return
             queries = []
             for x in (0, 0.38):
                 view = dict(camera, eye=[x, *camera["eye"][1:]])
