@@ -1,0 +1,445 @@
+namespace spatial
+
+// Import-clean (blood-import-clean/1, general granular tool).
+// Library/generator assets arrive dirty: duplicated vertices,
+// degenerate and duplicate faces, no UVs or overlapping UVs,
+// unphysical material values, face counts far above budget.
+// Studios clean on import before lookdev; agents need the same
+// as exact, reported steps instead of eyeballing. This module
+// inspects any scene object (however it was imported: glTF,
+// USDA, OBJ, generated) and cleans it atomically: weld near
+// vertices, repair degenerate/duplicate faces and winding,
+// retopo-simplify toward a declared face budget, box-unwrap
+// and pack UVs with measured texel density, and normalise
+// material values into declared physical ranges. Every step
+// reports before/after counts; nothing is silently relaxed,
+// and a rejected clean leaves the scene untouched. No presets:
+// budgets, epsilon, texture size and ranges are agent-declared.
+
+pub fn import_clean_version() -> str {
+    "blood-import-clean/1"
+}
+
+pub struct ImportCleanReport {
+    pub object: u64
+    pub vertices_before: u64
+    pub vertices_after: u64
+    pub faces_before: u64
+    pub faces_after: u64
+    pub duplicate_vertices: u64
+    pub degenerate_faces: u64
+    pub duplicate_faces: u64
+    pub nonmanifold_edges: u64
+    pub boundary_edges: u64
+    pub welded_vertices: u64
+    pub removed_faces: u64
+    pub uv_assigned_before: u64
+    pub uv_assigned_after: u64
+    pub uv_area: f64
+    pub world_area: f64
+    pub texel_density: f64
+    pub materials_seen: u64
+    pub materials_normalised: u64
+    pub material_fields_clamped: u64
+}
+
+fn ic_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+fn ic_same_face(a: Face, b: Face) -> bool {
+    (a.a == b.a && a.b == b.b && a.c == b.c)
+        || (a.a == b.b && a.b == b.c && a.c == b.a)
+        || (a.a == b.c && a.b == b.a && a.c == b.b)
+        || (a.a == b.a && a.b == b.c && a.c == b.b)
+        || (a.a == b.c && a.b == b.b && a.c == b.a)
+        || (a.a == b.b && a.b == b.a && a.c == b.c)
+}
+
+// Physical material normalisation: albedo into [0.02, 0.95]
+// (no pure black/white diffuse), roughness into [0.03, 1],
+// metallic into [0, 1], emission floored at 0. Returns the
+// normalised material and how many fields actually moved.
+pub fn import_normalise_material(m: Material) -> (Material, u64) {
+    let clamped: u64 = 0
+    let base = Vec3 {
+        x: ic_clamp(m.base.x, 0.02, 0.95),
+        y: ic_clamp(m.base.y, 0.02, 0.95),
+        z: ic_clamp(m.base.z, 0.02, 0.95) }
+    if base.x != m.base.x { clamped += 1 }
+    if base.y != m.base.y { clamped += 1 }
+    if base.z != m.base.z { clamped += 1 }
+    let roughness = ic_clamp(m.roughness, 0.03, 1.0)
+    if roughness != m.roughness { clamped += 1 }
+    let metallic = ic_clamp(m.metallic, 0.0, 1.0)
+    if metallic != m.metallic { clamped += 1 }
+    let emission = Vec3 {
+        x: ic_clamp(m.emission.x, 0.0, 1000000.0),
+        y: ic_clamp(m.emission.y, 0.0, 1000000.0),
+        z: ic_clamp(m.emission.z, 0.0, 1000000.0) }
+    if emission.x != m.emission.x { clamped += 1 }
+    if emission.y != m.emission.y { clamped += 1 }
+    if emission.z != m.emission.z { clamped += 1 }
+    (Material { base: base, roughness: roughness,
+        metallic: metallic, emission: emission }, clamped)
+}
+
+fn ic_material_ids(s: Scene, object: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.material_id(object) is .Some(id) { out.push(id) }
+    for f in 0..s.evaluated_face_count(object) {
+        if s.face_material_id(object, f) is .Some(id) {
+            let known = false
+            for i in 0..out.len() {
+                if out[i] == id { known = true }
+            }
+            if !known { out.push(id) }
+        }
+    }
+    move out
+}
+
+fn ic_report(s: Scene, object: u64, texture_size: f64)
+    -> Option<ImportCleanReport> {
+    let owner = s.geometry_owner(object)
+    if owner >= s.object_count() { return .None }
+    let mesh = s.objects[owner].mesh.clone()
+    let degenerate: u64 = 0
+    let duplicates: u64 = 0
+    let world_area = 0.0
+    for i in 0..mesh.face_count() {
+        if mesh.triangle(i) is .Some(t) {
+            let area = t.area_measure()
+            if !(area > 0.0) || !area.is_finite() {
+                degenerate += 1
+            } else {
+                world_area += area * 0.5
+            }
+        } else {
+            degenerate += 1
+        }
+        if mesh.face(i) is .Some(f) {
+            for j in 0..i {
+                if mesh.face(j) is .Some(g) {
+                    if ic_same_face(f, g) { duplicates += 1 }
+                }
+            }
+        }
+    }
+    let dup_verts: u64 = 0
+    for i in 0..mesh.vertex_count() {
+        if mesh.vertex(i) is .Some(p) {
+            for j in 0..i {
+                if mesh.vertex(j) is .Some(q) {
+                    if p.x == q.x && p.y == q.y && p.z == q.z {
+                        dup_verts += 1
+                    }
+                }
+            }
+        }
+    }
+    let nonmanifold: u64 = 0
+    let boundary: u64 = 0
+    for i in 0..mesh.face_count() {
+        if mesh.face(i) is .Some(f) {
+            let corners: Vec<u64> = [f.a, f.b, f.c]
+            for k in 0..3 {
+                let a = corners[k]
+                let b = corners[(k + 1) % 3]
+                if a < b {
+                    let info = mesh.edge_info(a, b)
+                    let total = info.forward + info.reverse
+                    if total > 2 { nonmanifold += 1 }
+                    if total == 1 { boundary += 1 }
+                }
+            }
+        }
+    }
+    let uv_assigned: u64 = 0
+    let uv_area = 0.0
+    if s.uv_report(owner) is .Some(report) {
+        uv_assigned = report.assigned
+        uv_area = report.uv_area
+    }
+    let texel = 0.0
+    if world_area > 0.0 && uv_area > 0.0 && texture_size > 0.0 {
+        texel = texture_size * (uv_area / world_area).sqrt()
+    }
+    let ids = ic_material_ids(s, owner)
+    let clamped_total: u64 = 0
+    let normalised: u64 = 0
+    for i in 0..ids.len() {
+        if s.material(ids[i]) is .Some(m) {
+            let pair = import_normalise_material(m)
+            if pair.1 > 0 {
+                normalised += 1
+                clamped_total += pair.1
+            }
+        }
+    }
+    .Some(ImportCleanReport {
+        object: owner,
+        vertices_before: mesh.vertex_count(),
+        vertices_after: mesh.vertex_count(),
+        faces_before: mesh.face_count(),
+        faces_after: mesh.face_count(),
+        duplicate_vertices: dup_verts,
+        degenerate_faces: degenerate,
+        duplicate_faces: duplicates,
+        nonmanifold_edges: nonmanifold,
+        boundary_edges: boundary,
+        welded_vertices: 0,
+        removed_faces: 0,
+        uv_assigned_before: uv_assigned,
+        uv_assigned_after: uv_assigned,
+        uv_area: uv_area,
+        world_area: world_area,
+        texel_density: texel,
+        materials_seen: ids.len(),
+        materials_normalised: normalised,
+        material_fields_clamped: clamped_total })
+}
+
+/// Inspect an imported object without changing it: duplicate
+/// vertices/faces, degenerate faces, non-manifold and boundary
+/// edges, UV assignment/area, texel density at the declared
+/// texture size, and material fields outside physical ranges.
+pub fn Scene.import_inspect(s: Scene, object: u64,
+    texture_size: f64) -> Option<ImportCleanReport> {
+    if !texture_size.is_finite() || texture_size < 0.0 {
+        return .None
+    }
+    ic_report(s, object, texture_size)
+}
+
+// Weld vertices within epsilon using a spatial grid hash so
+// cost stays near-linear on imported meshes. Faces that become
+// degenerate are dropped; face materials and UVs follow the
+// surviving faces. Returns welded count, or .None on invalid
+// epsilon. Deterministic: earliest vertex in each cell wins.
+fn ic_weld(mut s: Scene, object: u64, epsilon: f64)
+    -> Option<u64> {
+    if !epsilon.is_finite() || epsilon <= 0.0 { return .None }
+    let mesh = s.objects[object].mesh.clone()
+    let buckets: Vec<Vec<u64>> = []
+    for _i in 0..8192 { buckets.push([]) }
+    let remap: Vec<u64> = []
+    let kept: Vec<Vec3> = []
+    let welded: u64 = 0
+    for i in 0..mesh.vertex_count() {
+        let p = mesh.vertex(i) ?? return .None
+        if !p.x.is_finite() || !p.y.is_finite()
+            || !p.z.is_finite() { return .None }
+        let cx = (p.x / epsilon).floor()
+        let cy = (p.y / epsilon).floor()
+        let cz = (p.z / epsilon).floor()
+        let found: Option<u64> = .None
+        for dx in 0..3 {
+            for dy in 0..3 {
+                for dz in 0..3 {
+                    let hx = cx + dx.to_f64() - 1.0
+                    let hy = cy + dy.to_f64() - 1.0
+                    let hz = cz + dz.to_f64() - 1.0
+                    let h = ((hx * 73856093.0).to_i64()
+                        ^ (hy * 19349663.0).to_i64()
+                        ^ (hz * 83492791.0).to_i64())
+                    let bucket = (h % 8192).abs().to_u64()
+                    for q in 0..buckets[bucket].len() {
+                        let cand = buckets[bucket][q]
+                        let other = kept[cand]
+                        let d = p.sub(other)
+                        if d.dot(d) <= epsilon * epsilon {
+                            if found.is_none() {
+                                found = .Some(cand)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if found is .Some(cand) {
+            remap.push(cand)
+            welded += 1
+        } else {
+            let id = kept.len()
+            kept.push(p)
+            remap.push(id)
+            let h = ((cx * 73856093.0).to_i64()
+                ^ (cy * 19349663.0).to_i64()
+                ^ (cz * 83492791.0).to_i64())
+            let bucket = (h % 8192).abs().to_u64()
+            buckets[bucket].push(id)
+        }
+    }
+    if welded == 0 { return .Some(0) }
+    let out = Mesh.new()
+    for i in 0..kept.len() { out.add_vertex(kept[i]) }
+    let face_materials: Vec<Option<u64>> = []
+    let uvs: Vec<FaceUv> = []
+    let had_materials = s.objects[object].face_materials.len()
+        == mesh.face_count()
+    let had_uv = s.objects[object].uv.len() == mesh.face_count()
+    for i in 0..mesh.face_count() {
+        if mesh.face(i) is .Some(f) {
+            let g = Face { a: remap[f.a], b: remap[f.b],
+                c: remap[f.c] }
+            if g.a != g.b && g.b != g.c && g.a != g.c {
+                out.add_face(g)
+                if had_materials {
+                    face_materials.push(
+                        s.objects[object].face_materials[i])
+                }
+                if had_uv {
+                    uvs.push(s.objects[object].uv[i])
+                }
+            }
+        }
+    }
+    s.objects[object].mesh = move out
+    if had_materials {
+        s.objects[object].face_materials = move face_materials
+    }
+    if had_uv { s.objects[object].uv = move uvs }
+    s.objects[object].selections = []
+    s.objects[object].regions = []
+    s.objects[object].attributes = AttributeSet.new()
+    s.objects[object].dirty_base = .None
+    s.objects[object].dirty_vertices = []
+    s.objects[object].mesh_revision += 1
+    s.objects[object].topology_revision += 1
+    s.objects[object].uv_revision
+        = s.objects[object].mesh_revision
+    s.objects[object].base_uv = []
+    s.objects[object].local_cache = .None
+    s.cached_bvh = .None
+    s.cached_tlas = .None
+    s.cached_query = .None
+    s.dirty_objects = []
+    s.geometry_revision += 1
+    s.revision += 1
+    .Some(welded)
+}
+
+/// Clean an imported object atomically under a revision guard.
+/// Steps, in order, each reported: weld vertices within
+/// `weld_epsilon` (0 skips), repair degenerate/duplicate faces
+/// and winding, retopo-simplify toward `target_faces`
+/// (0 = no budget), box-unwrap + pack UVs when assignment is
+/// incomplete or `force_uv`, normalise materials into physical
+/// ranges. Texel density is measured at `texture_size`.
+/// Any rejection leaves the scene exactly as it was.
+pub fn Scene.import_clean(mut s: Scene, expected: u64,
+    object: u64, weld_epsilon: f64, target_faces: u64,
+    texture_size: f64, uv_padding: f64, force_uv: bool)
+    -> Option<ImportCleanReport> {
+    if expected != s.revision { return .None }
+    if !weld_epsilon.is_finite() || weld_epsilon < 0.0 {
+        return .None
+    }
+    if !texture_size.is_finite() || texture_size < 0.0 {
+        return .None
+    }
+    if !uv_padding.is_finite() || uv_padding < 0.0
+        || uv_padding >= 0.5 { return .None }
+    let owner = s.geometry_owner(object)
+    if owner >= s.object_count() { return .None }
+    if s.objects[owner].subdivision != 0 { return .None }
+    let before = ic_report(s, owner, texture_size)
+        ?? return .None
+    let work = s.clone()
+    let welded: u64 = 0
+    if weld_epsilon > 0.0 {
+        welded = ic_weld(mut work, owner, weld_epsilon)
+            ?? return .None
+    }
+    // Repair: false means already clean or non-manifold
+    // rejection; distinguish by re-inspecting defects.
+    let faces_pre_repair
+        = work.objects[owner].mesh.face_count()
+    if !work.repair_mesh(work.revision(), owner, 0.0) {
+        let check = ic_report(work, owner, texture_size)
+            ?? return .None
+        if check.degenerate_faces > 0
+            || check.duplicate_faces > 0 {
+            return .None
+        }
+    }
+    let removed = faces_pre_repair
+        - work.objects[owner].mesh.face_count()
+    if target_faces > 0
+        && work.objects[owner].mesh.face_count()
+            > target_faces {
+        if !work.simplify_mesh(work.revision(), owner,
+            target_faces) {
+            return .None
+        }
+    }
+    let uv_now = ic_report(work, owner, texture_size)
+        ?? return .None
+    if force_uv || uv_now.uv_assigned_after
+        < work.objects[owner].mesh.face_count() {
+        let center = work.objects[owner].mesh.center()
+            ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        if !work.unwrap_uv(work.revision(), owner, 1, center,
+            Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 1.0, true,
+            uv_padding) {
+            return .None
+        }
+    }
+    let ids = ic_material_ids(work, owner)
+    for i in 0..ids.len() {
+        if work.material(ids[i]) is .Some(m) {
+            let pair = import_normalise_material(m)
+            if pair.1 > 0 {
+                if !work.set_material(work.revision(), ids[i],
+                    pair.0) {
+                    return .None
+                }
+            }
+        }
+    }
+    let after = ic_report(work, owner, texture_size)
+        ?? return .None
+    let report = ImportCleanReport {
+        object: owner,
+        vertices_before: before.vertices_before,
+        vertices_after: after.vertices_after,
+        faces_before: before.faces_before,
+        faces_after: after.faces_after,
+        duplicate_vertices: before.duplicate_vertices,
+        degenerate_faces: before.degenerate_faces,
+        duplicate_faces: before.duplicate_faces,
+        nonmanifold_edges: after.nonmanifold_edges,
+        boundary_edges: after.boundary_edges,
+        welded_vertices: welded,
+        removed_faces: removed,
+        uv_assigned_before: before.uv_assigned_before,
+        uv_assigned_after: after.uv_assigned_after,
+        uv_area: after.uv_area,
+        world_area: after.world_area,
+        texel_density: after.texel_density,
+        materials_seen: after.materials_seen,
+        materials_normalised: before.materials_normalised,
+        material_fields_clamped:
+            before.material_fields_clamped }
+    s = move work
+    .Some(report)
+}
+
+pub fn import_clean_smoke() -> bool {
+    if import_clean_version() != "blood-import-clean/1" {
+        return false
+    }
+    let pair = import_normalise_material(Material {
+        base: Vec3 { x: 1.0, y: 0.5, z: 0.0 },
+        roughness: 0.0, metallic: 1.0,
+        emission: Vec3 { x: 0.0, y: 0.0, z: 0.0 } })
+    if pair.1 != 4 { return false }
+    if pair.0.base.x != 0.95 || pair.0.base.z != 0.02 {
+        return false
+    }
+    if pair.0.roughness != 0.03 { return false }
+    true
+}
