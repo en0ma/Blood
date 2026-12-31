@@ -1,0 +1,561 @@
+namespace spatial
+
+// Model-sheet calibration and design-fidelity measurement
+// (blood-model-sheet/1, #525). Approved front/profile drawings
+// are construction views; a three-quarter drawing can be held
+// out for evaluation only. This module compares projected
+// anchors and silhouette masks per view and per region, so an
+// agent can tell a localized geometry defect (jaw too wide)
+// from a camera-only mismatch (every anchor shifted together)
+// instead of silently distorting geometry to fit a bad camera.
+//
+// Residual honesty rules, learned from far-ear / unmatched
+// guide failures:
+// - an occluded landmark (far ear in profile) is reported as
+//   occluded and excluded from residuals, never counted as a
+//   geometry defect and never silently dropped;
+// - a guide landmark with no rendered anchor and no occlusion
+//   or approved view-dependent exception is an unmatched-guide
+//   defect, named, not averaged away;
+// - supplied (annotated) landmarks are counted separately from
+//   inferred ones;
+// - world distances are reported only with a calibrated scale;
+//   without one the world fields are absent, not invented;
+// - a stale source digest flags the whole view stale and the
+//   mapping must be re-registered before its residuals are
+//   trusted for an edit.
+// No beauty score: residuals, overlap and a ranked defect
+// queue with repair hints; the agent decides the edit.
+
+pub fn model_sheet_version() -> str { "blood-model-sheet/1" }
+
+pub struct ModelSheetLandmark {
+    pub name: str
+    pub region: str
+    pub ref_x: f64
+    pub ref_y: f64
+    pub rendered_x: f64
+    pub rendered_y: f64
+    pub has_rendered: bool
+    pub annotated: bool
+    pub occluded: bool
+    pub exception: bool
+}
+
+pub fn model_sheet_landmark(name: str, region: str,
+        ref_x: f64, ref_y: f64,
+        rendered_x: f64, rendered_y: f64) -> ModelSheetLandmark {
+    ModelSheetLandmark {
+        name: name.clone()
+        region: region.clone()
+        ref_x: ref_x
+        ref_y: ref_y
+        rendered_x: rendered_x
+        rendered_y: rendered_y
+        has_rendered: true
+        annotated: true
+        occluded: false
+        exception: false
+    }
+}
+
+pub struct ModelSheetView {
+    pub id: str
+    pub digest: str
+    pub expected_digest: str
+    pub pose: str
+    pub held_out: bool
+    pub scale_m_per_px: f64
+    pub mask_ref_area: f64
+    pub mask_rendered_area: f64
+    pub mask_overlap_area: f64
+    pub landmarks: Vec<ModelSheetLandmark>
+}
+
+pub struct ModelSheetRegion {
+    pub region: str
+    pub count: u64
+    pub mean_px: f64
+    pub max_px: f64
+    pub rms_px: f64
+    pub has_world: bool
+    pub mean_world_m: f64
+}
+
+pub struct ModelSheetDefect {
+    pub code: str
+    pub view_id: str
+    pub region: str
+    pub severity: f64
+    pub measured: f64
+    pub repair: str
+}
+
+pub struct ModelSheetViewReport {
+    pub id: str
+    pub pose: str
+    pub held_out: bool
+    pub stale: bool
+    pub matched: u64
+    pub unmatched: u64
+    pub occluded: u64
+    pub exceptions: u64
+    pub annotated: u64
+    pub inferred: u64
+    pub mean_px: f64
+    pub max_px: f64
+    pub rms_px: f64
+    pub has_world: bool
+    pub mean_world_m: f64
+    pub has_silhouette: bool
+    pub silhouette_iou: f64
+    pub regions: Vec<ModelSheetRegion>
+    pub has_crop: bool
+    pub crop_x0: f64
+    pub crop_y0: f64
+    pub crop_x1: f64
+    pub crop_y1: f64
+}
+
+pub struct ModelSheetReport {
+    pub views: Vec<ModelSheetViewReport>
+    pub defects: Vec<ModelSheetDefect>
+    pub classification: str
+    pub worst_region: str
+    pub worst_region_mean_px: f64
+    pub tolerance_px: f64
+    pub truncated: bool
+}
+
+fn ms_finite_bounded(v: f64) -> bool {
+    v.is_finite() && v >= -1000000.0 && v <= 1000000.0
+}
+
+fn ms_pose_valid(pose: str) -> bool {
+    pose == "front" || pose == "profile"
+        || pose == "three_quarter" || pose == "back"
+        || pose == "top" || pose == "custom"
+}
+
+fn ms_defect(code: str, view_id: str, region: str,
+        severity: f64, measured: f64,
+        repair: str) -> ModelSheetDefect {
+    ModelSheetDefect {
+        code: code.clone()
+        view_id: view_id.clone()
+        region: region.clone()
+        severity: severity
+        measured: measured
+        repair: repair.clone()
+    }
+}
+
+/// Compare construction and held-out model-sheet views against
+/// rendered anchors/masks. `tolerance_px` is declared before
+/// comparison; `max_defects` bounds the returned queue with
+/// truncation reported. Rejects empty/oversized/non-finite
+/// input instead of inventing residuals.
+pub fn model_sheet_compare(views: Vec<ModelSheetView>,
+        tolerance_px: f64,
+        max_defects: u64) -> Option<ModelSheetReport> {
+    if views.len() == 0 || views.len() > 16 { return .None }
+    if !tolerance_px.is_finite() || tolerance_px <= 0.0
+        || tolerance_px > 10000.0 { return .None }
+    if max_defects == 0 || max_defects > 256 { return .None }
+
+    let reports: Vec<ModelSheetViewReport> = []
+    let defects: Vec<ModelSheetDefect> = []
+    let any_stale = false
+    // Classification aggregates over non-stale views.
+    let total_matched = 0u64
+    let total_residual = 0.0
+    let total_dx = 0.0
+    let total_dy = 0.0
+    let construction_matched = 0u64
+    let construction_residual = 0.0
+    let held_out_matched = 0u64
+    let held_out_residual = 0.0
+    let worst_region = ""
+    let worst_region_mean = 0.0
+    let other_region_residual = 0.0
+    let other_region_count = 0u64
+    let any_unmatched = false
+    let worst_iou = 1.0
+    let has_any_iou = false
+
+    for vi in 0..views.len() {
+        let view = views[vi].clone()
+        if view.id.len() == 0 || view.digest.len() == 0 {
+            return .None
+        }
+        if !ms_pose_valid(view.pose.clone()) { return .None }
+        if !view.scale_m_per_px.is_finite()
+            || view.scale_m_per_px < 0.0
+            || view.scale_m_per_px > 1000.0 { return .None }
+        if !view.mask_ref_area.is_finite()
+            || !view.mask_rendered_area.is_finite()
+            || !view.mask_overlap_area.is_finite()
+            || view.mask_ref_area < 0.0
+            || view.mask_rendered_area < 0.0
+            || view.mask_overlap_area < 0.0 { return .None }
+        let smaller_mask = if view.mask_ref_area
+            < view.mask_rendered_area {
+            view.mask_ref_area
+        } else { view.mask_rendered_area }
+        if view.mask_overlap_area > smaller_mask + 0.000001 {
+            return .None
+        }
+        if view.landmarks.len() == 0
+            || view.landmarks.len() > 512 { return .None }
+
+        let stale = view.expected_digest.len() > 0
+            && view.expected_digest != view.digest
+        if stale {
+            any_stale = true
+            defects.push(ms_defect("stale_mapping",
+                view.id.clone(), "", 1000.0, 0.0,
+                "re-register the source by digest and rebuild the landmark mapping; do not edit from stale residuals"))
+        }
+
+        let matched = 0u64
+        let unmatched = 0u64
+        let occluded = 0u64
+        let exceptions = 0u64
+        let annotated = 0u64
+        let inferred = 0u64
+        let residual_sum = 0.0
+        let residual_sq = 0.0
+        let residual_max = 0.0
+        let has_crop = false
+        let crop_x0 = 0.0
+        let crop_y0 = 0.0
+        let crop_x1 = 0.0
+        let crop_y1 = 0.0
+        // Region accumulators, first-seen order.
+        let region_names: Vec<str> = []
+        let region_counts: Vec<u64> = []
+        let region_sums: Vec<f64> = []
+        let region_sqs: Vec<f64> = []
+        let region_maxs: Vec<f64> = []
+        let seen_names: Vec<str> = []
+
+        for li in 0..view.landmarks.len() {
+            let lm = view.landmarks[li].clone()
+            if lm.name.len() == 0 || lm.region.len() == 0 {
+                return .None
+            }
+            if !ms_finite_bounded(lm.ref_x)
+                || !ms_finite_bounded(lm.ref_y)
+                || !ms_finite_bounded(lm.rendered_x)
+                || !ms_finite_bounded(lm.rendered_y) {
+                return .None
+            }
+            if lm.annotated { annotated += 1 }
+            else { inferred += 1 }
+            let duplicate = false
+            for si in 0..seen_names.len() {
+                if seen_names[si] == lm.name { duplicate = true }
+            }
+            if duplicate {
+                defects.push(ms_defect("inconsistent_landmark",
+                    view.id.clone(), lm.region.clone(),
+                    50.0, 0.0,
+                    "duplicate landmark name in one view; keep one mapping per name and re-compare"))
+                continue
+            }
+            seen_names.push(lm.name.clone())
+            if lm.exception {
+                exceptions += 1
+                continue
+            }
+            if lm.occluded {
+                occluded += 1
+                if lm.has_rendered {
+                    defects.push(ms_defect("occluded_rendered",
+                        view.id.clone(), lm.region.clone(),
+                        2.0, 0.0,
+                        "landmark marked occluded but a rendered anchor exists (far-side feature visible?); verify occlusion or clear the flag"))
+                }
+                continue
+            }
+            if !lm.has_rendered {
+                unmatched += 1
+                any_unmatched = true
+                defects.push(ms_defect("unmatched_guide",
+                    view.id.clone(), lm.region.clone(),
+                    10.0, 0.0,
+                    "supply a rendered anchor for this guide landmark, or mark it occluded / approved exception with a reason"))
+                continue
+            }
+            let dx = lm.rendered_x - lm.ref_x
+            let dy = lm.rendered_y - lm.ref_y
+            let residual = (dx * dx + dy * dy).sqrt()
+            matched += 1
+            residual_sum += residual
+            residual_sq += residual * residual
+            if residual > residual_max { residual_max = residual }
+            if !stale {
+                total_matched += 1
+                total_residual += residual
+                total_dx += dx
+                total_dy += dy
+                if view.held_out {
+                    held_out_matched += 1
+                    held_out_residual += residual
+                } else {
+                    construction_matched += 1
+                    construction_residual += residual
+                }
+            }
+            if residual > tolerance_px {
+                if !has_crop {
+                    has_crop = true
+                    crop_x0 = lm.ref_x - 16.0
+                    crop_y0 = lm.ref_y - 16.0
+                    crop_x1 = lm.ref_x + 16.0
+                    crop_y1 = lm.ref_y + 16.0
+                } else {
+                    if lm.ref_x - 16.0 < crop_x0 {
+                        crop_x0 = lm.ref_x - 16.0
+                    }
+                    if lm.ref_y - 16.0 < crop_y0 {
+                        crop_y0 = lm.ref_y - 16.0
+                    }
+                    if lm.ref_x + 16.0 > crop_x1 {
+                        crop_x1 = lm.ref_x + 16.0
+                    }
+                    if lm.ref_y + 16.0 > crop_y1 {
+                        crop_y1 = lm.ref_y + 16.0
+                    }
+                }
+            }
+            let ridx = region_names.len()
+            let found = false
+            for ri in 0..region_names.len() {
+                if region_names[ri] == lm.region {
+                    ridx = ri
+                    found = true
+                }
+            }
+            if !found {
+                region_names.push(lm.region.clone())
+                region_counts.push(0)
+                region_sums.push(0.0)
+                region_sqs.push(0.0)
+                region_maxs.push(0.0)
+            }
+            region_counts[ridx] += 1
+            region_sums[ridx] += residual
+            region_sqs[ridx] += residual * residual
+            if residual > region_maxs[ridx] {
+                region_maxs[ridx] = residual
+            }
+        }
+
+        let mean_px = if matched > 0 {
+            residual_sum / matched.to_f64()
+        } else { 0.0 }
+        let rms_px = if matched > 0 {
+            (residual_sq / matched.to_f64()).sqrt()
+        } else { 0.0 }
+        let has_world = view.scale_m_per_px > 0.0
+        let regions: Vec<ModelSheetRegion> = []
+        for ri in 0..region_names.len() {
+            let count = region_counts[ri]
+            let rmean = region_sums[ri] / count.to_f64()
+            regions.push(ModelSheetRegion {
+                region: region_names[ri].clone()
+                count: count
+                mean_px: rmean
+                max_px: region_maxs[ri]
+                rms_px: (region_sqs[ri] / count.to_f64()).sqrt()
+                has_world: has_world
+                mean_world_m: if has_world {
+                    rmean * view.scale_m_per_px
+                } else { 0.0 }
+            })
+            if !stale && rmean > tolerance_px {
+                defects.push(ms_defect("region_residual",
+                    view.id.clone(), region_names[ri].clone(),
+                    rmean / tolerance_px, rmean,
+                    "edit this region on a branch, preserve other regions, then re-compare every view including held-out"))
+            }
+            if !stale {
+                if rmean > worst_region_mean {
+                    if worst_region.len() > 0 {
+                        other_region_residual +=
+                            worst_region_mean
+                        other_region_count += 1
+                    }
+                    worst_region_mean = rmean
+                    worst_region = region_names[ri].clone()
+                } else {
+                    other_region_residual += rmean
+                    other_region_count += 1
+                }
+            }
+        }
+
+        let has_silhouette = view.mask_ref_area > 0.0
+            || view.mask_rendered_area > 0.0
+        let iou = if has_silhouette {
+            let union = view.mask_ref_area
+                + view.mask_rendered_area
+                - view.mask_overlap_area
+            if union > 0.0 {
+                view.mask_overlap_area / union
+            } else { 1.0 }
+        } else { 0.0 }
+        if has_silhouette && !stale {
+            has_any_iou = true
+            if iou < worst_iou { worst_iou = iou }
+            if iou < 0.9 {
+                defects.push(ms_defect("silhouette_overlap",
+                    view.id.clone(), "",
+                    (0.9 - iou) * 10.0, iou,
+                    "inspect the drill-down crop overlay; silhouette mismatch is shape evidence, not a camera excuse by itself"))
+            }
+        }
+
+        reports.push(ModelSheetViewReport {
+            id: view.id.clone()
+            pose: view.pose.clone()
+            held_out: view.held_out
+            stale: stale
+            matched: matched
+            unmatched: unmatched
+            occluded: occluded
+            exceptions: exceptions
+            annotated: annotated
+            inferred: inferred
+            mean_px: mean_px
+            max_px: residual_max
+            rms_px: rms_px
+            has_world: has_world
+            mean_world_m: if has_world {
+                mean_px * view.scale_m_per_px
+            } else { 0.0 }
+            has_silhouette: has_silhouette
+            silhouette_iou: iou
+            regions: regions
+            has_crop: has_crop
+            crop_x0: crop_x0
+            crop_y0: crop_y0
+            crop_x1: crop_x1
+            crop_y1: crop_y1
+        })
+    }
+
+    // Classification: distinguish the injected cases.
+    let classification = "needs_more_evidence"
+    let global_mean = if total_matched > 0 {
+        total_residual / total_matched.to_f64()
+    } else { 0.0 }
+    let coherence = if total_matched > 0
+        && total_residual > 0.0 {
+        let mean_dx = total_dx / total_matched.to_f64()
+        let mean_dy = total_dy / total_matched.to_f64()
+        (mean_dx * mean_dx + mean_dy * mean_dy).sqrt()
+            / global_mean
+    } else { 0.0 }
+    let other_mean = if other_region_count > 0 {
+        other_region_residual / other_region_count.to_f64()
+    } else { 0.0 }
+    let construction_mean = if construction_matched > 0 {
+        construction_residual / construction_matched.to_f64()
+    } else { 0.0 }
+    let held_out_mean = if held_out_matched > 0 {
+        held_out_residual / held_out_matched.to_f64()
+    } else { 0.0 }
+
+    if any_stale {
+        classification = "stale_mapping"
+    } else if total_matched == 0 {
+        classification = "needs_more_evidence"
+    } else if global_mean > tolerance_px
+        && coherence > 0.85
+        && worst_region_mean < 1.5 * global_mean {
+        classification = "camera_mismatch"
+        defects.push(ms_defect("camera_mismatch", "", "",
+            global_mean / tolerance_px, global_mean,
+            "refit the camera (camera.match / camera.refine); anchors shift coherently, do not distort geometry"))
+    } else if worst_region_mean > tolerance_px
+        && (other_region_count == 0
+            || worst_region_mean > 2.0 * other_mean) {
+        classification = "geometry_defect"
+    } else if construction_matched > 0
+        && held_out_matched > 0
+        && construction_mean <= tolerance_px
+        && held_out_mean > tolerance_px {
+        classification = "held_out_mismatch"
+    } else if global_mean <= tolerance_px
+        && !any_unmatched
+        && (!has_any_iou || worst_iou >= 0.9) {
+        classification = "within_tolerance"
+    } else {
+        classification = "needs_more_evidence"
+    }
+
+    // Rank defects by severity, bound the queue, report loss.
+    for i in 0..defects.len() {
+        for j in i + 1..defects.len() {
+            if defects[j].severity > defects[i].severity {
+                let held = defects[i].clone()
+                defects[i] = defects[j].clone()
+                defects[j] = held
+            }
+        }
+    }
+    let truncated = defects.len() > max_defects
+    let bounded: Vec<ModelSheetDefect> = []
+    for i in 0..defects.len() {
+        if i < max_defects { bounded.push(defects[i].clone()) }
+    }
+
+    .Some(ModelSheetReport {
+        views: reports
+        defects: bounded
+        classification: classification.clone()
+        worst_region: worst_region.clone()
+        worst_region_mean_px: worst_region_mean
+        tolerance_px: tolerance_px
+        truncated: truncated
+    })
+}
+
+pub fn model_sheet_smoke() -> bool {
+    if model_sheet_version() != "blood-model-sheet/1" {
+        return false
+    }
+    let landmarks: Vec<ModelSheetLandmark> = [
+        model_sheet_landmark("jaw_l", "jaw", 40.0, 80.0, 34.0, 80.0)
+        model_sheet_landmark("jaw_r", "jaw", 60.0, 80.0, 66.0, 80.0)
+        model_sheet_landmark("eye_l", "eyes", 42.0, 40.0, 42.0, 40.0)
+        model_sheet_landmark("eye_r", "eyes", 58.0, 40.0, 58.0, 40.0)
+    ]
+    let far_ear = model_sheet_landmark(
+        "ear_far", "ears", 30.0, 50.0, 30.0, 50.0)
+    far_ear.occluded = true
+    far_ear.has_rendered = false
+    landmarks.push(far_ear)
+    let view = ModelSheetView {
+        id: "front".clone()
+        digest: "abc123".clone()
+        expected_digest: "abc123".clone()
+        pose: "front".clone()
+        held_out: false
+        scale_m_per_px: 0.001
+        mask_ref_area: 1000.0
+        mask_rendered_area: 1000.0
+        mask_overlap_area: 950.0
+        landmarks: landmarks
+    }
+    if model_sheet_compare([view], 2.0, 16) is .Some(r) {
+        if r.classification != "geometry_defect" { return false }
+        if r.worst_region != "jaw" { return false }
+        if r.views[0].occluded != 1 { return false }
+        if r.views[0].unmatched != 0 { return false }
+        return true
+    }
+    false
+}
