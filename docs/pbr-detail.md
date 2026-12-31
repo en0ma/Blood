@@ -16,13 +16,15 @@ renderer, GI, previews and `render.compare`. Implementation:
 |---|---|
 | `skin` | pore pits, hemoglobin mottling, oily-patch roughness |
 | `fabric` | triplanar plain weave (over-under), fibre fuzz |
-| `asphalt` | aggregate stones in dark binder, tar patches, cracks |
+| `asphalt` | aggregate in binder, tar-patch rectangles, oil darkening, cracks |
 | `paint` | orange peel, sparse metallic flake, colour flop |
 | `metal` | brushed lines, sparse scratches |
 | `hair` | strand clumps, per-clump tint/roughness spread |
 | `rubber` | mould grain, scuff patches |
 | `concrete` | aggregate, air pores, form streaks, staining |
-| `foliage` | leaf clumps, shadow gaps, warm light patches |
+| `foliage` | leaf clumps, deep shadow gaps, warm sunlit tips |
+| `bark` | furrow plates, dark cracks, fibre grain |
+| `masonry` | running-bond brick courses, recessed mortar, per-brick tint, weathering streaks |
 | `none` | flat legacy material (exact identity) |
 
 Each kind is sampled at three scales at once (low-frequency
@@ -53,7 +55,7 @@ stored detail. Invalid kind/amounts reject with the scene unchanged.
 The visible assembly (`interaction.assemble`) assigns detail to all
 19 materials (fabric shirt/pants/shoes, skin, hair, paint frame,
 rubber wheels, metal crank, asphalt road, foliage verge/hedge, paint
-dashes/windows, concrete sidewalk/buildings) with per-part seeds, and
+dashes/windows, concrete sidewalk, masonry buildings) with per-part seeds, and
 reports `materials` IDs for inspection.
 
 Detail layers over everything else: image maps, UV patterns and
@@ -82,3 +84,4 @@ will not match a photograph of a specific sample. World-anchored detail is a fun
 it (evaluated local space, so deformation still moves it). Independent visual review (L6) remains
 open — rendered frames are evidence for that review, not a
 substitute.
+
