@@ -93,7 +93,18 @@ dominates, so R8 cuts sample count, not shading quality:
   samples]` (default 768x432x8, fixed vs adaptive+denoise wall
   time through the public protocol).
 
+- **Draft iteration render** (`render.image` params `draft`,
+  `draft_max_dimension` 16..1024 default 384; native
+  `RenderSettings.draft` / `Scene.render_draft`): same scene,
+  camera, sky and display scaled to the long-edge cap, 1 sample,
+  no mirror reflections, 4-ray environment quadrature
+  (`env_samples` 4|8|16|32 on `RenderSettings`, default 32).
+  A 768x432x4 frame becomes 384x216x1 with >90% fewer analytic
+  rays; `DraftReport` reports source/draft size, scale and ray
+  saving. This is the agent look-iteration path: dozens of draft
+  rounds against a declared bible, one production render at the
+  end. Draft never upscales and preserves aspect/exposure/seed.
+
 No GPU backend is claimed; `gpu_available` stays false until a
 real backend lands. Remaining: adaptive on GI/temporal/physical
-paths, environment-diffuse ray reduction, dedicated-hardware
-p95, L6 visual review.
+paths, dedicated-hardware p95, L6 visual review.

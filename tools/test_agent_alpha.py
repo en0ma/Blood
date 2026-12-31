@@ -6489,6 +6489,27 @@ class RenderSpeedR8(unittest.TestCase):
         self.assertIn("error", out[2])
 
 
+class DraftRenderFix2(unittest.TestCase):
+    """Draft iteration render: shrink, 1 sample, draft flag."""
+
+    def test_draft_fields_and_rejection(self):
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method, "params": params}
+        lines = [
+            call(1, "object.create_box", {"expected_revision": 0, "size": [2, 2, 2], "origin": [0, 0, -5]}),
+            call(2, "render.image", {"width": 256, "height": 144, "samples": 4,
+                                     "draft_max_dimension": 128, "format": "ppm"}),
+            call(3, "render.image", {"draft_max_dimension": 8}),
+        ]
+        proc = run_engine(["serve"], "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        result = out[1]["result"]
+        self.assertTrue(result["draft"])
+        self.assertEqual((result["width"], result["height"], result["samples"]), (128, 72, 1))
+        self.assertIn("error", out[2])
+
+
 class SkinHairR6(unittest.TestCase):
     """Skin/hair presets + assembled rider graphs (R6)."""
 
