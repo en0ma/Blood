@@ -52,6 +52,27 @@ pairs. Maximum stretch against bind is 1.960× rounded up and minimum
 eye clearance is 0.309 mm. Muting the shape restores exact initial
 positions. These samples do not establish continuous collision safety.
 
+## Which edit would we keep?
+
+| 50 mm brush | 27 mm brush |
+| --- | --- |
+| ![Missing spots on screen left](reg-front.png) | ![Spots visible with narrower brushes](narrow.png) |
+
+Prefer the 27 mm version for further work. Set only `radius` to `0.027`
+in the request and restart from the original. Four accepted steps move
+356 vertices, with front and oblique RMS of 4.13 and 6.37 px. The worst
+error is 16.05 px and 29 of 32 samples remain outside tolerance.
+All six freckles remain visible in front. Across 49 samples the maximum
+stretch is below 1.957×, without crossed rim pairs or opposed triangles.
+
+As a separate check, compare each freckle's maximum Z to the frontmost
+triangle on the posed head at its centre X,Y. At frame zero all six
+original spots protrude 1.50 mm along Z. With the wider brush the three
+on screen left fall behind the surface at those coordinates by 1.58,
+4.63 and 3.80 mm. With the smaller brush all six protrude at least
+1.35 mm. This check is specific to this pose and viewing axis.
+The solver does not automatically protect separate objects.
+
 ## Replay
 
 Run `blood build` then `python3 tools/test_agent_alpha.py ServeTransport.test_region_sculpt`
