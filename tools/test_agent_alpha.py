@@ -285,7 +285,8 @@ class ServeTransport(unittest.TestCase):
         def rpc(method, **params):
             return dict(jsonrpc="2.0", id=10, method=method, params=params)
         def serve(commands):
-            proc = run_engine(["serve"], "".join(json.dumps(c) + "\n" for c in commands))
+            proc = subprocess.run([ENGINE, "serve"], input="".join(json.dumps(c) + "\n" for c in commands),
+                                  text=True, capture_output=True, timeout=300)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             replies = [json.loads(line) for line in proc.stdout.splitlines()]
             self.assertEqual(len(replies), len(commands))
@@ -323,10 +324,11 @@ class ServeTransport(unittest.TestCase):
                                    fps_num=24, fps_den=1, width=128, height=128,
                                    samples=1, min_visible_pixels=1, camera=view))
             load = rpc("project.open_file", expected_revision=0, path=attached)
-            first = serve([load] + queries)
-            second = serve([load] + queries)
-            self.assertEqual(first, second)
-            for report in first[1:]:
+            for query in queries:
+                first = serve([load, query])
+                second = serve([load, query])
+                self.assertEqual(first, second)
+                report = first[1]
                 self.assertEqual(report["revision"], first[0]["revision"])
                 self.assertEqual(report["frame_count"], 49)
                 self.assertEqual([row["object"] for row in report["subjects"]],
