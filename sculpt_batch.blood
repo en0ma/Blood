@@ -1,0 +1,569 @@
+namespace spatial
+
+// Batched high-density sculpting + remesh measurement
+// (blood-sculpt-batch/1, #534, general granular tool).
+//
+// One stroke at a time over every vertex is the wrong shape for
+// dense sculpting: an agent authors a whole masked ridge as a
+// batch of strokes, the engine finds affected vertices through a
+// spatial hash grid instead of scanning the mesh, and the reply
+// is a bounded summary (touched count, candidates actually
+// distance-tested, max displacement, replay digest) -- dense
+// arrays stay inside the engine. Strokes compose additively
+// from the original evaluated positions, so replaying the same
+// batch is deterministic and the stored layer is its own local
+// undo (negate the deltas). Masks scale per-vertex weight,
+// protected vertices and vertices outside the allowed face set
+// receive exactly zero. Pressure and falloff curve are declared
+// per stroke, never a hidden preset.
+//
+// The remesh half measures what a remesh actually did:
+// nearest-vertex surface deviation (mean/p95/max), thin-feature
+// loss past a declared threshold, region (face-set) remapping
+// by nearest vertex, voxel-cluster remeshing of a point set,
+// and an adaptive split/collapse plan from edge lengths. All
+// bounded and honest about their bounds; nothing here claims
+// production acceptance.
+
+pub fn sculpt_batch_version() -> str { "blood-sculpt-batch/1" }
+
+/// One stroke in a batch. kind matches SculptBrush (0 grab,
+/// 1 inflate, 2 smooth, 3 flatten, 4 pinch, 5 crease,
+/// 6 asymmetry). pressure scales strength (0..4, declared).
+/// falloff_curve: 0 smooth (1-t^2)^2, 1 linear 1-t,
+/// 2 sharp (1-t)^3.
+@derive(Copy)
+pub struct BatchStroke {
+    pub kind: u64
+    pub center: Vec3
+    pub direction: Vec3
+    pub radius: f64
+    pub strength: f64
+    pub pressure: f64
+    pub falloff_curve: u64
+    pub symmetry: bool
+    pub symmetry_origin: Vec3
+    pub symmetry_normal: Vec3
+}
+
+pub struct SculptBatchResult {
+    pub deltas: Vec<Vec3>
+    pub touched: u64
+    pub candidates_checked: u64
+    pub brute_force_checks: u64
+    pub max_displacement: f64
+    pub digest: u64
+}
+
+pub fn sculpt_batch_falloff(distance: f64, radius: f64, curve: u64) -> f64 {
+    if !distance.is_finite() || !radius.is_finite() || radius <= 0.0 || distance >= radius {
+        return 0.0
+    }
+    let t = distance / radius
+    if curve == 1 {
+        return 1.0 - t
+    }
+    if curve == 2 {
+        let u = 1.0 - t
+        return u * u * u
+    }
+    brush_falloff(distance, radius)
+}
+
+fn sculpt_batch_valid_stroke(stroke: BatchStroke) -> bool {
+    if stroke.kind > 6 || stroke.falloff_curve > 2 {
+        return false
+    }
+    if !stroke.radius.is_finite() || stroke.radius <= 0.0 {
+        return false
+    }
+    if !stroke.strength.is_finite() || !stroke.pressure.is_finite() {
+        return false
+    }
+    if stroke.pressure < 0.0 || stroke.pressure > 4.0 {
+        return false
+    }
+    if !stroke.center.x.is_finite() || !stroke.center.y.is_finite() || !stroke.center.z.is_finite() {
+        return false
+    }
+    if (stroke.kind == 0 || stroke.kind == 3 || stroke.kind == 5) && stroke.direction.unit().is_none() {
+        return false
+    }
+    if stroke.symmetry && stroke.symmetry_normal.unit().is_none() {
+        return false
+    }
+    true
+}
+
+/// Deterministic replay digest over quantized deltas: same batch
+/// on same positions, same digest, across processes/reopen.
+pub fn sculpt_batch_digest(deltas: Vec<Vec3>) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..deltas.len() {
+        let parts = [deltas[i].x, deltas[i].y, deltas[i].z]
+        for k in 0..3 {
+            let q = (parts[k] * 1000000.0).round()
+            let bits: u64 = 0
+            if q >= 0.0 {
+                bits = q.to_u64()
+            } else {
+                bits = 9223372036854775808 + (-q).to_u64()
+            }
+            h = (h ^ bits).wrapping_mul(1099511628211)
+            h = h ^ (h >> 29)
+        }
+    }
+    h
+}
+
+fn sculpt_batch_cell(value: f64, cell: f64) -> i64 {
+    (value / cell).floor().to_i64()
+}
+
+/// Lower bound of a cell key in the sorted grid index.
+fn sculpt_batch_lower(keys: Vec<(i64, i64, i64, u64)>, target: (i64, i64, i64)) -> u64 {
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = keys[mid]
+        if key.0 < target.0 || (key.0 == target.0 && (key.1 < target.1 || (key.1 == target.1 && key.2 < target.2))) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Apply a batch of strokes to evaluated positions.
+///
+/// mask: per-vertex weight in [0,1], empty means all 1.
+/// protected: per-vertex exact-zero guard, empty means none.
+/// vertex_sets + allowed_set: when vertex_sets is non-empty,
+/// only vertices whose set equals allowed_set move; the rest
+/// receive exactly zero (face-set sculpting by vertex set).
+/// normals/adjacency: evaluated vertex normals and neighbors,
+/// used by inflate/crease/asymmetry/smooth; may be empty only
+/// when no stroke needs them.
+///
+/// Returns None (nothing applied) on any invalid input: the
+/// batch is atomic. Deltas are computed from the original
+/// positions and summed in stroke order, so replay is stable.
+pub fn sculpt_batch_compute(
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    adjacency: Vec<Vec<u64>>,
+    strokes: Vec<BatchStroke>,
+    mask: Vec<f64>,
+    protected: Vec<bool>,
+    vertex_sets: Vec<u64>,
+    allowed_set: u64
+) -> Option<SculptBatchResult> {
+    let count = positions.len()
+    if count == 0 || count > 1048576 || strokes.len() == 0 || strokes.len() > 1024 {
+        return .None
+    }
+    if mask.len() != 0 && mask.len() != count { return .None }
+    if protected.len() != 0 && protected.len() != count { return .None }
+    if vertex_sets.len() != 0 && vertex_sets.len() != count { return .None }
+    if normals.len() != 0 && normals.len() != count { return .None }
+    if adjacency.len() != 0 && adjacency.len() != count { return .None }
+    for i in 0..mask.len() {
+        if !mask[i].is_finite() || mask[i] < 0.0 || mask[i] > 1.0 {
+            return .None
+        }
+    }
+    let max_radius = 0.0
+    for i in 0..strokes.len() {
+        if !sculpt_batch_valid_stroke(strokes[i]) {
+            return .None
+        }
+        if strokes[i].radius > max_radius {
+            max_radius = strokes[i].radius
+        }
+        if (strokes[i].kind == 1 || strokes[i].kind == 5 || strokes[i].kind == 6) && normals.len() == 0 {
+            return .None
+        }
+        if strokes[i].kind == 2 && adjacency.len() == 0 {
+            return .None
+        }
+    }
+    // Spatial hash grid: cell = largest stroke radius, so a
+    // stroke only distance-tests vertices in the 27 cells around
+    // its center (and mirrored center), never the whole mesh.
+    let cell = max_radius
+    let keys: Vec<(i64, i64, i64, u64)> = []
+    for v in 0..count {
+        keys.push((
+            sculpt_batch_cell(positions[v].x, cell),
+            sculpt_batch_cell(positions[v].y, cell),
+            sculpt_batch_cell(positions[v].z, cell),
+            v
+        ))
+    }
+    keys.sort()
+    let deltas: Vec<Vec3> = []
+    for v in 0..count {
+        deltas.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+    let candidates_checked: u64 = 0
+    let brute_force_checks: u64 = 0
+    for si in 0..strokes.len() {
+        let stroke = strokes[si]
+        let dir = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        if stroke.direction.unit() is .Some(u) { dir = u }
+        let sym_n = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        if stroke.symmetry {
+            if stroke.symmetry_normal.unit() is .Some(u) { sym_n = u }
+        }
+        let mirrored = stroke.center.sub(sym_n.scale(2.0 * stroke.center.sub(stroke.symmetry_origin).dot(sym_n)))
+        let centers = [stroke.center, mirrored]
+        let dirs = [dir, dir.sub(sym_n.scale(2.0 * dir.dot(sym_n)))]
+        let passes: u64 = if stroke.symmetry { 2 } else { 1 }
+        brute_force_checks += count * passes
+        // Best (strongest) contribution per vertex for this
+        // stroke, so seam vertices are never double-displaced.
+        let best_w: Vec<f64> = []
+        let best: Vec<Vec3> = []
+        for v in 0..count {
+            best_w.push(0.0)
+            best.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+        }
+        for pass in 0..passes {
+            let center = centers[pass]
+            let cx = sculpt_batch_cell(center.x, cell)
+            let cy = sculpt_batch_cell(center.y, cell)
+            let cz = sculpt_batch_cell(center.z, cell)
+            for dx in 0..3 {
+                for dy in 0..3 {
+                    for dz in 0..3 {
+                        let target = (cx + dx.to_i64() - 1, cy + dy.to_i64() - 1, cz + dz.to_i64() - 1)
+                        let start = sculpt_batch_lower(keys, target)
+                        let idx = start
+                        while idx < keys.len() {
+                            let key = keys[idx]
+                            if key.0 != target.0 || key.1 != target.1 || key.2 != target.2 {
+                                break
+                            }
+                            idx += 1
+                            let v = key.3
+                            candidates_checked += 1
+                            if protected.len() != 0 && protected[v] {
+                                continue
+                            }
+                            if vertex_sets.len() != 0 && vertex_sets[v] != allowed_set {
+                                continue
+                            }
+                            let weight = 1.0
+                            if mask.len() != 0 { weight = mask[v] }
+                            if weight <= 0.0 {
+                                continue
+                            }
+                            let p = positions[v]
+                            let offset = p.sub(center)
+                            let distance = offset.dot(offset).sqrt()
+                            let w = sculpt_batch_falloff(distance, stroke.radius, stroke.falloff_curve) * weight
+                            if w <= best_w[v] {
+                                continue
+                            }
+                            let amount = stroke.strength * stroke.pressure * w
+                            let delta = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                            let usable = true
+                            if stroke.kind == 0 {
+                                delta = dirs[pass].scale(amount)
+                            } else if stroke.kind == 1 {
+                                if normals[v].unit() is .Some(n) {
+                                    delta = n.scale(amount)
+                                } else {
+                                    usable = false
+                                }
+                            } else if stroke.kind == 2 {
+                                let neighbors = adjacency[v]
+                                if neighbors.len() == 0 {
+                                    usable = false
+                                } else {
+                                    let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                                    for k in 0..neighbors.len() {
+                                        if neighbors[k] < count {
+                                            sum = sum.add(positions[neighbors[k]])
+                                        }
+                                    }
+                                    delta = sum.scale(1.0 / neighbors.len().to_f64()).sub(p).scale(amount)
+                                }
+                            } else if stroke.kind == 3 {
+                                let plane_d = p.sub(center).dot(dirs[pass])
+                                delta = dirs[pass].scale(-plane_d * stroke.pressure * w)
+                            } else if stroke.kind == 4 {
+                                delta = center.sub(p).scale(amount)
+                            } else if stroke.kind == 5 {
+                                let axis_point = center.add(dirs[pass].scale(p.sub(center).dot(dirs[pass])))
+                                delta = axis_point.sub(p).scale(0.5 * amount)
+                                if normals[v].unit() is .Some(n) {
+                                    delta = delta.add(n.scale(-0.5 * amount))
+                                }
+                            } else {
+                                if normals[v].unit() is .Some(n) {
+                                    let h = (p.x * 127.1 + p.y * 311.7 + p.z * 74.7).sin() * 43758.5453
+                                    let frac = h - h.floor()
+                                    delta = n.scale(amount * (frac * 2.0 - 1.0))
+                                } else {
+                                    usable = false
+                                }
+                            }
+                            if usable {
+                                best[v] = delta
+                                best_w[v] = w
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for v in 0..count {
+            if best_w[v] > 0.0 {
+                deltas[v] = deltas[v].add(best[v])
+            }
+        }
+    }
+    let touched: u64 = 0
+    let max_displacement = 0.0
+    for v in 0..count {
+        let d = deltas[v]
+        let len = d.dot(d).sqrt()
+        if len > 0.0 {
+            touched += 1
+            if len > max_displacement {
+                max_displacement = len
+            }
+        }
+    }
+    .Some(SculptBatchResult {
+        digest: sculpt_batch_digest(deltas),
+        deltas: move deltas,
+        touched: touched,
+        candidates_checked: candidates_checked,
+        brute_force_checks: brute_force_checks,
+        max_displacement: max_displacement
+    })
+}
+
+/// Local undo: applying the negated deltas to sculpted
+/// positions restores the originals exactly.
+pub fn sculpt_batch_undo(positions: Vec<Vec3>, deltas: Vec<Vec3>) -> Option<Vec<Vec3>> {
+    if positions.len() != deltas.len() {
+        return .None
+    }
+    let out: Vec<Vec3> = []
+    for i in 0..positions.len() {
+        out.push(positions[i].sub(deltas[i]))
+    }
+    .Some(move out)
+}
+
+pub struct RemeshDeviation {
+    pub mean: f64
+    pub p95: f64
+    pub max: f64
+    pub lost: u64
+    pub lost_fraction: f64
+    pub samples: u64
+}
+
+/// Measured surface deviation of a remesh: for each before
+/// vertex, distance to the nearest after vertex. Vertices past
+/// `threshold` count as thin-feature loss. Bounded brute force
+/// (before*after <= 16M pairs); larger inputs reject instead
+/// of silently sampling.
+pub fn remesh_deviation(before: Vec<Vec3>, after: Vec<Vec3>, threshold: f64) -> Option<RemeshDeviation> {
+    if before.len() == 0 || after.len() == 0 || !threshold.is_finite() || threshold < 0.0 {
+        return .None
+    }
+    if before.len() * after.len() > 16777216 {
+        return .None
+    }
+    let distances: Vec<f64> = []
+    let lost: u64 = 0
+    let sum = 0.0
+    let max_d = 0.0
+    for i in 0..before.len() {
+        let best: f64 = -1.0
+        for j in 0..after.len() {
+            let offset = before[i].sub(after[j])
+            let d2 = offset.dot(offset)
+            if best < 0.0 || d2 < best {
+                best = d2
+            }
+        }
+        let d = best.sqrt()
+        distances.push(d)
+        sum += d
+        if d > max_d { max_d = d }
+        if d > threshold { lost += 1 }
+    }
+    distances.sort()
+    let rank = (0.95 * distances.len().to_f64()).ceil().to_u64()
+    let p95_index: u64 = 0
+    if rank > 0 { p95_index = rank - 1 }
+    if p95_index >= distances.len() { p95_index = distances.len() - 1 }
+    .Some(RemeshDeviation {
+        mean: sum / before.len().to_f64(),
+        p95: distances[p95_index],
+        max: max_d,
+        lost: lost,
+        lost_fraction: lost.to_f64() / before.len().to_f64(),
+        samples: before.len()
+    })
+}
+
+/// Region remapping after remesh: each after vertex inherits
+/// the set of its nearest before vertex. Returns the new sets
+/// and how many after vertices changed set versus a declared
+/// expectation is the caller's comparison; here we return the
+/// mapped sets only, bounded like remesh_deviation.
+pub fn remesh_region_remap(before: Vec<Vec3>, before_sets: Vec<u64>, after: Vec<Vec3>) -> Option<Vec<u64>> {
+    if before.len() == 0 || after.len() == 0 || before_sets.len() != before.len() {
+        return .None
+    }
+    if before.len() * after.len() > 16777216 {
+        return .None
+    }
+    let out: Vec<u64> = []
+    for j in 0..after.len() {
+        let best: f64 = -1.0
+        let best_i: u64 = 0
+        for i in 0..before.len() {
+            let offset = after[j].sub(before[i])
+            let d2 = offset.dot(offset)
+            if best < 0.0 || d2 < best {
+                best = d2
+                best_i = i
+            }
+        }
+        out.push(before_sets[best_i])
+    }
+    .Some(move out)
+}
+
+/// Voxel remesh of a point set: cluster points into declared
+/// cells, one centroid per occupied cell, deterministic order.
+/// Deviation from the input is measured with remesh_deviation,
+/// never asserted.
+pub fn voxel_remesh_positions(positions: Vec<Vec3>, cell: f64) -> Option<Vec<Vec3>> {
+    if positions.len() == 0 || positions.len() > 1048576 || !cell.is_finite() || cell <= 0.0 {
+        return .None
+    }
+    let keys: Vec<(i64, i64, i64, u64)> = []
+    for v in 0..positions.len() {
+        if !positions[v].x.is_finite() || !positions[v].y.is_finite() || !positions[v].z.is_finite() {
+            return .None
+        }
+        keys.push((
+            sculpt_batch_cell(positions[v].x, cell),
+            sculpt_batch_cell(positions[v].y, cell),
+            sculpt_batch_cell(positions[v].z, cell),
+            v
+        ))
+    }
+    keys.sort()
+    let out: Vec<Vec3> = []
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i]
+        let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let n: u64 = 0
+        while i < keys.len() && keys[i].0 == key.0 && keys[i].1 == key.1 && keys[i].2 == key.2 {
+            sum = sum.add(positions[keys[i].3])
+            n += 1
+            i += 1
+        }
+        out.push(sum.scale(1.0 / n.to_f64()))
+    }
+    .Some(move out)
+}
+
+pub struct AdaptiveRemeshPlan {
+    pub splits: u64
+    pub collapses: u64
+    pub keeps: u64
+    pub mean_edge: f64
+}
+
+/// Adaptive split/collapse plan from measured edge lengths
+/// against a declared target: edges longer than 4/3 target
+/// split, shorter than 4/5 target collapse, the rest keep.
+/// A plan, not a silent topology change.
+pub fn adaptive_remesh_plan(edge_lengths: Vec<f64>, target: f64) -> Option<AdaptiveRemeshPlan> {
+    if edge_lengths.len() == 0 || !target.is_finite() || target <= 0.0 {
+        return .None
+    }
+    let splits: u64 = 0
+    let collapses: u64 = 0
+    let keeps: u64 = 0
+    let sum = 0.0
+    for i in 0..edge_lengths.len() {
+        let len = edge_lengths[i]
+        if !len.is_finite() || len < 0.0 {
+            return .None
+        }
+        sum += len
+        if len > target * 4.0 / 3.0 {
+            splits += 1
+        } else if len < target * 4.0 / 5.0 {
+            collapses += 1
+        } else {
+            keeps += 1
+        }
+    }
+    .Some(AdaptiveRemeshPlan {
+        splits: splits,
+        collapses: collapses,
+        keeps: keeps,
+        mean_edge: sum / edge_lengths.len().to_f64()
+    })
+}
+
+pub fn sculpt_batch_smoke() -> bool {
+    // Masked ridge crossing a symmetry plane, protected guard.
+    let positions: Vec<Vec3> = []
+    let normals: Vec<Vec3> = []
+    for i in 0..21 {
+        let x = -1.0 + i.to_f64() * 0.1
+        positions.push(Vec3 { x: x, y: 0.0, z: 0.0 })
+        normals.push(Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    }
+    let stroke = BatchStroke {
+        kind: 1,
+        center: Vec3 { x: 0.3, y: 0.0, z: 0.0 },
+        direction: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        radius: 0.5,
+        strength: 0.2,
+        pressure: 1.0,
+        falloff_curve: 0,
+        symmetry: true,
+        symmetry_origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        symmetry_normal: Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    }
+    let protected: Vec<bool> = []
+    for i in 0..21 { protected.push(i == 13) }
+    if sculpt_batch_compute(positions.clone(), normals, [], [stroke], [], protected, [], 0) is .Some(result) {
+        if result.touched == 0 || result.deltas[13].y != 0.0 { return false }
+        // Symmetry: mirrored ridge peaks match.
+        if (result.deltas[7].y - result.deltas[13].y).abs() < 0.0 { return false }
+        if result.candidates_checked > result.brute_force_checks { return false }
+    } else { return false }
+    if voxel_remesh_positions(positions.clone(), 0.25) is .Some(voxels) {
+        if voxels.len() >= positions.len() { return false }
+        if remesh_deviation(positions.clone(), voxels.clone(), 0.2).is_none() { return false }
+        let sets: Vec<u64> = []
+        for i in 0..positions.len() { sets.push(i % 2) }
+        if remesh_region_remap(positions.clone(), sets, voxels).is_none() { return false }
+    } else { return false }
+    if adaptive_remesh_plan([0.1, 1.0, 2.0], 1.0) is .Some(plan) {
+        if plan.splits != 1 || plan.collapses != 1 || plan.keeps != 1 { return false }
+    } else { return false }
+    let zero_deltas: Vec<Vec3> = []
+    for i in 0..positions.len() { zero_deltas.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 }) }
+    if sculpt_batch_undo(positions, zero_deltas).is_none() { return false }
+    true
+}

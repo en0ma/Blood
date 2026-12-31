@@ -3875,16 +3875,21 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             revision_param(true)
             param("object", "integer", true, "Object ID")
         ])
-        spec("deform.sculpt", true, "Apply one sculpt brush stroke as a non-destructive sculpt layer (grab|inflate|smooth|flatten|pinch) with falloff and optional symmetry", [
+        spec("deform.sculpt", true, "Apply one sculpt brush stroke, or a batch of strokes (blood-sculpt-batch/1 #534: spatial-grid candidates, per-vertex mask, protected guard, face-set restriction, pressure/falloff per stroke, one atomic layer, bounded touched/candidates/digest reply), as a non-destructive sculpt layer with falloff and optional symmetry", [
             revision_param(true)
             param("object", "integer", true, "Object ID")
-            param("brush", "string", true, "grab | inflate | smooth | flatten | pinch | crease | asymmetry")
-            param("center", "vec3", true, "Brush center in local space")
+            param("brush", "string", false, "grab | inflate | smooth | flatten | pinch | crease | asymmetry (required without strokes)")
+            param("center", "vec3", false, "Brush center in local space (required without strokes)")
             param("direction", "vec3", false, "Grab direction / flatten plane normal (default 0,1,0)")
-            param("radius", "number", true, "Brush radius > 0")
+            param("radius", "number", false, "Brush radius > 0 (required without strokes)")
             param("strength", "number", false, "Stroke strength (default 1)")
             param("symmetry", "object", false, "Mirror plane {origin, normal}")
             param("level", "integer", false, "Multiresolution subdivision level 0..2; brush evaluated on the creased refinement, stored as a level-bound layer")
+            param("strokes", "array", false, "Batch strokes [{brush,center,direction?,radius,strength?,pressure? 0..4,falloff? smooth|linear|sharp,symmetry?}]; atomic, one layer")
+            param("mask", "array", false, "Per-vertex mask weights in [0,1] for batch strokes (evaluated vertex count)")
+            param("protected", "array", false, "Protected evaluated vertex IDs for batch strokes; exactly zero displacement")
+            param("vertex_sets", "array", false, "Per-vertex face-set IDs for batch strokes; only allowed_set moves")
+            param("allowed_set", "integer", false, "Face set allowed to move in batch strokes (default 0)")
         ])
         spec("deform.array", true, "Generator: merge evaluated copies of a source on a 3D grid into one object, optionally welding coincident vertices; live=true creates a recipe rebuilt when the source changes", [
             revision_param(true)
@@ -24253,7 +24258,10 @@ fn execute_deform_bake(mut s: Scene, params: Json) -> (Option<Json>, Option<Prot
 }
 
 fn execute_deform_sculpt(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
-    if check_known_fields(params.clone(), ["expected_revision", "object", "brush", "center", "direction", "radius", "strength", "symmetry", "level"]) is .Some(e) { return (.None, .Some(e)) }
+    if check_known_fields(params.clone(), ["expected_revision", "object", "brush", "center", "direction", "radius", "strength", "symmetry", "level", "strokes", "mask", "protected", "vertex_sets", "allowed_set"]) is .Some(e) { return (.None, .Some(e)) }
+    if params.clone().field("strokes") is .Some(_) {
+        return execute_deform_sculpt_batch(mut s, params)
+    }
     if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
     let object: u64 = 0
     if required_object(s, params.clone(), "object") is .Some(id) { object = id } else { return (.None, .Some(invalid_params("object must be an existing object ID"))) }
@@ -24310,6 +24318,130 @@ fn execute_deform_sculpt(mut s: Scene, params: Json) -> (Option<Json>, Option<Pr
         ])), .None)
     }
     (.None, .Some(rejected("sculpt rejected (radius, direction, subdivision or size bound); scene unchanged")))
+}
+
+fn sculpt_brush_kind(name: str) -> Option<u64> {
+    if name == "grab" { return .Some(0) }
+    if name == "inflate" { return .Some(1) }
+    if name == "smooth" { return .Some(2) }
+    if name == "flatten" { return .Some(3) }
+    if name == "pinch" { return .Some(4) }
+    if name == "crease" { return .Some(5) }
+    if name == "asymmetry" { return .Some(6) }
+    .None
+}
+
+/// Batched sculpt (#534): strokes + mask/protected/face-set in,
+/// one atomic layer and a bounded summary out. Dense arrays
+/// never leave the engine in the reply.
+fn execute_deform_sculpt_batch(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if revision_guard(s, params.clone(), true) is .Some(e) { return (.None, .Some(e)) }
+    let object: u64 = 0
+    if required_object(s, params.clone(), "object") is .Some(id) { object = id } else { return (.None, .Some(invalid_params("object must be an existing object ID"))) }
+    let strokes: Vec<BatchStroke> = []
+    if params.clone().field("strokes") is .Some(v) {
+        if v.as_array() is .Some(items) {
+            if items.len() == 0 || items.len() > 1024 { return (.None, .Some(invalid_params("strokes must hold 1..1024 strokes"))) }
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                if check_known_fields(item.clone(), ["brush", "center", "direction", "radius", "strength", "pressure", "falloff", "symmetry"]) is .Some(e) { return (.None, .Some(e)) }
+                let kind: u64 = 99
+                if item.clone().field("brush") is .Some(bv) {
+                    if bv.as_text() is .Some(name) {
+                        if sculpt_brush_kind(name) is .Some(k) { kind = k } else { return (.None, .Some(invalid_params("stroke brush must be grab, inflate, smooth, flatten, pinch, crease or asymmetry"))) }
+                    } else { return (.None, .Some(invalid_params("stroke brush must be a string"))) }
+                } else { return (.None, .Some(invalid_params("stroke brush is required"))) }
+                let center = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                if item.clone().field("center") is .Some(cv) {
+                    if decode_vec3(cv) is .Some(decoded) { center = decoded } else { return (.None, .Some(invalid_params("stroke center must be a vec3"))) }
+                } else { return (.None, .Some(invalid_params("stroke center is required"))) }
+                let direction = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+                if opt_vec3(item.clone(), "direction", direction) is .Some(dv) { direction = dv } else { return (.None, .Some(invalid_params("stroke direction must be a vec3"))) }
+                let radius = 0.0
+                if item.clone().field("radius") is .Some(rv) {
+                    if finite_number(rv) is .Some(n) { radius = n } else { return (.None, .Some(invalid_params("stroke radius must be a finite number"))) }
+                } else { return (.None, .Some(invalid_params("stroke radius is required"))) }
+                let strength = 1.0
+                if opt_number(item.clone(), "strength", strength) is .Some(n) { strength = n } else { return (.None, .Some(invalid_params("stroke strength must be a finite number"))) }
+                let pressure = 1.0
+                if opt_number(item.clone(), "pressure", pressure) is .Some(n) { pressure = n } else { return (.None, .Some(invalid_params("stroke pressure must be a finite number"))) }
+                let curve: u64 = 0
+                if item.clone().field("falloff") is .Some(fv) {
+                    if fv.as_text() is .Some(fname) {
+                        if fname == "smooth" { curve = 0 }
+                        else if fname == "linear" { curve = 1 }
+                        else if fname == "sharp" { curve = 2 }
+                        else { return (.None, .Some(invalid_params("stroke falloff must be smooth, linear or sharp"))) }
+                    } else { return (.None, .Some(invalid_params("stroke falloff must be a string"))) }
+                }
+                let symmetry = false
+                let sym_origin = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                let sym_normal = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+                if item.clone().field("symmetry") is .Some(sv) {
+                    symmetry = true
+                    if opt_vec3(sv.clone(), "origin", sym_origin) is .Some(decoded) { sym_origin = decoded } else { return (.None, .Some(invalid_params("stroke symmetry.origin must be a vec3"))) }
+                    if opt_vec3(sv, "normal", sym_normal) is .Some(decoded) { sym_normal = decoded } else { return (.None, .Some(invalid_params("stroke symmetry.normal must be a vec3"))) }
+                }
+                strokes.push(BatchStroke { kind: kind, center: center, direction: direction, radius: radius, strength: strength, pressure: pressure, falloff_curve: curve, symmetry: symmetry, symmetry_origin: sym_origin, symmetry_normal: sym_normal })
+            }
+        } else { return (.None, .Some(invalid_params("strokes must be an array"))) }
+    }
+    let mask: Vec<f64> = []
+    if params.clone().field("mask") is .Some(v) {
+        if v.as_array() is .Some(items) {
+            for i in 0..items.len() {
+                if finite_number(items[i].clone()) is .Some(n) { mask.push(n) } else { return (.None, .Some(invalid_params("mask must hold finite numbers"))) }
+            }
+        } else { return (.None, .Some(invalid_params("mask must be an array"))) }
+    }
+    let vertex_sets: Vec<u64> = []
+    if params.clone().field("vertex_sets") is .Some(v) {
+        if v.as_array() is .Some(items) {
+            for i in 0..items.len() {
+                if items[i].clone().as_u64() is .Some(n) { vertex_sets.push(n) } else { return (.None, .Some(invalid_params("vertex_sets must hold non-negative integers"))) }
+            }
+        } else { return (.None, .Some(invalid_params("vertex_sets must be an array"))) }
+    }
+    let allowed_set: u64 = 0
+    if params.clone().field("allowed_set") is .Some(v) {
+        if v.as_u64() is .Some(n) { allowed_set = n } else { return (.None, .Some(invalid_params("allowed_set must be a non-negative integer"))) }
+    }
+    let level: u64 = 0
+    if params.clone().field("level") is .Some(v) {
+        if v.as_u64() is .Some(n) { level = n } else { return (.None, .Some(invalid_params("level must be a non-negative integer"))) }
+    }
+    // Protected IDs become a guard mask sized to the evaluated
+    // vertex count at the declared level.
+    let protected: Vec<bool> = []
+    if params.clone().field("protected") is .Some(v) {
+        if v.as_array() is .Some(items) {
+            if s.subdivision_level(object) is .Some(current) {
+                if current != level { return (.None, .Some(invalid_params("protected IDs are evaluated IDs at the current level; set level first, then batch"))) }
+            }
+            let count = s.evaluated_vertex_count(object)
+            for i in 0..count { protected.push(false) }
+            for i in 0..items.len() {
+                if items[i].clone().as_u64() is .Some(id) {
+                    if id >= count { return (.None, .Some(invalid_params("protected vertex ID out of range"))) }
+                    protected[id] = true
+                } else { return (.None, .Some(invalid_params("protected must hold vertex IDs"))) }
+            }
+        } else { return (.None, .Some(invalid_params("protected must be an array"))) }
+    }
+    if s.sculpt_batch(s.revision(), object, strokes.clone(), mask, protected, vertex_sets, allowed_set, level) is .Some(outcome) {
+        return (.Some(result_with_revision(s, [
+            JsonField { key: "object", value: json_number(object) }
+            JsonField { key: "entry", value: json_number(outcome.0) }
+            JsonField { key: "strokes", value: json_number(strokes.len()) }
+            JsonField { key: "touched", value: json_number(outcome.1.touched) }
+            JsonField { key: "candidates_checked", value: json_number(outcome.1.candidates_checked) }
+            JsonField { key: "brute_force_checks", value: json_number(outcome.1.brute_force_checks) }
+            JsonField { key: "max_displacement", value: Json.Number(outcome.1.max_displacement) }
+            JsonField { key: "digest", value: json_number(outcome.1.digest) }
+            JsonField { key: "entries", value: json_number(s.modifier_count(object)) }
+        ])), .None)
+    }
+    (.None, .Some(rejected("sculpt batch rejected (stroke, mask, protected, face-set, level or size bound); scene unchanged")))
 }
 
 fn execute_deform_array(mut s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
