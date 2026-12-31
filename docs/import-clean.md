@@ -35,3 +35,4 @@ Limits: box unwrap is not conformal seam-cut unwrap (use
 `uv.unwrap_conformal` for hero UVs); simplify is greedy
 shortest-edge, not quadric; weld clears selections/regions/
 attributes on the object rather than remapping them.
+
