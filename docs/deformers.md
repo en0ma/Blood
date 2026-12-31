@@ -40,7 +40,11 @@ Protocol: `deform.add/set/remove/swap/inspect/bake`.
 `Scene.sculpt` / `deform.sculpt` appends one stroke as a sculpt layer
 (kind 10) computed from currently evaluated positions: grab, inflate
 (along evaluated vertex normal), smooth (toward neighbor average),
-flatten (toward a plane), pinch (toward center), with
+flatten (toward a plane), pinch (toward center), crease (groove
+along the direction axis through center: pull toward the axis and
+inward along the vertex normal), asymmetry (deterministic
+position-hashed normal noise breaking perfect symmetry at authored
+scale), with
 `(1-(d/r)^2)^2` falloff. Optional symmetry mirrors the brush across a
 plane; each vertex takes the stronger contribution, so seam vertices
 are never double-displaced. Layers are ordinary stack entries: bypass,

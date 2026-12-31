@@ -55,9 +55,24 @@ revisions once, and propagate state through the remap:
   midpoints, deterministic `(length, a, b)` tie-breaking, full validity
   checks per step, composed remap. Stops when no edge collapses
   legally; partial progress is reported via the resulting face count
-  and `removed_faces`, never hidden. No quadric error metric yet, and
-  cost is quadratic-or-worse in face count — modeling-scale meshes, not
-  streaming LOD.
+  and `removed_faces`, never hidden. Cost is quadratic-or-worse in
+  face count — modeling-scale meshes, not streaming LOD.
+- `Mesh.simplify_quadric(target_faces)` — Garland-Heckbert quadric
+  error simplification: area-weighted plane quadrics per vertex,
+  edges collapse in quadric-cost order at the lowest-cost of five
+  positions along the edge, same validity checks and remap as
+  `simplify`. Flat regions collapse first; creases and silhouettes
+  survive longest. Protocol: `modeling.simplify` with
+  `method: "quadric"` (default `"shortest"`).
+- `Mesh.remesh_isotropic(target_faces, iterations)` — Loop-refine
+  while below target (max 3 levels), quadric-simplify to target,
+  then tangential relaxation rounds projected back onto the
+  original surface (boundary vertices fixed), evening edge lengths
+  without shrinking the shape. Returns before/after
+  `EdgeLengthStats` (mean, coefficient of variation, min, max) so
+  isotropy is measured. Protocol `modeling.remesh`; scene wrapper
+  rejects modifier/sculpt stacks (bake first) and clears UVs, face
+  materials and attributes rather than misaligning them.
 - `Mesh.repair_orientation()` — breadth-first winding unification per
   connected component (smallest face id keeps its orientation).
   Rejects non-manifold edges and non-orientable components.
@@ -86,7 +101,8 @@ revisions once, and propagate state through the remap:
   loop, deterministic on ties. Unequal loops reject.
 
 Scene wrappers: `Scene.fill_holes`, `Scene.collapse_edge`,
-`Scene.simplify_mesh`, `Scene.repair_mesh`, `Scene.bevel_edge`
+`Scene.simplify_mesh`, `Scene.simplify_mesh_quadric`,
+`Scene.remesh_mesh`, `Scene.repair_mesh`, `Scene.bevel_edge`
 (general manifold bevel), `Scene.bridge_edges` and
 `Scene.bridge_loops` (all `expected_revision`-guarded and
 selection/material/attribute propagating; `repair_mesh` returns
@@ -97,18 +113,20 @@ selections (the beveled edge itself drops out), face materials and
 unrelated object ids.
 
 Protocol operations: `modeling.fill_holes`, `modeling.collapse_edge`,
-`modeling.simplify`, `modeling.repair`, `modeling.bevel`,
+`modeling.simplify`, `modeling.remesh`, `modeling.repair`,
+`modeling.bevel`,
 `modeling.bridge`, `modeling.bridge_loops`, returning object id,
 face and vertex counts, and the new scene revision. They compose
 with `transaction.batch` atomicity.
 
 ## Limitations / remaining M02 gaps
 
-- No quadric-error or attribute-aware simplification; UV/material seams
-  do not constrain collapse choice.
+- Simplification is not attribute-aware; UV/material seams do not
+  constrain collapse choice. Quadric cost samples five positions
+  along the edge rather than solving the optimal point.
 - Hole fill has no Steiner points or fairing; strongly non-planar or
   self-overlapping projections reject instead of approximating.
-- No remeshing (isotropic/adaptive), loop cut, knife, or multi-edge
+- No adaptive (curvature-sized) remeshing, loop cut, knife, or multi-edge
   bevel (single manifold edge only, fraction along outer edges
   rather than perpendicular width, no bevel profile segments);
   region extrude/inset exist as `region_offset` without remap
