@@ -181,7 +181,7 @@ the measurements. The [facial loop trial](trials/apertures/README.md)
 includes guide selection, constraints, a replay and limits of the tests.
 
 For eyelids, the optional `globe` guide adds an eye and a thick lid margin.
-Check signed clearance at intermediate weights as well as closure. The
+Check signed clearance, max penetration, rim excess clearance, seam gap and the bounded penetrating face IDs at intermediate weights as well as closure; a deliberate defect should appear in those IDs before repair. The
 [two-head trial](trials/lids/README.md) includes a deliberate penetration,
 the repair and close-up renders.
 
