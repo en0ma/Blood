@@ -556,13 +556,22 @@ class ServeTransport(unittest.TestCase):
                 with open(os.path.join(fixture, kind + ".png"), "rb") as f:
                     self.assertEqual(base64.b64decode(report[kind + "_png"]), f.read())
             params = dict(steps[-1]["params"], expected_revision=report["revision"] + 1)
-            opened, replay, status = serve([
+            opened, replay, status, searched = serve([
                 request("project.open_file", path=saved, expected_revision=0),
                 request("uv.bake", **params),
                 request("workflow.inspect", profile="game_character", object=0,
-                        bake=report["workflow_bake"])])
+                        bake=report["workflow_bake"]),
+                request("uv.bake", **dict(params, maps=False,
+                        search_radius_m=0.001, padding=2))])
             self.assertEqual(replay, dict(report, revision=opened["revision"]))
             self.assertEqual(status["bake"]["status"], "unchanged")
+            self.assertEqual((searched["hits"], searched["misses"],
+                              searched["ambiguous"], searched["searched"],
+                              searched["search_recovered"], searched["padded"]),
+                             (13265, 3, 0, 6, 3, 1070))
+            self.assertFalse(searched["complete"])
+            self.assertEqual(searched["correspondence"]["format"],
+                             "blood-surface-correspondence/1")
             self.assertIn("bake_quality", status["unchecked"])
 
     def test_session_persistence_and_malformed_resilience(self):
