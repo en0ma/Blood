@@ -7099,5 +7099,23 @@ class SculptRemeshP1(unittest.TestCase):
         self.assertIn("modeling.remesh",names)
 
 
+class MaterialsQ2(unittest.TestCase):
+    """Q2 masonry kind + worn asphalt/foliage over protocol."""
+    def test_masonry_detail_lifecycle(self):
+        def call(i,m,params): return {"jsonrpc":"2.0","id":i,"method":m,"params":params}
+        lines=[
+         call(1,"material.create",{"expected_revision":0,"base":[0.52,0.34,0.26],"roughness":0.9,"detail":{"kind":"masonry","seed":7,"anchor":"object","dirt_amount":0.35,"height_lo":0,"height_hi":3}}),
+         call(2,"material.inspect",{"material":0}),
+         call(3,"material.create",{"expected_revision":2,"detail":{"kind":"asphalt","seed":3}}),
+         call(4,"protocol.discover",{"limit":512}),
+        ]
+        proc=run_engine(["serve"],"\n".join(json.dumps(l) for l in lines)+"\n")
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        out=[json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertEqual(out[0]["result"]["detail"]["kind"],"masonry")
+        self.assertEqual(out[1]["result"]["detail"]["kind"],"masonry")
+        self.assertEqual(out[2]["result"]["detail"]["kind"],"asphalt")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
