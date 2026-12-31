@@ -7547,5 +7547,28 @@ class GateCScale(unittest.TestCase):
         self.assertGreater(data["exr"]["max_component"], 1.0)
         self.assertEqual(data["sequence"]["distinct_digests"], 8)
 
+class SculptBatch534(unittest.TestCase):
+    """#534 batched sculpt: grid candidates, mask/protected, digest."""
+    def test_batch_sculpt_summary(self):
+        def call(i,m,params): return {"jsonrpc":"2.0","id":i,"method":m,"params":params}
+        lines=[
+         call(1,"object.create_box",{"expected_revision":0,"size":[2,2,2],"origin":[0,0,0]}),
+         call(2,"deform.sculpt",{"expected_revision":1,"object":0,"strokes":[
+            {"brush":"inflate","center":[0,1,0],"radius":1.5,"strength":0.1,"pressure":1.5,"falloff":"linear","symmetry":{"origin":[0,0,0],"normal":[1,0,0]}},
+            {"brush":"crease","center":[0,1,0],"direction":[1,0,0],"radius":1.5,"strength":0.05}]}),
+         call(3,"deform.sculpt",{"expected_revision":2,"object":0,"strokes":[
+            {"brush":"inflate","center":[0,1,0],"radius":-1}]}),
+        ]
+        proc=run_engine(["serve"],"\n".join(json.dumps(l) for l in lines)+"\n")
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        out=[json.loads(l) for l in proc.stdout.splitlines()]
+        r=out[1]["result"]
+        self.assertEqual(r["strokes"],2)
+        self.assertGreater(r["touched"],0)
+        self.assertLessEqual(r["candidates_checked"],r["brute_force_checks"])
+        self.assertGreater(r["max_displacement"],0)
+        self.assertIn("digest",r)
+        self.assertIn("error",out[2])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
