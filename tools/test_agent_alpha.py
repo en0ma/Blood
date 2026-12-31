@@ -4924,6 +4924,56 @@ class AgentBenchmarkB16(unittest.TestCase):
                 text=True, capture_output=True, timeout=60)
             self.assertEqual(bad.returncode, 2)
 
+    def test_matched_guidance_harness(self):
+        proc = subprocess.run(
+            [sys.executable,
+             os.path.join(ROOT, "tools",
+                          "agent_matched_benchmark.py"),
+             "--engine", ENGINE, "--json"],
+            text=True, capture_output=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["schema"],
+                         "blood-agent-matched-benchmark/1")
+        self.assertEqual(report["status"], "pass")
+        self.assertIsNone(report["client"]["model"])
+        self.assertIsNone(report["client"]["tokens"])
+        self.assertIsNone(report["reviewer_judgment"])
+        self.assertTrue(report["preregistration"]["complete"])
+        self.assertEqual(report["preregistration"]["missing_count"], 0)
+        self.assertEqual(len(report["pairs"]), 2)
+        # Counterbalanced: pair 0 guided first, pair 1 control first.
+        self.assertEqual(report["pairs"][0]["order"],
+                         ["guided", "control"])
+        self.assertEqual(report["pairs"][1]["order"],
+                         ["control", "guided"])
+        for pair in report["pairs"]:
+            self.assertEqual(len(pair["prompt_sha256"]), 64)
+            for arm in (pair["control"], pair["guided"]):
+                self.assertEqual(arm["passed"], 5)
+                self.assertEqual(arm["total_checks"], 5)
+                self.assertTrue(arm["completed"])
+                self.assertEqual(arm["task_totals"]["errors"], 0)
+                self.assertGreater(arm["task_totals"]["total_bytes"], 0)
+            verdict = pair["verdict"]
+            self.assertTrue(verdict["guidance_isolated"])
+            self.assertTrue(verdict["matched_quality"])
+            self.assertTrue(verdict["speed_comparable"])
+            self.assertEqual(verdict["confound_count"], 0)
+            self.assertFalse(verdict["productivity_claim_allowed"])
+            # Guidance route is fewer calls than index discovery.
+            self.assertLess(verdict["call_delta"], 0)
+        aggregate = report["aggregate"]
+        self.assertTrue(aggregate["counterbalanced"])
+        self.assertEqual(aggregate["matched_quality_pairs"], 2)
+        self.assertEqual(aggregate["failures_included"], 0)
+        self.assertTrue(aggregate["scripted"])
+        self.assertFalse(aggregate["productivity_claim_allowed"])
+        self.assertTrue(all(
+            value == "unknown"
+            for value in report["unrun_cohorts"].values()))
+        failures = " ".join(report["failures"])
+        self.assertIn("cannot establish comparative", failures)
 
 
 class IntegratedDemoRoadmap(unittest.TestCase):

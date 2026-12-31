@@ -273,3 +273,69 @@ No acceptance checkbox on #403 closes on this run alone: a
 real external-model unfamiliar-brief run with model/prompt/
 attempts/tokens/reviewer recorded remains open, as does the
 #410 generator authoring-cost comparison.
+
+## Matched guidance harness (#403 production-workflow acceptance)
+
+`tools/agent_matched_benchmark.py` is the pre-registered matched
+harness for isolating the #539 guidance effect: guidance enabled
+versus existing discovery on identical tasks. Native verdicts in
+`agent_benchmark.blood` (`benchmark_matched_pair`,
+`benchmark_matched_aggregate`, `benchmark_preregistration`,
+`benchmark_guided_first`) own the rules; Python is transport and
+metering only.
+
+Pre-registration, declared before measuring and carried in every
+report: two comparable briefs, a late revision (attachment
+tolerance 0.01 m → 0.001 m, verdict repeated in both arms),
+per-arm limits (12 calls, 200,000 bytes, 60 s), sample of two
+pairs, prior experience (scripted client, no prior scene access),
+acceptance threshold 5/5 checks, counterbalanced order and the
+blind-review declaration. `benchmark_preregistration` counts
+every missing declaration instead of defaulting it.
+
+Each pair is the same brief, scene setup, limits and readiness
+check in both arms; the only intended difference is the route to
+the check. The guided arm calls `workflow.discover` (profile
+list, then the `static_prop` guide) and `workflow.inspect`. The
+control arm uses the competent existing-discovery route —
+`protocol.discover` categories, then names, then compact schemas
+for the workflow operations — and the same `workflow.inspect`.
+(The index discovery level costs ~119k bytes on this registry;
+using it as the control would inflate the guidance saving, so it
+is not the control route.) Pair 0 runs guided first, pair 1
+control first. Brief A is a sculpt-drifted badge attachment
+(detached, blocks readiness); brief B is the clean control
+(attached, back marker occluded, warning only). Five checks per
+arm: badge status, occluded count, blockers, late-revision
+status, scene unchanged.
+
+Measured on main `b5b5ac4` (399 operations), scripted client:
+
+| Pair | Control calls/bytes | Guided calls/bytes | Delta |
+| --- | ---: | ---: | ---: |
+| drifted-badge (guided first) | 5 / 15,660 | 4 / 3,428 | −1 / −12,232 |
+| clean-badge (control first) | 5 / 15,638 | 4 / 3,406 | −1 / −12,232 |
+
+Both arms pass 5/5 on both pairs, so quality is matched and the
+cost delta is comparable under the native verdict; aggregate is
+counterbalanced (1 guided-first, 1 control-first), failures
+included 0, guided byte wins 2/2, mean delta −1 call /
+−12,232 bytes. The saving is discovery-route cost (names list +
+compact schemas versus the profile guide), not a different
+readiness check: both arms pay the same two `workflow.inspect`
+verdicts.
+
+Published limits, not hidden: this is a scripted regression.
+Model, tokens and reviewer judgment are `null`; corrective
+prompts and interventions are zero by construction, not measured
+human effort; elapsed time is shared-VM wall time. The native
+aggregate verdict refuses a productivity claim for scripted
+cohorts, and one pair per brief cannot establish comparative
+speed. Unrun cohorts — experienced artists in their usual tools
+and with Blood plus Codex, novice creators, live Codex alone,
+the same agent in another 3D environment, blind visual ratings —
+are reported `unknown` in the report, never scored as zero.
+Failed and timed-out attempts are first-class arm records in the
+native verdict and are included in aggregates, never dropped.
+No acceptance checkbox on #403 closes on this harness alone; it
+is the matched instrument the live trials must run through.
