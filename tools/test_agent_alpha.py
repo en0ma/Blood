@@ -7325,5 +7325,32 @@ class HeroDetailQ3(unittest.TestCase):
         self.assertEqual(out[2]["result"]["total"],395)
 
 
+
+class RenderSpeedQ1(unittest.TestCase):
+    """Q1 draft denoise default, env_samples, honest execution."""
+    def test_draft_denoise_env_execution(self):
+        def call(i,m,params): return {"jsonrpc":"2.0","id":i,"method":m,"params":params}
+        lines=[
+         call(1,"object.create_box",{"expected_revision":0,"size":[2,2,2],"origin":[0,0,-5]}),
+         call(2,"render.image",{"width":256,"height":144,"samples":4,"draft_max_dimension":128,"format":"ppm"}),
+         call(3,"render.image",{"width":256,"height":144,"samples":4,"draft_max_dimension":128,"denoise":False,"format":"ppm"}),
+         call(4,"render.image",{"width":64,"height":36,"draft":True,"env_samples":1,"format":"ppm"}),
+         call(5,"render.image",{"width":64,"height":36,"env_samples":3,"format":"ppm"}),
+         call(6,"render.image",{"width":64,"height":36,"tiles":3,"denoise":True,"format":"ppm"}),
+        ]
+        proc=run_engine(["serve"],"\n".join(json.dumps(l) for l in lines)+"\n")
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        out=[json.loads(l) for l in proc.stdout.splitlines()]
+        r=out[1]["result"]
+        self.assertTrue(r["draft"] and r["denoised"])
+        self.assertEqual(r["env_samples"],2)
+        self.assertEqual(r["execution_backend"],"cpu-accelerated-tlas")
+        self.assertFalse(r["gpu_available"] or r["parallel_tiles"])
+        self.assertEqual(r["render_workers"],1)
+        self.assertNotIn("denoised",out[2]["result"])
+        self.assertEqual(out[3]["result"]["env_samples"],1)
+        self.assertIn("error",out[4])
+        self.assertTrue(out[5]["result"]["denoised"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
