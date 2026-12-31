@@ -99,6 +99,31 @@ Use `expected_revision` to reject stale reads.
   bake freshness, full dependency invalidation, visual approval, runtime
   delivery and independent unfamiliar-brief trials remain outside this check.
 
+## Track surface attachments through edits
+
+Pin a prop, accessory or marker to the surface vertex it was authored
+on by passing its world anchor to `workflow.inspect`. Inspection
+re-measures the evaluated vertex in world space, so sculpt, transform
+and remesh edits surface as measured drift instead of silently
+detaching the attachment:
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"workflow.inspect","params":{"profile":"static_prop","object":0,"camera":[0.5,0.5,5],"attachments":[{"name":"badge","vertex":6,"anchor":[0.5,0.5,0.5],"tolerance":0.01}]}}
+```
+
+Each of up to 64 attachments reports `attached`, `detached` (drift
+past its declared tolerance, default 1 mm) or `missing` (object or
+vertex gone), plus `drift_m`, the current world point and the anchor.
+Detached or missing attachments block readiness. Supplying a world
+`camera` eye also casts an occlusion ray to each current point:
+`occluded` with the occluding object/face warns without blocking,
+since a hidden attachment may be intentional. Without a camera,
+`attachment_occlusion` stays in `unchecked`. Anchors are caller data
+kept outside the project, like bake baselines; re-anchor deliberately
+after an intended move. Occlusion uses visible evaluated geometry and
+alpha cutouts, not a rendered frame, so it does not measure how much
+of an attachment-sized prop would show.
+
 ## Build a cage from a sculpt
 
 For a tubular segment, [preview the guide rings](trials/cage/README.md) with `retopo.preview`. Resolve missed or ambiguous spokes before `retopo.create`. Check a stored vertex with `retopo.inspect`, then run `uv.report`, `uv.bake` and a new bind and pose test. The strip has two open ends.

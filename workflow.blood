@@ -152,8 +152,139 @@ fn wf_binding_current(s: Scene, id: u64, source: u64) -> bool {
     true
 }
 
+// Attachment tracking (#539): caller pins named surface vertices to the
+// world anchor they were authored at (a prop, accessory or marker seated
+// on the surface). Inspection re-measures the evaluated vertex in world
+// space, so a sculpt edit, transform or remesh that moves or removes it
+// is reported as drift instead of silently detaching the attachment.
+// With a camera eye, a ray to the current point also flags occlusion by
+// any visible surface in front of it. Read-only; anchors stay caller data.
+fn wf_attachments(s: Scene, object: u64, params: Json) -> (Option<Json>, Option<ProtocolError>, bool, bool) {
+    let raw = params.field_clone("attachments") ?? return (.None, .None, false, false)
+    let items = raw.as_array() ?? return (.None, .Some(invalid_params("attachments must be an array")), false, false)
+    if items.len() == 0 || items.len() > 64 {
+        return (.None, .Some(invalid_params("attachments must hold 1..64 entries")), false, false)
+    }
+    let camera = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let has_camera = !params.field_clone("camera").is_none()
+    if has_camera {
+        camera = decode_vec3(params.field_clone("camera") ?? Json.Null) ?? return (.None, .Some(invalid_params("camera must be a vec3 eye position")), false, false)
+    }
+    let reports: Vec<Json> = []
+    let attached: u64 = 0
+    let detached: u64 = 0
+    let missing: u64 = 0
+    let occluded_count: u64 = 0
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if check_known_fields(item, ["name", "object", "vertex", "anchor", "tolerance"]) is .Some(e) {
+            return (.None, .Some(e), false, false)
+        }
+        let name = "attachment_${i}"
+        if item.field_clone("name") is .Some(v) {
+            name = v.as_text() ?? return (.None, .Some(invalid_params("attachment name must be text")), false, false)
+            if name.len() == 0 || name.len() > 128 {
+                return (.None, .Some(invalid_params("attachment name must hold 1..128 bytes")), false, false)
+            }
+        }
+        let target = object
+        if item.field_clone("object") is .Some(v) {
+            target = v.as_u64() ?? return (.None, .Some(invalid_params("attachment object must be an integer")), false, false)
+        }
+        let vertex_value = item.field_clone("vertex") ?? return (.None, .Some(invalid_params("attachment vertex is required")), false, false)
+        let vertex = vertex_value.as_u64() ?? return (.None, .Some(invalid_params("attachment vertex must be an integer")), false, false)
+        let anchor = decode_vec3(item.field_clone("anchor") ?? Json.Null) ?? return (.None, .Some(invalid_params("attachment anchor must be a vec3 world point")), false, false)
+        let tolerance = 0.001
+        if item.field_clone("tolerance") is .Some(v) {
+            tolerance = finite_number(v) ?? return (.None, .Some(invalid_params("attachment tolerance must be a finite number")), false, false)
+            if tolerance < 0.0 || tolerance > 10.0 {
+                return (.None, .Some(invalid_params("attachment tolerance must be in [0,10] metres")), false, false)
+            }
+        }
+        let current = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let found = false
+        if s.object_exists(target) {
+            if s.evaluated_vertex(target, vertex) is .Some(local) {
+                if s.world(target) is .Some(world) {
+                    current = world.point(local)
+                    found = true
+                }
+            }
+        }
+        if !found {
+            missing += 1
+            reports.push(Json.Object([
+                jf("name", Json.Text(name))
+                jf("object", json_number(target))
+                jf("vertex", json_number(vertex))
+                jf("status", Json.Text("missing"))
+                jf("detached", Json.Bool(true))
+                jf("occluded", Json.Null)
+                jf("anchor", json_vec3(anchor))
+                jf("current", Json.Null)
+                jf("drift_m", Json.Null)
+                jf("tolerance_m", Json.Number(tolerance))
+            ]))
+            continue
+        }
+        let drift = current.sub(anchor).dot(current.sub(anchor)).sqrt()
+        let is_detached = drift > tolerance
+        if is_detached { detached += 1 } else { attached += 1 }
+        let occluded = Json.Null
+        let occluder = Json.Null
+        if has_camera {
+            let delta = current.sub(camera)
+            let distance = delta.dot(delta).sqrt()
+            if distance < 0.000001 {
+                return (.None, .Some(invalid_params("camera eye coincides with an attachment point")), false, false)
+            }
+            // Stop short of the surface the vertex sits on; anything hit
+            // before that is a different surface in front of the point.
+            let far = distance - 0.0001
+            let blocked = false
+            if far > 0.000001 {
+                if s.trace_ray(Ray { origin: camera, direction: delta }, 0.000001, far) is .Some(hit) {
+                    blocked = true
+                    occluder = Json.Object([
+                        jf("object", json_number(hit.object))
+                        jf("face", json_number(hit.face))
+                        jf("distance_m", Json.Number(hit.hit.t))
+                    ])
+                }
+            }
+            if blocked { occluded_count += 1 }
+            occluded = Json.Bool(blocked)
+        }
+        let status = "attached"
+        if is_detached { status = "detached" }
+        reports.push(Json.Object([
+            jf("name", Json.Text(name))
+            jf("object", json_number(target))
+            jf("vertex", json_number(vertex))
+            jf("status", Json.Text(status))
+            jf("detached", Json.Bool(is_detached))
+            jf("occluded", move occluded)
+            jf("occluder", move occluder)
+            jf("anchor", json_vec3(anchor))
+            jf("current", json_vec3(current))
+            jf("drift_m", Json.Number(drift))
+            jf("tolerance_m", Json.Number(tolerance))
+        ]))
+    }
+    let summary = Json.Object([
+        jf("checked", json_number(items.len()))
+        jf("attached", json_number(attached))
+        jf("detached", json_number(detached))
+        jf("missing", json_number(missing))
+        jf("occluded", json_number(occluded_count))
+        jf("occlusion_checked", Json.Bool(has_camera))
+        jf("items", Json.Array(move reports))
+    ])
+    (.Some(move summary), .None, detached + missing > 0, occluded_count > 0)
+}
+
 fn execute_workflow_inspect(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
-    if check_known_fields(params, ["expected_revision", "profile", "object", "rig", "joint", "axis", "angle", "samples", "max_gradient", "max_stretch", "bake"]) is .Some(e) { return (.None, .Some(e)) }
+    if check_known_fields(params, ["expected_revision", "profile", "object", "rig", "joint", "axis", "angle", "samples", "max_gradient", "max_stretch", "bake", "attachments", "camera"]) is .Some(e) { return (.None, .Some(e)) }
     if revision_guard(s, params, false) is .Some(e) { return (.None, .Some(e)) }
     let object = required_object(s, params, "object") ?? return (.None, .Some(invalid_params("object must be a live source object")))
     let stored = wf_stored_profile(s, object)
@@ -208,6 +339,21 @@ fn execute_workflow_inspect(s: Scene, params: Json) -> (Option<Json>, Option<Pro
             if intent_text(bake, "reason") == "missing_or_stale_uv" { next = "uv.report" }
         }
         unknown.push("bake_quality")
+    }
+    if !params.field_clone("camera").is_none() && params.field_clone("attachments").is_none() {
+        return (.None, .Some(invalid_params("camera requires attachments to check occlusion for")))
+    }
+    let attachments = Json.Null
+    let checked_attachments = wf_attachments(s, object, params)
+    if checked_attachments.1 is .Some(e) { return (.None, .Some(e)) }
+    if checked_attachments.0 is .Some(report) {
+        if checked_attachments.2 {
+            blockers.push("detached_attachment")
+            if next == "observe.preview" { next = "object.inspect" }
+        }
+        if checked_attachments.3 { warnings.push("occluded_attachment") }
+        if params.field_clone("camera").is_none() { unknown.push("attachment_occlusion") }
+        attachments = move report
     }
     if profile == "cinematic_character" { unknown.push("shot_playback") }
     if character {
@@ -283,5 +429,6 @@ fn execute_workflow_inspect(s: Scene, params: Json) -> (Option<Json>, Option<Pro
         jf("next", Json.Text(next))
     ]
     if params.has_field("bake") { fields.push(jf("bake", move bake)) }
+    if params.has_field("attachments") { fields.push(jf("attachments", move attachments)) }
     (.Some(result_with_revision(s, move fields)), .None)
 }
