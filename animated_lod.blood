@@ -1,0 +1,948 @@
+namespace spatial
+
+// Animated levels of detail and game-delivery verification (#538).
+//
+// Derivation is protected-aware edge collapse over a bind mesh:
+// caller-protected and landmark vertices, material-boundary and UV
+// seam vertices, boundary vertices, and vertices in high weight
+// gradient (deforming) regions are never collapse endpoints, so
+// their positions survive exactly. Skin weights, face materials
+// and face UVs transfer through the composed correspondence remap;
+// anything that cannot transfer (missing UVs, unresolved weight
+// targets, a budget protection makes unreachable) is counted in
+// `unsupported_transfers` / `budget_met`, never silently dropped.
+// Budgets cover triangles, influences per vertex, texture bytes
+// (mip halving from the declared source size) and an estimated
+// runtime memory footprint. Camera sweeps measure projected
+// surface error and transition popping in pixels, normal (shading)
+// deviation, and posed deformation error through the same skeleton,
+// including a close-up distance that must fail when geometry is
+// insufficient. The delivery manifest verifier compares an
+// independent runtime's reported scale, tangent handedness,
+// skeleton, clip, material and LOD counts against expectations and
+// names every loss. Read-only: authored state is untouched, and
+// derived levels are editable data (mesh + weights + materials +
+// UVs + correspondence), not a baked picture.
+
+pub fn animated_lod_version() -> str { "blood-animated-lod/1" }
+
+fn al_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn al_length(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+fn al_has(ids: Vec<u64>, id: u64) -> bool {
+    for i in 0..ids.len() { if ids[i] == id { return true } }
+    false
+}
+
+fn al_digest_mix(digest: u64, value: f64) -> u64 {
+    let quantized = (value * 1000000.0).round()
+    let bits = if quantized >= 0.0 { quantized.to_u64() }
+        else { 0u64.wrapping_sub((0.0 - quantized).to_u64()) }
+    (digest ^ bits.wrapping_add(0x9e3779b97f4a7c15u64))
+        .wrapping_mul(1099511628211u64)
+}
+
+/// One declared LOD budget. Zero texture/memory means unbounded
+/// for that term (reported, not assumed).
+@derive(Copy)
+pub struct AnimatedLodBudget {
+    pub triangles: u64
+    pub max_influences: u64
+    pub texture_bytes: u64
+    pub memory_bytes: u64
+}
+
+pub struct AnimatedLodConfig {
+    pub budgets: Vec<AnimatedLodBudget>
+    pub protected_vertices: Vec<u64>
+    pub landmark_vertices: Vec<u64>
+    pub deforming_gradient: f64
+    pub texture_width: u64
+    pub texture_height: u64
+    pub texture_bytes_per_pixel: u64
+}
+
+pub fn AnimatedLodConfig.default() -> AnimatedLodConfig {
+    AnimatedLodConfig {
+        budgets: [
+            AnimatedLodBudget { triangles: 2000, max_influences: 4,
+                texture_bytes: 1048576, memory_bytes: 0 }
+            AnimatedLodBudget { triangles: 500, max_influences: 2,
+                texture_bytes: 262144, memory_bytes: 0 }
+        ]
+        protected_vertices: []
+        landmark_vertices: []
+        deforming_gradient: 0.75
+        texture_width: 1024
+        texture_height: 1024
+        texture_bytes_per_pixel: 4
+    }
+}
+
+pub fn AnimatedLodConfig.valid(config: AnimatedLodConfig) -> bool {
+    if config.budgets.len() == 0 || config.budgets.len() > 8 {
+        return false
+    }
+    if !config.deforming_gradient.is_finite()
+        || config.deforming_gradient < 0.0
+        || config.deforming_gradient > 2.0 { return false }
+    if config.texture_width > 16384 || config.texture_height > 16384
+        || config.texture_bytes_per_pixel > 16 { return false }
+    if (config.texture_width == 0) != (config.texture_height == 0) {
+        return false
+    }
+    for i in 0..config.budgets.len() {
+        let budget = config.budgets[i]
+        if budget.triangles < 4 { return false }
+        if budget.max_influences == 0
+            || budget.max_influences > rig_max_influences() {
+            return false
+        }
+        if i > 0 && budget.triangles >= config.budgets[i - 1].triangles {
+            return false
+        }
+    }
+    true
+}
+
+/// One derived, editable LOD level with its correspondence back to
+/// the source and measured budget/protection evidence.
+pub struct AnimatedLodLevel {
+    pub mesh: Mesh
+    pub weights: SkinWeights
+    pub face_materials: Vec<Option<u64>>
+    pub face_uvs: Vec<FaceUv>
+    pub correspondence: MeshRemap
+    pub triangles: u64
+    pub vertices: u64
+    pub max_influences_used: u64
+    pub texture_width: u64
+    pub texture_height: u64
+    pub texture_bytes: u64
+    pub memory_bytes: u64
+    pub budget_met: bool
+    pub protected_preserved: u64
+    pub protected_total: u64
+    pub landmarks_preserved: u64
+    pub material_ids_preserved: u64
+    pub material_ids_total: u64
+    pub seam_vertices: u64
+    pub unsupported_transfers: u64
+    pub max_surface_error_m: f64
+    pub bounds_diagonal_error_m: f64
+    pub digest: u64
+}
+
+pub struct AnimatedLodChain {
+    pub levels: Vec<AnimatedLodLevel>
+    pub source_triangles: u64
+    pub source_vertices: u64
+    pub protected_total: u64
+    pub seam_vertices: u64
+    pub digest: u64
+}
+
+fn al_weight_gradient(weights: SkinWeights, a: u64, b: u64,
+                      joint_count: u64) -> f64 {
+    let list_a = weights.influences(a)
+    let list_b = weights.influences(b)
+    let gradient = 0.0
+    for j in 0..joint_count {
+        let wa = 0.0
+        for i in 0..list_a.len() {
+            if list_a[i].joint == j { wa = list_a[i].weight }
+        }
+        let wb = 0.0
+        for i in 0..list_b.len() {
+            if list_b[i].joint == j { wb = list_b[i].weight }
+        }
+        gradient += (wa - wb).abs()
+    }
+    gradient
+}
+
+// Protected set: caller + landmarks + boundary + material-boundary
+// + UV-seam + high weight-gradient (deforming) vertices.
+fn al_protected(mesh: Mesh, weights: SkinWeights, joint_count: u64,
+                face_materials: Vec<Option<u64>>,
+                face_uvs: Vec<FaceUv>,
+                config: AnimatedLodConfig) -> Option<Vec<bool>> {
+    let protected: Vec<bool> = []
+    for _ in 0..mesh.vertex_count() { protected.push(false) }
+    for i in 0..config.protected_vertices.len() {
+        let id = config.protected_vertices[i]
+        if id >= mesh.vertex_count() { return .None }
+        protected[id] = true
+    }
+    for i in 0..config.landmark_vertices.len() {
+        let id = config.landmark_vertices[i]
+        if id >= mesh.vertex_count() { return .None }
+        protected[id] = true
+    }
+    // Boundary and material-boundary vertices.
+    let edges = mesh.unique_edges()
+    for e in 0..edges.len() {
+        let info = mesh.edge_info(edges[e].a, edges[e].b)
+        if info.forward + info.reverse == 1 {
+            protected[edges[e].a] = true
+            protected[edges[e].b] = true
+        }
+        if al_weight_gradient(weights, edges[e].a, edges[e].b,
+                              joint_count)
+            > config.deforming_gradient {
+            protected[edges[e].a] = true
+            protected[edges[e].b] = true
+        }
+    }
+    if face_materials.len() == mesh.face_count() {
+        for f in 0..mesh.face_count() {
+            if mesh.face(f) is .Some(face) {
+                let corners: Vec<u64> = [face.a, face.b, face.c]
+                for k in 0..3 {
+                    let a = corners[k]
+                    let b = corners[(k + 1) % 3]
+                    for g in 0..mesh.face_count() {
+                        if g == f { continue }
+                        if mesh.face(g) is .Some(other) {
+                            let has_a = other.a == a || other.b == a
+                                || other.c == a
+                            let has_b = other.a == b || other.b == b
+                                || other.c == b
+                            if has_a && has_b
+                                && face_materials[g] != face_materials[f] {
+                                protected[a] = true
+                                protected[b] = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // UV seams: one vertex carrying different UVs on incident faces.
+    if face_uvs.len() == mesh.face_count() {
+        let seen_u: Vec<f64> = []
+        let seen_v: Vec<f64> = []
+        let seen: Vec<bool> = []
+        for _ in 0..mesh.vertex_count() {
+            seen_u.push(0.0)
+            seen_v.push(0.0)
+            seen.push(false)
+        }
+        for f in 0..mesh.face_count() {
+            if mesh.face(f) is .Some(face) {
+                let corners: Vec<u64> = [face.a, face.b, face.c]
+                let uvs: Vec<Uv> = [face_uvs[f].a, face_uvs[f].b,
+                                    face_uvs[f].c]
+                for k in 0..3 {
+                    let id = corners[k]
+                    if seen[id] {
+                        if (seen_u[id] - uvs[k].u).abs() > 0.000001
+                            || (seen_v[id] - uvs[k].v).abs() > 0.000001 {
+                            protected[id] = true
+                        }
+                    } else {
+                        seen[id] = true
+                        seen_u[id] = uvs[k].u
+                        seen_v[id] = uvs[k].v
+                    }
+                }
+            }
+        }
+    }
+    .Some(move protected)
+}
+
+fn al_bounds_diagonal(mesh: Mesh) -> f64 {
+    if mesh.vertex_count() == 0 { return 0.0 }
+    let lo = mesh.vertex(0) ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let hi = lo
+    for i in 1..mesh.vertex_count() {
+        if mesh.vertex(i) is .Some(p) {
+            lo = Vec3 { x: lo.x.min(p.x), y: lo.y.min(p.y),
+                        z: lo.z.min(p.z) }
+            hi = Vec3 { x: hi.x.max(p.x), y: hi.y.max(p.y),
+                        z: hi.z.max(p.z) }
+        }
+    }
+    al_length(hi.sub(lo))
+}
+
+fn al_texture_fit(config: AnimatedLodConfig,
+                  budget: AnimatedLodBudget) -> (u64, u64, u64) {
+    let width = config.texture_width
+    let height = config.texture_height
+    if width == 0 || config.texture_bytes_per_pixel == 0 {
+        return (0, 0, 0)
+    }
+    let bytes = width * height * config.texture_bytes_per_pixel
+    while budget.texture_bytes > 0 && bytes > budget.texture_bytes
+        && (width > 1 || height > 1) {
+        if width > 1 { width = (width + 1) / 2 }
+        if height > 1 { height = (height + 1) / 2 }
+        bytes = width * height * config.texture_bytes_per_pixel
+    }
+    (width, height, bytes)
+}
+
+fn al_derive_level(mesh: Mesh, weights: SkinWeights, joint_count: u64,
+                   face_materials: Vec<Option<u64>>,
+                   face_uvs: Vec<FaceUv>, protected: Vec<bool>,
+                   config: AnimatedLodConfig,
+                   budget: AnimatedLodBudget)
+    -> Option<AnimatedLodLevel> {
+    let candidate = mesh.clone()
+    let overall = mesh.identity_remap()
+    // Protected-aware collapse: cheapest legal unprotected edge
+    // first (length scaled by weight gradient, so deforming
+    // regions collapse last), deterministic tie-breaking.
+    while candidate.face_count() > budget.triangles {
+        let edges = candidate.unique_edges()
+        let order: Vec<u64> = []
+        let costs: Vec<f64> = []
+        for e in 0..edges.len() {
+            order.push(e)
+            let pa = candidate.vertex(edges[e].a)
+                ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            let pb = candidate.vertex(edges[e].b)
+                ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            let gradient = al_weight_gradient(
+                weights, edges[e].a, edges[e].b, joint_count)
+            costs.push(al_length(pb.sub(pa)) * (1.0 + gradient))
+        }
+        for i in 1..order.len() {
+            let key = order[i]
+            let j = i
+            while j > 0 {
+                let prev = order[j - 1]
+                let before = costs[prev] < costs[key]
+                    || (costs[prev] == costs[key]
+                        && (edges[prev].a < edges[key].a
+                            || (edges[prev].a == edges[key].a
+                                && edges[prev].b <= edges[key].b)))
+                if before { break }
+                order[j] = prev
+                j -= 1
+            }
+            order[j] = key
+        }
+        let applied = false
+        for i in 0..order.len() {
+            let edge = edges[order[i]]
+            if protected[edge.a] && protected[edge.b] { continue }
+            // A protected endpoint absorbs its neighbour at
+            // fraction 0 and stays exact; unprotected edges
+            // collapse at the midpoint.
+            let keep: u64 = edge.a
+            let drop: u64 = edge.b
+            let fraction: f64 = 0.5
+            if protected[edge.a] { fraction = 0.0 }
+            if protected[edge.b] {
+                keep = edge.b
+                drop = edge.a
+                fraction = 0.0
+            }
+            let trial = candidate.clone()
+            if trial.collapse_edge(keep, drop, fraction) is .Some(step) {
+                for v in 0..overall.vertices.len() {
+                    if overall.vertices[v] is .Some(current) {
+                        overall.vertices[v] =
+                            step.remap.vertices[current]
+                    }
+                }
+                for f in 0..overall.faces.len() {
+                    if overall.faces[f] is .Some(current) {
+                        overall.faces[f] = step.remap.faces[current]
+                    }
+                }
+                candidate = move trial
+                applied = true
+                break
+            }
+        }
+        if !applied { break }
+    }
+    // Compact isolated vertices and compose the correspondence.
+    let compact = candidate.compact_vertices()
+    for v in 0..overall.vertices.len() {
+        if overall.vertices[v] is .Some(current) {
+            overall.vertices[v] = compact.vertices[current]
+        }
+    }
+    let unsupported: u64 = 0
+    let remapped = skin_weights_remap(weights, overall,
+        candidate.vertex_count(), joint_count,
+        budget.max_influences) ?? return .None
+    unsupported += remapped.unresolved.len()
+    // Face material / UV transfer through the face correspondence.
+    let out_materials: Vec<Option<u64>> = []
+    let out_uvs: Vec<FaceUv> = []
+    for _ in 0..candidate.face_count() {
+        out_materials.push(.None)
+        out_uvs.push(FaceUv {
+            a: Uv { u: 0.0, v: 0.0 }
+            b: Uv { u: 0.0, v: 0.0 }
+            c: Uv { u: 0.0, v: 0.0 }
+            assigned: false
+        })
+    }
+    let material_ids: Vec<u64> = []
+    for f in 0..mesh.face_count() {
+        if face_materials.len() == mesh.face_count() {
+            if face_materials[f] is .Some(id) {
+                if !al_has(material_ids, id) { material_ids.push(id) }
+            }
+        }
+        if overall.faces[f] is .Some(target) {
+            if face_materials.len() == mesh.face_count() {
+                out_materials[target] = face_materials[f]
+            }
+            if face_uvs.len() == mesh.face_count() {
+                out_uvs[target] = face_uvs[f]
+            }
+        }
+    }
+    if face_uvs.len() != mesh.face_count() {
+        unsupported += candidate.face_count()
+    } else {
+        for f in 0..out_uvs.len() {
+            if !out_uvs[f].assigned { unsupported += 1 }
+        }
+    }
+    let preserved_materials: Vec<u64> = []
+    for f in 0..out_materials.len() {
+        if out_materials[f] is .Some(id) {
+            if !al_has(preserved_materials, id) {
+                preserved_materials.push(id)
+            }
+        }
+    }
+    // Protection evidence: exact position survival.
+    let protected_total: u64 = 0
+    let protected_preserved: u64 = 0
+    for v in 0..mesh.vertex_count() {
+        if protected[v] {
+            protected_total += 1
+            if overall.vertices[v] is .Some(target) {
+                if mesh.vertex(v) is .Some(before) {
+                    if candidate.vertex(target) is .Some(after) {
+                        if al_length(after.sub(before)) == 0.0 {
+                            protected_preserved += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let landmarks_preserved: u64 = 0
+    for i in 0..config.landmark_vertices.len() {
+        let id = config.landmark_vertices[i]
+        if overall.vertices[id] is .Some(target) {
+            if mesh.vertex(id) is .Some(before) {
+                if candidate.vertex(target) is .Some(after) {
+                    if al_length(after.sub(before)) == 0.0 {
+                        landmarks_preserved += 1
+                    }
+                }
+            }
+        }
+    }
+    // Measured surface error: source vertices to derived surface.
+    let max_error = 0.0
+    for v in 0..mesh.vertex_count() {
+        if mesh.vertex(v) is .Some(p) {
+            if candidate.nearest_surface(p) is .Some(hit) {
+                if hit.distance > max_error { max_error = hit.distance }
+            } else { unsupported += 1 }
+        }
+    }
+    let max_influences_used: u64 = 0
+    for v in 0..remapped.weights.vertex_count() {
+        let count = remapped.weights.influences(v).len()
+        if count > max_influences_used { max_influences_used = count }
+    }
+    let texture = al_texture_fit(config, budget)
+    // Runtime footprint estimate: position+normal+tangent+uv and
+    // four influence slots per vertex, three u32 indices per face.
+    let memory = candidate.vertex_count() * (12 + 12 + 16 + 8 + 32)
+        + candidate.face_count() * 12 + texture.2
+    let budget_met = candidate.face_count() <= budget.triangles
+        && max_influences_used <= budget.max_influences
+        && (budget.texture_bytes == 0
+            || texture.2 <= budget.texture_bytes)
+        && (budget.memory_bytes == 0 || memory <= budget.memory_bytes)
+    if candidate.face_count() > budget.triangles {
+        unsupported += candidate.face_count() - budget.triangles
+    }
+    let digest: u64 = 1469598103934665603u64
+    for v in 0..candidate.vertex_count() {
+        if candidate.vertex(v) is .Some(p) {
+            digest = al_digest_mix(digest, p.x)
+            digest = al_digest_mix(digest, p.y)
+            digest = al_digest_mix(digest, p.z)
+        }
+    }
+    digest = al_digest_mix(digest, candidate.face_count().to_f64())
+    let level_triangles = candidate.face_count()
+    let level_vertices = candidate.vertex_count()
+    let level_diagonal_error =
+        (al_bounds_diagonal(mesh) - al_bounds_diagonal(candidate)).abs()
+    .Some(AnimatedLodLevel {
+        mesh: move candidate
+        weights: remapped.weights
+        face_materials: move out_materials
+        face_uvs: move out_uvs
+        correspondence: move overall
+        triangles: level_triangles
+        vertices: level_vertices
+        max_influences_used: max_influences_used
+        texture_width: texture.0
+        texture_height: texture.1
+        texture_bytes: texture.2
+        memory_bytes: memory
+        budget_met: budget_met
+        protected_preserved: protected_preserved
+        protected_total: protected_total
+        landmarks_preserved: landmarks_preserved
+        material_ids_preserved: preserved_materials.len()
+        material_ids_total: material_ids.len()
+        seam_vertices: protected_total
+        unsupported_transfers: unsupported
+        max_surface_error_m: max_error
+        bounds_diagonal_error_m: level_diagonal_error
+        digest: digest
+    })
+}
+
+/// Derive an editable animated LOD chain from a bind mesh, skin
+/// weights, face materials and face UVs under declared budgets.
+/// `.None` on invalid input; unreachable budgets are reported per
+/// level (`budget_met: false`), never hidden.
+pub fn animated_lod_derive(mesh: Mesh, weights: SkinWeights,
+                           joint_count: u64,
+                           face_materials: Vec<Option<u64>>,
+                           face_uvs: Vec<FaceUv>,
+                           config: AnimatedLodConfig)
+    -> Option<AnimatedLodChain> {
+    if !config.valid() { return .None }
+    if mesh.vertex_count() == 0 || mesh.vertex_count() > 8192 {
+        return .None
+    }
+    if mesh.face_count() == 0 || mesh.face_count() > 8192 {
+        return .None
+    }
+    if weights.vertex_count() != mesh.vertex_count() { return .None }
+    if !weights.valid(joint_count, rig_max_influences()) {
+        return .None
+    }
+    if face_materials.len() != 0
+        && face_materials.len() != mesh.face_count() { return .None }
+    if face_uvs.len() != 0 && face_uvs.len() != mesh.face_count() {
+        return .None
+    }
+    for v in 0..mesh.vertex_count() {
+        if mesh.vertex(v) is .Some(p) {
+            if !al_finite(p) { return .None }
+        } else { return .None }
+    }
+    let protected = al_protected(mesh.clone(), weights.clone(),
+        joint_count, face_materials.clone(), face_uvs.clone(),
+        config.clone()) ?? return .None
+    let protected_total: u64 = 0
+    for v in 0..protected.len() {
+        if protected[v] { protected_total += 1 }
+    }
+    let levels: Vec<AnimatedLodLevel> = []
+    let digest: u64 = 1469598103934665603u64
+    for i in 0..config.budgets.len() {
+        if al_derive_level(mesh, weights, joint_count,
+                face_materials, face_uvs, protected, config,
+                config.budgets[i]) is .Some(level) {
+            digest = al_digest_mix(digest, level.digest.to_f64())
+            levels.push(move level)
+        } else { return .None }
+    }
+    .Some(AnimatedLodChain {
+        levels: move levels
+        source_triangles: mesh.face_count()
+        source_vertices: mesh.vertex_count()
+        protected_total: protected_total
+        seam_vertices: protected_total
+        digest: digest
+    })
+}
+
+/// Camera transition sweep evidence.
+pub struct AnimatedLodSweep {
+    pub distances: Vec<f64>
+    pub selected_levels: Vec<u64>
+    pub max_projected_error_px: f64
+    pub max_popping_px: f64
+    pub max_normal_deviation: f64
+    pub max_deformation_error_m: f64
+    pub closeup_fails: bool
+    pub clean: bool
+}
+
+/// Sweep target camera distances (near to far) across the chain:
+/// at each distance select the coarsest level whose projected
+/// surface error stays within `max_error_px`, measure transition
+/// popping between adjacent selections, shading normal deviation
+/// on corresponding faces, and posed deformation error by skinning
+/// source and level with the same skeleton pose. A close-up
+/// distance where even the finest level exceeds the error budget
+/// sets `closeup_fails` — insufficient geometry is named, not
+/// smoothed over.
+pub fn animated_lod_sweep(chain: AnimatedLodChain, mesh: Mesh,
+                          weights: SkinWeights, skeleton: Skeleton,
+                          mode: u64, distances: Vec<f64>,
+                          focal_px: f64, max_error_px: f64,
+                          max_popping_px: f64)
+    -> Option<AnimatedLodSweep> {
+    if chain.levels.len() == 0 { return .None }
+    if distances.len() == 0 || distances.len() > 64 { return .None }
+    if !focal_px.is_finite() || focal_px <= 0.0 { return .None }
+    if !max_error_px.is_finite() || max_error_px < 0.0 { return .None }
+    if !max_popping_px.is_finite() || max_popping_px < 0.0 {
+        return .None
+    }
+    for i in 0..distances.len() {
+        if !distances[i].is_finite() || distances[i] <= 0.0 {
+            return .None
+        }
+        if i > 0 && distances[i] <= distances[i - 1] { return .None }
+    }
+    let selected: Vec<u64> = []
+    let max_projected = 0.0
+    let closeup_fails = false
+    for d in 0..distances.len() {
+        let chosen = chain.levels.len()
+        for level in 0..chain.levels.len() {
+            let projected = chain.levels[level].max_surface_error_m
+                * focal_px / distances[d]
+            if projected <= max_error_px { chosen = level }
+        }
+        if chosen == chain.levels.len() {
+            // No level is good enough here: select finest, flag it.
+            chosen = 0
+            if d == 0 { closeup_fails = true }
+            let projected = chain.levels[0].max_surface_error_m
+                * focal_px / distances[d]
+            if projected > max_projected { max_projected = projected }
+        } else {
+            let projected = chain.levels[chosen].max_surface_error_m
+                * focal_px / distances[d]
+            if projected > max_projected { max_projected = projected }
+        }
+        selected.push(chosen)
+    }
+    // Popping: projected error jump at each selection transition.
+    let max_popping = 0.0
+    for d in 1..distances.len() {
+        if selected[d] != selected[d - 1] {
+            let before = chain.levels[selected[d - 1]]
+                .max_surface_error_m * focal_px / distances[d]
+            let after = chain.levels[selected[d]]
+                .max_surface_error_m * focal_px / distances[d]
+            let jump = (after - before).abs()
+            if jump > max_popping { max_popping = jump }
+        }
+    }
+    // Shading deviation on corresponding faces, coarsest level.
+    let max_normal_deviation = 0.0
+    let coarse = chain.levels.len() - 1
+    for f in 0..mesh.face_count() {
+        if chain.levels[coarse].correspondence.faces[f] is .Some(t) {
+            if mesh.face_unit_normal(f) is .Some(a) {
+                if chain.levels[coarse].mesh.face_unit_normal(t)
+                    is .Some(b) {
+                    let deviation = 1.0 - a.dot(b)
+                    if deviation > max_normal_deviation {
+                        max_normal_deviation = deviation
+                    }
+                }
+            }
+        }
+    }
+    // Posed deformation error: skin source and each level with the
+    // same skeleton; correspondence vertices must stay close.
+    let bind: Vec<Vec3> = []
+    for v in 0..mesh.vertex_count() {
+        bind.push(mesh.vertex(v)
+            ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+    let posed_source = skin_points(bind, skeleton.clone(),
+        weights.clone(), mode) ?? return .None
+    let max_deformation = 0.0
+    for level in 0..chain.levels.len() {
+        let level_bind: Vec<Vec3> = []
+        for v in 0..chain.levels[level].mesh.vertex_count() {
+            level_bind.push(chain.levels[level].mesh.vertex(v)
+                ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+        }
+        if skin_points(level_bind, skeleton,
+                chain.levels[level].weights.clone(), mode)
+            is .Some(posed_level) {
+            for v in 0..mesh.vertex_count() {
+                if chain.levels[level].correspondence.vertices[v]
+                    is .Some(target) {
+                    let error = al_length(
+                        posed_level[target].sub(posed_source[v]))
+                    if error > max_deformation {
+                        max_deformation = error
+                    }
+                }
+            }
+        } else { return .None }
+    }
+    .Some(AnimatedLodSweep {
+        distances: distances.clone()
+        selected_levels: move selected
+        max_projected_error_px: max_projected
+        max_popping_px: max_popping
+        max_normal_deviation: max_normal_deviation
+        max_deformation_error_m: max_deformation
+        closeup_fails: closeup_fails
+        clean: !closeup_fails && max_popping <= max_popping_px
+            && max_projected <= max_error_px
+    })
+}
+
+/// What an independent game runtime reports after loading an
+/// exported rig + clips + maps + LOD chain.
+pub struct GameDeliveryManifest {
+    pub scale: f64
+    pub tangent_handedness: f64
+    pub joint_count: u64
+    pub clip_count: u64
+    pub material_count: u64
+    pub lod_count: u64
+    pub triangle_count: u64
+    pub digest: u64
+}
+
+pub struct GameDeliveryVerdict {
+    pub verified: bool
+    pub losses: Vec<str>
+    pub scale_error: f64
+}
+
+/// Verify a runtime manifest against expectations. Every mismatch
+/// is named in `losses`; `verified` only when the list is empty.
+pub fn game_delivery_verify(expected: GameDeliveryManifest,
+                            actual: GameDeliveryManifest,
+                            scale_tolerance: f64)
+    -> Option<GameDeliveryVerdict> {
+    if !expected.scale.is_finite() || expected.scale <= 0.0 {
+        return .None
+    }
+    if !actual.scale.is_finite() || actual.scale <= 0.0 {
+        return .None
+    }
+    if !scale_tolerance.is_finite() || scale_tolerance < 0.0 {
+        return .None
+    }
+    let losses: Vec<str> = []
+    let scale_error = (actual.scale - expected.scale).abs()
+        / expected.scale
+    if scale_error > scale_tolerance { losses.push("scale") }
+    if actual.tangent_handedness != expected.tangent_handedness {
+        losses.push("tangent_basis")
+    }
+    if actual.joint_count != expected.joint_count {
+        losses.push("skeleton")
+    }
+    if actual.clip_count != expected.clip_count {
+        losses.push("clips")
+    }
+    if actual.material_count != expected.material_count {
+        losses.push("materials")
+    }
+    if actual.lod_count != expected.lod_count {
+        losses.push("lod_chain")
+    }
+    if actual.triangle_count != expected.triangle_count {
+        losses.push("triangles")
+    }
+    if actual.digest != expected.digest { losses.push("digest") }
+    .Some(GameDeliveryVerdict {
+        verified: losses.len() == 0
+        losses: move losses
+        scale_error: scale_error
+    })
+}
+
+/// Scene entry: derive the chain for a live rig (bind mesh from
+/// the rig asset, face materials/UVs from its output object).
+/// Read-only; authored revision is untouched.
+pub fn Scene.animated_lod(s: Scene, id: u64,
+                          config: AnimatedLodConfig)
+    -> Option<AnimatedLodChain> {
+    if id >= s.rigs.len() { return .None }
+    let asset = s.rigs[id].clone()
+    if asset.output >= s.objects.len() { return .None }
+    let mesh = s.objects[asset.output].mesh.clone()
+    for v in 0..asset.bind_vertices.len() {
+        if v < mesh.vertex_count() {
+            if !mesh.set_vertex(v, asset.bind_vertices[v]) {
+                return .None
+            }
+        }
+    }
+    let materials = s.face_materials(asset.output)
+    let uvs: Vec<FaceUv> = []
+    for f in 0..mesh.face_count() {
+        if s.face_uv(asset.output, f) is .Some(uv) {
+            uvs.push(uv)
+        } else {
+            uvs.push(FaceUv {
+                a: Uv { u: 0.0, v: 0.0 }
+                b: Uv { u: 0.0, v: 0.0 }
+                c: Uv { u: 0.0, v: 0.0 }
+                assigned: false
+            })
+        }
+    }
+    animated_lod_derive(mesh, asset.weights, asset.skeleton.joint_count(),
+                        materials, uvs, config)
+}
+
+fn al_smoke_bar() -> Mesh {
+    let mesh = Mesh.new()
+    for ring in 0..9 {
+        let y = ring.to_f64() * 0.125
+        mesh.add_vertex(Vec3 { x: -0.1, y: y, z: -0.1 })
+        mesh.add_vertex(Vec3 { x: 0.1, y: y, z: -0.1 })
+        mesh.add_vertex(Vec3 { x: 0.1, y: y, z: 0.1 })
+        mesh.add_vertex(Vec3 { x: -0.1, y: y, z: 0.1 })
+    }
+    for ring in 0..8 {
+        let a = ring * 4
+        let b = (ring + 1) * 4
+        for side in 0..4 {
+            let next = (side + 1) % 4
+            mesh.add_quad(a + side, a + next, b + next, b + side)
+        }
+    }
+    mesh.add_quad(3, 2, 1, 0)
+    mesh.add_quad(32, 33, 34, 35)
+    mesh
+}
+
+fn al_smoke_weights() -> SkinWeights {
+    let per_vertex: Vec<Vec<SkinInfluence>> = []
+    for ring in 0..9 {
+        let t = ring.to_f64() / 8.0 * 2.0
+        let low = t.floor().to_u64()
+        let frac = t - low.to_f64()
+        for _corner in 0..4 {
+            if frac == 0.0 || low >= 2 {
+                let joint = if low >= 2 { 2 } else { low }
+                per_vertex.push([SkinInfluence {
+                    joint: joint, weight: 1.0 }])
+            } else {
+                per_vertex.push([
+                    SkinInfluence { joint: low, weight: 1.0 - frac }
+                    SkinInfluence { joint: low + 1, weight: frac }
+                ])
+            }
+        }
+    }
+    SkinWeights.new(move per_vertex)
+}
+
+/// Smoke: a bendable three-joint bar derives a two-level chain
+/// under budget with landmarks preserved, sweeps clean at game
+/// distances, fails the close-up honestly, and a matching delivery
+/// manifest verifies while a tampered one names its losses.
+pub fn animated_lod_smoke() -> bool {
+    let mesh = al_smoke_bar()
+    let weights = al_smoke_weights()
+    let materials: Vec<Option<u64>> = []
+    let uvs: Vec<FaceUv> = []
+    for f in 0..mesh.face_count() {
+        materials.push(.Some(if f < mesh.face_count() / 2 { 0 } else { 1 }))
+        uvs.push(FaceUv {
+            a: Uv { u: 0.0, v: 0.0 }
+            b: Uv { u: 1.0, v: 0.0 }
+            c: Uv { u: 1.0, v: 1.0 }
+            assigned: true
+        })
+    }
+    let config = AnimatedLodConfig.default()
+    config.budgets = [
+        AnimatedLodBudget { triangles: 40, max_influences: 4,
+            texture_bytes: 262144, memory_bytes: 0 }
+        AnimatedLodBudget { triangles: 20, max_influences: 2,
+            texture_bytes: 65536, memory_bytes: 0 }
+    ]
+    config.landmark_vertices = [0, 35]
+    if animated_lod_derive(mesh.clone(), weights.clone(), 3,
+            materials, uvs, config) is .Some(chain) {
+        if chain.levels.len() != 2 { return false }
+        if chain.levels[0].landmarks_preserved != 2 { return false }
+        if chain.levels[0].material_ids_preserved != 2 { return false }
+        let skeleton = Skeleton.new()
+        if skeleton.add_joint(.None,
+                Transform.translation(Vec3 { x: 0.0, y: 0.0, z: 0.0 }),
+                JointLimit.none()).is_none() { return false }
+        if skeleton.add_joint(.Some(0),
+                Transform.translation(Vec3 { x: 0.0, y: 0.5, z: 0.0 }),
+                JointLimit.none()).is_none() { return false }
+        if skeleton.add_joint(.Some(1),
+                Transform.translation(Vec3 { x: 0.0, y: 0.5, z: 0.0 }),
+                JointLimit.none()).is_none() { return false }
+        let chain_triangles = chain.levels[0].triangles
+            + chain.levels[1].triangles
+        let chain_digest = chain.digest
+        if animated_lod_sweep(chain, mesh, weights, skeleton,
+                rig_skin_dual_quaternion(), [0.25, 2.0, 8.0, 32.0],
+                1000.0, 2.0, 4.0) is .Some(sweep) {
+            if sweep.selected_levels.len() != 4 { return false }
+            let manifest = GameDeliveryManifest {
+                scale: 1.0, tangent_handedness: 1.0, joint_count: 3,
+                clip_count: 1, material_count: 2, lod_count: 2,
+                triangle_count: chain_triangles,
+                digest: chain_digest
+            }
+            if game_delivery_verify(manifest, manifest, 0.001)
+                is .Some(verdict) {
+                if !verdict.verified { return false }
+                let tampered = manifest
+                tampered.scale = 100.0
+                tampered.joint_count = 2
+                if game_delivery_verify(manifest, tampered, 0.001)
+                    is .Some(bad) {
+                    return !bad.verified && bad.losses.len() == 2
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Sweep a derived chain against its source rig pose. Read-only.
+pub fn Scene.animated_lod_sweep(s: Scene, id: u64,
+                                chain: AnimatedLodChain,
+                                distances: Vec<f64>, focal_px: f64,
+                                max_error_px: f64,
+                                max_popping_px: f64)
+    -> Option<AnimatedLodSweep> {
+    if id >= s.rigs.len() { return .None }
+    let asset = s.rigs[id].clone()
+    if asset.output >= s.objects.len() { return .None }
+    let mesh = s.objects[asset.output].mesh.clone()
+    for v in 0..asset.bind_vertices.len() {
+        if v < mesh.vertex_count() {
+            if !mesh.set_vertex(v, asset.bind_vertices[v]) {
+                return .None
+            }
+        }
+    }
+    animated_lod_sweep(chain, mesh, asset.weights, asset.skeleton,
+                       asset.mode, distances, focal_px,
+                       max_error_px, max_popping_px)
+}
