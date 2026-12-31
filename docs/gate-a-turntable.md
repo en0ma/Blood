@@ -69,7 +69,15 @@ it into the reference run.
    preview restores baseline AOVs while the mainline stays
    defective; a racing branch commit conflicts (`-32006`) after
    the repair commits (revision 24). Unrelated IDs are unchanged.
-6. **Undo/redo/stale.** Undo restores the defect, redo restores the
+6. **File/atomic/downstream (process 3).** Document written to a
+   file, `project.inspect_file` + fresh-process `project.open_file`,
+   `project.save_file` round-trip; truncated/corrupt file rejects
+   without mutating revision or scene; invalid `transaction.batch`
+   (valid then invalid entry) rejects atomically with no partial
+   apply; source material reassignment + `mograph.evaluate`
+   propagates to linked instances (material AOVs move), unrelated
+   ground unchanged, double undo restores baseline materials.
+7. **Undo/redo/stale.** Undo restores the defect, redo restores the
    repair, revisions monotonic (24 → 26). A stale-revision write
    rejects `-32001` without mutation. Final AOVs and PNG are
    byte-identical to baseline.
@@ -88,7 +96,7 @@ they are recorded actuals, not budgets or p95 claims.
 | Reopen → generation race → defect → branch repair → commit → undo/redo → final render | 30 | ~509 ms |
 | Whole fixture | 60 | ~0.77 s |
 
-Deterministic counters asserted exactly: 66 harness assertions,
+Deterministic counters asserted exactly: 88 harness assertions,
 object/material pixel counts above, document 8,311 bytes, PNG
 9,332 bytes, revision trail 16 → 18 → 20 (save) → 22 (defect) →
 23 (branch) → 24 (commit) → 26 (redo). Render/observe dominate
@@ -110,7 +118,6 @@ Not closed by this fixture: no #172 acceptance checkbox (six
 domains, independent review and the gap audit remain), and no
 #169 checkbox (dedicated-hardware p95, 10k-instance preview and
 the Cinema 4D comparison remain). Known gaps: no independent or
-human visual quality review; documents travel as protocol text, so
-file-path save/open and interrupted-save handling are untested;
+human visual quality review; interrupted-save (kill mid-write) handling is untested;
 camera is a document setting, not a scene asset (M17); timings are
 shared-hardware medians of three runs, not raw-trial p95 data.
