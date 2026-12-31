@@ -15,8 +15,8 @@ build/refit counters, and the dominant cost term
 
 At defaults the environment term dominates: 32 hemisphere
 occlusion rays plus one reflection ray per hit is ~90% of the
-ray budget. Draft settings (`env_samples` 4, no reflections)
-move that term down ~7x; adaptive sampling cuts primary samples
+ray budget. Draft settings (`env_samples` 2, no reflections, denoise on)
+move that term down ~11x; adaptive sampling cuts primary samples
 where variance is low. Face count drives acceleration build and
 traversal, which is why caching matters below.
 

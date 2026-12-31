@@ -18,8 +18,14 @@ namespace spatial
 // - profile: measured BVH traversal (bounds/object tests per
 //   primary ray on a camera grid) plus the analytic ray budget,
 //   so an agent can predict cost before committing to 1080p.
+// Q1 (blood-render-speed/2): draft env quadrature 4 -> 2 rays,
+// guided denoise on by default in draft (1-sample grain was the
+// visible defect), denoise-only renders no longer double-render
+// through the adaptive path, alpha occlusion is any-hit, and
+// execution reporting states CPU/sequential honestly (no GPU
+// backend, no thread primitive in this build).
 
-pub fn render_speed_version() -> str { "blood-render-speed/1" }
+pub fn render_speed_version() -> str { "blood-render-speed/2" }
 
 @derive(Copy)
 pub struct AdaptiveRenderReport {
@@ -294,14 +300,17 @@ pub struct DraftReport {
     pub source_rays: u64
     pub draft_rays: u64
     pub saved_fraction: f64
+    pub env_samples: u64
+    pub denoised: bool
+    pub denoise_mean_abs_change: f64
 }
 
 /// Draft transform of any render settings: same scene, camera,
 /// sky, exposure and display, scaled so the long edge is at most
 /// max_dimension (default agent iteration size 384), 1 sample,
-/// no mirror reflections, 4-ray environment quadrature. This is
+/// no mirror reflections, 2-ray environment quadrature. This is
 /// the fast iteration path: a 768x432x4 production frame becomes
-/// 384x216x1 with ~8x fewer environment rays per pixel, so agents
+/// 384x216x1 with 16x fewer environment rays per pixel, so agents
 /// can do dozens of look iterations before one final render.
 /// Aspect preserved; never upscales. max_dimension 0 = 384.
 pub fn RenderSettings.draft(s: RenderSettings, max_dimension: u64) -> RenderSettings {
@@ -314,7 +323,7 @@ pub fn RenderSettings.draft(s: RenderSettings, max_dimension: u64) -> RenderSett
     }
     out.samples = 1
     out.reflections = false
-    out.env_samples = 4
+    out.env_samples = 2
     out
 }
 
@@ -333,6 +342,13 @@ pub fn Scene.render_draft(s: Scene, camera: RenderCamera, lights: Vec<RenderLigh
     let draft = settings.draft(max_dimension)
     if !draft.valid() { return .None }
     let image = s.render_image(camera, lights.clone(), draft) ?? return .None
+    // Denoise by default (Q1): a 1-sample draft is grain-first;
+    // guided denoise costs one bilateral pass, no extra rays.
+    let denoise_change = 0.0
+    if image.clone().denoise_guided(1, 0.75) is .Some(result) {
+        image = result.0
+        denoise_change = result.1
+    } else { return .None }
     let active = render_active_lights(s, lights).len()
     let source_rays = draft_ray_estimate(settings, active)
     let draft_rays = draft_ray_estimate(draft, active)
@@ -345,11 +361,47 @@ pub fn Scene.render_draft(s: Scene, camera: RenderCamera, lights: Vec<RenderLigh
         scale: draft_long.to_f64() / long.to_f64()
         source_rays: source_rays, draft_rays: draft_rays
         saved_fraction: 1.0 - draft_rays.to_f64() / source_rays.to_f64()
+        env_samples: draft.env_samples
+        denoised: true
+        denoise_mean_abs_change: denoise_change
     }))
 }
 
+/// Honest execution report (Q1): what actually ran a render.
+/// This build has no GPU backend and Blood has no thread
+/// primitive, so tiles execute sequentially on one CPU worker;
+/// reporting that plainly beats implying parallel/GPU speed
+/// the frame did not get. Derived from host_render_devices so
+/// a future enumerated GPU changes the answer in one place.
+@derive(Copy)
+pub struct RenderExecution {
+    /// backend_kind_* code of the selected device.
+    pub backend_kind: u64
+    pub gpu_available: bool
+    pub parallel_tiles: bool
+    pub workers: u64
+}
+
+pub fn render_execution() -> RenderExecution {
+    let negotiation = negotiate_backend(host_render_devices(),
+        BackendRequest.default(1, 1))
+    RenderExecution {
+        backend_kind: negotiation.selected_kind
+        gpu_available: negotiation.gpu_available
+        parallel_tiles: false
+        workers: 1
+    }
+}
+
+pub fn render_execution_backend_name(kind: u64) -> str {
+    if kind == backend_kind_cpu_accelerated() { return "cpu-accelerated-tlas" }
+    if kind == backend_kind_cpu_reference() { return "cpu-reference" }
+    if kind == backend_kind_gpu() { return "gpu" }
+    "none"
+}
+
 pub fn render_speed_smoke() -> bool {
-    if render_speed_version() != "blood-render-speed/1" { return false }
+    if render_speed_version() != "blood-render-speed/2" { return false }
     let s = Scene.new()
     let settings = RenderSettings.default(16, 12)
     settings.samples = 8
@@ -361,10 +413,14 @@ pub fn render_speed_smoke() -> bool {
     let big = RenderSettings.default(768, 432)
     big.samples = 4
     let d = big.draft(384)
-    if d.width != 384 || d.height != 216 || d.samples != 1 || d.env_samples != 4 || d.reflections { return false }
+    if d.width != 384 || d.height != 216 || d.samples != 1 || d.env_samples != 2 || d.reflections { return false }
     if s.render_draft(camera, [], big, 384) is .Some(result) {
         if result.0.width != 384 || result.1.saved_fraction < 0.9 { return false }
+        if !result.1.denoised || result.1.env_samples != 2 { return false }
     } else { return false }
+    let execution = render_execution()
+    if execution.gpu_available || execution.parallel_tiles || execution.workers != 1 { return false }
+    if render_execution_backend_name(execution.backend_kind) != "cpu-accelerated-tlas" { return false }
     if s.render_image_adaptive(camera, [], settings, 2, 0.05, 1, 0.5) is .Some(result) {
         if result.1.samples_used > result.1.samples_fixed { return false }
         if !result.1.denoised { return false }

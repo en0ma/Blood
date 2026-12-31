@@ -65,7 +65,7 @@ claimed here; no acceptance checkbox closes on this slice.
 
 
 
-## R8 CPU render speed (blood-render-speed/1)
+## R8/Q1 CPU render speed (blood-render-speed/2)
 
 Profile first: per spatial sample the still renderer traces 1
 primary ray, shadow rays per light, 32 hemisphere occlusion
@@ -97,8 +97,13 @@ dominates, so R8 cuts sample count, not shading quality:
   `draft_max_dimension` 16..1024 default 384; native
   `RenderSettings.draft` / `Scene.render_draft`): same scene,
   camera, sky and display scaled to the long-edge cap, 1 sample,
-  no mirror reflections, 4-ray environment quadrature
-  (`env_samples` 4|8|16|32 on `RenderSettings`, default 32).
+  no mirror reflections, 2-ray environment quadrature
+  (`env_samples` 1|2|4|8|16|32 on `RenderSettings` and as a
+  `render.image` param, default 32; explicit value wins over
+  draft), guided denoise on by default (`denoise:false` opts
+  out). Denoise-only renders post-process the single render
+  instead of double-rendering through the adaptive path, and
+  combine with tiles/LOD.
   A 768x432x4 frame becomes 384x216x1 with >90% fewer analytic
   rays; `DraftReport` reports source/draft size, scale and ray
   saving. This is the agent look-iteration path: dozens of draft
@@ -106,5 +111,14 @@ dominates, so R8 cuts sample count, not shading quality:
   end. Draft never upscales and preserves aspect/exposure/seed.
 
 No GPU backend is claimed; `gpu_available` stays false until a
-real backend lands. Remaining: adaptive on GI/temporal/physical
-paths, dedicated-hardware p95, L6 visual review.
+real backend lands. Every `render.image` result now reports
+`execution_backend`, `gpu_available`, `parallel_tiles` and
+`render_workers` (Q1): CPU accelerated TLAS, sequential tiles,
+one worker — honest reporting, not implied parallelism.
+Alpha-cutout occlusion (shadow and environment) is any-hit
+traversal that early-exits on the first visible blocker and
+lets environment fill through spray-card holes; previously
+shadow rays paid nearest-hit tracing with up to 64 advancing
+retraces and environment rays ignored cutouts entirely.
+Remaining: adaptive on GI/temporal/physical paths, real
+parallel/GPU execution, dedicated-hardware p95, L6 review.
