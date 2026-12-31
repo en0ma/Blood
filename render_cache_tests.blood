@@ -1,0 +1,144 @@
+namespace spatial
+
+// P5 render speed: hotpath profile, cached hierarchy reuse,
+// tile assembly identity, LOD renderer, sky cache key.
+
+fn rc_scene() -> Scene {
+    let s = Scene.new()
+    let created = protocol_dispatch(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[2,2,2],"origin":[0,0,-5]}}"#)
+    assert created.contains("\"object\":0")
+    s
+}
+
+fn rc_camera() -> RenderCamera {
+    RenderCamera.perspective(Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: -1.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 36.0, 36.0, 0.1, 100.0)
+}
+
+fn rc_settings(width: u64, height: u64) -> RenderSettings {
+    let settings = RenderSettings.default(width, height)
+    settings.seed = 7
+    settings
+}
+
+fn rc_lights() -> Vec<RenderLight> {
+    [RenderLight.directional(Vec3 { x: 0.3, y: 0.4, z: 1.0 }, Vec3 { x: 1.0, y: 1.0, z: 1.0 }, 7.5)]
+}
+
+test "hotpath profile names environment dominant at defaults" {
+    let s = rc_scene()
+    let profile = s.render_hotpath(rc_camera(), rc_lights(), rc_settings(64, 48)) ?? assert false
+    assert profile.objects == 1 && profile.visible_objects == 1
+    assert profile.geometry_owners == 1
+    assert profile.evaluated_faces == 12
+    assert profile.primary_rays == 64 * 48
+    assert profile.environment_rays == profile.primary_rays * 33
+    assert profile.total_rays == profile.primary_rays + profile.shadow_rays
+        + profile.environment_rays + profile.reflection_rays
+    assert profile.environment_share > 0.85
+    assert profile.dominant == 0
+    assert render_hotpath_dominant_name(profile.dominant) == "environment"
+    // Draft settings move the dominant term off environment.
+    let draft = rc_settings(64, 48).draft(384)
+    let draft_profile = s.render_hotpath(rc_camera(), rc_lights(), draft) ?? assert false
+    assert draft_profile.environment_rays == draft_profile.primary_rays * 5
+    assert draft_profile.environment_share < profile.environment_share
+    // Invalid inputs reject.
+    let bad = rc_settings(0, 48)
+    assert s.render_hotpath(rc_camera(), rc_lights(), bad).is_none()
+}
+
+test "cached hierarchy builds once and refits placements" {
+    let s = rc_scene()
+    assert s.object_hierarchy_builds() == 0
+    let first = s.render_image(rc_camera(), rc_lights(), rc_settings(32, 24)) ?? assert false
+    // render_image on a value copy cannot persist its cache; the
+    // prepared scene is the session contract.
+    let prepared = s.clone()
+    assert prepared.prepare_object_hierarchy()
+    assert prepared.object_hierarchy_builds() == 1
+    let a = prepared.render_image(rc_camera(), rc_lights(), rc_settings(32, 24)) ?? assert false
+    let b = prepared.render_image(rc_camera(), rc_lights(), rc_settings(32, 24)) ?? assert false
+    assert a.stats().mean_rgb.x == b.stats().mean_rgb.x
+    assert a.stats().mean_rgb.x == first.stats().mean_rgb.x
+    assert prepared.prepare_object_hierarchy()
+    assert prepared.object_hierarchy_builds() == 1
+    // Placement edit refits instead of rebuilding.
+    let moved = protocol_dispatch(mut prepared, r#"{"jsonrpc":"2.0","id":2,"method":"object.set_transform","params":{"expected_revision":1,"object":0,"transform":{"x":[1,0,0],"y":[0,1,0],"z":[0,0,1],"origin":[0.5,0,-5]}}}"#)
+    assert !moved.contains("\"error\"")
+    assert prepared.prepare_object_hierarchy()
+    assert prepared.object_hierarchy_builds() == 1
+    assert prepared.object_hierarchy_refits() >= 1
+    let c = prepared.render_image(rc_camera(), rc_lights(), rc_settings(32, 24)) ?? assert false
+    assert c.stats().valid_pixels > 0
+}
+
+test "tiled render byte identical to one shot" {
+    let s = rc_scene()
+    let settings = rc_settings(40, 30)
+    settings.samples = 2
+    let one = s.render_image(rc_camera(), rc_lights(), settings) ?? assert false
+    for tiles in [1u64, 2, 3, 7, 30] {
+        let tiled = s.render_tiled(rc_camera(), rc_lights(), settings, tiles) ?? assert false
+        assert tiled.width == one.width && tiled.height == one.height
+        assert tiled.pixels.len() == one.pixels.len()
+        for i in 0..one.pixels.len() {
+            assert tiled.pixels[i].rgb.x == one.pixels[i].rgb.x
+            assert tiled.pixels[i].rgb.y == one.pixels[i].rgb.y
+            assert tiled.pixels[i].rgb.z == one.pixels[i].rgb.z
+            assert tiled.coverage[i] == one.coverage[i]
+        }
+    }
+    assert s.render_tiled(rc_camera(), rc_lights(), settings, 0).is_none()
+    assert s.render_tiled(rc_camera(), rc_lights(), settings, 31).is_none()
+    let plan = render_tile_plan(settings, 1, 4)
+    assert plan.len() == 4
+    let rays: u64 = 0
+    for i in 0..plan.len() { rays += plan[i].rays }
+    let profile = s.render_hotpath(rc_camera(), rc_lights(), settings) ?? assert false
+    assert rays == profile.total_rays
+}
+
+test "lod render culls distant and preserves authored scene" {
+    let s = rc_scene()
+    // Tiny distant box: projected diameter below proxy threshold.
+    let far = protocol_dispatch(mut s, r#"{"jsonrpc":"2.0","id":2,"method":"object.create_box","params":{"expected_revision":1,"size":[0.05,0.05,0.05],"origin":[2,1,-40]}}"#)
+    assert !far.contains("\"error\"")
+    let revision = s.revision()
+    let result = s.render_lod(rc_camera(), rc_lights(), rc_settings(64, 48), LodPolicy.default()) ?? assert false
+    assert result.1.culled >= 1
+    assert result.1.faces_after < result.1.faces_before
+    assert result.1.saved_fraction > 0.0
+    assert s.revision() == revision
+    assert s.visible(1)
+    assert result.0.stats().valid_pixels > 0
+    // Invalid policy rejects.
+    let bad = LodPolicy { full_px: 1.0, reduced_px: 2.0, proxy_px: 3.0 }
+    assert s.render_lod(rc_camera(), rc_lights(), rc_settings(16, 12), bad).is_none()
+}
+
+test "sky cache key exact match only" {
+    let sky = SunSky.golden_hour()
+    let a = sky_cache_key(sky, 256, 128)
+    assert a == sky_cache_key(SunSky.golden_hour(), 256, 128)
+    assert a != sky_cache_key(sky, 128, 128)
+    let moved = sky
+    moved.azimuth_deg += 1.0
+    assert a != sky_cache_key(moved, 256, 128)
+    assert a != sky_cache_key(SunSky.day(), 256, 128)
+}
+
+test "protocol lod tiles and hierarchy counters" {
+    let s = rc_scene()
+    let first = protocol_dispatch(mut s, r#"{"jsonrpc":"2.0","id":2,"method":"render.image","params":{"width":32,"height":24,"tiles":3}}"#)
+    assert !first.contains("\"error\"")
+    assert first.contains("\"render_cache_format\":\"blood-render-cache/1\"")
+    assert first.contains("\"hierarchy_builds\":1")
+    let second = protocol_dispatch(mut s, r#"{"jsonrpc":"2.0","id":3,"method":"render.image","params":{"width":32,"height":24,"lod":true}}"#)
+    assert !second.contains("\"error\"")
+    // Session cache persists: second render reuses, no rebuild.
+    assert second.contains("\"hierarchy_builds\":1")
+    let bad_tiles = protocol_dispatch(mut s, r#"{"jsonrpc":"2.0","id":4,"method":"render.image","params":{"width":32,"height":24,"tiles":25}}"#)
+    assert bad_tiles.contains("\"error\"")
+    let bad_combo = protocol_dispatch(mut s, r#"{"jsonrpc":"2.0","id":5,"method":"render.image","params":{"width":32,"height":24,"lod":true,"gi_samples":4}}"#)
+    assert bad_combo.contains("\"error\"")
+}

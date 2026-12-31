@@ -6986,3 +6986,40 @@ class ImportCleanP4(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class RenderCacheP5(unittest.TestCase):
+    """P5: cached hierarchy reuse, tiles, LOD still path."""
+
+    def test_cache_tiles_lod_and_rejection(self):
+        def call(i, method, params):
+            return {"jsonrpc": "2.0", "id": i, "method": method,
+                    "params": params}
+        lines = [
+            call(1, "object.create_box",
+                 {"expected_revision": 0, "size": [2, 2, 2],
+                  "origin": [0, 0, -5]}),
+            call(2, "render.image",
+                 {"width": 32, "height": 24, "tiles": 3,
+                  "format": "ppm"}),
+            call(3, "render.image",
+                 {"width": 32, "height": 24, "lod": True,
+                  "format": "ppm"}),
+            call(4, "render.image",
+                 {"width": 32, "height": 24, "tiles": 25}),
+            call(5, "render.image",
+                 {"width": 32, "height": 24, "lod": True,
+                  "gi_samples": 4}),
+        ]
+        proc = run_engine(["serve"],
+                          "\n".join(json.dumps(l) for l in lines) + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(l) for l in proc.stdout.splitlines()]
+        first = out[1]["result"]
+        self.assertEqual(first["render_cache_format"],
+                         "blood-render-cache/1")
+        self.assertEqual(first["hierarchy_builds"], 1)
+        # Session cache persists: second render reuses acceleration.
+        self.assertEqual(out[2]["result"]["hierarchy_builds"], 1)
+        self.assertIn("error", out[3])
+        self.assertIn("error", out[4])
