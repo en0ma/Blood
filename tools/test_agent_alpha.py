@@ -7307,5 +7307,23 @@ class MaterialsQ2(unittest.TestCase):
         self.assertEqual(out[2]["result"]["detail"]["kind"],"asphalt")
 
 
+class HeroDetailQ3(unittest.TestCase):
+    """Q3 hero detail: face/groom/cloth/bike construction in assembly."""
+    def test_hero_detail_assembly(self):
+        def call(i,m,params): return {"jsonrpc":"2.0","id":i,"method":m,"params":params}
+        lines=[
+         call(1,"interaction.posed",{"frame":12}),
+         call(2,"interaction.assemble",{"expected_revision":0,"frame":12}),
+         call(3,"protocol.discover",{"limit":512}),
+        ]
+        proc=run_engine(["serve"],"\n".join(json.dumps(l) for l in lines)+"\n")
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        out=[json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertIn("result",out[0])
+        self.assertIn("result",out[1])
+        self.assertGreater(out[1]["result"]["faces"],20000)
+        self.assertEqual(out[2]["result"]["total"],395)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
