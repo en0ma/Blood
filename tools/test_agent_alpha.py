@@ -7374,5 +7374,29 @@ class RenderSpeedQ1(unittest.TestCase):
         self.assertIn("error",out[4])
         self.assertTrue(out[5]["result"]["denoised"])
 
+class GateCScale(unittest.TestCase):
+    """Gate C scale/HDR consumer fixture (#169/#170)."""
+    def test_gate_c_scale_fixture(self):
+        proc = subprocess.run(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "gate_c_scale.py"),
+             "--engine", ENGINE, "--reps", "3", "--clones", "1000",
+             "--json"],
+            capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["schema"], "gate-c-scale/1")
+        self.assertEqual(data["status"], "pass")
+        self.assertGreater(data["assertions"], 10)
+        self.assertEqual(data["scale"]["clones"], 1000)
+        for budget in ("warm_edit", "preview_512"):
+            entry = data["budgets"][budget]
+            self.assertEqual(entry["samples"], 3)
+            self.assertFalse(entry["protocol_grade"])
+            self.assertGreater(entry["p95_ms"], 0)
+        self.assertGreater(data["hdr"]["max_component"], 1.0)
+        self.assertGreater(data["exr"]["max_component"], 1.0)
+        self.assertEqual(data["sequence"]["distinct_digests"], 8)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
