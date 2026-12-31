@@ -2279,9 +2279,16 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("frame_count", "integer", false, "Frames defects reference 1..1024 (default 1)")
             param("limit", "integer", false, "Ranked cap 1..256 (default 32)")
         ])
-        spec("observe.witnesses", false, "Visibility witnesses for one subject (M11 #114): occluded pixels attributed to the objects provably in front, each with pixel count, fractions, depth range and a witness pixel with occluder/subject depths and gap; ambiguous coverage counted, never attributed. Bounded occluder list, exact totals, bound observation identity. Plain camera only", [
+        spec("observe.witnesses", false, "Visibility witnesses for one subject or a bounded animation sweep (M11 #114): occluded pixels attributed to the objects provably in front, each with pixel count, fractions, depth range and a witness pixel with occluder/subject depths and gap; ambiguous coverage counted, never attributed. Bounded occluder list, exact totals, bound observation identity. Plain camera only", [
             revision_param(false)
-            param("object", "integer", true, "Subject object ID")
+            param("object", "integer", false, "Single subject ID (legacy still mode)")
+            param("objects", "array", false, "Sweep subject IDs, 1..16")
+            param("animation", "integer", false, "Animation ID for sweep")
+            param("start_frame", "integer", false, "First sweep frame (default 0)")
+            param("frame_count", "integer", false, "Sweep sample count 1..120")
+            param("fps_num", "integer", false, "Sweep frame rate numerator (default 24)")
+            param("fps_den", "integer", false, "Sweep frame rate denominator (default 1)")
+            param("min_visible_pixels", "integer", false, "Minimum visible center pixels (default 1)")
             param("width", "integer", false, "Image width 1..256 (default 64)")
             param("height", "integer", false, "Image height 1..256 (default 64)")
             param("samples", "integer", false, "Samples per pixel 1..16 (default 1)")
@@ -11537,7 +11544,108 @@ fn plain_render_request(s: Scene, params: Json, drop: Vec<str>) -> (Option<Rende
     (.None, .Some(invalid_params("params must be an object")))
 }
 
+fn execute_visibility_sweep(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if params.clone().field("object").is_some() || params.clone().field("frame").is_some() || params.clone().field("time_num").is_some() || params.clone().field("time_den").is_some() {
+        return (.None, .Some(invalid_params("sweep cannot mix still subject or time fields")))
+    }
+    let subjects = params.clone().field("objects") ?? return (.None, .Some(invalid_params("objects required")))
+    let ids = subjects.as_array() ?? return (.None, .Some(invalid_params("objects must be an array")))
+    if ids.len() == 0 || ids.len() > 16 { return (.None, .Some(invalid_params("objects length must be 1..16"))) }
+    let animation = required_animation(s, params.clone()) ?? return (.None, .Some(invalid_params("animation must exist")))
+    let first = anim2_param_u64(params.clone(), "start_frame") ?? 0
+    let count = anim2_param_u64(params.clone(), "frame_count") ?? 1
+    let fps = anim2_param_u64(params.clone(), "fps_num") ?? 24
+    let den = anim2_param_u64(params.clone(), "fps_den") ?? 1
+    let minimum = anim2_param_u64(params.clone(), "min_visible_pixels") ?? 1
+    for key in ["start_frame", "frame_count", "fps_num", "fps_den", "min_visible_pixels"] {
+        if params.clone().field(key).is_some() && anim2_param_u64(params.clone(), key).is_none() {
+            return (.None, .Some(invalid_params("sweep numeric fields must be non-negative integers")))
+        }
+    }
+    if count == 0 || count > 120 || first > 1000000 || fps == 0 || fps > 100000 || den == 0 || den > 100000 || minimum == 0 {
+        return (.None, .Some(invalid_params("invalid sweep bounds")))
+    }
+    let base = strip_params(params.clone(), ["objects", "animation", "start_frame", "frame_count", "fps_num", "fps_den", "min_visible_pixels", "expected_revision"]) ?? return (.None, .Some(invalid_params("invalid sweep params")))
+    if revision_guard(s, params, false) is .Some(e) { return (.None, .Some(e)) }
+    let decoded = plain_render_request(s, base.clone(), ["limit"])
+    if decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
+    let request = decoded.0 ?? return (.None, .Some(invalid_params("invalid sweep camera")))
+    if request.settings.width * request.settings.height * request.settings.samples * count * ids.len() > 33554432 {
+        return (.None, .Some(invalid_params("sweep pixel budget exceeded")))
+    }
+    let results: Vec<Json> = []
+    for i in 0..ids.len() {
+        let id = ids[i].clone().as_u64() ?? return (.None, .Some(invalid_params("subject must be an integer")))
+        if id >= s.object_count() { return (.None, .Some(invalid_params("unknown subject"))) }
+        for j in 0..i {
+            if ids[j].clone().as_u64() == .Some(id) { return (.None, .Some(invalid_params("duplicate subject"))) }
+        }
+        let intervals: Vec<Json> = []
+        let active = false
+        let begin = first
+        let worst = first
+        let worst_pixels: u64 = 0
+        let evidence = Json.Null
+        let failed: u64 = 0
+        for offset in 0..count {
+            let frame = first + offset
+            let staged = s.clone()
+            let time = (frame * den).to_f64() / fps.to_f64()
+            if !staged.evaluate_animation(staged.revision(), animation, time) {
+                return (.None, .Some(rejected("sweep animation evaluation failed")))
+            }
+            let fields: Vec<JsonField> = []
+            if base.clone() is Json.Object(existing) {
+                for field in existing { fields.push(field) }
+            }
+            fields.push(JsonField { key: "object", value: json_number(id) })
+            fields.push(JsonField { key: "frame", value: json_number(frame) })
+            fields.push(JsonField { key: "time_num", value: json_number(frame * den) })
+            fields.push(JsonField { key: "time_den", value: json_number(fps) })
+            let outcome = execute_observe_witnesses(staged, Json.Object(fields))
+            if outcome.clone().1 is .Some(e) { return (.None, .Some(e)) }
+            let report = outcome.0 ?? return (.None, .Some(rejected("missing sweep report")))
+            let pixels = anim2_param_u64(report.clone(), "visible_pixels") ?? 0
+            if pixels < minimum {
+                failed += 1
+                if !active || pixels < worst_pixels {
+                    worst = frame
+                    worst_pixels = pixels
+                    evidence = report
+                }
+                if !active { begin = frame
+                    active = true }
+            }
+            if active && (pixels >= minimum || offset + 1 == count) {
+                let last = frame
+                if pixels >= minimum { last = frame - 1 }
+                intervals.push(Json.Object([
+                    JsonField { key: "start_frame", value: json_number(begin) }
+                    JsonField { key: "end_frame", value: json_number(last) }
+                    JsonField { key: "worst_frame", value: json_number(worst) }
+                    JsonField { key: "evidence", value: evidence.clone() }
+                ]))
+                active = false
+            }
+        }
+        results.push(Json.Object([
+            JsonField { key: "object", value: json_number(id) }
+            JsonField { key: "failed_samples", value: json_number(failed) }
+            JsonField { key: "failed_intervals", value: Json.Array(intervals) }
+        ]))
+    }
+    (.Some(result_with_revision(s, [
+        JsonField { key: "schema", value: Json.Text("blood-visibility-sweep/1") }
+        JsonField { key: "start_frame", value: json_number(first) }
+        JsonField { key: "frame_count", value: json_number(count) }
+        JsonField { key: "fps_num", value: json_number(fps) }
+        JsonField { key: "fps_den", value: json_number(den) }
+        JsonField { key: "subjects", value: Json.Array(results) }
+    ])), .None)
+}
+
 fn execute_observe_witnesses(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
+    if params.clone().field("objects").is_some() { return execute_visibility_sweep(s, params) }
     let object: Option<u64> = .None
     if params.clone().field("object") is .Some(v) {
         if v.as_u64() is .Some(n) { object = .Some(n) }
