@@ -122,3 +122,15 @@ shadow rays paid nearest-hit tracing with up to 64 advancing
 retraces and environment rays ignored cutouts entirely.
 Remaining: adaptive on GI/temporal/physical paths, real
 parallel/GPU execution, dedicated-hardware p95, L6 review.
+
+
+## GPU depth plans (blood-gpu-depth/1)
+
+`Scene.gpu_upload_plan` sizes a real backend upload from the
+evaluated scene (declared layout: vertex 32B, index 12B/triangle,
+instance 64B, material slot 128B, framebuffer 16B/pixel) and
+reports device fit — `gpu_available` stays false, nothing executes.
+`gpu_dispatch_plan` tiles a frame into workgroups with wasted-thread
+accounting. `gpu_parity_verdict` judges a candidate frame against
+the CPU reference at a caller-declared tolerance (identity exact).
+These are the contracts a backend must meet; no GPU is claimed.
