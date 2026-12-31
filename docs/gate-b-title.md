@@ -122,3 +122,25 @@ Still open before Gate B/#172/#168 can close:
   rendering cost, dedicated-hardware p95 budgets.
 - Per-glyph wording edits do not reflow neighbours (advance
   changes stay local to the edited glyph object).
+
+## Deliverable + sequence review QA
+
+`tools/gate_b_deliverable.py` produces the reviewable artifact:
+full 120-frame manifest, per-frame QA review of all 120 frames,
+12 rendered review frames tiled into a contact sheet, a final
+frame, and an unseen-brief repeat (title reworded BLOOD -> LOVA
+through generic ops) reviewed the same way. Evidence JSON
+records manifest digests, QA counts and flagged frames beside
+the pictures.
+
+Native `sequence_review.blood` (`blood-sequence-review/1`) is
+the general form: agent-declared thresholds over any
+`FrameManifest` sequence flag blank/low-coverage frames, luma
+flicker jumps, coverage collapses, object-presence drops (a
+glyph vanishing mid-title) and clipped mean luma, with worst
+flicker frame and coverage range. No beauty score, nothing
+auto-fixed; intentional flashes/cuts declare wider thresholds.
+The deliverable tool mirrors the native default thresholds over
+protocol manifest entries. Human visual review of the contact
+sheet remains the Gate B acceptance gate -- QA numbers prove
+no blank/vanishing frames, not title quality.

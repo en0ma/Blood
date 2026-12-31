@@ -7383,6 +7383,30 @@ class PostQ4(unittest.TestCase):
 
 
 
+class GateBDeliverable(unittest.TestCase):
+    """Gate B 5s title deliverable: 120-frame review + sheet."""
+    def test_deliverable_review_and_sheet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", "gate_b_deliverable.py"),
+                 "--engine", ENGINE, "--out", tmp, "--json"],
+                capture_output=True, text=True, timeout=300)
+            self.assertEqual(proc.returncode, 0,
+                             proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["schema"], "gate-b-deliverable/1")
+            self.assertEqual(data["frames"], 120)
+            self.assertEqual(data["duration_seconds"], 5.0)
+            self.assertEqual(data["review"]["frames_reviewed"], 120)
+            self.assertEqual(data["review"]["counts"]["blank"], 0)
+            self.assertEqual(
+                data["unseen_brief"]["review"]["frames_reviewed"], 120)
+            self.assertTrue(os.path.getsize(
+                os.path.join(tmp, "contact-sheet.ppm")) > 10000)
+            self.assertTrue(os.path.getsize(
+                os.path.join(tmp, "final-frame.png")) > 500)
+
 class RenderSpeedQ1(unittest.TestCase):
     """Q1 draft denoise default, env_samples, honest execution."""
     def test_draft_denoise_env_execution(self):
