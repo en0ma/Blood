@@ -44,9 +44,29 @@ unrecoverable.
 
 Measurement only: luma mean and p10/p50/p90, `contrast_span`
 (p90−p10), mean saturation, low/high clipping fractions, mean
-colour, `warm_ratio` (mean red / mean blue). Agents declare a
-value plan and warm/cool balance, then check it here instead of
-eyeballing.
+colour, `warm_ratio` (mean red / mean blue) and `warm_delta`
+(mean red − mean blue, signed: negative is a cool frame).
+Agents declare a value plan and warm/cool balance, then check
+it here instead of eyeballing. `render.image` also reports
+`display_warm_delta` / `display_warm_ratio` from
+`display_mean_rgb`, so a rendered frame's warmth is measured
+without decoding the PNG.
+
+## `grade.solve_warmth` — bible closure
+
+Measure → solve → apply → re-measure, instead of nudging
+temperature by eye. Given measured `colors` and a declared
+`target_warm_delta`, Blood bisects the exact temperature
+amount against final post-exposure warmth and solves exposure
+stops jointly to attain `target_mean_luma` (omit to preserve
+measured luma). Returns graded colours, `nodes` +
+`inverse_nodes`, before/after `warm_delta` / `warm_ratio` /
+mean luma, residuals, and `feasible`. Bounds
+(`max_temperature`, `max_exposure_stops`) clamp honestly:
+unreachable targets report `feasible=false` with the true
+residual, never a silently relaxed bible. This is the repair
+for a golden-hour frame that measured cool (warm_delta
+negative): declare the warm target, apply the returned nodes.
 
 ## Limits
 

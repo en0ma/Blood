@@ -85,6 +85,22 @@ range — detect → repair → re-render, with evidence JSON.
   `SunSky.glass_reflection(normal, view, roughness)` exposes
   the Fresnel sky term generally.
 
+## P6: warmth actually achieved
+
+Golden defaults rebalanced (sky fill 1.1 → 0.7, sun 1.0 →
+1.15): blue zenith fill was dominating shade/background, so
+frames measured cool (mean R−B negative) despite the preset.
+`SunSky.priors()` now reports `grey_warm_delta` (grey-card
+display R−B) with defect flag 32 when a golden sky's card is
+not warm. `SunSky.solve_warmth(target_warm_delta,
+target_grey)` closes the loop at lighting level: bisect
+`sky_scale` (blue fill) against grey-card warmth, then
+re-calibrate exposure EV so grey luminance returns to target
+— warmth without exposure drift, infeasible targets clamped
+with residuals. Pair with `grade.solve_warmth` (docs/grade.md)
+for frame-level closure against a declared bible, measured
+via `render.image` `display_warm_delta`.
+
 ## Limits
 
 Analytic sky, not measured HDRI capture; no volumetric clouds/
