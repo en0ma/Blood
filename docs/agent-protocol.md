@@ -371,6 +371,37 @@ protocol version 0.2:
   select; the live scene is never mutated. Automatic landmark
   detection from a reference image remains a later slice --
   correspondences are agent-supplied.
+- **Reference-guided rig sculpt**. Send `rig.sculpt_preview` a live
+  `rig`, bind `vertex`, brush `radius` in bind-space metres, per-axis
+  `max_delta` in metres, `max_edge_ratio` from 1 to 2 and 1–4 `views`.
+  Each view supplies a physical `camera` and the desired center pixel
+  `u,v` from the upper left. Set `width,height` explicitly when the frame
+  differs from 1920 × 1080. Limit components are nonnegative and no
+  larger than the radius. Zero locks that bind axis. Use a current rig
+  with a visible output, a matching source and no subdivision, displacement
+  or modifiers on those meshes. The limit is 100,000 bind vertices.
+  The brush floods connected unlocked vertices inside the rest-space
+  sphere. Influence is the square of one minus squared normalized
+  distance. The optional `protect` array pins additional vertex IDs.
+  Present values in the source's vertex-domain `aperture_rim` attribute
+  automatically pin the marked vertices, including zero-valued tags.
+
+  Blood probes the current pose's skinning response and searches for a
+  bounded bind-space offset that reduces total squared reprojection error
+  without worsening any view beyond numerical tolerance. It tries smaller
+  steps to avoid flipped faces, excessive stretching or compression relative
+  to the starting pose and movement outside the brush. An infeasible request
+  returns an error without changing the scene. The result gives the proposed
+  shape ID, affected count, bind delta, largest bidirectional edge ratio and
+  `errors_px` as [before, after] pairs in view order.
+
+  Pass the same inputs to `rig.sculpt_commit` with the preview's revision
+  as `expected_revision`. It recomputes and installs a single blend shape at
+  weight 1. Use `rig.blend_weight` to adjust its effect or `scene.undo`
+  immediately after the commit to remove it. Validate the animation and
+  inspect contacts separately. The operation checks the current pose only
+  and does not infer occlusion, prevent all self-intersections or solve
+  depth ambiguity. See the [Kite chin trial](trials/kite/sculpt.md).
 - **Multi-view outline fitting**. Use `camera.fit_outline` on a visible
   leaf mesh outside the rig. Pass `object`, an evaluated vertex index as
   `anchor`, and `max_scale_delta` as three local-axis bounds from 0 to 0.5.
