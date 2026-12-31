@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import subprocess
+import tempfile
 import sys
 import time
 
@@ -56,7 +57,7 @@ REQUIRED_OPS = {
     "inspect.defects", "render.image", "observe.buffers",
     "project.save", "project.inspect", "project.open",
     "branch.create", "branch.list", "branch.commit", "branch.discard",
-    "scene.undo", "scene.redo",
+    "scene.undo", "scene.redo", "transaction.batch", "mograph.evaluate",
 }
 
 
@@ -112,6 +113,15 @@ class Engine:
             if "branch" not in params:
                 self.revision = result["revision"]
         return result
+
+    def call_any_error(self, method, **params):
+        self.next_id += 1; self.ops += 1
+        req={"jsonrpc":"2.0","id":self.next_id,"method":method,"params":params}
+        self.proc.stdin.write(json.dumps(req)+"\n"); self.proc.stdin.flush()
+        resp=json.loads(self.proc.stdout.readline())
+        self.transcript.append({"method":method,"ms":0,"ok":"result" in resp,
+            "error_code":resp.get("error",{}).get("code")})
+        return resp
 
     def close(self):
         result = self.call("server.shutdown")
@@ -409,6 +419,80 @@ class Fixture:
         }
         return png
 
+
+    def file_and_atomic_trial(self, document, baseline_objects):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "gate-a.blood.json")
+            with open(path, "w") as fh:
+                fh.write(document)
+            engine = Engine(self.engine_path, self.transcript)
+            try:
+                inspected = engine.call("project.inspect_file", path=path)
+                self.check(inspected.get("objects") == 9,
+                           f"inspect_file {inspected}")
+                opened = engine.call("project.open_file", path=path,
+                                     expected_revision=0)
+                self.check(opened.get("objects") == 9, "open_file objects")
+                # save_file round-trip from live scene
+                path2 = os.path.join(tmp, "roundtrip.json")
+                saved = engine.call("project.save_file", path=path2)
+                self.check(saved.get("ok") is True, f"save_file {saved}")
+                self.check(os.path.getsize(path2) > 1000, "saved file size")
+                # Corrupted/truncated file rejects without mutation
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                bad = os.path.join(tmp, "corrupt.json")
+                with open(bad, "wb") as fh:
+                    fh.write(data[: len(data) // 2])
+                rev = engine.revision
+                resp = engine.call_any_error(
+                    "project.open_file", path=bad, expected_revision=rev)
+                self.check("error" in resp, f"corrupt open must reject {resp}")
+                self.check(engine.revision == rev, "corrupt open mutated revision")
+                described = engine.call("scene.describe")
+                self.check([o["object"] for o in described["objects"]]
+                           == list(range(9)), "corrupt open mutated scene")
+                # Invalid batch is atomic: first entry valid, second invalid
+                resp = engine.call_any_error(
+                    "transaction.batch", expected_revision=engine.revision,
+                    operations=[
+                        {"method": "object.set_visible",
+                         "params": {"object": 2, "visible": False}},
+                        {"method": "object.set_visible",
+                         "params": {"object": 999, "visible": False}}])
+                self.check("error" in resp, f"invalid batch must reject {resp}")
+                described = engine.call("scene.describe")
+                self.check(all(o["visible"] for o in described["objects"]),
+                           "invalid batch partially applied")
+                # Downstream: reassign source material, re-evaluate
+                # cloner, linked instances must follow; ground unchanged.
+                _, _, mats_before = self.observe(engine)
+                ground_before = engine.call("object.inspect", object=0)
+                engine.call("material.assign", guard=True, object=1,
+                            material=0)
+                engine.call("mograph.evaluate", guard=True, cloner=0, time=0)
+                _, _, mats_after = self.observe(engine)
+                self.check(mats_after[0] > mats_before[0],
+                           "linked instances did not follow source material")
+                self.check(mats_after[1] < mats_before[1],
+                           "source material pixels did not move downstream")
+                ground_after = engine.call("object.inspect", object=0)
+                self.check(ground_after["world"]["origin"]
+                           == ground_before["world"]["origin"],
+                           "unrelated ground moved")
+                engine.call("scene.undo", guard=True)
+                engine.call("scene.undo", guard=True)
+                _, _, mats_restored = self.observe(engine)
+                self.check(mats_restored == mats_before,
+                           "undo did not restore downstream materials")
+                self.evidence["file_atomic_downstream"] = {
+                    "file_bytes": len(data),
+                    "corrupt_error": resp.get("error", {}).get("code"),
+                    "downstream_instance": 3,
+                }
+            finally:
+                engine.close()
+
     def run(self):
         first = Engine(self.engine_path, self.transcript)
         try:
@@ -421,6 +505,8 @@ class Fixture:
             png = self.phase(
                 "reopen_branch_repair",
                 lambda: self.reopen_and_repair(second, document, *baseline))
+            self.phase("file_atomic_downstream",
+                       lambda: self.file_and_atomic_trial(document, baseline[0]))
         finally:
             self.phase("exit_process_2", second.close)
         return document, png
@@ -457,11 +543,15 @@ class Fixture:
                     "commit undo/redo, stale-write rejection",
                     "render + observation evidence byte-identical "
                     "before defect and after repair",
+                    "file-path save/inspect/open in fresh process, "
+                    "corrupt file rejects without mutation",
+                    "invalid transaction.batch atomic, downstream "
+                    "linked instance follows source edit + undo",
                 ],
                 "gaps": [
                     "no independent/human visual quality review",
-                    "no file-path save/open or interrupted-save test "
-                    "(documents travel as protocol text)",
+                    "interrupted-save (kill mid-write) not simulated; "
+                    "corrupt/truncated file rejection is tested",
                     "timings are shared-hardware measurements, not "
                     "dedicated-hardware p95 budgets",
                     "camera is a document setting, not a scene asset",

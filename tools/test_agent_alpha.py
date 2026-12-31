@@ -673,7 +673,8 @@ class CliModes(unittest.TestCase):
                 data = json.load(fh)
             self.assertEqual(data["schema"], "gate-a-turntable/1")
             self.assertEqual(data["status"], "pass")
-            self.assertGreater(data["assertions"], 50)
+            self.assertGreater(data["assertions"], 80)
+            self.assertIn("file_atomic_downstream", data["evidence"])
             self.assertEqual(data["evidence"]["object_ids"],
                              list(range(9)))
             self.assertEqual(data["evidence"]["defect"]["object"], 2)
@@ -681,7 +682,8 @@ class CliModes(unittest.TestCase):
                 data["evidence"]["baseline"]["png_sha256"],
                 data["evidence"]["final"]["png_sha256"])
             self.assertGreater(data["evidence"]["document"]["bytes"], 1000)
-            for phase in ("build", "save", "reopen_branch_repair"):
+            for phase in ("build", "save", "reopen_branch_repair",
+                          "file_atomic_downstream"):
                 self.assertIn(phase, data["phases"])
                 self.assertGreater(data["phases"][phase]["ops"], 0)
             with open(render, "rb") as fh:
