@@ -84,3 +84,4 @@ will not match a photograph of a specific sample. World-anchored detail is a fun
 it (evaluated local space, so deformation still moves it). Independent visual review (L6) remains
 open — rendered frames are evidence for that review, not a
 substitute.
+
