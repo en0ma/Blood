@@ -2,8 +2,10 @@
 
 Flat authored colours read as clay. This layer gives every material
 deterministic micro-structure — albedo variation, roughness variation
-and normal detail — evaluated in world space (triplanar where planar
-structure matters), so it needs no UVs and is identical in the still
+and normal detail — evaluated in world or object space (`anchor: "world"|"object"`;
+object-anchored detail travels with the object transform
+instead of sliding through world space), triplanar where planar
+structure matters, so it needs no UVs and is identical in the still
 renderer, GI, previews and `render.compare`. Implementation:
 `pbr_detail.blood`, tests: `pbr_detail_tests.blood`, feedback loop:
 `tools/pbr_detail_feedback.py`. Issues #419/#421.
@@ -40,7 +42,10 @@ save/reopen; different seeds never share a pattern.
 `detail` fields: `kind`, `scale` (micro features per metre, 1..20000;
 weave pitch is `1/scale` metres), `seed`, `albedo_amount`,
 `roughness_amount`, `normal_amount` (0..1; 0 disables that channel
-exactly). Omitted fields take the kind preset; on `material.update`
+exactly), `anchor` (`world` default, or `object`), plus mask
+shading `wear_amount`/`dirt_amount`/`panel_amount`,
+`panel_spacing`/`panel_width`, `height_lo`/`height_hi`
+(see field-detail.md). Omitted fields take the kind preset; on `material.update`
 omitted fields keep the current detail when the kind is unchanged,
 and `{"kind": "none"}` clears it. `material.inspect` reports the
 stored detail. Invalid kind/amounts reject with the scene unchanged.
@@ -72,10 +77,8 @@ evaluation stamp, so a detail edit dirties exactly its material.
 ## Limits
 
 Procedural micro-structure, not scanned texture: extreme close-ups
-will not match a photograph of a specific sample. Detail is a
-function of world position, so a moving object carries its pattern
-through world space rather than object space (correct for the
-assembled-at-origin rider and static sets; authored object-space
-anchoring is future work). Independent visual review (L6) remains
+will not match a photograph of a specific sample. World-anchored detail is a function of world position; author
+`anchor: "object"` so a moving object carries its pattern with
+it (evaluated local space, so deformation still moves it). Independent visual review (L6) remains
 open — rendered frames are evidence for that review, not a
 substitute.

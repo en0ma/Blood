@@ -7002,8 +7002,32 @@ class ImportCleanP4(unittest.TestCase):
         self.assertTrue({"import.inspect","import.clean"} <= names)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+class MaskShadingP2(unittest.TestCase):
+    """P2 mask shading + object anchor over the public protocol."""
+    def test_mask_detail_lifecycle(self):
+        def call(i,m,params): return {"jsonrpc":"2.0","id":i,"method":m,"params":params}
+        lines=[
+         call(1,"material.create",{"expected_revision":0,"base":[0.5,0.42,0.34],"roughness":0.6,"detail":{"kind":"concrete","seed":9,"anchor":"object","wear_amount":0.7,"dirt_amount":0.6,"panel_amount":0.8,"panel_spacing":0.4,"panel_width":0.03,"height_lo":0,"height_hi":3}}),
+         call(2,"material.inspect",{"material":0}),
+         call(3,"material.update",{"expected_revision":2,"material":0,"detail":{"kind":"concrete","wear_amount":0.2}}),
+         call(4,"material.create",{"expected_revision":4,"detail":{"kind":"paint","anchor":"uv"}}),
+         call(5,"protocol.discover",{"limit":512}),
+        ]
+        proc=run_engine(["serve"],"\n".join(json.dumps(l) for l in lines)+"\n")
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        out=[json.loads(l) for l in proc.stdout.splitlines()]
+        d=out[0]["result"]["detail"]
+        self.assertEqual(d["anchor"],"object")
+        self.assertEqual(d["wear_amount"],0.7)
+        self.assertEqual(d["panel_spacing"],0.4)
+        self.assertEqual(out[1]["result"]["detail"]["dirt_amount"],0.6)
+        upd=out[2]["result"]["detail"]
+        self.assertEqual(upd["anchor"],"object")
+        self.assertEqual(upd["wear_amount"],0.2)
+        self.assertEqual(upd["dirt_amount"],0.6)
+        self.assertIn("error",out[3])
+        self.assertEqual(out[4]["result"]["total"],391)
+
 
 
 class RenderCacheP5(unittest.TestCase):
@@ -7041,3 +7065,7 @@ class RenderCacheP5(unittest.TestCase):
         self.assertEqual(out[2]["result"]["hierarchy_builds"], 1)
         self.assertIn("error", out[3])
         self.assertIn("error", out[4])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
