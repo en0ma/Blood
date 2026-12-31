@@ -1,0 +1,236 @@
+namespace spatial
+
+// Extract outer boundaries in pixel-edge coordinates. The left margin
+// supplies a fresh linear RGB background estimate on every sampled row.
+fn region_view(input:Json) -> Option<OutlineView> {
+    if check_known_fields(input,["camera","width","height","png_base64","placement","rows","contrast"]).is_some() { return .None }
+    let placement = decode_vec3(intent_field(input,"placement")) ?? return .None
+    let rows = intent_field(input,"rows").as_u64() ?? return .None
+    let contrast = finite_number(intent_field(input,"contrast")) ?? return .None
+    if rows < 2 || rows > 16 || contrast <= 0.0 || contrast > 1.0 || placement.z <= 0.0 { return .None }
+    let raw = intent_field(input,"png_base64").as_text() ?? return .None
+    if raw.len() > 1048576 { return .None }
+    let bytes = base64_decode(raw) ?? return .None
+    let w = tex_be32(bytes,16) ?? return .None
+    let h = tex_be32(bytes,20) ?? return .None
+    if w < 3 || w > 2048 || h < rows || h > 2048 || w*h > 262144 { return .None }
+    let image = png_decode_any(bytes) ?? return .None
+    if image.0 != w || image.1 != h { return .None }
+    let samples:Vec<Json> = []
+    for i in 0..rows {
+        let y = (2*i+1)*h/(2*rows)
+        let left = w
+        let end:u64 = 0
+        for x in 1..w {
+            let diff = image.2[y*w+x].sub(image.2[y*w])
+            if diff.dot(diff) >= contrast*contrast {
+                if left == w { left = x }
+                end = x+1
+            }
+        }
+        if left == w || end == w { return .None }
+        let v = placement.y+(y.to_f64()+0.5)*placement.z
+        samples.push(Json.Array([Json.Text("left"),jn(placement.x+left.to_f64()*placement.z),jn(v)]))
+        samples.push(Json.Array([Json.Text("right"),jn(placement.x+end.to_f64()*placement.z),jn(v)]))
+    }
+    outline_view(Json.Object([jf("camera",intent_field(input,"camera")),jf("width",intent_field(input,"width")),jf("height",intent_field(input,"height")),jf("samples",Json.Array(move samples))]),0)
+}
+
+struct RegionHit {
+    seed: u64
+    error: f64
+    view: u64
+}
+struct RegionScore {
+    rms: Vec<f64>
+    hits: Vec<RegionHit>
+    worst: f64
+    peaks: Vec<Json>
+}
+
+// Recompute the winning edge after every edit. Even a protected or
+// unreachable crossing contributes to the score and stopping condition.
+fn region_score(mesh:Mesh,pose:Transform,views:Vec<OutlineView>,tol:f64) -> Option<RegionScore> {
+    let score = RegionScore { rms:[],hits:[],worst:0.0,peaks:[] }
+    for k in 0..views.len() {
+        let view = views[k]
+        let points:Vec<Vec3> = []
+        for i in 0..mesh.vertex_count() {
+            let p = mesh.vertex(i) ?? return .None
+            let q = view.camera.project(pose.point(p),view.width,view.height) ?? return .None
+            points.push(Vec3 { x:q.u,y:q.v,z:0.0 })
+        }
+        let sum:f64 = 0.0
+        let peak:f64 = -1.0
+        let witness = Json.Array([])
+        for sample in view.samples {
+            let sign:f64 = if sample.side == "left" { -1.0 } else { 1.0 }
+            let best = -1.0e15
+            let seed = points.len()
+            for i in 0..mesh.face_count() {
+                let f = mesh.face(i) ?? return .None
+                let ids = [f.a,f.b,f.c]
+                for j in 0..3 {
+                    let a = ids[j]
+                    let b = ids[(j+1)%3]
+                    let u = outline_cross(points[a],points[b],sample.v,true,sign,best)
+                    if u > best {
+                        best = u
+                        let da = (points[a].y-sample.v).abs()
+                        let db = (points[b].y-sample.v).abs()
+                        seed = if da < db || (da == db && sign*points[a].x > sign*points[b].x) { a } else { b }
+                    }
+                }
+            }
+            if seed == points.len() { return .None }
+            let error = sample.u-sign*best
+            if !ce_finite(error) { return .None }
+            if error.abs() > peak {
+                peak = error.abs()
+                witness = Json.Array([Json.Text(sample.side.clone()),jn(sample.v),jn(sample.u),jn(error),ju(seed)])
+            }
+            sum += error*error
+            score.worst = score.worst.max(error.abs())
+            if error.abs() > tol { score.hits.push(RegionHit { seed:seed,error:error,view:k }) }
+        }
+        score.peaks.push(move witness)
+        score.rms.push((sum/view.samples.len().to_f64()).sqrt())
+    }
+    .Some(move score)
+}
+
+// Per-axis responses at this pose include skinning. Normalize in units
+// of the permitted travel so a zero limit cleanly removes an axis.
+fn region_probe(a:RigAsset,mesh:Mesh,axis:Vec3) -> Option<Vec<Vec3>> {
+    let mask:Vec<f64> = []
+    for _ in a.bind_vertices { mask.push(1.0) }
+    let b = sculpt_asset(a,mask,axis)
+    let points = skin_points_character(b.bind_vertices,b.skeleton,b.weights,b.mode,b.shapes,b.shape_weights,b.muscles,b.pose_volumes) ?? return .None
+    for i in 0..points.len() {
+        let p = mesh.vertex(i) ?? return .None
+        points[i] = points[i].sub(p)
+    }
+    .Some(move points)
+}
+
+fn region_fit(mut s:Scene,params:Json,commit:bool,id:u64,locked:Vec<bool>,limits:Vec3,radius:f64,cap:f64) -> (Option<Json>,Option<ProtocolError>) {
+    let box = intent_field(params,"region")
+    if check_known_fields(box,["min","max","iterations","tolerance_px"]).is_some() { return cage_invalid("invalid region fields") }
+    let lo = decode_vec3(intent_field(box,"min")) ?? return cage_invalid("need region min")
+    let hi = decode_vec3(intent_field(box,"max")) ?? return cage_invalid("need region max")
+    let steps = intent_field(box,"iterations").as_u64() ?? return cage_invalid("need iterations")
+    let tol = finite_number(intent_field(box,"tolerance_px")) ?? return cage_invalid("need tolerance_px")
+    if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z || steps < 1 || steps > 6 || tol < 0.0 { return cage_invalid("invalid box, tolerance or iteration count") }
+    let a = s.rigs[id].clone()
+    let old = s.objects[a.output].mesh.clone()
+    let pose = s.world(a.output) ?? return cage_invalid("invalid pose")
+    let views:Vec<OutlineView> = []
+    let samples:u64 = 0
+    for input in intent_arr(params,"views") {
+        let view = region_view(input) ?? return cage_invalid("need registered contrast PNG with clear margins and pinhole camera")
+        samples += view.samples.len()
+        views.push(move view)
+    }
+    if samples*old.face_count() > 1000000 || samples*old.vertex_count() > 1000000 { return cage_invalid("reduce region rows or mesh size") }
+    let total:Vec<Vec3> = []
+    let pins = locked.clone()
+    for i in 0..a.bind_vertices.len() {
+        let p = a.bind_vertices[i]
+        if p.x < lo.x || p.y < lo.y || p.z < lo.z || p.x > hi.x || p.y > hi.y || p.z > hi.z { pins[i] = true }
+        total.push(char_zero())
+    }
+    let adjacency = s.objects[a.source].mesh.connectivity()
+    let x = region_probe(a,old,Vec3 { x:limits.x,y:0.0,z:0.0 }) ?? return cage_invalid("cannot probe x")
+    let y = region_probe(a,old,Vec3 { x:0.0,y:limits.y,z:0.0 }) ?? return cage_invalid("cannot probe y")
+    let z = region_probe(a,old,Vec3 { x:0.0,y:0.0,z:limits.z }) ?? return cage_invalid("cannot probe z")
+    let initial = region_score(old,pose,views,tol) ?? return cage_invalid("missing projected silhouette")
+    let score = initial.clone()
+    let best = s.clone()
+    let accepted:u64 = 0
+    let ratio:f64 = 1.0
+    for _ in 0..steps {
+        if score.hits.len() == 0 { break }
+        let sums:Vec<Vec3> = []
+        let weights:Vec<f64> = []
+        let influence:Vec<f64> = []
+        for _ in total {
+            sums.push(char_zero())
+            weights.push(0.0)
+            influence.push(0.0)
+        }
+        for hit in score.hits {
+            let i = hit.seed
+            if pins[i] { continue }
+            let v = views[hit.view]
+            let p = best.vertex(a.output,i) ?? return cage_invalid("missing witness")
+            let q = v.camera.project(pose.point(p),v.width,v.height) ?? continue
+            let du:Vec<f64> = []
+            for axis in [x[i],y[i],z[i]] {
+                let probe = v.camera.project(pose.point(p.add(axis.scale(0.01))),v.width,v.height) ?? return cage_invalid("probe outside camera depth")
+                du.push((probe.u-q.u)*100.0)
+            }
+            let r = Vec3 { x:du[0],y:du[1],z:du[2] }
+            if r.dot(r) < 1.0e-12 { continue }
+            let direction = r.scale(hit.error/r.dot(r))
+            let delta = Vec3 { x:limits.x*ce_clamp(direction.x,-1.0,1.0),y:limits.y*ce_clamp(direction.y,-1.0,1.0),z:limits.z*ce_clamp(direction.z,-1.0,1.0) }
+            let mask = sculpt_connected(adjacency,a.bind_vertices,i,radius,pins)
+            for j in 0..total.len() {
+                sums[j] = sums[j].add(delta.scale(mask[j]))
+                weights[j] += mask[j]
+                influence[j] = influence[j].max(mask[j])
+            }
+        }
+        let loss = sculpt_loss(score.rms,score.rms) ?? return cage_invalid("invalid region baseline")
+        let improved = false
+        let step:f64 = 1.0
+        for _ in 0..7 {
+            let next:Vec<Vec3> = []
+            let mask:Vec<f64> = []
+            let changed = false
+            for i in 0..total.len() {
+                // Average overlapping proposals, then apply the strongest
+                // falloff once. Repeated samples must not flatten the brush.
+                let gain = if weights[i] > 0.0 { influence[i]/weights[i] } else { 0.0 }
+                let d = total[i].add(sums[i].scale(step*gain))
+                let t = Vec3 { x:ce_clamp(d.x,-limits.x,limits.x),y:ce_clamp(d.y,-limits.y,limits.y),z:ce_clamp(d.z,-limits.z,limits.z) }
+                let diff = t.sub(total[i])
+                if diff.dot(diff) > 0.0 { changed = true }
+                mask.push(if t.dot(t) > 0.0 { 1.0 } else { 0.0 })
+                next.push(t)
+            }
+            if !changed { break }
+            step *= 0.5
+            // Rebuild from the original so accepted steps share one
+            // displacement budget, one reversible shape and one revision.
+            let trial = a.clone()
+            trial.shapes.push(BlendShape { deltas:next.clone(),driver_joint:.None,driver_angle:1.0 })
+            trial.shape_weights.push(1.0)
+            let staged = s.clone()
+            if !char_commit_asset(mut staged,s.revision(),id,trial) { return cage_invalid("cannot evaluate region") }
+            let mesh = staged.objects[a.output].mesh
+            let distortion = sculpt_distortion(old,mesh,mask) ?? continue
+            if distortion > cap { continue }
+            let after = region_score(mesh,pose,views,tol) ?? continue
+            let candidate = sculpt_loss(after.rms,score.rms) ?? continue
+            if candidate >= loss { continue }
+            total = move next
+            score = move after
+            best = move staged
+            ratio = distortion
+            accepted += 1
+            improved = true
+            break
+        }
+        if !improved { break }
+    }
+    let affected:u64 = 0
+    for d in total { if d.dot(d) > 0.0 { affected += 1 } }
+    let rows:Vec<Json> = []
+    for k in 0..views.len() { rows.push(Json.Array([jn(initial.rms[k]),jn(score.rms[k])])) }
+    let applied = commit && accepted > 0
+    if applied { s = move best }
+    let fields:Vec<JsonField> = [jf("committed",Json.Bool(applied)),jf("iterations",ju(accepted)),jf("affected",ju(affected)),jf("edge_ratio",jn(ratio)),jf("samples",ju(samples)),jf("rms_px",Json.Array(move rows)),jf("worst_px",Json.Array([jn(initial.worst),jn(score.worst)])),jf("outside",Json.Array([ju(initial.hits.len()),ju(score.hits.len())]))]
+    fields.push(jf("peak_samples",Json.Array(score.peaks.clone())))
+    if accepted > 0 { fields.push(jf("shape",ju(a.shapes.len()))) }
+    (.Some(result_with_revision(s,move fields)),.None)
+}

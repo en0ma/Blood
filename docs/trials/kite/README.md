@@ -10,6 +10,7 @@ FFmpeg at 24 fps. The endpoint at frame 48 is measured separately.
 
 See the [two-view ear study](outline.md) for a constrained edit of this saved project.
 The [chin study](sculpt.md) edits a connected region of the rigged face.
+The [cheek study](region.md) fits both silhouettes directly from two concept crops.
 
 ## Design and result
 

@@ -118,12 +118,28 @@ class ServeTransport(unittest.TestCase):
             self.assertTrue(saved[-1]["image_base64"])
 
     def test_reference_sculpt(self):
-        folder = os.path.join(ROOT, "docs", "trials", "kite")
-        with open(os.path.join(folder, "sculpt.jsonl")) as f:
-            preview, commit = [json.loads(line) for line in f]
+        self.check_reference_sculpt(False)
 
+    def test_region_sculpt(self):
+        self.check_reference_sculpt(True)
+
+    def check_reference_sculpt(self, regional):
+        import base64
+        folder = os.path.join(ROOT, "docs", "trials", "kite")
         def rpc(method, **params):
             return dict(jsonrpc="2.0", id=10, method=method, params=params)
+
+        if regional:
+            with open(os.path.join(folder, "region.json")) as f:
+                params = json.load(f)
+            for view, offset in zip(params["views"], (0, 512)):
+                with open(os.path.join(folder, f"cheeks-{offset}.png"), "rb") as f:
+                    view["png_base64"] = base64.b64encode(f.read()).decode()
+            preview = rpc("rig.sculpt_preview", **params)
+            commit = rpc("rig.sculpt_commit", **params)
+        else:
+            with open(os.path.join(folder, "sculpt.jsonl")) as f:
+                preview, commit = [json.loads(line) for line in f]
 
         def serve(requests):
             result = run_engine(["serve"], "".join(json.dumps(c) + "\n" for c in requests))
@@ -153,17 +169,26 @@ class ServeTransport(unittest.TestCase):
             forbidden = rpc("rig.sculpt_commit", **dict(commit["params"], vertex=pinned[0]))
             replies = serve([load(original), forbidden, preview, commit, commit,
                              rpc("project.save_file", path=edited)])
-            self.assertIn("protected", replies[1]["error"]["data"]["reason"])
+            self.assertIn("exactly one" if regional else "protected", replies[1]["error"]["data"]["reason"])
             self.assertIn("error", replies[4])
             plan, applied = (r["result"] for r in replies[2:4])
             self.assertFalse(plan["committed"])
             self.assertEqual(plan["revision"], 133)
             self.assertEqual(applied, dict(plan, revision=134, committed=True))
             self.assertEqual(applied["shape"], 7)
-            self.assertEqual(applied["delta"][0], 0)
+            if regional:
+                self.assertEqual(applied["samples"], 32)
+                self.assertGreater(applied["iterations"], 1)
+                self.assertLessEqual(applied["iterations"], params["region"]["iterations"])
+                self.assertLess(applied["worst_px"][1], applied["worst_px"][0])
+                self.assertEqual(len(applied["peak_samples"]), 2)
+                self.assertAlmostEqual(max(abs(p[3]) for p in applied["peak_samples"]), applied["worst_px"][1])
+            else:
+                self.assertEqual(applied["delta"][0], 0)
             self.assertLessEqual(applied["edge_ratio"], commit["params"]["max_edge_ratio"])
-            self.assertEqual(len(applied["errors_px"]), 2)
-            for old, new in applied["errors_px"]:
+            errors = applied["rms_px" if regional else "errors_px"]
+            self.assertEqual(len(errors), 2)
+            for old, new in errors:
                 self.assertLess(new, old)
             after = scene(edited)
             self.assertEqual(before["animations"], after["animations"])
@@ -176,6 +201,18 @@ class ServeTransport(unittest.TestCase):
             self.assertEqual(len(changed), applied["affected"])
             self.assertGreater(len(changed), 1)
             self.assertFalse(changed.intersection(pinned))
+            if regional:
+                region = params["region"]
+                rig = after["rigs"][0]
+                self.assertEqual(len(rig["shapes"]), 8)
+                for i, delta in enumerate(rig["shapes"][7]["deltas"]):
+                    self.assertLessEqual(abs(delta), params["max_delta"][i % 3])
+                    if delta:
+                        self.assertIn(i // 3, changed)
+                        start = i // 3 * 3
+                        for axis, coord in enumerate(rig["bind_vertices"][start:start+3]):
+                            self.assertLessEqual(region["min"][axis], coord)
+                            self.assertLessEqual(coord, region["max"][axis])
             requests = [load(edited)]
             for k in range(49):
                 requests.append(rpc("animate.evaluate", animation=0, time=k/24,

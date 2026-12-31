@@ -402,6 +402,32 @@ protocol version 0.2:
   inspect contacts separately. The operation checks the current pose only
   and does not infer occlusion, prevent all self-intersections or solve
   depth ambiguity. See the [Kite chin trial](trials/kite/sculpt.md).
+
+- **Regional sculpt from concept art**. Replace `vertex` with
+  `region: {min,max,iterations,tolerance_px}`. The inclusive min and max
+  vectors select eligible bind positions in metres. Specify 1–6 iterations
+  and a nonnegative horizontal tolerance in render pixels. The same pins,
+  radius, cumulative axis limits and current-pose edge guards apply.
+  Give each view a pinhole `camera`, `width,height`, RGB `png_base64`,
+  `placement: [u0,v0,scale]`, `rows` (2–16) and `contrast` (0,1].
+  Placement maps the crop's upper left edge to render coordinates with
+  a positive uniform scale. Use a clean background at both margins.
+  Each sampled row uses its leftmost pixel as background and takes the
+  outer edges of pixels at least `contrast` away in linear RGB distance.
+  Keep the encoded field within 1 MiB and the crop within 2048 per side
+  and 262144 pixels. Total boundary samples times either vertex or face
+  count must stay within one million.
+
+  Blood measures the whole rig output at the same rows. It blends brushes
+  at the nearest endpoints of silhouette edges outside tolerance. A step
+  must lower summed squared view RMS without increasing any view RMS
+  beyond numerical tolerance. Individual samples can worsen. Read
+  `rms_px` per view, global `worst_px` and counts `outside` as before/after
+  pairs. Each view’s final `peak_samples` entry gives [side, row, target u,
+  target minus measured u, nearest edge endpoint ID]. Zero accepted
+  revision unchanged even on commit. Check remaining errors and inspect
+  renders before accepting. This measures the outer contour only and
+  ignores occlusion by other objects. See the [Kite cheek trial](trials/kite/region.md).
 - **Multi-view outline fitting**. Use `camera.fit_outline` on a visible
   leaf mesh outside the rig. Pass `object`, an evaluated vertex index as
   `anchor`, and `max_scale_delta` as three local-axis bounds from 0 to 0.5.
