@@ -1009,6 +1009,140 @@ pub fn UvPattern.sample_mode(p: UvPattern, uv: Uv, mode: u64) -> Option<Vec3> {
     .Some(p.a.scale(1.0 - weight).add(p.b.scale(weight)))
 }
 
+/// Procedural alpha-cutout mask for spray cards (P3, #418):
+/// a material record, general for any card-based detail --
+/// foliage sprays, grass blades, feather/fur cards, torn
+/// cloth. The mask is a deterministic function of UV only
+/// (seeded leaf spray or tapered blade), so every render path
+/// that tests it agrees exactly and no texture asset is
+/// needed. `kind` 0 = leaf spray (hashed elliptical leaves
+/// along a diagonal stem), 1 = single tapered blade.
+/// A hit is visible when mask >= threshold; below it the ray
+/// passes through (Scene.alpha_visible / trace_alpha).
+@derive(Copy)
+pub struct AlphaCutout {
+    pub seed: u64
+    pub kind: u64
+    /// Leaves in the spray (kind 0); ignored for blades.
+    pub leaves: u64
+    pub threshold: f64
+    /// Leaf length/width ratio scale: >1 needle-like, <1 round.
+    pub elongation: f64
+}
+
+pub fn AlphaCutout.valid(c: AlphaCutout) -> bool {
+    if c.kind > 1 { return false }
+    if c.leaves < 1 || c.leaves > 256 { return false }
+    if !c.threshold.is_finite() || c.threshold < 0.0
+        || c.threshold > 1.0 { return false }
+    if !c.elongation.is_finite() || c.elongation < 0.2
+        || c.elongation > 8.0 { return false }
+    true
+}
+
+fn ac_hash(seed: u64, index: u64, draw: u64) -> f64 {
+    let z = seed
+        .wrapping_add(index.wrapping_mul(11400714819323198485u64))
+        .wrapping_add(draw.wrapping_mul(10723151780598845931u64))
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931u64)
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+
+/// Mask value 0..1 at a UV point. Outside the unit square the
+/// spray mask is 0 (cards are authored in 0..1 UV); blade
+/// mask likewise. Invalid cutouts mask everything out is
+/// wrong -- they return 1 (opaque) so a bad record can never
+/// silently delete geometry; validation rejects them earlier.
+pub fn AlphaCutout.mask(c: AlphaCutout, uv: Uv) -> f64 {
+    if !c.valid() { return 1.0 }
+    if !uv.u.is_finite() || !uv.v.is_finite() { return 0.0 }
+    if uv.u < 0.0 || uv.u > 1.0 || uv.v < 0.0 || uv.v > 1.0 {
+        return 0.0
+    }
+    if c.kind == 1 {
+        // Tapered blade: wide at v=0, point at v=1, slight
+        // S-curve centreline so blades do not read as cones.
+        let centre = 0.5 + 0.10 * (uv.v * std.f64.PI).sin()
+            * (ac_hash(c.seed, 7, 1) - 0.5) * 2.0
+        let half = 0.5 * (1.0 - uv.v).max(0.0)
+        let d = (uv.u - centre).abs()
+        if half <= 0.000001 { return 0.0 }
+        return (1.0 - d / half).max(0.0).min(1.0)
+    }
+    // Leaf spray: stem diagonal + hashed elliptical leaves
+    // angled off it. Value is the strongest leaf covering the
+    // point, with a midrib ridge so shading detail can key
+    // off the same field.
+    let best: f64 = 0.0
+    // Stem: distance to the (0.04,0.04)-(0.96,0.96) diagonal.
+    let stem_d = (uv.u - uv.v).abs() * 0.7071067811865476
+    if stem_d < 0.012 { best = best.max(0.9) }
+    for i in 0..c.leaves {
+        // Leaf centres biased along the stem, spread across it.
+        let along = 0.08 + 0.84 * ac_hash(c.seed, i, 10)
+        let across = (ac_hash(c.seed, i, 11) - 0.5) * 0.62
+        let cx = along - across * 0.7071067811865476
+        let cy = along + across * 0.7071067811865476
+        let side = if across >= 0.0 { 1.0 } else { -1.0 }
+        // Leaf axis: 35..70 degrees off the stem, outward.
+        let ang = std.f64.PI * 0.25
+            + side * (0.6 + 0.65 * ac_hash(c.seed, i, 12))
+        let len = 0.17 + 0.19 * ac_hash(c.seed, i, 13)
+        let wid = len / (2.6 * c.elongation)
+        let dx = uv.u - cx
+        let dy = uv.v - cy
+        let ca = ang.cos()
+        let sa = ang.sin()
+        let lx = dx * ca + dy * sa
+        let ly = dy * ca - dx * sa
+        // Pointed tip: width narrows toward +lx end.
+        let taper = 1.0 - 0.55 * (lx / (len * 0.5)).max(0.0).min(1.0)
+        let q = (lx / (len * 0.5)) * (lx / (len * 0.5))
+            + (ly / (wid * 0.5 * taper.max(0.2)))
+                * (ly / (wid * 0.5 * taper.max(0.2)))
+        if q < 1.0 {
+            let v = 1.0 - q
+            // Midrib: ridge along ly=0.
+            let rib = 1.0 - (ly.abs() / (wid * 0.5)).min(1.0)
+            best = best.max((v * 0.85 + rib * 0.3).min(1.0))
+        }
+    }
+    best
+}
+
+/// Measured fraction of the card visible at the threshold,
+/// grid-sampled deterministically. Agents use this to budget
+/// spray density/coverage without rendering.
+pub fn AlphaCutout.coverage(c: AlphaCutout, grid: u64) -> f64 {
+    if !c.valid() || grid < 4 || grid > 128 { return 0.0 }
+    let visible: u64 = 0
+    for y in 0..grid {
+        for x in 0..grid {
+            let uv = Uv {
+                u: (x.to_f64() + 0.5) / grid.to_f64(),
+                v: (y.to_f64() + 0.5) / grid.to_f64() }
+            if c.mask(uv) >= c.threshold { visible += 1 }
+        }
+    }
+    visible.to_f64() / (grid * grid).to_f64()
+}
+
+pub fn alpha_cutout_smoke() -> bool {
+    let spray = AlphaCutout { seed: 418, kind: 0, leaves: 30,
+        threshold: 0.5, elongation: 1.0 }
+    if !spray.valid() { return false }
+    let cov = spray.coverage(48)
+    if cov < 0.12 || cov > 0.75 { return false }
+    let blade = AlphaCutout { seed: 9, kind: 1, leaves: 1,
+        threshold: 0.5, elongation: 1.0 }
+    if blade.mask(Uv { u: 0.5, v: 0.05 }) < 0.5 { return false }
+    if blade.mask(Uv { u: 0.02, v: 0.9 }) != 0.0 { return false }
+    if spray.mask(Uv { u: -0.5, v: 0.5 }) != 0.0 { return false }
+    true
+}
+
 pub struct ImageTexture {
     pub width: u64
     pub height: u64
