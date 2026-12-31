@@ -70,21 +70,24 @@ struct BakeSample {
     bary: Vec3
     normal: Vec3
     displacement: f64
+    search_u: f64
+    search_v: f64
 }
 
 fn bake_failure(code: u64) -> BakeSample {
     BakeSample { code: code, source_face: 0, bary: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-        normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, displacement: 0.0 }
+        normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, displacement: 0.0, search_u: 0.0, search_v: 0.0 }
 }
 
-fn bake_project(s: Scene, tree: ObjectAcceleration, pose: Transform, target: u64, cell: BakeCell, distance: f64) -> Option<BakeSample> {
+fn bake_project_offset(s: Scene, tree: ObjectAcceleration, pose: Transform, target: u64, cell: BakeCell, distance: f64, search_u: f64, search_v: f64) -> Option<BakeSample> {
     if cell.overlap { return .Some(bake_failure(2)) }
     let t = s.world_triangle(target, cell.face) ?? return .None
     let uv = s.face_uv(target, cell.face) ?? return .None
     let n = t.normal().unit() ?? return .None
     let tangents = SurfaceTangents.from_face(t,uv) ?? return .None
     let frame = tangents.frame(n) ?? return .None
-    let p = t.a.scale(cell.bary.x).add(t.b.scale(cell.bary.y)).add(t.c.scale(cell.bary.z))
+    let base = t.a.scale(cell.bary.x).add(t.b.scale(cell.bary.y)).add(t.c.scale(cell.bary.z))
+    let p = base.add(frame.tangent.scale(search_u)).add(frame.bitangent.scale(search_v))
     // Compare the outermost intersections from both ends of the cage.
     // Never quietly choose one layer of a thin fold.
     let offset = n.scale(distance)
@@ -103,8 +106,45 @@ fn bake_project(s: Scene, tree: ObjectAcceleration, pose: Transform, target: u64
         code: 255, source_face: hit.face,
         bary: Vec3 { x: 1.0-hit.hit.u-hit.hit.v, y: hit.hit.u, z: hit.hit.v },
         normal: Vec3 { x: frame.tangent.dot(h), y: frame.bitangent.dot(h), z: frame.normal.dot(h) },
-        displacement: distance-hit.hit.t
+        displacement: distance-hit.hit.t, search_u: search_u, search_v: search_v
     })
+}
+
+fn bake_project(s: Scene, tree: ObjectAcceleration, pose: Transform, target: u64, cell: BakeCell, distance: f64) -> Option<BakeSample> {
+    bake_project_offset(s,tree,pose,target,cell,distance,0.0,0.0)
+}
+
+// Local cage repair for misses only. Search deterministic tangent-plane
+// rings from fine to coarse. Adjacent source faces on one layer are fine;
+// a ring whose hits disagree in displacement by more than the ring radius
+// (separate layers / thin fold) is ambiguous, never a silently chosen
+// layer. Known conflicts are not searched.
+fn bake_search(s: Scene, tree: ObjectAcceleration, pose: Transform, target: u64, cell: BakeCell, distance: f64, radius: f64) -> Option<BakeSample> {
+    for fraction in [0.0625f64, 0.125, 0.25, 0.5, 1.0] {
+        let r = radius*fraction
+        let found = bake_failure(1)
+        let distinct = false
+        let lo: f64 = 0.0
+        let hi: f64 = 0.0
+        for dir in [[1.0f64,0.0],[0.7071067811865476,0.7071067811865476],[0.0,1.0],[-0.7071067811865476,0.7071067811865476],[-1.0,0.0],[-0.7071067811865476,-0.7071067811865476],[0.0,-1.0],[0.7071067811865476,-0.7071067811865476]] {
+            let candidate = bake_project_offset(s,tree,pose,target,cell,distance,r*dir[0],r*dir[1]) ?? return .None
+            if candidate.code == 255 {
+                if found.code != 255 {
+                    found = candidate
+                    lo = candidate.displacement
+                    hi = candidate.displacement
+                } else {
+                    lo = lo.min(candidate.displacement)
+                    hi = hi.max(candidate.displacement)
+                    if hi-lo > r+1.0e-9 { distinct = true }
+                    if candidate.displacement.abs() < found.displacement.abs() { found = candidate }
+                }
+            }
+        }
+        if distinct { return .Some(bake_failure(3)) }
+        if found.code == 255 { return .Some(found) }
+    }
+    .Some(bake_failure(1))
 }
 
 fn bake_byte(value: f64) -> u8 {
@@ -122,6 +162,7 @@ fn bake_witness(k: u64, size: u64, cell: BakeCell, sample: BakeSample) -> Json {
         result.push(jf("source_barycentric", jv3(sample.bary)))
         result.push(jf("tangent_normal", jv3(sample.normal)))
         result.push(jf("displacement_m", jn(sample.displacement)))
+        result.push(jf("search_offset_m", Json.Array([jn(sample.search_u), jn(sample.search_v)])))
     }
     Json.Object(move result)
 }
@@ -131,7 +172,7 @@ fn bake_invalid(reason: str) -> (Option<Json>, Option<ProtocolError>) {
 }
 
 fn execute_uv_bake(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolError>) {
-    if check_known_fields(params, ["expected_revision","source","object","size","distance","retry_distance","maps","x","y"]) is .Some(e) { return (.None, .Some(e)) }
+    if check_known_fields(params, ["expected_revision","source","object","size","distance","retry_distance","maps","x","y","search_radius_m","padding","region"]) is .Some(e) { return (.None, .Some(e)) }
     if revision_guard(s, params, false) is .Some(e) { return (.None, .Some(e)) }
     let source = required_object(s, params, "source") ?? return bake_invalid("source must be a live high surface")
     let target = required_object(s, params, "object") ?? return bake_invalid("object must be a live target cage")
@@ -144,10 +185,36 @@ fn execute_uv_bake(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolErro
     if distance < 0.000001 || distance > 1000.0 { return bake_invalid("distance must be 0.000001..1000 metres") }
     let retry = opt_number(params,"retry_distance",distance) ?? return bake_invalid("retry_distance must be a number")
     if retry < distance || retry > 1000.0 { return bake_invalid("retry_distance must be between distance and 1000 metres") }
+    let search_radius = opt_number(params,"search_radius_m",0.0) ?? return bake_invalid("search_radius_m must be a number")
+    if search_radius < 0.0 || search_radius > 1000.0 { return bake_invalid("search_radius_m must be 0..1000 metres") }
+    let pad_opt = sim_opt_u64(params,"padding",0)
+    if !pad_opt.1 || pad_opt.0 > 32 { return bake_invalid("padding must be 0..32 texels") }
+    let padding = pad_opt.0
+    // Selective rebake region in map pixels; defaults to the whole map.
+    let rx: u64 = 0
+    let ry: u64 = 0
+    let rw = size
+    let rh = size
+    if params.has_field("region") {
+        let region_value = intent_field(params,"region")
+        if check_known_fields(region_value, ["x","y","width","height"]) is .Some(e) { return (.None, .Some(e)) }
+        let a = sim_opt_u64(region_value,"x",size)
+        let b = sim_opt_u64(region_value,"y",size)
+        let c = sim_opt_u64(region_value,"width",0)
+        let d = sim_opt_u64(region_value,"height",0)
+        if !a.1 || !b.1 || !c.1 || !d.1 || c.0 == 0 || d.0 == 0 || a.0+c.0 > size || b.0+d.0 > size {
+            return bake_invalid("region must be {x,y,width,height} inside the map")
+        }
+        rx = a.0
+        ry = b.0
+        rw = c.0
+        rh = d.0
+    }
     let x = sim_opt_u64(params,"x",size)
     let y = sim_opt_u64(params,"y",size)
     let probe = params.has_field("x") || params.has_field("y")
     if probe && (!x.1 || !y.1 || x.0 >= size || y.0 >= size) { return bake_invalid("supply both x and y inside the map") }
+    if probe && (x.0 < rx || x.0 >= rx+rw || y.0 < ry || y.0 >= ry+rh) { return bake_invalid("probe must lie inside region") }
     for id in [source,target] {
         let faces = s.evaluated_face_count(id)
         if !s.evaluation_valid(id) || faces == 0 || faces > 262144 { return bake_invalid("each evaluated mesh needs 1..262144 triangles") }
@@ -157,62 +224,146 @@ fn execute_uv_bake(s: Scene, params: Json) -> (Option<Json>, Option<ProtocolErro
     let pose = s.world(source) ?? return bake_invalid("source has no world transform")
     if pose.inverse().is_none() { return bake_invalid("source transform is singular") }
     let tree = s.object_acceleration(source) ?? return bake_invalid("source evaluation failed")
-    let normals: Vec<u8> = []
-    let heights: Vec<u8> = []
     let counts: Vec<u64> = []
     for _ in 0..256 { counts.push(0) }
     let retried: u64 = 0
     let recovered: u64 = 0
+    let searched: u64 = 0
+    let search_recovered: u64 = 0
     let peak: f64 = 0.0
     let failures: Vec<Json> = []
     let point = Json.Null
     let count = s.evaluated_face_count(target)
-    for k in 0..cells.len() {
-        let cell = cells[k]
-        let sample = bake_failure(0)
-        if cell.face != count {
-            sample = bake_project(s,tree,pose,target,cell,distance) ?? return bake_invalid("degenerate projection frame")
+    // Region-local samples, row-major from region top-left.
+    let samples: Vec<BakeSample> = []
+    let digest: u64 = 14695981039346656037u64
+    for row in 0..rh {
+        for col in 0..rw {
+            let k = (ry+row)*size+(rx+col)
+            let cell = cells[k]
+            let sample = bake_failure(0)
+            if cell.face != count {
+                sample = bake_project(s,tree,pose,target,cell,distance) ?? return bake_invalid("degenerate projection frame")
+            }
+            if sample.code == 1 && retry > distance {
+                retried += 1
+                sample = bake_project(s,tree,pose,target,cell,retry) ?? return bake_invalid("degenerate projection frame")
+                if sample.code == 255 { recovered += 1 }
+            }
+            if sample.code == 1 && search_radius > 0.0 {
+                searched += 1
+                sample = bake_search(s,tree,pose,target,cell,retry,search_radius) ?? return bake_invalid("degenerate projection frame")
+                if sample.code == 255 { search_recovered += 1 }
+            }
+            let code = sample.code
+            if code > 0 && code < 255 && counts[code] == 0 {
+                failures.push(bake_witness(k,size,cell,sample))
+            }
+            counts[code] += 1
+            if probe && k == y.0*size+x.0 { point = bake_witness(k,size,cell,sample) }
+            peak = peak.max(sample.displacement.abs())
+            digest = wf_feed(digest, Json.Array([ju(k),ju(cell.face),jv3(cell.bary),ju(code),ju(sample.source_face),jv3(sample.bary),jn(sample.displacement),jn(sample.search_u),jn(sample.search_v)]))
+            samples.push(sample)
         }
-        if sample.code == 1 && retry > distance {
-            retried += 1
-            sample = bake_project(s,tree,pose,target,cell,retry) ?? return bake_invalid("degenerate projection frame")
-            if sample.code == 255 { recovered += 1 }
+    }
+    // Seam discontinuity over adjacent hit texels in the region.
+    let seam_pairs: u64 = 0
+    let seam_normal: f64 = 0.0
+    let seam_jump: f64 = 0.0
+    for row in 0..rh {
+        for col in 0..rw {
+            let a = samples[row*rw+col]
+            if a.code != 255 { continue }
+            if col+1 < rw {
+                let b = samples[row*rw+col+1]
+                if b.code == 255 {
+                    seam_pairs += 1
+                    seam_normal = seam_normal.max(a.normal.sub(b.normal).dot(a.normal.sub(b.normal)).sqrt())
+                    seam_jump = seam_jump.max((a.displacement-b.displacement).abs())
+                }
+            }
+            if row+1 < rh {
+                let b = samples[(row+1)*rw+col]
+                if b.code == 255 {
+                    seam_pairs += 1
+                    seam_normal = seam_normal.max(a.normal.sub(b.normal).dot(a.normal.sub(b.normal)).sqrt())
+                    seam_jump = seam_jump.max((a.displacement-b.displacement).abs())
+                }
+            }
         }
-        let code = sample.code
-        if code > 0 && code < 255 && counts[code] == 0 {
-            failures.push(bake_witness(k,size,cell,sample))
+    }
+    // Seam padding dilates hits into uncovered texels only; failures are
+    // never overwritten and padded texels do not count as hits/complete.
+    let padded: u64 = 0
+    for _step in 0..padding {
+        let next = samples.clone()
+        let grew = false
+        for row in 0..rh {
+            for col in 0..rw {
+                let idx = row*rw+col
+                if samples[idx].code != 0 { continue }
+                let donor = bake_failure(0)
+                if col > 0 && (samples[idx-1].code == 255 || samples[idx-1].code == 254) { donor = samples[idx-1] }
+                else if col+1 < rw && (samples[idx+1].code == 255 || samples[idx+1].code == 254) { donor = samples[idx+1] }
+                else if row > 0 && (samples[idx-rw].code == 255 || samples[idx-rw].code == 254) { donor = samples[idx-rw] }
+                else if row+1 < rh && (samples[idx+rw].code == 255 || samples[idx+rw].code == 254) { donor = samples[idx+rw] }
+                if donor.code == 255 || donor.code == 254 {
+                    donor.code = 254
+                    next[idx] = donor
+                    padded += 1
+                    grew = true
+                }
+            }
         }
-        counts[code] += 1
-        if probe && k == y.0*size+x.0 { point = bake_witness(k,size,cell,sample) }
-        peak = peak.max(sample.displacement.abs())
-        if maps {
+        samples = next
+        if !grew { break }
+    }
+    let covered = rw*rh-counts[0]
+    let correspondence_digest = rd4_hex_u64(digest)
+    let region_json = Json.Object([jf("x",ju(rx)),jf("y",ju(ry)),jf("width",ju(rw)),jf("height",ju(rh))])
+    let fields: Vec<JsonField> = [
+        jf("format",js("blood-surface-bake/1")), jf("source",ju(source)), jf("object",ju(target)),
+        jf("size",ju(size)), jf("region",region_json.clone()), jf("distance_m",jn(distance)), jf("covered",ju(covered)),
+        jf("range_m",jn(retry)), jf("retried",ju(retried)), jf("recovered",ju(recovered)),
+        jf("searched",ju(searched)), jf("search_recovered",ju(search_recovered)), jf("search_radius_m",jn(search_radius)),
+        jf("padding",ju(padding)), jf("padded",ju(padded)),
+        jf("hits",ju(counts[255])), jf("misses",ju(counts[1])), jf("overlaps",ju(counts[2])),
+        jf("ambiguous",ju(counts[3])), jf("backfaces",ju(counts[4])), jf("peak_abs_m",jn(peak)),
+        jf("seam_pairs",ju(seam_pairs)), jf("seam_max_normal_delta",jn(seam_normal)),
+        jf("seam_max_displacement_jump_m",jn(seam_jump)),
+        jf("correspondence_digest",js(correspondence_digest.clone())),
+        jf("complete",jb(covered > 0 && counts[255] == covered)), jf("failures",Json.Array(move failures))
+    ]
+    fields.push(jf("correspondence", Json.Object([
+        jf("format",js("blood-surface-correspondence/1")), jf("source",ju(source)), jf("object",ju(target)),
+        jf("size",ju(size)), jf("region",region_json), jf("distance_m",jn(distance)), jf("range_m",jn(retry)),
+        jf("search_radius_m",jn(search_radius)), jf("padding",ju(padding)),
+        jf("tangent_convention",js("geometric face normal, tangent +U, bitangent +V")),
+        jf("uv_set",js("current")), jf("digest",js(correspondence_digest))
+    ])))
+    if probe { fields.push(jf("probe",move point)) }
+    if maps {
+        let normals: Vec<u8> = []
+        let heights: Vec<u8> = []
+        for sample in samples {
             normals.push(bake_byte(sample.normal.x))
             normals.push(bake_byte(sample.normal.y))
             normals.push(bake_byte(sample.normal.z))
-            // RG is unsigned big-endian with neutral 32768, B is validity.
+            // RG is unsigned big-endian with neutral 32768, B is validity
+            // (254 = seam padding, not a hit).
             let value = (32768.0+32767.0*(sample.displacement/retry).max(-1.0).min(1.0)+0.5).floor().to_u64()
             heights.push((value/256).to_u8())
             heights.push((value%256).to_u8())
-            heights.push(code.to_u8())
+            heights.push(sample.code.to_u8())
         }
-    }
-    let covered = size*size-counts[0]
-    let fields: Vec<JsonField> = [
-        jf("format",js("blood-surface-bake/1")), jf("source",ju(source)), jf("object",ju(target)),
-        jf("size",ju(size)), jf("distance_m",jn(distance)), jf("covered",ju(covered)),
-        jf("range_m",jn(retry)), jf("retried",ju(retried)), jf("recovered",ju(recovered)),
-        jf("hits",ju(counts[255])), jf("misses",ju(counts[1])), jf("overlaps",ju(counts[2])),
-        jf("ambiguous",ju(counts[3])), jf("backfaces",ju(counts[4])), jf("peak_abs_m",jn(peak)),
-        jf("complete",jb(covered > 0 && counts[255] == covered)), jf("failures",Json.Array(move failures))
-    ]
-    if probe { fields.push(jf("probe",move point)) }
-    if maps {
-        let png = png_encode_rgb8(size,size,normals) ?? return bake_invalid("normal encoding failed")
-        let packed = png_encode_rgb8(size,size,heights) ?? return bake_invalid("displacement encoding failed")
+        let png = png_encode_rgb8(rw,rh,normals) ?? return bake_invalid("normal encoding failed")
+        let packed = png_encode_rgb8(rw,rh,heights) ?? return bake_invalid("displacement encoding failed")
+        fields.push(jf("map_width",ju(rw)))
+        fields.push(jf("map_height",ju(rh)))
         // Reuse the same surface witnesses as workflow.inspect. The caller
         // keeps this record with the maps and must refresh changed digests.
         let seed: u64 = 14695981039346656037u64
-        let recipe = rd4_hex_u64(wf_feed(seed,Json.Array([js("blood-surface-bake/1"),ju(size),jn(distance),jn(retry)])))
+        let recipe = rd4_hex_u64(wf_feed(seed,Json.Array([js("blood-surface-bake/1"),ju(size),ju(rx),ju(ry),ju(rw),ju(rh),jn(distance),jn(retry),jn(search_radius),ju(padding)])))
         let hash = seed
         for byte in png { hash = (hash ^ byte.to_u64()).wrapping_mul(1099511628211u64) }
         for byte in packed { hash = (hash ^ byte.to_u64()).wrapping_mul(1099511628211u64) }

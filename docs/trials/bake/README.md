@@ -86,5 +86,39 @@ layers or guarantee the intended surface when only one sheet is in range.
 Coverage is sampled, so subpixel geometry and overlaps can be missed.
 Bounds are 1–256 pixels per side, 262,144 evaluated triangles per mesh,
 8,388,608 candidate pixels across target UV boxes, one UV tile and
-1e-6–1000 m half distance. No persistent correspondence cache, custom
-cage, exclusion masks, selective rebake or lit playback comparison yet.
+1e-6–1000 m half distance.
+
+Local repair and selective rebake controls:
+
+- `search_radius_m` searches deterministic tangent-plane rings
+  (1⁄16, ⅛, ¼, ½ and full radius, eight directions) for misses only, at the retry
+  cage distance. A ring whose hits disagree in displacement by more than the ring radius (separate layers) stays ambiguous; adjacent faces on one layer are accepted;
+  known overlaps, folds and backfaces are never searched. Reports
+  `searched`/`search_recovered`; probes carry `search_offset_m`.
+- `padding` (0–32 texels) dilates hits into uncovered texels only for
+  seam filtering. Padded displacement validity is 254, failures are never
+  overwritten, and padded texels do not count toward `hits`/`complete`.
+- `region: {x,y,width,height}` rebakes only that map rectangle; counts,
+  failures and PNGs are region-local (`map_width`/`map_height`), so a
+  repaired region can be compared texel-for-texel with a clean full bake.
+- Every report carries `correspondence` (`blood-surface-correspondence/1`:
+  source, target, size, region, cage/search/padding recipe, tangent
+  convention, UV set) and `correspondence_digest` over per-texel target
+  face/barycentric, outcome code, source face/barycentric, displacement
+  and search offset. Dense arrays stay in the engine; keep the record
+  with the maps and use `workflow_bake`/`workflow.inspect` for staleness.
+- `seam_pairs`, `seam_max_normal_delta` and
+  `seam_max_displacement_jump_m` measure discontinuity between adjacent
+  hit texels in the baked region.
+
+Measured on this fixture (128², retry 7 mm): `search_radius_m: 0.001`
+recovers 3 of the six misses (13,265 hits, 3 misses, 0 ambiguous);
+0.015 recovers 4 with 1 ambiguous and the column-91/row-94 miss
+remaining, so the transfer still fails the coverage criterion honestly.
+`padding: 2` pads 1,070 uncovered texels. Seam metrics on the unsearched
+bake: 26,225 adjacent hit pairs, max normal delta 1.526, max
+displacement jump 4.98 mm.
+
+No custom cage mesh, exclusion masks, additional map types (AO,
+curvature, thickness, position, material/base-color/roughness) or lit
+playback comparison yet.
