@@ -329,6 +329,7 @@ class ServeTransport(unittest.TestCase):
                 second = serve([load, query])
                 self.assertEqual(first, second)
                 report = first[1]
+                print('KITE_VISIBILITY ' + json.dumps(dict(camera=query['params']['camera'], report=report), sort_keys=True), flush=True)
                 self.assertEqual(report["revision"], first[0]["revision"])
                 self.assertEqual(report["frame_count"], 49)
                 self.assertEqual([row["object"] for row in report["subjects"]],
