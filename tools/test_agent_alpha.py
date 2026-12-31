@@ -6,6 +6,7 @@ Engine: $BLOOD_ENGINE or repo-root ./app. Not part of `blood test`
 (which covers the session layer in server_tests.blood); this covers
 transport, MCP framing and the shipped examples.
 """
+import gzip
 import json
 import os
 import subprocess
@@ -46,6 +47,23 @@ class ServeTransport(unittest.TestCase):
                 requests.append(rpc("retopo.gaps", rig=0))
             return requests
 
+        def check_motion(frames, jaw_min, lift_min):
+            self.assertEqual(len(frames), 49)
+            for r in frames:
+                self.assertEqual(len(r["patches"]), 3)
+                self.assertEqual(r["opposed_or_degenerate"], 0)
+                self.assertLess(r["max_edge_stretch"], 2)
+                for p in r["patches"]:
+                    self.assertEqual(p["crossed_pairs"], 0)
+                for p in r["patches"][:2]:
+                    self.assertGreater(p["globe_clearance"], 0)
+            self.assertLess(frames[0]["patches"][2]["max_gap"], 1e-8)
+            self.assertGreater(frames[14]["patches"][2]["center_gap"], jaw_min)
+            self.assertGreater(frames[32]["patches"][2]["mean_corner_lift"], lift_min)
+            for k in [19, 20]:
+                for lid in frames[k]["patches"][:2]:
+                    self.assertLess(lid["max_gap"], 1e-8)
+
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "reaction.json")
             results = serve(setup + [rpc("animate.inspect", animation=0),
@@ -58,20 +76,7 @@ class ServeTransport(unittest.TestCase):
                 self.assertEqual([t["joint"] for t in tracks[:5]], [2, 2, 3, 3, 1])
                 self.assertEqual([t["channel"] for t in tracks[5:]], ["rig.shape." + str(i) for i in range(7)])
             frames = results[19:-1:2]
-            self.assertEqual(len(frames), 49)
-            for r in frames:
-                self.assertEqual(r["opposed_or_degenerate"], 0)
-                self.assertLess(r["max_edge_stretch"], 2)
-                for p in r["patches"]:
-                    self.assertEqual(p["crossed_pairs"], 0)
-                for p in r["patches"][:2]:
-                    self.assertGreater(p["globe_clearance"], 0)
-            self.assertLess(frames[0]["patches"][2]["max_gap"], 1e-8)
-            self.assertGreater(frames[14]["patches"][2]["center_gap"], 0.016)
-            self.assertGreater(frames[32]["patches"][2]["mean_corner_lift"], 0.0039)
-            for k in [19, 20]:
-                for lid in frames[k]["patches"][:2]:
-                    self.assertLess(lid["max_gap"], 1e-8)
+            check_motion(frames, jaw_min=0.016, lift_min=0.0039)
             order = [32, 7, 19, 14, 48, 0]
             reopened = serve([rpc("project.open_file", expected_revision=0, path=path)]
                              + sweep(86, order))
@@ -93,6 +98,24 @@ class ServeTransport(unittest.TestCase):
 
             for i, k in enumerate(order):
                 compare_pose(reopened[2+i*2], dict(frames[k], revision=87+i))
+
+            # Same performance on a different head. Measure the shipped
+            # project after deserialization, including the loop endpoint.
+            folder = os.path.join(ROOT, "docs", "trials", "kite")
+            with gzip.open(os.path.join(folder, "kite.json.gz"), "rb") as src:
+                path = os.path.join(tmp, "kite.json")
+                with open(path, "wb") as dst:
+                    dst.write(src.read())
+            with open(os.path.join(folder, "camera.jsonl")) as f:
+                camera = json.load(f)
+            request = rpc("project.open_file", expected_revision=0, path=path)
+            saved = serve([request, rpc("animate.inspect", animation=0)]
+                          + sweep(133, range(49)) + [camera])
+            self.assertEqual(saved[0]["objects"], 42)
+            self.assertEqual(saved[0]["materials"], 25)
+            self.assertEqual(len(saved[1]["binding_list"]), 12)
+            check_motion(saved[3:-1:2], jaw_min=0.0085, lift_min=0.0034)
+            self.assertTrue(saved[-1]["image_base64"])
 
     def test_live_gaze(self):
         def serve(commands):

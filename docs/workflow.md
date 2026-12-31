@@ -175,3 +175,8 @@ To animate expressions, enable performance on retopo.apertures and bind
 the returned shapes with rig.shape.N tracks alongside the joint tracks.
 The [reaction trial](trials/performance/README.md) includes an editable
 project, frame-by-frame checks and a short rendered loop.
+
+[Kite](trials/kite/README.md) transfers the same 12 tracks to an original
+stylized pilot with a different skull, muzzle and eye spacing. Use the
+native example to change the head sections, inspect a blink and verify
+clearance on the reopened project.
