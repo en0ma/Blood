@@ -4836,6 +4836,41 @@ class AgentBenchmarkB16(unittest.TestCase):
 
 
 
+class IntegratedDemoRoadmap(unittest.TestCase):
+    """#103 integrated demo: district + occluded character loop."""
+
+    def test_integrated_demo_report(self):
+        proc = subprocess.run(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "integrated_demo.py"),
+             "--engine", ENGINE, "--json"],
+            text=True, capture_output=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["schema"], "blood-integrated-demo/1")
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["score"]["passed"],
+                         report["score"]["total"])
+        self.assertIsNone(report["client"]["model"])
+        self.assertIsNone(report["client"]["tokens"])
+        self.assertIsNone(report["reviewer_judgment"])
+        names = {c["name"] for c in report["checks"]}
+        for name in ("district_and_character_built",
+                     "found_partially_occluded_character",
+                     "physical_vs_apparent_distinguished",
+                     "crop_pick_hits_character",
+                     "branch_edit_only_intended_instance",
+                     "stale_replay_rejected",
+                     "undo_redo_verified",
+                     "reopen_fresh_process_verified"):
+            self.assertIn(name, names)
+        self.assertTrue(
+            report["evidence"]["reopened"]["render_digest_matches"])
+        self.assertEqual(report["comparison_403"]["baseline"],
+                         {"calls": 34, "total_bytes": 366319})
+
+
+
 class Cameras4M17(unittest.TestCase):
     def test_intrinsics_locked_calibration_commit_and_undo(self):
         def call(i, method, params=None):
