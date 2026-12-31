@@ -597,13 +597,22 @@ class ServeTransport(unittest.TestCase):
                 with open(os.path.join(fixture, kind + ".png"), "rb") as f:
                     self.assertEqual(base64.b64decode(report[kind + "_png"]), f.read())
             params = dict(steps[-1]["params"], expected_revision=report["revision"] + 1)
-            opened, replay, status = serve([
+            opened, replay, status, searched = serve([
                 request("project.open_file", path=saved, expected_revision=0),
                 request("uv.bake", **params),
                 request("workflow.inspect", profile="game_character", object=0,
-                        bake=report["workflow_bake"])])
+                        bake=report["workflow_bake"]),
+                request("uv.bake", **dict(params, maps=False,
+                        search_radius_m=0.001, padding=2))])
             self.assertEqual(replay, dict(report, revision=opened["revision"]))
             self.assertEqual(status["bake"]["status"], "unchanged")
+            self.assertEqual((searched["hits"], searched["misses"],
+                              searched["ambiguous"], searched["searched"],
+                              searched["search_recovered"], searched["padded"]),
+                             (13265, 3, 0, 6, 3, 1070))
+            self.assertFalse(searched["complete"])
+            self.assertEqual(searched["correspondence"]["format"],
+                             "blood-surface-correspondence/1")
             self.assertIn("bake_quality", status["unchecked"])
 
     def test_session_persistence_and_malformed_resilience(self):
@@ -3220,6 +3229,46 @@ class McpAdapter(unittest.TestCase):
         self.assertEqual(second[3]["bake"]["changed"], ["source_surface"])
         self.assertIn("stale_bake", second[3]["blockers"])
         self.assertEqual(second[5]["bake"], second[1]["bake"])
+
+    def test_workflow_attachment_tracking_through_sculpt(self):
+        def serve(steps):
+            lines = [json.dumps(dict(jsonrpc="2.0", id=i, method=op, params=args))
+                     for i, (op, args) in enumerate(steps, 1)]
+            result = run_engine(["serve"], "\n".join(lines) + "\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            out = [json.loads(line) for line in result.stdout.splitlines()]
+            for item in out:
+                self.assertIn("result", item, item)
+            return [item["result"] for item in out]
+
+        probe = ("workflow.inspect", dict(
+            object=0, profile="static_prop", camera=[0.5, 0.5, 5],
+            attachments=[
+                dict(name="badge", vertex=6, anchor=[0.5, 0.5, 0.5],
+                     tolerance=0.01),
+                dict(name="back", vertex=2, anchor=[0.5, 0.5, -0.5],
+                     tolerance=0.01)]))
+        out = serve([
+            ("object.create_box", dict(expected_revision=0, size=[1, 1, 1])),
+            probe,
+            ("deform.sculpt", dict(expected_revision=1, object=0,
+                                   brush="grab", center=[0.5, 0.5, 0.5],
+                                   direction=[0, 1, 0], radius=0.2,
+                                   strength=0.5)),
+            probe,
+            ("scene.undo", dict(expected_revision=2)),
+            probe])
+        self.assertEqual(out[1]["attachments"]["attached"], 2)
+        self.assertEqual(out[1]["attachments"]["occluded"], 1)
+        self.assertFalse(out[1]["attachments"]["items"][0]["occluded"])
+        self.assertTrue(out[1]["attachments"]["items"][1]["occluded"])
+        self.assertEqual(out[1]["blockers"], [])
+        self.assertIn("occluded_attachment", out[1]["warnings"])
+        self.assertEqual(out[3]["attachments"]["items"][0]["status"],
+                         "detached")
+        self.assertGreater(out[3]["attachments"]["items"][0]["drift_m"], 0.01)
+        self.assertIn("detached_attachment", out[3]["blockers"])
+        self.assertEqual(out[5]["attachments"], out[1]["attachments"])
 
     def test_workflow_repair_and_fresh_process(self):
         with open(os.path.join(ROOT, "examples", "workflow.jsonl")) as f:
