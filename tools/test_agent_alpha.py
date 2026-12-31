@@ -300,6 +300,7 @@ class ServeTransport(unittest.TestCase):
         for view, offset in zip(guarded["views"], (0, 512)):
             with open(os.path.join(folder, f"cheeks-{offset}.png"), "rb") as f:
                 view["png_base64"] = base64.b64encode(f.read()).decode()
+        loose_params = dict(guarded, expected_revision=133)
         guarded.update(contacts=contacts, expected_revision=139)
         with open(os.path.join(folder, "camera.jsonl")) as f:
             camera = json.load(f)["params"]["camera"]
@@ -316,6 +317,14 @@ class ServeTransport(unittest.TestCase):
             commands.extend([rpc("rig.sculpt_commit", **guarded),
                              rpc("project.save_file", path=attached)])
             serve(commands)
+            loose = os.path.join(tmp, "loose.json")
+            serve([rpc("project.open_file", expected_revision=0, path=original),
+                   rpc("rig.sculpt_commit", **loose_params),
+                   rpc("project.save_file", path=loose)])
+            def head_vertices(path):
+                with open(path) as f:
+                    return json.load(f)["payload"]["scene"]["objects"][2]["vertices"]
+            self.assertEqual(head_vertices(loose), head_vertices(attached))
             queries = []
             for x in (0, 0.38):
                 view = dict(camera, eye=[x, *camera["eye"][1:]])
@@ -325,6 +334,8 @@ class ServeTransport(unittest.TestCase):
                                    samples=1, min_visible_pixels=1, camera=view))
             load = rpc("project.open_file", expected_revision=0, path=attached)
             for query in queries:
+                control = serve([rpc("project.open_file", expected_revision=0, path=loose), query])[1]
+                print("KITE_VISIBILITY_CONTROL " + json.dumps(dict(camera=query["params"]["camera"], report=control), sort_keys=True), flush=True)
                 first = serve([load, query])
                 second = serve([load, query])
                 self.assertEqual(first, second)
@@ -332,6 +343,8 @@ class ServeTransport(unittest.TestCase):
                 print('KITE_VISIBILITY ' + json.dumps(dict(camera=query['params']['camera'], report=report), sort_keys=True), flush=True)
                 self.assertEqual(report["revision"], first[0]["revision"])
                 self.assertEqual(report["frame_count"], 49)
+                self.assertEqual(control["frame_count"], 49)
+                self.assertEqual([row["object"] for row in control["subjects"]], contacts["details"])
                 self.assertEqual([row["object"] for row in report["subjects"]],
                                  contacts["details"])
                 for row in report["subjects"]:

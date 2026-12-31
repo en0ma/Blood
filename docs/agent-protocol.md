@@ -941,3 +941,7 @@ target; `garment.clearance` scans an interval and returns
 only exception intervals. The posed rider
 (`interaction.assemble`) wears these shells. Full contract
 and limits: `docs/garment-fit.md`.
+
+### Temporal visibility witnesses
+
+`observe.witnesses` also accepts `objects` (1–16 unique IDs) instead of `object`, with an existing `animation`, `start_frame` (default 0), `frame_count` (1–120), `fps_num`/`fps_den` (default 24/1), and `min_visible_pixels` (default 1). Use the same plain camera and render settings as the still query. The sweep evaluates isolated scene copies and returns `blood-visibility-sweep/1`, the authored revision and per-subject failed sample counts and inclusive intervals. Each interval contains its reason and the still witness report at the earliest worst frame. No continuous-time guarantee is implied. The pixel-sample budget is 33,554,432 across subjects and frames; actual render work is greater. A missing isolated sample is not proof of burial or depth clipping. See [Kite visibility study](trials/kite/visibility.md).
