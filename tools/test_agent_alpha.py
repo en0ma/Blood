@@ -23,6 +23,77 @@ def run_engine(args, stdin=""):
 
 
 class ServeTransport(unittest.TestCase):
+    def test_facial_performance(self):
+        with open(os.path.join(ROOT, "docs", "trials", "performance", "reaction.jsonl")) as f:
+            setup = [json.loads(line) for line in f]
+
+        def rpc(method, **params):
+            return dict(jsonrpc="2.0", id=100, method=method, params=params)
+
+        def serve(commands):
+            proc = run_engine(["serve"], "".join(json.dumps(c) + "\n" for c in commands))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            replies = [json.loads(line) for line in proc.stdout.splitlines()]
+            self.assertEqual(len(replies), len(commands))
+            for r in replies:
+                self.assertNotIn("error", r, r.get("error"))
+            return [r["result"] for r in replies]
+
+        def sweep(start, frames):
+            requests = []
+            for rev, frame in enumerate(frames, start):
+                requests.append(rpc("animate.evaluate", expected_revision=rev, animation=0, time=frame/24))
+                requests.append(rpc("retopo.gaps", rig=0))
+            return requests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "reaction.json")
+            results = serve(setup + [rpc("animate.inspect", animation=0),
+                                     rpc("animate.sample", animation=0, time=14/24)]
+                            + sweep(36, range(49)) + [rpc("project.save_file", path=path)])
+            controls = results[1]["patches"]
+            self.assertEqual([p["brow_shape"] for p in controls[:2]], [1, 3])
+            self.assertEqual((controls[2]["seal_shape"], controls[2]["round_shape"]), (5, 6))
+            for tracks in (results[16]["binding_list"], results[17]["values"]):
+                self.assertEqual([t["joint"] for t in tracks[:5]], [2, 2, 3, 3, 1])
+                self.assertEqual([t["channel"] for t in tracks[5:]], ["rig.shape." + str(i) for i in range(7)])
+            frames = results[19:-1:2]
+            self.assertEqual(len(frames), 49)
+            for r in frames:
+                self.assertEqual(r["opposed_or_degenerate"], 0)
+                self.assertLess(r["max_edge_stretch"], 2)
+                for p in r["patches"]:
+                    self.assertEqual(p["crossed_pairs"], 0)
+                for p in r["patches"][:2]:
+                    self.assertGreater(p["globe_clearance"], 0)
+            self.assertLess(frames[0]["patches"][2]["max_gap"], 1e-8)
+            self.assertGreater(frames[14]["patches"][2]["center_gap"], 0.016)
+            self.assertGreater(frames[32]["patches"][2]["mean_corner_lift"], 0.0039)
+            for k in [19, 20]:
+                for lid in frames[k]["patches"][:2]:
+                    self.assertLess(lid["max_gap"], 1e-8)
+            order = [32, 7, 19, 14, 48, 0]
+            reopened = serve([rpc("project.open_file", expected_revision=0, path=path)]
+                             + sweep(86, order))
+            # Joint Euler/quaternion conversion can vary in the last few
+            # bits across seek orders. Keep IDs, counts and keys exact.
+            def compare_pose(actual, expected):
+                if isinstance(expected, dict):
+                    self.assertEqual(actual.keys(), expected.keys())
+                    for key in expected:
+                        compare_pose(actual[key], expected[key])
+                elif isinstance(expected, list):
+                    self.assertEqual(len(actual), len(expected))
+                    for x, y in zip(actual, expected):
+                        compare_pose(x, y)
+                elif isinstance(expected, float) or isinstance(actual, float):
+                    self.assertAlmostEqual(actual, expected, delta=1e-12)
+                else:
+                    self.assertEqual(actual, expected)
+
+            for i, k in enumerate(order):
+                compare_pose(reopened[2+i*2], dict(frames[k], revision=87+i))
+
     def test_live_gaze(self):
         def serve(commands):
             proc = run_engine(["serve"], "".join(json.dumps(c) + "\n" for c in commands))

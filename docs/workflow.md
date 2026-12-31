@@ -170,3 +170,8 @@ For eye motion, set socket.follow, use rig.pose on each returned gaze_joint
 and keep blinking with the original shape controls. Inspect posed clearance
 and lid_midpoint. The [gaze trial](trials/gaze/README.md) shows how to use
 socket.repair, check unresolved corners and test combined poses.
+
+To animate expressions, enable performance on retopo.apertures and bind
+the returned shapes with rig.shape.N tracks alongside the joint tracks.
+The [reaction trial](trials/performance/README.md) includes an editable
+project, frame-by-frame checks and a short rendered loop.
