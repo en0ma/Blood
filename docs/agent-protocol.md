@@ -371,6 +371,22 @@ protocol version 0.2:
   select; the live scene is never mutated. Automatic landmark
   detection from a reference image remains a later slice --
   correspondences are agent-supplied.
+- **Fixed-camera landmarks**. After registration, use `camera.landmarks`
+  with the same physical camera and frame size as `camera.project`. Supply
+  1–256 rows in `points`, each `[object, evaluated_vertex, target_u, target_v]`.
+  Pixels start at top left and increase right and down. Match the sensor
+  aspect to your render. Send the current `expected_revision` and refresh
+  vertex correspondences after topology changes. Hidden or missing objects,
+  missing vertices, targets outside the frame and clipped depth reject
+  the request. Offscreen projections retain signed errors.
+  `rms_px`, `max_px` and `outside` (strictly above `tolerance_px`, default
+  zero) cover all rows. `limit` bounds only `worst` (default 8, zero for
+  summary only). Its zero-based input indices break ties in ascending order.
+  `delta_px` points from projection to target. `delta_world_m` is one
+  suggestion at fixed camera depth, null if inverse projection fails its
+  round trip. It is in world space, so convert to local space before editing.
+  The command does not infer depth, test occlusion or mutate the scene.
+  The [Kite comparison](trials/kite/README.md) reuses one query across two rigs.
 - **Reference matching (#197, M32)**: `camera.match` registers a
   reference (original dimensions, crop, orientation, principal
   point), normalizes display landmarks into the uncropped frame,
