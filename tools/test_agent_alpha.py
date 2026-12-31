@@ -236,6 +236,47 @@ class ServeTransport(unittest.TestCase):
             serve([load(edited), rpc("rig.blend_weight", rig=0, shape=7, weight=0,
                                      expected_revision=135), rpc("project.save_file", path=muted)])
             self.assertEqual(scene(muted)["objects"][2]["vertices"], a)
+            if regional:
+                with open(os.path.join(folder, "contacts.json")) as f:
+                    contacts = json.load(f)
+                check = rpc("deform.inspect", object=2, contacts=contacts)
+                guarded = dict(params, contacts=contacts)
+                steps = [load(original), check, rpc("rig.sculpt_preview", **guarded),
+                         rpc("rig.sculpt_commit", **guarded), check]
+                for i, detail in enumerate(contacts["details"]):
+                    steps.append(rpc("deform.add", object=detail, kind="surface",
+                                     target=2, rate=1, expected_revision=133+i))
+                guarded["expected_revision"] = 139
+                attached = os.path.join(tmp, "attached.json")
+                steps.extend([rpc("rig.sculpt_preview", **guarded),
+                              rpc("rig.sculpt_commit", **guarded), check,
+                              rpc("project.save_file", path=attached)])
+                result = serve(steps)
+                self.assertEqual(result[1]["result"]["contacts"]["failed"], 0)
+                failed = result[2]["result"]["contacts"]
+                self.assertEqual([r["object"] for r in failed["rows"]
+                                  if r["status"] == "low_exposure"], [9, 10, 11])
+                self.assertIn("contact limits", result[3]["error"]["data"]["reason"])
+                self.assertEqual(result[1]["result"], result[4]["result"])
+                passed = result[-4]["result"]
+                self.assertEqual(passed["contacts"]["failed"], 0)
+                self.assertEqual(passed["rms_px"], applied["rms_px"])
+                self.assertEqual(result[-3]["result"], dict(passed, committed=True, revision=140))
+                self.assertEqual(result[-2]["result"]["contacts"], passed["contacts"])
+                self.assertEqual(scene(attached)["objects"][2]["vertices"], b)
+                sweep = [load(attached)]
+                for k in range(49):
+                    sweep.extend([rpc("animate.evaluate", animation=0, time=k/24,
+                                      expected_revision=141+k), check])
+                reports = serve(sweep)
+                for i in range(1, len(reports), 2):
+                    self.assertIn("result", reports[i])
+                    report = reports[i+1]["result"]["contacts"]
+                    self.assertEqual(report["failed"], 0)
+                    self.assertEqual(len(report["rows"]), 6)
+                    for row in report["rows"]:
+                        self.assertGreaterEqual(row["exposure"], contacts["min_exposure"])
+                        self.assertLessEqual(row["gap"], contacts["max_gap"])
 
     def test_multiview_ear_fit(self):
         folder = os.path.join(ROOT, "docs", "trials", "kite")

@@ -428,6 +428,31 @@ protocol version 0.2:
   revision unchanged even on commit. Check remaining errors and inspect
   renders before accepting. This measures the outer contour only and
   ignores occlusion by other objects. See the [Kite cheek trial](trials/kite/region.md).
+
+- **Surface attachments and contact checks**. Bind soft details before
+  sculpting with `deform.add` on each detail, `kind: "surface"`, the
+  evaluated rig output as `target` and `rate: 1`. The existing surface
+  deformer binds individual vertices in mesh-local coordinates. Use a
+  common local frame for host and details. Binding can deform a detail.
+  For rigid accessories use a separate constraint strategy.
+
+  Supply optional `contacts` to `deform.inspect` on the host or to either
+  `rig.sculpt_preview` or `rig.sculpt_commit` on its rig. Specify 1–32
+  distinct visible object IDs in `details`, a nonzero world-space `axis`
+  pointing outward and nonnegative `min_exposure` and `max_gap` in metres.
+  Each mesh is limited to 100000 vertices and 200000 triangles with
+  2000000 total triangle tests including the host per probe.
+
+  Each probe casts along the negative normalized axis through the centre
+  of the detail's evaluated world bounds. Relative to the first host
+  crossing, `exposure` measures the front of the detail and `gap` measures
+  its back. Positive is outward. The report includes `failed` and `rows`
+  with object ID, distances and status (`ok`, `low_exposure`, `detached`
+  or `miss` when either crossing is absent, with distances omitted).
+  Preview reports the proposed pose. Commit rejects a failing edit
+  atomically. Check again after animation evaluation. A centre line cannot
+  certify visibility or full contact, particularly on hollow or concave
+  details. See [Kite's freckles](trials/kite/contacts.md).
 - **Multi-view outline fitting**. Use `camera.fit_outline` on a visible
   leaf mesh outside the rig. Pass `object`, an evaluated vertex index as
   `anchor`, and `max_scale_delta` as three local-axis bounds from 0 to 0.5.
