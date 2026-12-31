@@ -432,6 +432,295 @@ pub fn Mesh.simplify(mut m: Mesh, target_faces: u64) -> Option<ModelingResult> {
     .Some(move overall)
 }
 
+/// Edge-length statistics: mean, coefficient of variation (std/mean,
+/// 0 = perfectly uniform), min and max over unique edges. `.None`
+/// for a mesh with no edges. This is the isotropy evidence remesh
+/// reports; it measures uniformity, not beauty.
+pub struct EdgeLengthStats {
+    pub mean: f64
+    pub variation: f64
+    pub min: f64
+    pub max: f64
+    pub edges: u64
+}
+
+pub fn Mesh.edge_length_stats(m: Mesh) -> Option<EdgeLengthStats> {
+    let seen_a: Vec<u64> = []
+    let seen_b: Vec<u64> = []
+    let unique: Vec<f64> = []
+    for i in 0..m.face_count() {
+        if m.face(i) is .Some(f) {
+            let corners: Vec<u64> = [f.a, f.b, f.c]
+            for k in 0..3 {
+                let a = corners[k]
+                let b = corners[(k + 1) % 3]
+                let lo = if a < b { a } else { b }
+                let hi = if a < b { b } else { a }
+                let known = false
+                for j in 0..seen_a.len() {
+                    if seen_a[j] == lo && seen_b[j] == hi { known = true }
+                }
+                if !known {
+                    seen_a.push(lo)
+                    seen_b.push(hi)
+                    let d = m.vertices[lo].sub(m.vertices[hi])
+                    unique.push(d.dot(d).sqrt())
+                }
+            }
+        }
+    }
+    if unique.len() == 0 { return .None }
+    let sum = 0.0
+    let lo = unique[0]
+    let hi = unique[0]
+    for i in 0..unique.len() {
+        sum += unique[i]
+        if unique[i] < lo { lo = unique[i] }
+        if unique[i] > hi { hi = unique[i] }
+    }
+    let mean = sum / unique.len().to_f64()
+    if !(mean > 0.0) || !mean.is_finite() { return .None }
+    let variance = 0.0
+    for i in 0..unique.len() {
+        let d = unique[i] - mean
+        variance += d * d
+    }
+    variance = variance / unique.len().to_f64()
+    .Some(EdgeLengthStats {
+        mean: mean,
+        variation: variance.sqrt() / mean,
+        min: lo,
+        max: hi,
+        edges: unique.len()
+    })
+}
+
+/// Per-vertex plane quadrics (Garland-Heckbert), area-weighted:
+/// 10 coefficients per vertex for the symmetric 4x4 form
+/// [xx xy xz xw; yy yz yw; zz zw; ww] of sum w*(n.p + d)^2.
+fn modeling_quadrics(m: Mesh) -> Vec<f64> {
+    let q: Vec<f64> = []
+    for v in 0..m.vertex_count() {
+        for k in 0..10 { q.push(0.0) }
+    }
+    for i in 0..m.face_count() {
+        if m.triangle(i) is .Some(t) {
+            if m.face(i) is .Some(f) {
+                let raw = t.b.sub(t.a).cross(t.c.sub(t.a))
+                if raw.unit() is .Some(n) {
+                    let area = raw.dot(raw).sqrt() * 0.5
+                    let d = -n.dot(t.a)
+                    let c: Vec<f64> = [
+                        n.x * n.x, n.x * n.y, n.x * n.z, n.x * d,
+                        n.y * n.y, n.y * n.z, n.y * d,
+                        n.z * n.z, n.z * d, d * d
+                    ]
+                    let corners: Vec<u64> = [f.a, f.b, f.c]
+                    for k in 0..3 {
+                        let base = corners[k] * 10
+                        for j in 0..10 {
+                            q[base + j] = q[base + j] + area * c[j]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move q
+}
+
+fn modeling_quadric_cost(q: Vec<f64>, a: u64, b: u64, p: Vec3) -> f64 {
+    let ba = a * 10
+    let bb = b * 10
+    let xx = q[ba] + q[bb]
+    let xy = q[ba + 1] + q[bb + 1]
+    let xz = q[ba + 2] + q[bb + 2]
+    let xw = q[ba + 3] + q[bb + 3]
+    let yy = q[ba + 4] + q[bb + 4]
+    let yz = q[ba + 5] + q[bb + 5]
+    let yw = q[ba + 6] + q[bb + 6]
+    let zz = q[ba + 7] + q[bb + 7]
+    let zw = q[ba + 8] + q[bb + 8]
+    let ww = q[ba + 9] + q[bb + 9]
+    xx * p.x * p.x + 2.0 * xy * p.x * p.y + 2.0 * xz * p.x * p.z
+        + 2.0 * xw * p.x + yy * p.y * p.y + 2.0 * yz * p.y * p.z
+        + 2.0 * yw * p.y + zz * p.z * p.z + 2.0 * zw * p.z + ww
+}
+
+/// Quadric-error simplification toward `target_faces`: edges collapse
+/// in order of Garland-Heckbert quadric cost (area-weighted plane
+/// quadrics), each at the lowest-cost of five positions along the
+/// edge, under the same `collapse_edge` validity checks as
+/// `simplify`. Unlike shortest-edge, flat regions collapse first and
+/// silhouettes/creases (high plane error) survive longest. Partial
+/// progress is reported through the remap, never hidden.
+pub fn Mesh.simplify_quadric(mut m: Mesh, target_faces: u64) -> Option<ModelingResult> {
+    if target_faces >= m.face_count() || target_faces == 0 { return .None }
+    if m.face_count() > 65536 { return .None }
+    let overall = modeling_result(m)
+    let candidate = m.clone()
+    let collapses: u64 = 0
+    while candidate.face_count() > target_faces {
+        let quadrics = modeling_quadrics(candidate.clone())
+        let edges: Vec<SelectionEdge> = []
+        let costs: Vec<f64> = []
+        let fractions: Vec<f64> = []
+        for i in 0..candidate.face_count() {
+            if candidate.face(i) is .Some(f) {
+                let corners: Vec<u64> = [f.a, f.b, f.c]
+                for k in 0..3 {
+                    let a = corners[k]
+                    let b = corners[(k + 1) % 3]
+                    let lo = if a < b { a } else { b }
+                    let hi = if a < b { b } else { a }
+                    let known = false
+                    for j in 0..edges.len() {
+                        if edges[j].a == lo && edges[j].b == hi { known = true }
+                    }
+                    if !known {
+                        let pa = candidate.vertices[lo]
+                        let pb = candidate.vertices[hi]
+                        let best_cost = std.f64.MAX
+                        let best_fraction = 0.5
+                        let steps: Vec<f64> = [0.0, 0.25, 0.5, 0.75, 1.0]
+                        for s in 0..steps.len() {
+                            let p = pa.add(pb.sub(pa).scale(steps[s]))
+                            let cost = modeling_quadric_cost(quadrics.clone(), lo, hi, p)
+                            if cost.is_finite() && cost < best_cost {
+                                best_cost = cost
+                                best_fraction = steps[s]
+                            }
+                        }
+                        edges.push(SelectionEdge { a: lo, b: hi })
+                        costs.push(best_cost)
+                        fractions.push(best_fraction)
+                    }
+                }
+            }
+        }
+        let order: Vec<u64> = []
+        for i in 0..edges.len() { order.push(i) }
+        for i in 1..order.len() {
+            let key = order[i]
+            let j = i
+            while j > 0 {
+                let prev = order[j - 1]
+                let before = costs[prev] < costs[key]
+                    || (costs[prev] == costs[key]
+                        && (edges[prev].a < edges[key].a
+                            || (edges[prev].a == edges[key].a
+                                && edges[prev].b <= edges[key].b)))
+                if before { break }
+                order[j] = prev
+                j -= 1
+            }
+            order[j] = key
+        }
+        let applied = false
+        for i in 0..order.len() {
+            let e = edges[order[i]]
+            let trial = candidate.clone()
+            if trial.collapse_edge(e.a, e.b, fractions[order[i]]) is .Some(step) {
+                for v in 0..overall.remap.vertices.len() {
+                    if overall.remap.vertices[v] is .Some(current) {
+                        overall.remap.vertices[v] = step.remap.vertices[current]
+                    }
+                }
+                for f in 0..overall.remap.faces.len() {
+                    if overall.remap.faces[f] is .Some(current) {
+                        overall.remap.faces[f] = step.remap.faces[current]
+                    }
+                }
+                overall.removed_faces += step.removed_faces
+                candidate.vertices = move trial.vertices
+                candidate.faces = move trial.faces
+                collapses += 1
+                applied = true
+                break
+            }
+        }
+        if !applied { break }
+    }
+    if collapses == 0 { return .None }
+    m.vertices = move candidate.vertices
+    m.faces = move candidate.faces
+    .Some(move overall)
+}
+
+/// Isotropic remesh toward `target_faces`: Loop-refine while below
+/// target (at most 3 levels), quadric-simplify down to target, then
+/// `iterations` tangential relaxation rounds — each interior vertex
+/// moves halfway to its neighbor centroid and is projected back onto
+/// the original surface, evening edge lengths without shrinking the
+/// shape. Boundary vertices never move. Returns before/after edge
+/// statistics so isotropy improvement is measured, not claimed.
+/// Atomic: any failure leaves the mesh unchanged.
+pub struct RemeshReport {
+    pub before: EdgeLengthStats
+    pub after: EdgeLengthStats
+    pub faces_before: u64
+    pub faces_after: u64
+}
+
+pub fn Mesh.remesh_isotropic(mut m: Mesh, target_faces: u64, iterations: u64) -> Option<RemeshReport> {
+    if target_faces < 4 || target_faces > 65536 || iterations > 32 { return .None }
+    if m.face_count() == 0 || m.face_count() > 65536 { return .None }
+    let before = m.edge_length_stats() ?? return .None
+    let faces_before = m.face_count()
+    let original = m.clone()
+    let candidate = m.clone()
+    let levels: u64 = 0
+    while candidate.face_count() < target_faces && levels < 3 {
+        if candidate.loop_subdivide() is .Some(refined) {
+            candidate.vertices = move refined.vertices
+            candidate.faces = move refined.faces
+            levels += 1
+        } else {
+            return .None
+        }
+    }
+    if candidate.face_count() > target_faces {
+        if candidate.simplify_quadric(target_faces) is .Some(step) {
+            let _ = step.removed_faces
+        } else if candidate.face_count() > target_faces * 2 {
+            return .None
+        }
+    }
+    for round in 0..iterations {
+        let _ = round
+        let positions: Vec<Vec3> = []
+        for v in 0..candidate.vertex_count() {
+            positions.push(candidate.vertices[v])
+        }
+        for v in 0..candidate.vertex_count() {
+            if modeling_is_boundary_vertex(candidate.clone(), v) { continue }
+            let neighbors = modeling_neighbors(candidate.clone(), v)
+            if neighbors.len() == 0 { continue }
+            let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            for k in 0..neighbors.len() {
+                sum = sum.add(positions[neighbors[k]])
+            }
+            let centroid = sum.scale(1.0 / neighbors.len().to_f64())
+            let moved = positions[v].add(centroid.sub(positions[v]).scale(0.5))
+            if original.nearest_surface(moved) is .Some(hit) {
+                if modeling_finite(hit.point) {
+                    candidate.vertices[v] = hit.point
+                }
+            }
+        }
+    }
+    let after = candidate.edge_length_stats() ?? return .None
+    let report = RemeshReport {
+        before: before,
+        after: after,
+        faces_before: faces_before,
+        faces_after: candidate.face_count()
+    }
+    m.vertices = move candidate.vertices
+    m.faces = move candidate.faces
+    .Some(report)
+}
+
 /// Make winding consistent within each connected component by flipping
 /// faces (breadth-first from the smallest face id, whose orientation is
 /// kept). Rejects non-manifold edges (more than two incident faces) and

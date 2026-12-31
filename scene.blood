@@ -1526,7 +1526,10 @@ pub fn Scene.bake_modifiers(mut s: Scene, expected: u64, object: u64) -> bool {
 /// evaluated positions. kind: 0 grab (along direction), 1 inflate
 /// (along evaluated vertex normal), 2 smooth (toward neighbor average),
 /// 3 flatten (toward plane through center with normal direction),
-/// 4 pinch (toward center). Optional symmetry mirrors the brush across
+/// 4 pinch (toward center), 5 crease (groove along the direction axis
+/// through center: pull toward the axis and inward along the vertex
+/// normal), 6 asymmetry (deterministic position-hashed normal noise,
+/// breaking perfect symmetry at authored scale). Optional symmetry mirrors the brush across
 /// the plane (symmetry_origin, symmetry_normal); each vertex takes the
 /// stronger of the two contributions, so seam vertices are never
 /// double-displaced.
@@ -1541,9 +1544,17 @@ pub struct SculptBrush {
     pub symmetry_normal: Vec3
 }
 
+/// Deterministic [-1,1] hash of a position, for asymmetry strokes:
+/// same position, same value, across processes and reopen.
+fn sculpt_asymmetry_hash(p: Vec3) -> f64 {
+    let h = (p.x * 127.1 + p.y * 311.7 + p.z * 74.7).sin() * 43758.5453
+    let frac = h - h.floor()
+    frac * 2.0 - 1.0
+}
+
 pub fn Scene.sculpt(mut s: Scene, expected: u64, object: u64, brush: SculptBrush) -> Option<u64> {
     if s.geometry_owner(object) != object { return .None }
-    if expected != s.revision || object >= s.objects.len() || brush.kind > 4 {
+    if expected != s.revision || object >= s.objects.len() || brush.kind > 6 {
         return .None
     }
     if !brush.radius.is_finite() || brush.radius <= 0.0 || !brush.strength.is_finite() {
@@ -1559,7 +1570,7 @@ pub fn Scene.sculpt(mut s: Scene, expected: u64, object: u64, brush: SculptBrush
     let batch = s.evaluated_positions(object) ?? return .None
     let positions = batch.positions
     let dir = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
-    if brush.direction.unit() is .Some(u) { dir = u } else if brush.kind == 0 || brush.kind == 3 { return .None }
+    if brush.direction.unit() is .Some(u) { dir = u } else if brush.kind == 0 || brush.kind == 3 || brush.kind == 5 { return .None }
     let sym_n = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
     if brush.symmetry {
         if brush.symmetry_normal.unit() is .Some(u) { sym_n = u } else { return .None }
@@ -1613,8 +1624,20 @@ pub fn Scene.sculpt(mut s: Scene, expected: u64, object: u64, brush: SculptBrush
             } else if brush.kind == 3 {
                 let plane_d = p.sub(center).dot(dirs[pass])
                 delta = dirs[pass].scale(-plane_d * brush.strength * w)
-            } else {
+            } else if brush.kind == 4 {
                 delta = center.sub(p).scale(brush.strength * w)
+            } else if brush.kind == 5 {
+                let axis_point = center.add(dirs[pass].scale(p.sub(center).dot(dirs[pass])))
+                delta = axis_point.sub(p).scale(0.5 * brush.strength * w)
+                if s.vertex_normal(object, v) is .Some(n) {
+                    delta = delta.add(n.scale(-0.5 * brush.strength * w))
+                }
+            } else {
+                if s.vertex_normal(object, v) is .Some(n) {
+                    delta = n.scale(brush.strength * w * sculpt_asymmetry_hash(p))
+                } else {
+                    continue
+                }
             }
             best = delta
             best_w = w
@@ -2124,6 +2147,44 @@ pub fn Scene.simplify_mesh(mut s: Scene, expected: u64, object: u64, target_face
         return true
     }
     false
+}
+
+/// Quadric-error simplification; see `Mesh.simplify_quadric`.
+pub fn Scene.simplify_mesh_quadric(mut s: Scene, expected: u64, object: u64, target_faces: u64) -> bool {
+    if !scene_modeling_ready(s, expected, object) { return false }
+    let old_faces = s.objects[object].mesh.face_count()
+    let old_mesh = s.objects[object].mesh.clone()
+    if s.objects[object].mesh.simplify_quadric(target_faces) is .Some(result) {
+        scene_commit_modeling(mut s, object, old_faces, old_mesh, result)
+        return true
+    }
+    false
+}
+
+/// Isotropic remesh; see `Mesh.remesh_isotropic`. Rejects objects
+/// with a modifier/sculpt stack (bake first): remesh replaces the
+/// cage topology, so stored per-vertex deltas would misalign.
+/// Face materials, UVs and attributes are cleared rather than left
+/// misaligned with the new topology.
+pub fn Scene.remesh_mesh(mut s: Scene, expected: u64, object: u64, target_faces: u64, iterations: u64) -> Option<RemeshReport> {
+    if !scene_modeling_ready(s, expected, object) { return .None }
+    if s.objects[object].modifiers.len() != 0 { return .None }
+    if s.objects[object].mesh.remesh_isotropic(target_faces, iterations) is .Some(report) {
+        s.revision += 1
+        s.geometry_revision += 1
+        s.objects[object].dirty_base = .None
+        s.objects[object].dirty_vertices = []
+        s.objects[object].mesh_revision += 1
+        s.objects[object].topology_revision += 1
+        s.objects[object].base_uv = []
+        s.objects[object].uv = []
+        s.objects[object].face_materials = []
+        s.objects[object].attributes = AttributeSet.new()
+        s.cached_bvh = .None
+        s.dirty_objects = []
+        return .Some(report)
+    }
+    .None
 }
 
 /// Drop degenerate/duplicate faces and unify winding; see
@@ -7950,7 +8011,7 @@ pub fn Scene.set_crease(mut s: Scene, expected: u64, object: u64, a: u64, b: u64
 fn brush_deltas(s: Scene, object: u64, brush: SculptBrush, positions: Vec<Vec3>) -> Option<Vec<Vec3>> {
     let count = positions.len()
     let dir = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
-    if brush.direction.unit() is .Some(u) { dir = u } else if brush.kind == 0 || brush.kind == 3 { return .None }
+    if brush.direction.unit() is .Some(u) { dir = u } else if brush.kind == 0 || brush.kind == 3 || brush.kind == 5 { return .None }
     let sym_n = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
     if brush.symmetry {
         if brush.symmetry_normal.unit() is .Some(u) { sym_n = u } else { return .None }
@@ -8021,8 +8082,20 @@ fn brush_deltas(s: Scene, object: u64, brush: SculptBrush, positions: Vec<Vec3>)
             } else if brush.kind == 3 {
                 let plane_d = p.sub(center).dot(dirs[pass])
                 delta = dirs[pass].scale(-plane_d * brush.strength * w)
-            } else {
+            } else if brush.kind == 4 {
                 delta = center.sub(p).scale(brush.strength * w)
+            } else if brush.kind == 5 {
+                let axis_point = center.add(dirs[pass].scale(p.sub(center).dot(dirs[pass])))
+                delta = axis_point.sub(p).scale(0.5 * brush.strength * w)
+                if normals[v].unit() is .Some(n) {
+                    delta = delta.add(n.scale(-0.5 * brush.strength * w))
+                }
+            } else {
+                if normals[v].unit() is .Some(n) {
+                    delta = n.scale(brush.strength * w * sculpt_asymmetry_hash(p))
+                } else {
+                    usable = false
+                }
             }
             if usable {
                 best = delta
@@ -8043,13 +8116,13 @@ fn brush_deltas(s: Scene, object: u64, brush: SculptBrush, positions: Vec<Vec3>)
 /// lower levels are untouched, so the layer is a true multires delta.
 pub fn Scene.sculpt_multires(mut s: Scene, expected: u64, object: u64, brush: SculptBrush, level: u64) -> Option<u64> {
     if s.geometry_owner(object) != object { return .None }
-    if expected != s.revision || object >= s.objects.len() || brush.kind > 4 || level > 2 {
+    if expected != s.revision || object >= s.objects.len() || brush.kind > 6 || level > 2 {
         return .None
     }
     if !brush.radius.is_finite() || brush.radius <= 0.0 || !brush.strength.is_finite() {
         return .None
     }
-    if (brush.kind == 0 || brush.kind == 3) && brush.direction.unit().is_none() {
+    if (brush.kind == 0 || brush.kind == 3 || brush.kind == 5) && brush.direction.unit().is_none() {
         return .None
     }
     if brush.symmetry && brush.symmetry_normal.unit().is_none() {
