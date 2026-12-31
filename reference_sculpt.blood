@@ -1,0 +1,221 @@
+namespace spatial
+
+// Fit a single brush handle against fixed pixel targets. Keep the correction
+// in bind space so every existing animation can reuse or mute it.
+struct SculptTarget {
+    camera: PhysicalCamera
+    width: u64
+    height: u64
+    u: f64
+    v: f64
+}
+
+fn sculpt_target(row:Json) -> Option<SculptTarget> {
+    if check_known_fields(row,["camera","width","height","u","v"]).is_some() { return .None }
+    let camera = decode_physical_camera(intent_field(row,"camera")) ?? return .None
+    let dims = camera_dimensions(row) ?? return .None
+    let u = finite_number(intent_field(row,"u")) ?? return .None
+    let v = finite_number(intent_field(row,"v")) ?? return .None
+    if u < 0.0 || u > dims.0.to_f64() || v < 0.0 || v > dims.1.to_f64() { return .None }
+    .Some(SculptTarget { camera:camera,width:dims.0,height:dims.1,u:u,v:v })
+}
+
+fn sculpt_errors(views:Vec<SculptTarget>,p:Vec3) -> Option<Vec<f64>> {
+    let out:Vec<f64> = []
+    for view in views {
+        let q = view.camera.project(p,view.width,view.height) ?? return .None
+        let dx = q.u-view.u
+        let dy = q.v-view.v
+        if !ce_finite(dx) || !ce_finite(dy) { return .None }
+        out.push((dx*dx+dy*dy).sqrt())
+    }
+    .Some(move out)
+}
+
+// Flood only through unlocked vertices inside the rest-space brush.
+// Nearby disconnected shells (for example eyeballs) receive no weight.
+fn sculpt_mask(mesh:Mesh,points:Vec<Vec3>,seed:u64,radius:f64,locked:Vec<bool>) -> Vec<f64> {
+    let adjacency = mesh.connectivity()
+    let mask:Vec<f64> = []
+    for _ in points { mask.push(0.0) }
+    let queue:Vec<u64> = [seed]
+    mask[seed] = 1.0
+    let head:u64 = 0
+    while head < queue.len() {
+        let i = queue[head]
+        head += 1
+        for v in adjacency.neighbors(i) {
+            if locked[v] || mask[v] != 0.0 { continue }
+            let d = points[v].sub(points[seed])
+            let w = 1.0-d.dot(d)/(radius*radius)
+            if w > 0.0 {
+                mask[v] = w*w
+                queue.push(v)
+            }
+        }
+    }
+    move mask
+}
+
+fn sculpt_asset(asset:RigAsset,mask:Vec<f64>,delta:Vec3) -> RigAsset {
+    let trial = asset.clone()
+    let deltas:Vec<Vec3> = []
+    for w in mask { deltas.push(delta.scale(w)) }
+    trial.shapes.push(BlendShape { deltas:move deltas,driver_joint:.None,driver_angle:1.0 })
+    trial.shape_weights.push(1.0)
+    move trial
+}
+
+// For a fixed pose the weighted skinning map is affine in the added
+// bind-space delta. Probe the actual skinning path along the three axes.
+fn sculpt_column(asset:RigAsset,mask:Vec<f64>,seed:u64,origin:Vec3,axis:Vec3) -> Option<Vec3> {
+    let a = sculpt_asset(asset,mask,axis)
+    let p = skin_points_character(a.bind_vertices,a.skeleton,a.weights,a.mode,a.shapes,a.shape_weights,a.muscles,a.pose_volumes) ?? return .None
+    .Some(p[seed].sub(origin))
+}
+
+fn sculpt_loss(errors:Vec<f64>,before:Vec<f64>) -> Option<f64> {
+    let sum:f64 = 0.0
+    for i in 0..errors.len() {
+        if errors[i] > before[i]+1.0e-8 { return .None }
+        sum += errors[i]*errors[i]
+    }
+    .Some(sum)
+}
+
+fn sculpt_search(views:Vec<SculptTarget>,before:Vec<f64>,world:Transform,bounds:Vec3) -> Vec3 {
+    let best = sculpt_loss(before,before) ?? return char_zero()
+    let scale = char_zero()
+    let step:f64 = 1.0
+    for _ in 0..9 {
+        for axis in 0..3 {
+            let base = scale
+            for sign in [-1.0f64,1.0] {
+                let trial = base
+                if axis == 0 { trial.x = ce_clamp(base.x+step*sign,-1.0,1.0) }
+                if axis == 1 { trial.y = ce_clamp(base.y+step*sign,-1.0,1.0) }
+                if axis == 2 { trial.z = ce_clamp(base.z+step*sign,-1.0,1.0) }
+                if sculpt_errors(views,world.point(trial)) is .Some(errors) {
+                    if sculpt_loss(errors,before) is .Some(loss) {
+                        if loss < best {
+                            best = loss
+                            scale = trial
+                        }
+                    }
+                }
+            }
+        }
+        step *= 0.5
+    }
+    Vec3 { x:scale.x*bounds.x,y:scale.y*bounds.y,z:scale.z*bounds.z }
+}
+
+// Compare with this pose before the edit. Reject collapsed or reversed
+// faces and bound both extension and compression of every affected edge.
+fn sculpt_distortion(old:Mesh,new_mesh:Mesh,mask:Vec<f64>) -> Option<f64> {
+    let worst:f64 = 1.0
+    for i in 0..old.vertex_count() {
+        if mask[i] == 0.0 {
+            let a = old.vertex(i) ?? return .None
+            let b = new_mesh.vertex(i) ?? return .None
+            if a.x != b.x || a.y != b.y || a.z != b.z { return .None }
+        }
+    }
+    for i in 0..old.face_count() {
+        let f = old.face(i) ?? return .None
+        if mask[f.a]+mask[f.b]+mask[f.c] == 0.0 { continue }
+        let a = old.triangle(i) ?? return .None
+        let b = new_mesh.triangle(i) ?? return .None
+        if a.normal().dot(b.normal()) <= 0.0 { return .None }
+        let p = [a.a,a.b,a.c]
+        let q = [b.a,b.b,b.c]
+        for j in 0..3 {
+            let k = (j+1)%3
+            let x = char_length(p[j].sub(p[k]))
+            let y = char_length(q[j].sub(q[k]))
+            if x <= 0.0 || y <= 0.0 { return .None }
+            worst = worst.max(x/y).max(y/x)
+        }
+    }
+    .Some(worst)
+}
+
+fn execute_reference_sculpt(mut s:Scene,params:Json,commit:bool) -> (Option<Json>,Option<ProtocolError>) {
+    if check_known_fields(params,["expected_revision","rig","vertex","radius","max_delta","max_edge_ratio","protect","views"]) is .Some(e) { return (.None,.Some(e)) }
+    if revision_guard(s,params,commit) is .Some(e) { return (.None,.Some(e)) }
+    let id = rig_id_field(s,params,"rig") ?? return cage_invalid("need live rig")
+    let seed = intent_field(params,"vertex").as_u64() ?? return cage_invalid("need brush center vertex")
+    let radius = finite_number(intent_field(params,"radius")) ?? return cage_invalid("need brush radius")
+    let limits = decode_vec3(intent_field(params,"max_delta")) ?? return cage_invalid("need bind-space limits")
+    let cap = finite_number(intent_field(params,"max_edge_ratio")) ?? return cage_invalid("need edge ratio limit")
+    if radius < 1.0e-8 || radius > 1.0e6 || cap < 1.0 || cap > 2.0 { return cage_invalid("invalid radius or edge ratio outside [1,2]") }
+    for d in [limits.x,limits.y,limits.z] {
+        if !d.is_finite() || d < 0.0 || d > radius { return cage_invalid("each limit must be between zero and radius") }
+    }
+    let inputs = intent_arr(params,"views")
+    if inputs.len() == 0 || inputs.len() > 4 { return cage_invalid("need 1..4 reference views") }
+    let views:Vec<SculptTarget> = []
+    for input in inputs {
+        let target = sculpt_target(input) ?? return cage_invalid("need fixed camera and in-frame u,v")
+        views.push(move target)
+    }
+    let a = s.rigs[id].clone()
+    let count = a.bind_vertices.len()
+    if count > 100000 || seed >= count || a.shapes.len() >= character_max_shapes() { return cage_invalid("invalid vertex, mesh budget or shape limit") }
+    if !s.visible(a.output) || !wf_binding_current(s,id,a.source) { return cage_invalid("need visible output and current rig binding") }
+    for obj in [a.source,a.output] {
+        if s.objects[obj].subdivision != 0 || s.modifier_count(obj) != 0 || s.objects[obj].displacement.is_some() { return cage_invalid("need unmodified rig meshes") }
+    }
+    let locked:Vec<bool> = []
+    for _ in 0..count { locked.push(false) }
+    let attrs = s.object_attributes(a.source) ?? return cage_invalid("missing source")
+    if attrs.scalar("aperture_rim") is .Some(tags) {
+        if tags.domain != 0 || tags.values.len() != count { return cage_invalid("invalid aperture_rim attribute") }
+        for i in 0..count { locked[i] = tags.values[i].is_some() }
+    }
+    if params.has_field("protect") {
+        let pins = intent_field(params,"protect").as_array() ?? return cage_invalid("need protected vertex IDs")
+        if pins.len() > count { return cage_invalid("too many protected vertices") }
+        for pin in pins {
+            let v = pin.clone().as_u64() ?? return cage_invalid("invalid protected vertex")
+            if v >= count { return cage_invalid("protected vertex outside mesh") }
+            locked[v] = true
+        }
+    }
+    if locked[seed] { return cage_invalid("brush center is protected") }
+    let mask = sculpt_mask(s.objects[a.source].mesh,a.bind_vertices,seed,radius,locked)
+    let touched:u64 = 0
+    for w in mask { if w > 0.0 { touched += 1 } }
+    let pose = s.world(a.output) ?? return cage_invalid("invalid output pose")
+    let center = s.vertex(a.output,seed) ?? return cage_invalid("invalid center")
+    let before = sculpt_errors(views,pose.point(center)) ?? return cage_invalid("center outside camera depth")
+    let x = sculpt_column(a,mask,seed,center,Vec3 { x:limits.x,y:0.0,z:0.0 }) ?? return cage_invalid("cannot evaluate brush")
+    let y = sculpt_column(a,mask,seed,center,Vec3 { x:0.0,y:limits.y,z:0.0 }) ?? return cage_invalid("cannot evaluate brush")
+    let z = sculpt_column(a,mask,seed,center,Vec3 { x:0.0,y:0.0,z:limits.z }) ?? return cage_invalid("cannot evaluate brush")
+    let basis = pose.compose(Transform { x:x,y:y,z:z,origin:center })
+    let delta = sculpt_search(views,before,basis,limits)
+    let baseline = sculpt_loss(before,before) ?? return cage_invalid("invalid baseline")
+    for _ in 0..9 {
+        if delta.dot(delta) == 0.0 { break }
+        let trial = sculpt_asset(a,mask,delta)
+        let staged = s.clone()
+        if !char_commit_asset(mut staged,s.revision(),id,trial) { return cage_invalid("cannot evaluate candidate") }
+        let p = staged.vertex(a.output,seed) ?? return cage_invalid("missing candidate center")
+        if sculpt_errors(views,pose.point(p)) is .Some(after) {
+            if sculpt_loss(after,before) is .Some(loss) {
+                if loss < baseline {
+                    if sculpt_distortion(s.objects[a.output].mesh,staged.objects[a.output].mesh,mask) is .Some(ratio) {
+                        if ratio <= cap {
+                            let rows:Vec<Json> = []
+                            for i in 0..views.len() { rows.push(Json.Array([jn(before[i]),jn(after[i])])) }
+                            if commit { s = move staged }
+                            return (.Some(result_with_revision(s,[jf("shape",ju(a.shapes.len())),jf("committed",Json.Bool(commit)),jf("affected",ju(touched)),jf("delta",json_vec3(delta)),jf("edge_ratio",jn(ratio)),jf("errors_px",Json.Array(move rows))])),.None)
+                        }
+                    }
+                }
+            }
+        }
+        delta = delta.scale(0.5)
+    }
+    (.None,.Some(rejected("no improving sculpt within the view and deformation limits")))
+}

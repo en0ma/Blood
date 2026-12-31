@@ -9,6 +9,7 @@ are Blood renders at 320 × 320 with four samples per pixel, encoded with
 FFmpeg at 24 fps. The endpoint at frame 48 is measured separately.
 
 See the [two-view ear study](outline.md) for a constrained edit of this saved project.
+The [chin study](sculpt.md) edits a connected region of the rigged face.
 
 ## Design and result
 
