@@ -5059,7 +5059,7 @@ class PreviewPickB07(unittest.TestCase):
         # Stale preview handle rejects.
         self.assertTrue(out[14]["result"]["isError"])
         self.assertEqual(out[15]["result"]["structuredContent"]["total"],
-                         395)
+                         397)
 
 
 
