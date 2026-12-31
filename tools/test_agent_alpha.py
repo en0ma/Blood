@@ -278,6 +278,72 @@ class ServeTransport(unittest.TestCase):
                         self.assertGreaterEqual(row["exposure"], contacts["min_exposure"])
                         self.assertLessEqual(row["gap"], contacts["max_gap"])
 
+    def test_kite_visibility_sweep(self):
+        # Use the existing guarded sculpt replay to build the attached asset.
+        import base64
+        folder = os.path.join(ROOT, "docs", "trials", "kite")
+        def rpc(method, **params):
+            return dict(jsonrpc="2.0", id=10, method=method, params=params)
+        def serve(commands):
+            proc = run_engine(["serve"], "".join(json.dumps(c) + "\n" for c in commands))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            replies = [json.loads(line) for line in proc.stdout.splitlines()]
+            self.assertEqual(len(replies), len(commands))
+            for reply in replies:
+                self.assertIn("result", reply, reply)
+            return [reply["result"] for reply in replies]
+        with open(os.path.join(folder, "contacts.json")) as f:
+            contacts = json.load(f)
+        with open(os.path.join(folder, "region.json")) as f:
+            guarded = json.load(f)
+        for view, offset in zip(guarded["views"], (0, 512)):
+            with open(os.path.join(folder, f"cheeks-{offset}.png"), "rb") as f:
+                view["png_base64"] = base64.b64encode(f.read()).decode()
+        guarded.update(contacts=contacts, expected_revision=139)
+        with open(os.path.join(folder, "camera.jsonl")) as f:
+            camera = json.load(f)["params"]["camera"]
+        with tempfile.TemporaryDirectory() as tmp:
+            original = os.path.join(tmp, "original.json")
+            attached = os.path.join(tmp, "attached.json")
+            with gzip.open(os.path.join(folder, "kite.json.gz"), "rb") as src:
+                with open(original, "wb") as dst:
+                    dst.write(src.read())
+            commands = [rpc("project.open_file", expected_revision=0, path=original)]
+            for i, detail in enumerate(contacts["details"]):
+                commands.append(rpc("deform.add", object=detail, kind="surface",
+                                    target=2, rate=1, expected_revision=133+i))
+            commands.extend([rpc("rig.sculpt_commit", **guarded),
+                             rpc("project.save_file", path=attached)])
+            serve(commands)
+            queries = []
+            for x in (0, 0.38):
+                view = dict(camera, eye=[x, *camera["eye"][1:]])
+                queries.append(rpc("observe.witnesses", objects=contacts["details"],
+                                   animation=0, start_frame=0, frame_count=49,
+                                   fps_num=24, fps_den=1, width=128, height=128,
+                                   samples=1, min_visible_pixels=1, camera=view))
+            load = rpc("project.open_file", expected_revision=0, path=attached)
+            first = serve([load] + queries)
+            second = serve([load] + queries)
+            self.assertEqual(first, second)
+            for report in first[1:]:
+                self.assertEqual(report["revision"], first[0]["revision"])
+                self.assertEqual(report["frame_count"], 49)
+                self.assertEqual([row["object"] for row in report["subjects"]],
+                                 contacts["details"])
+                for row in report["subjects"]:
+                    previous = -1
+                    total = 0
+                    for interval in row["failed_intervals"]:
+                        lo, hi = interval["start_frame"], interval["end_frame"]
+                        self.assertTrue(previous < lo <= hi < 49)
+                        self.assertTrue(lo <= interval["worst_frame"] <= hi)
+                        self.assertEqual(interval["evidence"]["object"], row["object"])
+                        self.assertEqual(interval["evidence"]["visible_pixels"], 0)
+                        total += hi - lo + 1
+                        previous = hi
+                    self.assertEqual(total, row["failed_samples"])
+
     def test_multiview_ear_fit(self):
         folder = os.path.join(ROOT, "docs", "trials", "kite")
         with open(os.path.join(folder, "outline.jsonl")) as f:
