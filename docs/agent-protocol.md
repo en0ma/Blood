@@ -371,6 +371,39 @@ protocol version 0.2:
   select; the live scene is never mutated. Automatic landmark
   detection from a reference image remains a later slice --
   correspondences are agent-supplied.
+- **Multi-view outline fitting**. Use `camera.fit_outline` on a visible
+  leaf mesh outside the rig. Pass `object`, an evaluated vertex index as
+  `anchor`, and `max_scale_delta` as three local-axis bounds from 0 to 0.5.
+  A bound of 0.1 permits scaling between 0.9 and 1.1. Zero locks scale
+  on that axis. Optional `shear: [from, to, bound]` allows one additional
+  off-diagonal coefficient between ±bound (0 to 0.5). Axis indices are
+  0 for X, 1 for Y and 2 for Z. For example, [1,2,0.25] adds up to
+  0.25 times the original local Y offset from the anchor to local Z.
+  Translation compensates for the basis change to keep the anchor fixed.
+
+  Give 1–4 `views`, each with an undistorted physical `camera`, optional
+  `width` and `height` (defaults 1920 × 1080) and 1–32 `samples`.
+  A row `["right",u,v]` measures the largest projected X on the horizontal
+  line at v. Use "left" for the smallest. "top" and "bottom" measure
+  the smallest and largest Y at u. A numeric first element instead of
+  a side selects an evaluated vertex and measures both coordinates.
+  Pixel coordinates are relative to the upper left. Use consistent frame
+  sizes for comparable errors. This measures the isolated outer contour
+  of projected triangles, including geometry hidden by other objects.
+  It cannot match internal contours or holes. Clipped depth or any
+  scanline missing the starting mesh rejects the request. Budget limits
+  are 32,768 vertices, 65,536 faces and 300,000 face/sample pairs total.
+
+  The read-only search tests seven decreasing step sizes. It minimizes
+  the sum of per-view mean squared distances and rejects candidates that
+  miss a line or increase any view's RMS relative to the start. Individual
+  samples may worsen. Each view reports before and after RMS and target
+  minus fitted pixel offsets in input order. `set_transform` is null when
+  no improvement was found. Otherwise review these parameters and pass
+  them unchanged to `object.set_transform`, which checks the revision.
+  Use `scene.undo` for rollback. This is a bounded local search and does
+  not check collisions, attachment clearance or other animation times.
+  See the [Kite replay](trials/kite/outline.md).
 - **Fixed-camera landmarks**. After registration, use `camera.landmarks`
   with the same physical camera and frame size as `camera.project`. Supply
   1–256 rows in `points`, each `[object, evaluated_vertex, target_u, target_v]`.
