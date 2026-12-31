@@ -6216,7 +6216,10 @@ class VegetationA25(unittest.TestCase):
 
         try:
             inspect = call("vegetation.inspect")["result"]
-            self.assertEqual(inspect["version"], "blood-vegetation/2")
+            self.assertEqual(inspect["version"], "blood-vegetation/3")
+            self.assertTrue(inspect["alpha_cards"])
+            self.assertGreater(inspect["alpha_coverage"], 0.12)
+            self.assertLess(inspect["alpha_coverage"], 0.75)
             self.assertGreater(inspect["cards_per_cluster"], 3)
             self.assertGreater(inspect["canopy_irregularity"], 0.15)
             self.assertEqual(inspect["tree_count"], 6)
@@ -6226,6 +6229,9 @@ class VegetationA25(unittest.TestCase):
             self.assertEqual(len(veg["canopy_objects"]), 6)
             self.assertGreater(veg["cluster_count"], 60)
             self.assertGreater(veg["leaf_card_count"], 1000)
+            self.assertGreater(veg["spray_card_count"], 100)
+            self.assertGreater(veg["twig_count"], 20)
+            self.assertGreater(veg["alpha_coverage"], 0.12)
             self.assertGreater(veg["canopy_irregularity"], 0.15)
             self.assertEqual(veg["max_root_contact_error_m"], 0)
             self.assertGreater(veg["faces"], 3000)
