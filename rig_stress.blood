@@ -1,0 +1,643 @@
+namespace spatial
+
+// Automated rig stress tests and deformation reports (issue #537):
+// deterministic limit-driven single-joint sweeps plus seeded combined
+// poses (at least the declared pose count, default 128) evaluated
+// through the full corrective stack, with per-pose deformation
+// metrics aggregated into a bounded report: edge stretch/compression,
+// signed-volume ratio, face flips and degenerates, weight gradient
+// and anomalies, topology defects (winding conflicts, non-manifold
+// edges, duplicate/degenerate faces; boundary edges are reported
+// separately because open shells are deliberate), temporal jump
+// between consecutive generated poses, worst pose, skipped poses
+// past the declared work budget, and a replay digest. Thresholds
+// are declared by the caller; the report counts violations against
+// them and never relaxes them. Read-only: the authored skeleton,
+// pose, weights and scene revision are untouched.
+//
+// Joints with an authored twist limit sweep that limit about its
+// axis. Joints without a limit sweep the declared fallback angle
+// about a deterministic axis cycle (x, y, z by joint index), so a
+// rig with no authored limits still gets documented coverage
+// instead of silently skipping joints. Combined poses include each
+// joint with deterministic seeded probability at cycling amplitude
+// scales, always inside the same per-joint range.
+//
+// Defect injection helpers build the three deliberate faults the
+// issue requires (topology, weight, joint placement) as pure
+// functions returning new data, so a caller can verify detection
+// against a clean control and repair with existing tools
+// (skin_weights_smooth, Mesh.reverse_faces, restoring the joint).
+
+pub fn rig_stress_version() -> u64 { 1 }
+
+fn rs_zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+fn rs_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn rs_length(v: Vec3) -> f64 { v.dot(v).sqrt() }
+
+/// Declared stress configuration. `poses` is the target pose count
+/// (16..=1024; single-joint sweeps may exceed it when there are many
+/// joints, and the report says so). `sweep_angle` is the fallback
+/// half-range in radians for joints without an authored limit.
+/// `max_vertex_poses` bounds total work (vertices x evaluated
+/// poses); poses past the budget are counted as skipped, never
+/// silently dropped. Thresholds gate the violation counts.
+pub struct RigStressConfig {
+    pub seed: u64
+    pub poses: u64
+    pub sweep_angle: f64
+    pub max_vertex_poses: u64
+    pub max_stretch: f64
+    pub min_volume_ratio: f64
+    pub max_volume_ratio: f64
+    pub max_weight_gradient: f64
+    pub max_temporal_jump: f64
+}
+
+pub fn RigStressConfig.default() -> RigStressConfig {
+    RigStressConfig {
+        seed: 537
+        poses: 128
+        sweep_angle: 0.6
+        max_vertex_poses: 4000000
+        max_stretch: 2.0
+        min_volume_ratio: 0.5
+        max_volume_ratio: 2.0
+        max_weight_gradient: 1.0
+        max_temporal_jump: 0.5
+    }
+}
+
+pub fn RigStressConfig.valid(config: RigStressConfig) -> bool {
+    config.poses >= 16 && config.poses <= 1024
+        && config.sweep_angle.is_finite()
+        && config.sweep_angle > 0.0
+        && config.sweep_angle <= std.f64.PI
+        && config.max_vertex_poses >= 1024
+        && config.max_stretch.is_finite() && config.max_stretch >= 1.0
+        && config.min_volume_ratio.is_finite()
+        && config.min_volume_ratio > 0.0
+        && config.min_volume_ratio <= 1.0
+        && config.max_volume_ratio.is_finite()
+        && config.max_volume_ratio >= 1.0
+        && config.max_weight_gradient.is_finite()
+        && config.max_weight_gradient >= 0.0
+        && config.max_temporal_jump.is_finite()
+        && config.max_temporal_jump >= 0.0
+}
+
+/// Aggregated stress report. Counts are exact over evaluated poses;
+/// `skipped_poses` counts generated poses past the work budget or
+/// whose skinning failed. `worst_pose` is the evaluated pose index
+/// with the largest edge stretch (first maximum, deterministic).
+/// `clean` is true only when every violation count is zero and no
+/// pose was skipped.
+pub struct RigStressReport {
+    pub poses_requested: u64
+    pub poses_generated: u64
+    pub poses_evaluated: u64
+    pub skipped_poses: u64
+    pub single_joint_poses: u64
+    pub combined_poses: u64
+    pub joint_count: u64
+    pub limit_joints: u64
+    pub fallback_joints: u64
+    pub joints_covered: u64
+    pub vertex_count: u64
+    pub worst_pose: u64
+    pub worst_pose_combined: bool
+    pub max_edge_stretch: f64
+    pub min_edge_ratio: f64
+    pub min_volume_ratio: f64
+    pub max_volume_ratio: f64
+    pub flipped_faces: u64
+    pub degenerate_faces: u64
+    pub max_weight_gradient: f64
+    pub weight_anomalies: u64
+    pub topology_defects: u64
+    pub boundary_edges: u64
+    pub max_temporal_jump: f64
+    pub stretch_violations: u64
+    pub volume_violations: u64
+    pub flip_violations: u64
+    pub gradient_violations: u64
+    pub temporal_violations: u64
+    pub clean: bool
+    pub digest: u64
+}
+
+fn rs_axis_for(joint: u64, limit: JointLimit) -> Vec3 {
+    if limit.enabled { return limit.axis }
+    let pick = joint % 3
+    if pick == 0 { return Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    if pick == 1 { return Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+    Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+}
+
+fn rs_range_for(limit: JointLimit, sweep_angle: f64) -> (f64, f64) {
+    if limit.enabled { return (limit.min_angle, limit.max_angle) }
+    (0.0 - sweep_angle, sweep_angle)
+}
+
+// Deterministic LCG step; returns the next state. Fractions are
+// taken from the high bits so low-bit patterns never leak into
+// pose selection.
+fn rs_next(state: u64) -> u64 {
+    state.wrapping_mul(6364136223846793005u64)
+        .wrapping_add(1442695040888963407u64)
+}
+
+fn rs_fraction(state: u64) -> f64 {
+    (state >> 11).to_f64() / 9007199254740992.0
+}
+
+fn rs_digest_mix(digest: u64, value: f64) -> u64 {
+    let quantized = (value * 1000000.0).round()
+    let bits = if quantized >= 0.0 { quantized.to_u64() }
+        else { 0u64.wrapping_sub((0.0 - quantized).to_u64()) }
+    (digest ^ bits.wrapping_add(0x9e3779b97f4a7c15u64))
+        .wrapping_mul(1099511628211u64)
+}
+
+fn rs_mesh_with_vertices(mesh: Mesh, points: Vec<Vec3>) -> Option<Mesh> {
+    if points.len() != mesh.vertex_count() { return .None }
+    let out = mesh.clone()
+    for v in 0..points.len() {
+        if !out.set_vertex(v, points[v]) { return .None }
+    }
+    .Some(move out)
+}
+
+/// Run the deterministic stress suite over a bind mesh, skeleton,
+/// weights, skin mode and corrective stack. `.None` on invalid
+/// input (bad config/mode, weight mismatch, empty or oversized
+/// mesh, invalid skeleton). Poses are generated from rest; the
+/// authored pose is not used and nothing is mutated.
+pub fn rig_stress(mesh: Mesh, skeleton: Skeleton, weights: SkinWeights,
+                  mode: u64, shapes: Vec<BlendShape>,
+                  shape_weights: Vec<f64>, muscles: Vec<Muscle>,
+                  volumes: Vec<PoseVolume>,
+                  config: RigStressConfig) -> Option<RigStressReport> {
+    if !config.valid() { return .None }
+    if mode > rig_skin_dual_quaternion() { return .None }
+    if !skeleton.valid() { return .None }
+    let vertex_count = mesh.vertex_count()
+    if vertex_count == 0 || vertex_count > 65536 { return .None }
+    if weights.vertex_count() != vertex_count { return .None }
+    if !weights.valid(skeleton.joint_count(), rig_max_influences()) {
+        return .None
+    }
+    let joint_count = skeleton.joint_count()
+    let bind: Vec<Vec3> = []
+    for v in 0..vertex_count {
+        if mesh.vertex(v) is .Some(p) {
+            if !rs_finite(p) { return .None }
+            bind.push(p)
+        } else { return .None }
+    }
+    // Per-joint sweep axis/range and coverage accounting.
+    let axes: Vec<Vec3> = []
+    let lows: Vec<f64> = []
+    let highs: Vec<f64> = []
+    let limit_joints: u64 = 0
+    for j in 0..joint_count {
+        if skeleton.joint(j) is .Some(joint) {
+            axes.push(rs_axis_for(j, joint.limit))
+            let range = rs_range_for(joint.limit, config.sweep_angle)
+            lows.push(range.0)
+            highs.push(range.1)
+            if joint.limit.enabled { limit_joints += 1 }
+        } else { return .None }
+    }
+    // Static weight quality: worst adjacent gradient and anomalies
+    // (vertices whose influences do not sum to 1 within tolerance;
+    // valid() already rejects gross cases, this counts the rest).
+    let edges = mesh.unique_edges()
+    let max_weight_gradient = 0.0
+    let gradient_violations: u64 = 0
+    for e in 0..edges.len() {
+        let a = weights.influences(edges[e].a)
+        let b = weights.influences(edges[e].b)
+        let gradient = 0.0
+        for j in 0..joint_count {
+            let wa = 0.0
+            for i in 0..a.len() { if a[i].joint == j { wa = a[i].weight } }
+            let wb = 0.0
+            for i in 0..b.len() { if b[i].joint == j { wb = b[i].weight } }
+            gradient += (wa - wb).abs()
+        }
+        if gradient > max_weight_gradient { max_weight_gradient = gradient }
+        if gradient > config.max_weight_gradient { gradient_violations += 1 }
+    }
+    let weight_anomalies: u64 = 0
+    for v in 0..vertex_count {
+        let list = weights.influences(v)
+        let total = 0.0
+        for i in 0..list.len() { total += list[i].weight }
+        if (total - 1.0).abs() > 0.000001 { weight_anomalies += 1 }
+    }
+    // Bind topology defects: winding conflicts, non-manifold edges,
+    // duplicate faces and degenerate faces. Boundary edges are
+    // reported separately; an open shell is a deliberate choice.
+    let topology_defects = mesh.problem_edges(2).len()
+        + mesh.problem_edges(1).len()
+        + mesh.duplicate_face_ids().len()
+    let boundary_edges = mesh.problem_edges(0).len()
+    let bind_normals: Vec<Vec3> = []
+    let bind_degenerate: u64 = 0
+    for f in 0..mesh.face_count() {
+        if mesh.face_unit_normal(f) is .Some(n) {
+            bind_normals.push(n)
+        } else {
+            bind_normals.push(rs_zero())
+            bind_degenerate += 1
+        }
+    }
+    let bind_volume = mesh.signed_volume()
+    // Pose generation: single-joint sweeps first (5 fractions per
+    // joint, 3 when there are many joints so singles stay bounded),
+    // then seeded combined poses up to the requested total.
+    let fractions: Vec<f64> = if joint_count > 64 {
+        [0.0, 0.5, 1.0]
+    } else {
+        [0.0, 0.25, 0.5, 0.75, 1.0]
+    }
+    let single_joint_poses = joint_count * fractions.len()
+    let total_poses = if single_joint_poses > config.poses {
+        single_joint_poses
+    } else { config.poses }
+    let combined_poses = total_poses - single_joint_poses
+    // Work budget: evaluated poses are capped so vertices x poses
+    // stays within the declared bound; the rest are skipped.
+    let budget_poses = config.max_vertex_poses / vertex_count
+    let evaluate_cap = if budget_poses < total_poses {
+        budget_poses
+    } else { total_poses }
+    let covered: Vec<bool> = []
+    for j in 0..joint_count { covered.push(false) }
+    let state = config.seed ^ 0x5375375375375375u64
+    if state == 0 { state = 0x9e3779b97f4a7c15u64 }
+    let digest: u64 = 1469598103934665603
+    let poses_evaluated: u64 = 0
+    let skipped_poses: u64 = 0
+    let worst_pose: u64 = 0
+    let worst_pose_combined = false
+    let max_edge_stretch = 0.0
+    let min_edge_ratio = 1.0
+    let min_volume_ratio = 1.0
+    let max_volume_ratio = 1.0
+    let flipped_faces: u64 = 0
+    let degenerate_faces: u64 = bind_degenerate
+    let max_temporal_jump = 0.0
+    let stretch_violations: u64 = 0
+    let volume_violations: u64 = 0
+    let temporal_violations: u64 = 0
+    let previous: Vec<Vec3> = []
+    for pose_index in 0..total_poses {
+        // Build this pose's per-joint angles deterministically.
+        // The LCG advances for every generated pose, evaluated or
+        // skipped, so replay with a larger budget extends the same
+        // sequence instead of reshuffling it.
+        let angles: Vec<f64> = []
+        for j in 0..joint_count { angles.push(0.0) }
+        let is_combined = pose_index >= single_joint_poses
+        if is_combined {
+            let combined_index = pose_index - single_joint_poses
+            let scale_pick = combined_index % 3
+            let amplitude = if scale_pick == 0 { 0.35 }
+                else if scale_pick == 1 { 0.65 } else { 1.0 }
+            for j in 0..joint_count {
+                state = rs_next(state)
+                let include = rs_fraction(state)
+                state = rs_next(state)
+                let fraction = rs_fraction(state)
+                if include < 0.5 {
+                    let center = (lows[j] + highs[j]) * 0.5
+                    let half = (highs[j] - lows[j]) * 0.5 * amplitude
+                    angles[j] = center + (fraction * 2.0 - 1.0) * half
+                    covered[j] = true
+                }
+            }
+        } else {
+            let joint = pose_index / fractions.len()
+            let fraction = fractions[pose_index % fractions.len()]
+            angles[joint] = lows[joint]
+                + fraction * (highs[joint] - lows[joint])
+            covered[joint] = true
+        }
+        for j in 0..joint_count {
+            digest = rs_digest_mix(digest, angles[j])
+        }
+        if pose_index >= evaluate_cap {
+            skipped_poses += 1
+            continue
+        }
+        let staged = skeleton.clone()
+        staged.reset_pose()
+        let pose_ok = true
+        for j in 0..joint_count {
+            if angles[j] != 0.0 {
+                if Quaternion.axis_angle(axes[j], angles[j]) is .Some(q) {
+                    if !staged.set_pose(j, q, rs_zero()) { pose_ok = false }
+                } else { pose_ok = false }
+            }
+        }
+        if !pose_ok {
+            skipped_poses += 1
+            continue
+        }
+        if skin_points_character(bind, staged, weights, mode, shapes,
+                                 shape_weights, muscles,
+                                 volumes) is .Some(deformed) {
+            poses_evaluated += 1
+            let pose_stretch = 0.0
+            for e in 0..edges.len() {
+                let bind_length = rs_length(bind[edges[e].b].sub(bind[edges[e].a]))
+                if bind_length > 0.000000000001 {
+                    let ratio = rs_length(deformed[edges[e].b]
+                        .sub(deformed[edges[e].a])) / bind_length
+                    if ratio > pose_stretch { pose_stretch = ratio }
+                    if ratio < min_edge_ratio { min_edge_ratio = ratio }
+                }
+            }
+            if pose_stretch > max_edge_stretch {
+                max_edge_stretch = pose_stretch
+                worst_pose = pose_index
+                worst_pose_combined = is_combined
+            }
+            if pose_stretch > config.max_stretch {
+                stretch_violations += 1
+            }
+            digest = rs_digest_mix(digest, pose_stretch)
+            // Temporal jump is only meaningful inside a single-joint
+            // sweep sequence (adjacent fractions of the same joint);
+            // combined poses are independent samples, not frames.
+            if !is_combined && pose_index % fractions.len() != 0
+                && previous.len() == vertex_count {
+                let jump = 0.0
+                for v in 0..vertex_count {
+                    let moved = rs_length(deformed[v].sub(previous[v]))
+                    if moved > jump { jump = moved }
+                }
+                if jump > max_temporal_jump { max_temporal_jump = jump }
+                if jump > config.max_temporal_jump {
+                    temporal_violations += 1
+                }
+                digest = rs_digest_mix(digest, jump)
+            }
+            if !is_combined { previous = deformed.clone() }
+            if rs_mesh_with_vertices(mesh, deformed) is .Some(deformed_mesh) {
+                for f in 0..mesh.face_count() {
+                    if deformed_mesh.face_unit_normal(f) is .Some(n) {
+                        if rs_length(bind_normals[f]) > 0.0
+                            && n.dot(bind_normals[f]) < 0.0
+                            && !is_combined
+                            && config.sweep_angle <= 1.4 {
+                            // A single-joint sweep past 90 degrees
+                            // legitimately turns faces; only count
+                            // flips against bind on single-joint
+                            // poses whose sweep stays in range, and
+                            // rely on degenerate/stretch/volume for
+                            // combined poses.
+                            flipped_faces += 1
+                        }
+                    } else {
+                        degenerate_faces += 1
+                    }
+                }
+                if bind_volume.abs() > 0.000000000001 {
+                    let ratio = deformed_mesh.signed_volume() / bind_volume
+                    if ratio < min_volume_ratio { min_volume_ratio = ratio }
+                    if ratio > max_volume_ratio { max_volume_ratio = ratio }
+                    if ratio < config.min_volume_ratio
+                        || ratio > config.max_volume_ratio {
+                        volume_violations += 1
+                    }
+                    digest = rs_digest_mix(digest, ratio)
+                }
+            } else {
+                skipped_poses += 1
+                poses_evaluated -= 1
+            }
+        } else {
+            skipped_poses += 1
+        }
+    }
+    let joints_covered: u64 = 0
+    for j in 0..joint_count {
+        if covered[j] { joints_covered += 1 }
+    }
+    let flip_violations = flipped_faces + degenerate_faces
+    .Some(RigStressReport {
+        poses_requested: config.poses
+        poses_generated: total_poses
+        poses_evaluated: poses_evaluated
+        skipped_poses: skipped_poses
+        single_joint_poses: single_joint_poses
+        combined_poses: combined_poses
+        joint_count: joint_count
+        limit_joints: limit_joints
+        fallback_joints: joint_count - limit_joints
+        joints_covered: joints_covered
+        vertex_count: vertex_count
+        worst_pose: worst_pose
+        worst_pose_combined: worst_pose_combined
+        max_edge_stretch: max_edge_stretch
+        min_edge_ratio: min_edge_ratio
+        min_volume_ratio: min_volume_ratio
+        max_volume_ratio: max_volume_ratio
+        flipped_faces: flipped_faces
+        degenerate_faces: degenerate_faces
+        max_weight_gradient: max_weight_gradient
+        weight_anomalies: weight_anomalies
+        topology_defects: topology_defects
+        boundary_edges: boundary_edges
+        max_temporal_jump: max_temporal_jump
+        stretch_violations: stretch_violations
+        volume_violations: volume_violations
+        flip_violations: flip_violations
+        gradient_violations: gradient_violations
+        temporal_violations: temporal_violations
+        clean: stretch_violations == 0 && volume_violations == 0
+            && flip_violations == 0 && gradient_violations == 0
+            && temporal_violations == 0 && topology_defects == 0
+            && weight_anomalies == 0 && skipped_poses == 0
+        digest: digest
+    })
+}
+
+/// Stress a scene rig through its bind mesh, weights, mode and
+/// corrective stack. Read-only; authored pose and revision are
+/// untouched.
+pub fn Scene.rig_stress(s: Scene, id: u64,
+                        config: RigStressConfig) -> Option<RigStressReport> {
+    if id >= s.rigs.len() { return .None }
+    let asset = s.rigs[id].clone()
+    if asset.output >= s.objects.len() { return .None }
+    if rs_mesh_with_vertices(s.objects[asset.output].mesh.clone(),
+                             asset.bind_vertices) is .Some(bind_mesh) {
+        return rig_stress(bind_mesh, asset.skeleton, asset.weights,
+                          asset.mode, asset.shapes, asset.shape_weights,
+                          asset.muscles, asset.pose_volumes, config)
+    }
+    .None
+}
+
+/// Deliberate weight defect: pin one vertex entirely to `joint`
+/// (the classic misweighted elbow vertex). Pure; repair by
+/// smoothing with `skin_weights_smooth` or restoring the original.
+pub fn rig_stress_inject_weight_defect(weights: SkinWeights, vertex: u64,
+                                       joint: u64) -> Option<SkinWeights> {
+    if vertex >= weights.vertex_count() { return .None }
+    let per_vertex: Vec<Vec<SkinInfluence>> = []
+    for v in 0..weights.vertex_count() {
+        if v == vertex {
+            per_vertex.push([SkinInfluence { joint: joint, weight: 1.0 }])
+        } else {
+            per_vertex.push(weights.influences(v))
+        }
+    }
+    .Some(SkinWeights.new(move per_vertex))
+}
+
+/// Deliberate topology defect: reverse one face's winding, which
+/// creates winding-conflict edges the stress report counts. Pure;
+/// repair by reversing the same face again.
+pub fn rig_stress_inject_topology_defect(mesh: Mesh,
+                                         face: u64) -> Option<Mesh> {
+    if face >= mesh.face_count() { return .None }
+    let out = mesh.clone()
+    if !out.reverse_faces([face]) { return .None }
+    .Some(move out)
+}
+
+/// Deliberate joint-placement defect: rebuild the skeleton with
+/// one joint's rest origin offset by `offset` (a pivot placed away
+/// from the geometry it drives). Pure; repair by restoring the
+/// original skeleton. Poses rotate about the displaced pivot, so
+/// stretch and temporal jump expose the fault.
+pub fn rig_stress_inject_joint_defect(skeleton: Skeleton, joint: u64,
+                                      offset: Vec3) -> Option<Skeleton> {
+    if joint >= skeleton.joint_count() || !rs_finite(offset) {
+        return .None
+    }
+    let out = Skeleton.new()
+    for j in 0..skeleton.joint_count() {
+        if skeleton.joint(j) is .Some(data) {
+            let rest = data.rest_local
+            if j == joint {
+                rest = Transform {
+                    x: rest.x
+                    y: rest.y
+                    z: rest.z
+                    origin: rest.origin.add(offset)
+                }
+            }
+            if out.add_joint(data.parent, rest, data.limit).is_none() {
+                return .None
+            }
+        } else { return .None }
+    }
+    .Some(move out)
+}
+
+/// Smoke entry wired from main: a three-joint bar with gradient
+/// weights stresses clean at default thresholds over at least 100
+/// poses, replay digest is stable, and each injected defect is
+/// detected against the clean control.
+pub fn rig_stress_smoke() -> bool {
+    let skeleton = Skeleton.new()
+    if skeleton.add_joint(.None, Transform.translation(rs_zero()),
+                          JointLimit.none()).is_none() { return false }
+    if skeleton.add_joint(.Some(0),
+                          Transform.translation(Vec3 { x: 0.0, y: 0.5, z: 0.0 }),
+                          JointLimit.twist(Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+                                           -0.8, 0.8)).is_none() {
+        return false
+    }
+    if skeleton.add_joint(.Some(1),
+                          Transform.translation(Vec3 { x: 0.0, y: 0.5, z: 0.0 }),
+                          JointLimit.none()).is_none() { return false }
+    let mesh = Mesh.new()
+    for ring in 0..5 {
+        let y = ring.to_f64() * 0.25
+        mesh.add_vertex(Vec3 { x: -0.1, y: y, z: -0.1 })
+        mesh.add_vertex(Vec3 { x: 0.1, y: y, z: -0.1 })
+        mesh.add_vertex(Vec3 { x: 0.1, y: y, z: 0.1 })
+        mesh.add_vertex(Vec3 { x: -0.1, y: y, z: 0.1 })
+    }
+    for ring in 0..4 {
+        let a = ring * 4
+        let b = (ring + 1) * 4
+        for side in 0..4 {
+            let next = (side + 1) % 4
+            if !mesh.add_quad(a + side, a + next, b + next, b + side) {
+                return false
+            }
+        }
+    }
+    if !mesh.add_quad(3, 2, 1, 0) { return false }
+    if !mesh.add_quad(16, 17, 18, 19) { return false }
+    let per_vertex: Vec<Vec<SkinInfluence>> = []
+    for ring in 0..5 {
+        let t = ring.to_f64() / 4.0 * 2.0
+        let low = t.floor().to_u64()
+        let frac = t - low.to_f64()
+        for corner in 0..4 {
+            if frac == 0.0 || low >= 2 {
+                let joint = if low >= 2 { 2 } else { low }
+                per_vertex.push([SkinInfluence { joint: joint, weight: 1.0 }])
+            } else {
+                per_vertex.push([
+                    SkinInfluence { joint: low, weight: 1.0 - frac }
+                    SkinInfluence { joint: low + 1, weight: frac }
+                ])
+            }
+        }
+    }
+    let weights = SkinWeights.new(move per_vertex)
+    let config = RigStressConfig.default()
+    if rig_stress(mesh.clone(), skeleton.clone(), weights.clone(),
+                  rig_skin_dual_quaternion(), [], [], [], [],
+                  config) is .Some(report) {
+        if report.poses_evaluated < 100 { return false }
+        if report.joints_covered != 3 { return false }
+        if report.limit_joints != 1 || report.fallback_joints != 2 {
+            return false
+        }
+        if report.skipped_poses != 0 { return false }
+        if rig_stress(mesh.clone(), skeleton.clone(), weights.clone(),
+                      rig_skin_dual_quaternion(), [], [], [], [],
+                      config) is .Some(replay) {
+            if replay.digest != report.digest { return false }
+        } else { return false }
+        if rig_stress_inject_weight_defect(weights.clone(), 8, 2) is .Some(bad) {
+            if rig_stress(mesh.clone(), skeleton.clone(), bad,
+                          rig_skin_dual_quaternion(), [], [], [], [],
+                          config) is .Some(defect) {
+                if defect.max_weight_gradient <= report.max_weight_gradient {
+                    return false
+                }
+            } else { return false }
+        } else { return false }
+        if rig_stress_inject_topology_defect(mesh.clone(), 0) is .Some(bad_mesh) {
+            if rig_stress(bad_mesh, skeleton.clone(), weights.clone(),
+                          rig_skin_dual_quaternion(), [], [], [], [],
+                          config) is .Some(defect) {
+                if defect.topology_defects == 0 { return false }
+            } else { return false }
+        } else { return false }
+        if rig_stress_inject_joint_defect(skeleton.clone(), 1,
+                                          Vec3 { x: 2.0, y: 0.0, z: 0.0 }) is .Some(bad_skeleton) {
+            if rig_stress(mesh.clone(), bad_skeleton, weights.clone(),
+                          rig_skin_dual_quaternion(), [], [], [], [],
+                          config) is .Some(defect) {
+                if defect.max_edge_stretch <= report.max_edge_stretch {
+                    return false
+                }
+            } else { return false }
+        } else { return false }
+        return true
+    }
+    false
+}

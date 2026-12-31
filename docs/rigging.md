@@ -215,6 +215,48 @@ skin mode), `rig.pose`, `rig.ik` (reports `error` and `reached`),
   vertex normals identical, and one control change leaves
   unaffected branches untouched (`rigging2_tests.blood`).
 
+## Automated rig stress suite (#537)
+
+- **Stress report** (`rig_stress`, `Scene.rig_stress`, protocol
+  `rig.stress`, read-only, `blood-rig-stress/1`): deterministic
+  single-joint sweeps (5 fractions per joint, 3 above 64 joints)
+  plus seeded combined poses up to the declared pose count
+  (default 128, 16..1024; singles may exceed it and the report
+  says so). Joints with an authored twist limit sweep that limit
+  about its axis; joints without one sweep the declared
+  `sweep_angle` fallback (default 0.6 rad) about a deterministic
+  x/y/z axis cycle, so coverage is documented per joint
+  (`limit_joints`, `fallback_joints`, `joints_covered`) instead of
+  silently skipping unlimited joints. Combined poses include each
+  joint with seeded probability at cycling amplitude scales,
+  always inside the same per-joint range, evaluated from rest
+  through the full corrective stack.
+- **Metrics and thresholds**: worst pose (first maximum stretch),
+  edge stretch/compression, signed-volume ratio range, flipped
+  faces on single-joint sweeps, degenerate faces, adjacent weight
+  gradient and weight anomalies, bind topology defects (winding
+  conflicts, non-manifold edges, duplicate faces; boundary edges
+  reported separately because open shells are deliberate), and
+  temporal jump between adjacent fractions inside a sweep.
+  Violation counts gate on caller-declared thresholds and are
+  never relaxed; `clean` requires zero violations, zero topology
+  defects and zero skipped poses. Poses past the declared
+  `max_vertex_poses` work budget are counted in `skipped_poses`,
+  and the replay `digest` (exact string over protocol) is stable
+  for identical inputs and changes with the seed.
+- **Defect injection**: `rig_stress_inject_weight_defect` pins one
+  vertex to a joint (misweighted elbow), `rig_stress_inject_topology_defect`
+  reverses one face winding, and `rig_stress_inject_joint_defect`
+  offsets one joint pivot. Each is pure, is detected against a
+  clean control in `rig_stress_tests.blood`, and repairs with
+  existing tools (`skin_weights_smooth`, reversing the face again,
+  restoring the skeleton).
+- **Remaining gaps**: no penetration/contact or seam-gap checks,
+  no corrective-shape-specific isolation beyond the shared stack,
+  no replayable crops, and no independent visual review; eyelid,
+  jaw, shoulder and non-human coverage depends on the rig under
+  test declaring those joints/limits. Partial delivery, Refs #537.
+
 ## Limitations
 
 - Bind vertices are captured at `add_rig`; topology edits need an
