@@ -263,6 +263,9 @@ pub struct GradeInspect {
     pub clipped_high_fraction: f64
     pub mean_color: Vec3
     pub warm_ratio: f64
+    /// Mean red minus mean blue: the signed warmth an agent
+    /// declares in a bible (negative = cool frame).
+    pub warm_delta: f64
 }
 
 /// Measure a colour set: value distribution, contrast span,
@@ -311,7 +314,148 @@ pub fn grade_inspect(colors: Vec<Vec3>)
         mean_saturation: sat_sum / n.to_f64(),
         clipped_low_fraction: low.to_f64() / n.to_f64(),
         clipped_high_fraction: high.to_f64() / n.to_f64(),
-        mean_color: mean, warm_ratio: warm })
+        mean_color: mean, warm_ratio: warm,
+        warm_delta: mean.x - mean.z })
+}
+
+
+
+/// Final mean warmth after temperature `a` plus the exposure
+/// that attains `want_luma`, computed on the mean colour.
+fn gr_warm_after(mean: Vec3, want_luma: f64, a: f64) -> f64 {
+    let rt = (2.0f64).pow(a * 0.5)
+    let gt = (2.0f64).pow(a * 0.125)
+    let bt = (2.0f64).pow(-a * 0.5)
+    let luma = 0.2126 * mean.x * rt + 0.7152 * mean.y * gt
+        + 0.0722 * mean.z * bt
+    let k = if luma > 1.0e-12 && want_luma > 1.0e-12 {
+        want_luma / luma
+    } else { 1.0 }
+    k * (mean.x * rt - mean.z * bt)
+}
+
+pub struct GradeWarmthResult {
+    pub colors: Vec<Vec3>
+    pub nodes: Vec<GradeNode>
+    pub inverse_nodes: Vec<GradeNode>
+    pub temperature: f64
+    pub exposure_stops: f64
+    pub before: GradeInspect
+    pub after: GradeInspect
+    pub warm_residual: f64
+    pub luma_residual: f64
+    pub feasible: bool
+    pub reversible: bool
+}
+
+/// Close the loop to a declared bible: solve the exact
+/// temperature amount that moves mean warmth (mean R - mean B)
+/// to `target_warm_delta`, then the exact exposure stops that
+/// restore/attain `target_mean_luma` (<= 0 preserves the
+/// measured mean luma). Temperature multipliers are
+/// r=2^(a/2), g=2^(a/8), b=2^(-a/2). Exposure rescales
+/// warmth as well as luma, so the amount is bisected against
+/// final post-exposure warmth (monotonic in amount).
+/// Amounts clamp to declared bounds; infeasible targets report
+/// residuals and feasible=false, never silently relax. This is
+/// the repair step for a frame that measured cool (warm_delta
+/// negative) against a warm bible: measure, solve, apply the
+/// returned nodes, re-measure.
+pub fn grade_solve_warmth(colors: Vec<Vec3>,
+    target_warm_delta: f64, target_mean_luma: f64,
+    max_temperature: f64, max_exposure_stops: f64)
+    -> Option<GradeWarmthResult> {
+    if !target_warm_delta.is_finite()
+        || target_warm_delta < -4.0 || target_warm_delta > 4.0
+        || !target_mean_luma.is_finite()
+        || target_mean_luma > 16.0
+        || !max_temperature.is_finite()
+        || max_temperature <= 0.0 || max_temperature > 4.0
+        || !max_exposure_stops.is_finite()
+        || max_exposure_stops <= 0.0
+        || max_exposure_stops > 16.0 { return .None }
+    let before = grade_inspect(colors.clone()) ?? return .None
+    let want_luma = if target_mean_luma > 0.0 {
+        target_mean_luma
+    } else { before.mean_luma }
+    // Joint solve on the means: temperature moves warmth and
+    // luma, exposure rescales both, so bisect the temperature
+    // amount against the final (post-exposure) warmth. Final
+    // warmth is monotonic in amount, 80 halvings are exact to
+    // far below display precision, and bounds are honoured:
+    // a target outside the reachable interval clamps and
+    // reports feasible=false with the true residual.
+    let feasible = true
+    let amount = 0.0
+    let lo_warm = gr_warm_after(before.mean_color, want_luma, -max_temperature)
+    let hi_warm = gr_warm_after(before.mean_color, want_luma, max_temperature)
+    if target_warm_delta <= lo_warm {
+        amount = -max_temperature
+        if target_warm_delta < lo_warm - 0.005 {
+            feasible = false
+        }
+    } else if target_warm_delta >= hi_warm {
+        amount = max_temperature
+        if target_warm_delta > hi_warm + 0.005 {
+            feasible = false
+        }
+    } else {
+        let lo = -max_temperature
+        let hi = max_temperature
+        for step in 0..80 {
+            let mid_a = (lo + hi) * 0.5
+            if gr_warm_after(before.mean_color, want_luma, mid_a)
+                < target_warm_delta {
+                lo = mid_a
+            } else {
+                hi = mid_a
+            }
+        }
+        amount = (lo + hi) * 0.5
+    }
+    let temp_nodes: Vec<GradeNode> = []
+    if amount != 0.0 {
+        temp_nodes.push(grade_node("temperature", amount))
+    }
+    let warmed = grade_apply(colors.clone(), temp_nodes)
+        ?? return .None
+    let mid = grade_inspect(warmed.colors.clone())
+        ?? return .None
+    let stops = 0.0
+    if mid.mean_luma > 1.0e-12 && want_luma > 1.0e-12 {
+        stops = (want_luma / mid.mean_luma).log2()
+    } else if (mid.mean_luma - want_luma).abs() > 1.0e-9 {
+        feasible = false
+    }
+    if stops > max_exposure_stops {
+        stops = max_exposure_stops; feasible = false
+    }
+    if stops < -max_exposure_stops {
+        stops = -max_exposure_stops; feasible = false
+    }
+    let nodes: Vec<GradeNode> = []
+    if amount != 0.0 {
+        nodes.push(grade_node("temperature", amount))
+    }
+    if stops != 0.0 {
+        nodes.push(grade_node("exposure", stops))
+    }
+    let graded = grade_apply(colors, nodes.clone())
+        ?? return .None
+    let after = grade_inspect(graded.colors.clone())
+        ?? return .None
+    // Report true residuals measured on the graded colours.
+    let warm_residual = after.warm_delta - target_warm_delta
+    if warm_residual.abs() > 0.005 { feasible = false }
+    let luma_residual = after.mean_luma - want_luma
+    if luma_residual.abs() > 0.005 { feasible = false }
+    .Some(GradeWarmthResult { colors: graded.colors,
+        nodes: nodes, inverse_nodes: graded.inverse_nodes,
+        temperature: amount, exposure_stops: stops,
+        before: before, after: after,
+        warm_residual: warm_residual,
+        luma_residual: luma_residual, feasible: feasible,
+        reversible: graded.reversible })
 }
 
 pub struct AtmosphereResult {
@@ -393,6 +537,17 @@ pub fn grade_smoke() -> bool {
         if g.count != 2 || g.contrast_span < 0.0 {
             return false
         }
+    } else { return false }
+    // Cool frame repaired to a warm bible, luma preserved.
+    let cool: Vec<Vec3> = [Vec3 { x: 0.20, y: 0.24, z: 0.30 },
+        Vec3 { x: 0.30, y: 0.32, z: 0.38 }]
+    if grade_solve_warmth(cool, 0.08, 0.0, 2.0, 2.0)
+        is .Some(w) {
+        if w.before.warm_delta >= 0.0 { return false }
+        if w.after.warm_delta < 0.04 { return false }
+        if (w.after.mean_luma - w.before.mean_luma).abs()
+            > 0.01 { return false }
+        if w.temperature <= 0.0 { return false }
     } else { return false }
     if grade_atmosphere(colors, [0.0, 10.0],
         Vec3 { x: 0.8, y: 0.85, z: 0.9 }, 0.05)
