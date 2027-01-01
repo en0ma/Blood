@@ -81,8 +81,8 @@ with values from the current session.
 
 - `surface_object` captures the evaluated mesh in world space at creation
   (1–65,536 triangles and up to 196,608 vertices). Omit it for the
-  original box. The snapshot persists with the groom. Recreate it after
-  editing or moving the source. There is no live rig or cloth binding.
+  original box. By default the groom keeps its initial snapshot. To track subsequent
+  source poses, set `follow_surface` to true at creation.
 - Supply either explicit `guides` or `count` (1–4,096) and positive
   `length` in metres. For scattering, optional `faces` restricts roots to
   1–64 unique evaluated triangle IDs. The response reports the selected
@@ -99,6 +99,31 @@ with values from the current session.
   with the returned hair ID and inspect a render after each change.
 
 See the [ear and textile trial](trials/groom/README.md) for replay requests.
+
+### Refresh a groom after a pose change
+
+Use `surface_object` with `follow_surface: true` and zero scalp velocity.
+Bind to the evaluated output mesh of the rig or simulation. This binding
+persists when saving and reopening the project.
+
+1. Pose the source. Read `hair.inspect` using the returned hair ID.
+   `surface_valid` checks the ordered triangles, root frames and groom
+   transform. If false, restore the source or recreate the groom.
+   `max_root_gap_m` measures current separation. `stale_strands` also
+   counts changed tangent frames even when the root did not translate.
+2. Send `hair.step` with the current revision, hair ID and `steps: 0` to
+   transport the current, previous and rest points to the new frames
+   without advancing time. Positive step counts sample the source once
+   before simulating. Refresh at each pose before rendering. Rendering
+   itself does not mutate or synchronize the groom.
+3. Inspect again. Expect zero stale strands and zero current separation.
+   The older `root_drift` records the previous correction, so it can stay
+   positive after a successful refresh.
+
+Keep the generated hair object's transform at identity. Topology changes,
+deleted sources and degenerate root triangles reject the update atomically.
+Frame transport preserves local strand lengths under source scaling.
+It does not add inertial impulses or resolve collisions on a zero-step refresh.
 
 ## Slice 2 depth (`cloth_hair2.blood`)
 

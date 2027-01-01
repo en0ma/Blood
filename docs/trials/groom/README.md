@@ -60,7 +60,30 @@ response's `result.image_base64` as a PNG.
 
 Run `blood test -k "surface groom"` for distribution, direction, face
 selection, malformed and stale requests, and project reopen followed by
-three simulation steps. A translated plane tests pinned roots. The
-scalp is a world-space snapshot. Following a deforming source, editing
-a comb in place, and measuring penetration and flicker during an
-animal performance remain open under #165.
+three simulation steps. A translated plane tests pinned roots.
+
+## Transfer to a rigged creature tail
+
+[The original tail pilot](../tail/README.md) provides an independently
+authored rig and a 36° bend. This is a scripted reuse of that asset.
+The same 4,096 guides, two segments per guide, material, lighting and
+camera are used in both frames.
+
+| Snapshot after bending | Bound groom after refresh |
+| --- | --- |
+| ![Detached strands](detached.png) | ![Strands following the bend](attached.png) |
+
+Decompress [sentry.json.gz](../tail/A/sentry.json.gz) and open with
+`project.open_file` at revision zero in a fresh server for each replay.
+Send [static.jsonl](static.jsonl) for the failed control or
+[follow.jsonl](follow.jsonl) for the bound version. Decode image responses
+5, 8 and 27 in the latter. The first reproduces the static control
+byte for byte. Before refresh, 3,878 strands were stale and the maximum
+root gap was 0.479936 m. A zero-step refresh reduced both to zero.
+The next poses at 24°, 12°, 0°, 12°, 24° and 36° each measured zero
+gap after refresh. The final PNG matched response 8 byte for byte.
+
+Run `blood test -k "surface follow"` for save/reopen, frame rotation,
+child attachment, solver velocity, nonrigid edits and invalidation on
+subdivision. Automatic timeline updates, remeshing correspondence,
+penetration and flicker review on a full animal remain open under #165.
