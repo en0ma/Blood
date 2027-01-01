@@ -1,0 +1,406 @@
+namespace spatial
+
+// Pose and motion reference comparison (blood-pose-compare/1,
+// #527). An annotated pose sheet or motion clip is bound to a
+// named rig and timebase by the caller; this module compares
+// evaluated candidate landmarks against reference landmarks
+// frame by frame and reports timing offsets separately from
+// shape errors, so a late foot plant is never averaged into a
+// pose residual and a held pose is never flagged for not
+// moving. Honesty rules:
+// - uncertain correspondences are counted and excluded from
+//   residuals, never silently trusted or dropped;
+// - missing candidate samples are unknown gaps, not zeros;
+// - contact samples over tolerance are contact slip, named
+//   separately from general shape error;
+// - no metric depth is inferred: residuals are pixels in the
+//   reference camera, timing is frames at the declared fps;
+// - intentional holds/exaggeration are the caller's declared
+//   reference; matching them passes.
+// No beauty score: residuals, timing, bounded exception
+// intervals and a ranked defect queue; the agent decides.
+
+pub fn pose_compare_version() -> str { "blood-pose-compare/1" }
+
+pub struct PoseSample {
+    pub name: str
+    pub frame: f64
+    pub ref_x: f64
+    pub ref_y: f64
+    pub cand_x: f64
+    pub cand_y: f64
+    pub has_cand: bool
+    pub uncertain: bool
+    pub held: bool
+    pub contact: bool
+}
+
+pub fn pose_sample(name: str, frame: f64,
+        ref_x: f64, ref_y: f64,
+        cand_x: f64, cand_y: f64) -> PoseSample {
+    PoseSample {
+        name: name.clone()
+        frame: frame
+        ref_x: ref_x
+        ref_y: ref_y
+        cand_x: cand_x
+        cand_y: cand_y
+        has_cand: true
+        uncertain: false
+        held: false
+        contact: false
+    }
+}
+
+pub struct PoseEvent {
+    pub name: str
+    pub ref_frame: f64
+    pub cand_frame: f64
+    pub has_cand: bool
+}
+
+pub struct PoseInterval {
+    pub code: str
+    pub name: str
+    pub start_frame: f64
+    pub end_frame: f64
+    pub peak_frame: f64
+    pub peak: f64
+}
+
+pub struct PoseDefect {
+    pub code: str
+    pub name: str
+    pub frame: f64
+    pub severity: f64
+    pub measured: f64
+    pub repair: str
+}
+
+pub struct PoseCompareReport {
+    pub classification: str
+    pub matched: u64
+    pub missing: u64
+    pub uncertain: u64
+    pub held_pass: u64
+    pub mean_px: f64
+    pub max_px: f64
+    pub rms_px: f64
+    pub worst_name: str
+    pub worst_frame: f64
+    pub arc_max_px: f64
+    pub events_matched: u64
+    pub events_missing: u64
+    pub mean_offset_frames: f64
+    pub max_abs_offset_frames: f64
+    pub late_events: u64
+    pub early_events: u64
+    pub intervals: Vec<PoseInterval>
+    pub defects: Vec<PoseDefect>
+    pub truncated: bool
+}
+
+fn pc_bounded(v: f64) -> bool {
+    v.is_finite() && v >= -1000000.0 && v <= 1000000.0
+}
+
+fn pc_defect(code: str, name: str, frame: f64,
+        severity: f64, measured: f64,
+        repair: str) -> PoseDefect {
+    PoseDefect {
+        code: code.clone()
+        name: name.clone()
+        frame: frame
+        severity: severity
+        measured: measured
+        repair: repair.clone()
+    }
+}
+
+/// Compare candidate pose samples and events against a
+/// reference. Tolerances are declared before comparison;
+/// `max_defects` bounds the defect queue with truncation
+/// reported. Rejects empty/oversized/non-finite input.
+pub fn pose_compare(samples: Vec<PoseSample>,
+        events: Vec<PoseEvent>, fps: f64,
+        tolerance_px: f64, timing_tolerance_frames: f64,
+        max_defects: u64) -> Option<PoseCompareReport> {
+    if samples.len() == 0 || samples.len() > 8192 {
+        return .None
+    }
+    if events.len() > 512 { return .None }
+    if !fps.is_finite() || fps <= 0.0 || fps > 1000.0 {
+        return .None
+    }
+    if !tolerance_px.is_finite() || tolerance_px <= 0.0
+        || tolerance_px > 10000.0 { return .None }
+    if !timing_tolerance_frames.is_finite()
+        || timing_tolerance_frames < 0.0
+        || timing_tolerance_frames > 10000.0 { return .None }
+    if max_defects == 0 || max_defects > 256 { return .None }
+
+    let defects: Vec<PoseDefect> = []
+    let intervals: Vec<PoseInterval> = []
+    let matched = 0u64
+    let missing = 0u64
+    let uncertain = 0u64
+    let held_pass = 0u64
+    let sum = 0.0
+    let sq = 0.0
+    let max_px = 0.0
+    let worst_name = ""
+    let worst_frame = 0.0
+    let arc_max = 0.0
+    let shape_bad = false
+    // Open interval state, per contiguous run in input order.
+    let open_code = ""
+    let open_name = ""
+    let open_start = 0.0
+    let open_end = 0.0
+    let open_peak_frame = 0.0
+    let open_peak = 0.0
+    let has_open = false
+
+    for i in 0..samples.len() {
+        let s = samples[i].clone()
+        if s.name.len() == 0 { return .None }
+        if !pc_bounded(s.frame) || !pc_bounded(s.ref_x)
+            || !pc_bounded(s.ref_y) || !pc_bounded(s.cand_x)
+            || !pc_bounded(s.cand_y) { return .None }
+        if s.uncertain {
+            uncertain += 1
+            defects.push(pc_defect(
+                "uncertain_correspondence", s.name.clone(),
+                s.frame, 1.0, 0.0,
+                "re-annotate or drop this landmark; it is excluded from residuals"))
+            continue
+        }
+        if !s.has_cand {
+            missing += 1
+            defects.push(pc_defect("gap_unknown",
+                s.name.clone(), s.frame, 5.0, 0.0,
+                "candidate sample missing; mark the gap unknown, do not interpolate silently"))
+            continue
+        }
+        let dx = s.cand_x - s.ref_x
+        let dy = s.cand_y - s.ref_y
+        let residual = (dx * dx + dy * dy).sqrt()
+        matched += 1
+        sum += residual
+        sq += residual * residual
+        if residual > max_px {
+            max_px = residual
+            worst_name = s.name.clone()
+            worst_frame = s.frame
+        }
+        if s.held && residual <= tolerance_px {
+            held_pass += 1
+        }
+        // Arc / follow-through: velocity difference against
+        // the previous matched sample of the same landmark.
+        if i > 0 {
+            let p = samples[i - 1].clone()
+            if p.name == s.name && p.has_cand && !p.uncertain
+                && s.frame > p.frame {
+                let rvx = s.ref_x - p.ref_x
+                let rvy = s.ref_y - p.ref_y
+                let cvx = s.cand_x - p.cand_x
+                let cvy = s.cand_y - p.cand_y
+                let avx = cvx - rvx
+                let avy = cvy - rvy
+                let arc = (avx * avx + avy * avy).sqrt()
+                if arc > arc_max { arc_max = arc }
+                if arc > tolerance_px * 2.0 {
+                    defects.push(pc_defect("arc_error",
+                        s.name.clone(), s.frame,
+                        arc / tolerance_px, arc,
+                        "check spacing/follow-through between adjacent keys; velocity differs from reference"))
+                }
+            }
+        }
+        if residual > tolerance_px {
+            shape_bad = true
+            let code = if s.contact { "contact_slip" }
+                else { "shape_error" }
+            let repair = if s.contact {
+                "plant the contact: lock the foot/hand target through the contact interval"
+            } else {
+                "adjust the pose at the peak frame; timing is reported separately"
+            }
+            defects.push(pc_defect(code, s.name.clone(),
+                s.frame, residual / tolerance_px, residual,
+                repair))
+            if has_open && open_code == code
+                && open_name == s.name
+                && s.frame - open_end <= 1.5
+                && s.frame >= open_end {
+                open_end = s.frame
+                if residual > open_peak {
+                    open_peak = residual
+                    open_peak_frame = s.frame
+                }
+            } else {
+                if has_open {
+                    intervals.push(PoseInterval {
+                        code: open_code.clone()
+                        name: open_name.clone()
+                        start_frame: open_start
+                        end_frame: open_end
+                        peak_frame: open_peak_frame
+                        peak: open_peak
+                    })
+                }
+                has_open = true
+                open_code = code
+                open_name = s.name.clone()
+                open_start = s.frame
+                open_end = s.frame
+                open_peak_frame = s.frame
+                open_peak = residual
+            }
+        }
+    }
+    if has_open {
+        intervals.push(PoseInterval {
+            code: open_code.clone()
+            name: open_name.clone()
+            start_frame: open_start
+            end_frame: open_end
+            peak_frame: open_peak_frame
+            peak: open_peak
+        })
+    }
+
+    let events_matched = 0u64
+    let events_missing = 0u64
+    let offset_sum = 0.0
+    let max_abs_offset = 0.0
+    let late = 0u64
+    let early = 0u64
+    let timing_bad = false
+    for i in 0..events.len() {
+        let e = events[i].clone()
+        if e.name.len() == 0 { return .None }
+        if !pc_bounded(e.ref_frame)
+            || !pc_bounded(e.cand_frame) { return .None }
+        if !e.has_cand {
+            events_missing += 1
+            timing_bad = true
+            defects.push(pc_defect("missing_event",
+                e.name.clone(), e.ref_frame, 10.0, 0.0,
+                "reference beat has no candidate event; add or retime the beat"))
+            continue
+        }
+        let offset = e.cand_frame - e.ref_frame
+        events_matched += 1
+        offset_sum += offset
+        if offset.abs() > max_abs_offset {
+            max_abs_offset = offset.abs()
+        }
+        if offset > timing_tolerance_frames {
+            late += 1
+            timing_bad = true
+            defects.push(pc_defect("late_event",
+                e.name.clone(), e.cand_frame,
+                offset.abs(), offset,
+                "retime this beat earlier; shape residuals are unaffected"))
+        } else if offset < -timing_tolerance_frames {
+            early += 1
+            timing_bad = true
+            defects.push(pc_defect("early_event",
+                e.name.clone(), e.cand_frame,
+                offset.abs(), offset,
+                "retime this beat later; shape residuals are unaffected"))
+        }
+    }
+
+    // Rank defects by severity descending (bounded input).
+    let ranked: Vec<PoseDefect> = []
+    for i in 0..defects.len() {
+        ranked.push(defects[i].clone())
+    }
+    let n = ranked.len()
+    for i in 0..n {
+        for j in 0..n {
+            if j + 1 < n
+                && ranked[j].severity < ranked[j + 1].severity {
+                let tmp = ranked[j].clone()
+                ranked[j] = ranked[j + 1].clone()
+                ranked[j + 1] = tmp
+            }
+        }
+    }
+    let truncated = ranked.len() > max_defects
+    let bounded: Vec<PoseDefect> = []
+    for i in 0..ranked.len() {
+        if bounded.len() < max_defects {
+            bounded.push(ranked[i].clone())
+        }
+    }
+
+    let classification = if matched == 0 {
+        "needs_more_evidence"
+    } else if shape_bad && timing_bad {
+        "timing_and_shape"
+    } else if timing_bad {
+        "timing_error"
+    } else if shape_bad {
+        "shape_error"
+    } else {
+        "within_tolerance"
+    }
+    let mean_px = if matched > 0 {
+        sum / matched.to_f64()
+    } else { 0.0 }
+    let rms_px = if matched > 0 {
+        (sq / matched.to_f64()).sqrt()
+    } else { 0.0 }
+    let mean_offset = if events_matched > 0 {
+        offset_sum / events_matched.to_f64()
+    } else { 0.0 }
+
+    .Some(PoseCompareReport {
+        classification: classification
+        matched: matched
+        missing: missing
+        uncertain: uncertain
+        held_pass: held_pass
+        mean_px: mean_px
+        max_px: max_px
+        rms_px: rms_px
+        worst_name: worst_name
+        worst_frame: worst_frame
+        arc_max_px: arc_max
+        events_matched: events_matched
+        events_missing: events_missing
+        mean_offset_frames: mean_offset
+        max_abs_offset_frames: max_abs_offset
+        late_events: late
+        early_events: early
+        intervals: intervals
+        defects: bounded
+        truncated: truncated
+    })
+}
+
+pub fn pose_compare_smoke() -> bool {
+    let samples: Vec<PoseSample> = [
+        pose_sample("foot_l", 10.0, 100.0, 200.0, 100.0, 200.0)
+        pose_sample("foot_l", 11.0, 100.0, 200.0, 108.0, 200.0)
+    ]
+    samples[1].contact = true
+    let events: Vec<PoseEvent> = [PoseEvent {
+        name: "foot_plant"
+        ref_frame: 10.0
+        cand_frame: 13.0
+        has_cand: true
+    }]
+    if pose_compare(samples, events, 24.0, 2.0, 1.0, 16)
+        is .Some(r) {
+        return r.classification == "timing_and_shape"
+            && r.late_events == 1
+            && r.intervals.len() == 1
+            && r.intervals[0].code == "contact_slip"
+    }
+    false
+}
