@@ -85,5 +85,32 @@ gap after refresh. The final PNG matched response 8 byte for byte.
 
 Run `blood test -k "surface follow"` for save/reopen, frame rotation,
 child attachment, solver velocity, nonrigid edits and invalidation on
-subdivision. Automatic timeline updates, remeshing correspondence,
+subdivision. Remeshing correspondence,
 penetration and flicker review on a full animal remain open under #165.
+
+## Automatic timeline playback
+
+![Rigged tail with following fibres](playback.gif)
+
+Open the same tail source as above in a fresh session for each request file.
+
+- [playback.jsonl](playback.jsonl) keys the joint from 0° to 36° in
+  one second and evaluates at 0, 0.5, 1, 0.25, 0 and 1 seconds. It never
+  calls `hair.step`. On 860e534 the halfway and end gaps were 0.242959
+  and 0.479936 m. The new path reports zero separation and zero stale
+  strands at every seek. Hair simulation time stays at zero. Both end
+  renders match the explicit [refresh](attached.png) byte for byte.
+- [scrub.jsonl](scrub.jsonl) compares a five-frame `render.sequence`
+  against isolated frames in the order 4, 2, 0, 3, 1. All five frame
+  digests matched at 96 × 72, one sample per pixel.
+- The loop uses the same three setup calls and 24 Blood renders at
+  288 × 208 with four samples per pixel. Sample the animation at
+  `(1 - cos(pi * i / 12)) / 2` seconds for i from 0 through 23.
+  Inspect the groom after each evaluation and encode the PNGs at
+  12 fps with FFmpeg. All 24 frames reported zero root gap.
+
+Run `blood test -k "groom playback"` for parent motion, unchanged geometry,
+snapshot isolation, rollback on invalidated topology and both ordinary and
+animated garment steps. The test covers geometric attachment. Inertial
+response still requires a positive hair step. The sharp fold near the base
+and temporal shimmer in fine strands still merit visual review.

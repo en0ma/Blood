@@ -106,6 +106,15 @@ Use `surface_object` with `follow_surface: true` and zero scalp velocity.
 Bind to the evaluated output mesh of the rig or simulation. This binding
 persists when saving and reopening the project.
 
+Timeline sampling through `animate.evaluate` refreshes following grooms after
+the rig is skinned. Garment steps refresh them after cloth mesh writeback.
+This includes sequence playback. The enclosing edit commits once, without
+advancing hair dynamics. Unchanged surfaces skip groom regeneration.
+An invalid binding rejects the staged update. Inspect the groom before
+retrying or undo the incompatible source change.
+
+For direct edits such as `rig.pose` outside the timeline, refresh explicitly.
+
 1. Pose the source. Read `hair.inspect` using the returned hair ID.
    `surface_valid` checks the ordered triangles, root frames and groom
    transform. If false, restore the source or recreate the groom.
@@ -114,8 +123,8 @@ persists when saving and reopening the project.
 2. Send `hair.step` with the current revision, hair ID and `steps: 0` to
    transport the current, previous and rest points to the new frames
    without advancing time. Positive step counts sample the source once
-   before simulating. Refresh at each pose before rendering. Rendering
-   itself does not mutate or synchronize the groom.
+   before simulating. A still render of the current scene uses the
+   existing geometry.
 3. Inspect again. Expect zero stale strands and zero current separation.
    The older `root_drift` records the previous correction, so it can stay
    positive after a successful refresh.
