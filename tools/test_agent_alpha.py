@@ -7815,5 +7815,32 @@ class PaintOver526(unittest.TestCase):
         self.assertEqual(out[2]["result"]["regions"],[])
         self.assertEqual(out[3]["result"]["total"],401)
 
+class CheckMemoryWrapper(unittest.TestCase):
+    def test_seed_publish_and_exit_code(self):
+        import importlib.util
+        spec=importlib.util.spec_from_file_location(
+            "blood_check", os.path.join(os.path.dirname(__file__),"blood_check.py"))
+        mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            donor=os.path.join(td,"donor"); os.makedirs(os.path.join(donor,".blood","store"))
+            open(os.path.join(donor,".blood","store","x"),"w").write("cache")
+            checkout=os.path.join(td,"clone"); os.makedirs(checkout)
+            self.assertTrue(mod.seed_cache(checkout,donor))
+            self.assertTrue(os.path.isfile(os.path.join(checkout,".blood","store","x")))
+            # never overwrite an existing cache
+            self.assertFalse(mod.seed_cache(checkout,donor))
+            pub=os.path.join(td,"pub")
+            self.assertTrue(mod.publish_cache(checkout,pub))
+            self.assertTrue(os.path.isfile(os.path.join(pub,".blood","store","x")))
+            # donor resolution: .blood dir itself also works
+            self.assertEqual(mod.donor_cache(os.path.join(donor,".blood")),
+                             os.path.join(donor,".blood"))
+            self.assertIsNone(mod.donor_cache(os.path.join(td,"missing")))
+            # exit code preserved with a fake blood binary
+            fake=os.path.join(td,"blood"); open(fake,"w").write("#!/bin/sh\necho ok: check\nexit 3\n")
+            os.chmod(fake,0o755)
+            self.assertEqual(mod.run_check(fake,checkout,[]),3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

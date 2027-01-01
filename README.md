@@ -52,7 +52,8 @@ Requires Blood v0.0.22 and Clang 16+.
 
 ```sh
 blood test    # native test suite
-blood check   # type check
+blood check   # type check (cold ~1GB RSS; see docs/check-memory.md,
+              # or python3 tools/blood_check.py to seed/serialize)
 blood lint    # lint
 blood build   # build the executable
 blood run     # render the reference scene (PPM/CSV artifacts)
