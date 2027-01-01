@@ -70,6 +70,61 @@ face in range, barycentrics finite, non-negative, summing to 1).
 Scene assets: `Scene.add_hair_groom` (tube mesh written to the bound
 object), `hair_step`, `hair_inspect`.
 
+### Grow fibres on a scene object
+
+Send this request after creating object 0 at revision 1. Replace the IDs
+with values from the current session.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"hair.create","params":{"expected_revision":1,"surface_object":0,"count":500,"length":0.003,"segments":2,"radius":0.0001,"comb":[1.5,0,0],"seed":7,"render_mode":1}}
+```
+
+- `surface_object` captures the evaluated mesh in world space at creation
+  (1–65,536 triangles and up to 196,608 vertices). Omit it for the
+  original box. By default the groom keeps its initial snapshot. To track subsequent
+  source poses, set `follow_surface` to true at creation.
+- Supply either explicit `guides` or `count` (1–4,096) and positive
+  `length` in metres. For scattering, optional `faces` restricts roots to
+  1–64 unique evaluated triangle IDs. The response reports the selected
+  area in `scatter_area_m2` (zero for explicit roots). Divide the guide
+  count by this area to compare guide density across objects. Child
+  density textures affect subsequent child generation.
+- Omit `comb` for the existing seeded lean. An explicit vector replaces
+  lean with the normalized sum of the face normal and the vector's
+  projection into its tangent plane. A zero vector grows straight out.
+  Magnitude is limited to 10. Curl and noise apply afterwards.
+- Ribbons face the supplied `view_direction` (toward the camera).
+  A segment parallel to that direction has no projected width and is
+  skipped. Use tubes for views around the asset. Query `hair.inspect`
+  with the returned hair ID and inspect a render after each change.
+
+See the [ear and textile trial](trials/groom/README.md) for replay requests.
+
+### Refresh a groom after a pose change
+
+Use `surface_object` with `follow_surface: true` and zero scalp velocity.
+Bind to the evaluated output mesh of the rig or simulation. This binding
+persists when saving and reopening the project.
+
+1. Pose the source. Read `hair.inspect` using the returned hair ID.
+   `surface_valid` checks the ordered triangles, root frames and groom
+   transform. If false, restore the source or recreate the groom.
+   `max_root_gap_m` measures current separation. `stale_strands` also
+   counts changed tangent frames even when the root did not translate.
+2. Send `hair.step` with the current revision, hair ID and `steps: 0` to
+   transport the current, previous and rest points to the new frames
+   without advancing time. Positive step counts sample the source once
+   before simulating. Refresh at each pose before rendering. Rendering
+   itself does not mutate or synchronize the groom.
+3. Inspect again. Expect zero stale strands and zero current separation.
+   The older `root_drift` records the previous correction, so it can stay
+   positive after a successful refresh.
+
+Keep the generated hair object's transform at identity. Topology changes,
+deleted sources and degenerate root triangles reject the update atomically.
+Frame transport preserves local strand lengths under source scaling.
+It does not add inertial impulses or resolve collisions on a zero-step refresh.
+
 ## Slice 2 depth (`cloth_hair2.blood`)
 
 - **Exact CCD**: `ccd_vertex_face`, `ccd_edge_edge` and
@@ -159,7 +214,7 @@ convex takes `vertices`/`faces`), `garment.attach` (evaluated
 rig-joint or object-vertex anchor), `garment.step` (optional bake,
 or `animation` + `start_time` for substep-sampled animated
 attachments), `garment.inspect` (incl. CCD, strain, rigid-body,
-retriangulation and substep diagnostics), `hair.create` (box scalp,
+retriangulation and substep diagnostics), `hair.create` (box or mesh snapshot,
 guides, children, grooming, radius, material, scalp velocity,
 collision, render mode, density texture, strand-shade parameters),
 `hair.step`, `hair.inspect` (incl. shade diagnostics). All mutations
