@@ -407,6 +407,65 @@ pub fn gi_bsdf_pdf(m: Material, layers: MaterialLayers, normal: Vec3, view: Vec3
     pdf
 }
 
+// --- Phase 3: Multi-Scattering GGX, IOR F0, and Beer-Lambert Absorption ----
+
+/// Analytic directional albedo E(cos_theta, roughness) for single-scattering
+/// GGX (calibrated to Kulla-Conty / Turquin white-furnace values).
+pub fn ggx_directional_albedo(cos_theta: f64, roughness: f64) -> f64 {
+    let r = roughness.max(0.0).min(1.0)
+    if r <= 0.0001 { return 1.0 }
+    let mu = cos_theta.max(0.0).min(1.0)
+    let a = r * (0.24 + 0.76 * r)
+    let g = (1.0 - mu).max(0.0).pow(1.6)
+    (1.0 - a * (0.346 + 0.45 * g)).max(0.12).min(1.0)
+}
+
+/// Helmholtz-reciprocal Turquin 2019 multi-scattering energy compensation
+/// multiplier `1 + F0 * (1 - E) / E` for rough conductors & dielectrics.
+pub fn ggx_multiscatter_scale(f0: Vec3, nv: f64, nl: f64, roughness: f64) -> Vec3 {
+    let ev = ggx_directional_albedo(nv, roughness)
+    let el = ggx_directional_albedo(nl, roughness)
+    let e = (0.5 * (ev + el)).max(0.12).min(1.0)
+    let factor = (1.0 - e) / e
+    Vec3 {
+        x: 1.0 + f0.x * factor,
+        y: 1.0 + f0.y * factor,
+        z: 1.0 + f0.z * factor
+    }
+}
+
+/// Base specular reflectance F0 deriving dielectric reflectance from IOR
+/// `((ior - 1) / (ior + 1))^2` (exact 0.04 at default ior = 1.5).
+pub fn ggx_surface_f0(m: Material, ior: f64) -> Vec3 {
+    let one = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let eff_ior = if ior.is_finite() && ior >= 1.0 { ior } else { 1.5 }
+    let r0 = (eff_ior - 1.0) / (eff_ior + 1.0)
+    let dielec = (r0 * r0).max(0.0).min(1.0)
+    one.scale(dielec * (1.0 - m.metallic)).add(m.base.scale(m.metallic))
+}
+
+pub fn ggx_surface_fresnel(m: Material, ior: f64, cos_theta: f64) -> Vec3 {
+    let one = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let f0 = ggx_surface_f0(m, ior)
+    let x = 1.0 - cos_theta.max(0.0).min(1.0)
+    f0.add(one.sub(f0).scale(x * x * x * x * x))
+}
+
+/// Beer-Lambert volumetric transmittance exp(-sigma_a * distance) through
+/// a dielectric volume whose unit-meter transmittance is `tint`.
+pub fn beer_lambert_transmittance(tint: Vec3, distance: f64) -> Vec3 {
+    let d = distance.max(0.0)
+    if d <= 0.000001 { return Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+    let sr = 0.0 - tint.x.max(0.004).min(1.0).ln()
+    let sg = 0.0 - tint.y.max(0.004).min(1.0).ln()
+    let sb = 0.0 - tint.z.max(0.004).min(1.0).ln()
+    Vec3 {
+        x: (0.0 - sr * d).exp().max(0.0).min(1.0),
+        y: (0.0 - sg * d).exp().max(0.0).min(1.0),
+        z: (0.0 - sb * d).exp().max(0.0).min(1.0)
+    }
+}
+
 // --- Still-Renderer Glossy & Diffuse HDRI/Sky IBL ---------------------------
 
 fn ibl_sample_env(s: Scene, sky: Option<SunSky>, dir: Vec3) -> Vec3 {
@@ -424,7 +483,8 @@ fn ibl_sample_env(s: Scene, sky: Option<SunSky>, dir: Vec3) -> Vec3 {
 
 /// Roughness-accurate glossy specular IBL for the still renderer using
 /// 8 deterministic Heitz GGX VNDF rays (base + clearcoat), honoring HDRI,
-/// SunSky, or legacy Environment with shadow occlusion.
+/// SunSky, or legacy Environment with shadow occlusion and Turquin
+/// multi-scattering energy compensation.
 pub fn Scene.ibl_specular(s: Scene, tree: Option<SceneAcceleration>, sky: Option<SunSky>, m: Material, layers: MaterialLayers, tangent: Vec3, p: Vec3, geometric: Vec3, normal: Vec3, view: Vec3, seed: u64, pixel: u64) -> Vec3 {
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     if !m.valid() || !layers.valid() { return zero }
@@ -442,6 +502,8 @@ pub fn Scene.ibl_specular(s: Scene, tree: Option<SceneAcceleration>, sky: Option
     let vt = v.dot(frame.0)
     let vb = v.dot(frame.1)
     let g1v = ggx_aniso_g1(nv, vt, vb, ax, ay).max(0.000001)
+    let f0 = ggx_surface_f0(m, layers.ior)
+    let ms = ggx_multiscatter_scale(f0, nv, nv, m.roughness)
     let bias = render_shadow_bias(p)
     let origin = p.add(geometric.scale(bias))
     let samples: u64 = if m.roughness < 0.06 { 1 } else { 8 }
@@ -464,8 +526,8 @@ pub fn Scene.ibl_specular(s: Scene, tree: Option<SceneAcceleration>, sky: Option
                         if !s.occluded_alpha(tree, Ray { origin: origin, direction: dir }, bias, std.f64.MAX) {
                             let env_rgb = ibl_sample_env(s, sky, dir)
                             let g2 = ggx_aniso_g2(nv, vt, vb, nl, dir.dot(frame.0), dir.dot(frame.1), ax, ay)
-                            let f = gi_fresnel(m, vh.max(0.0).min(1.0))
-                            spec_sum = spec_sum.add(gi_mul(env_rgb, f).scale(g2 / g1v))
+                            let f = ggx_surface_fresnel(m, layers.ior, vh.max(0.0).min(1.0))
+                            spec_sum = spec_sum.add(gi_mul(gi_mul(env_rgb, f), ms).scale(g2 / g1v))
                         }
                     }
                 }

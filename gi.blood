@@ -438,7 +438,8 @@ pub fn Material.brdf_components(m: Material, normal: Vec3, view: Vec3, light: Ve
                     let x = 1.0 - vh
                     let fresnel = f0.add(one.sub(f0).scale(x * x * x * x * x))
                     let diffuse = gi_mul(one.sub(fresnel), m.base).scale((1.0 - m.metallic) / std.f64.PI)
-                    let specular = fresnel.scale(distribution * gv * gl / (4.0 * nv * nl))
+                    let ms = ggx_multiscatter_scale(f0, nv, nl, m.roughness)
+                    let specular = gi_mul(fresnel, ms).scale(distribution * gv * gl / (4.0 * nv * nl))
                     return .Some((diffuse, specular))
                 }
             }
@@ -1026,6 +1027,8 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
     // used for Multiple Importance Sampling on HDRI and emissive mesh hits.
     let prev_bsdf_pdf: f64 = 0.0
     let prev_transmission: f64 = 0.0
+    let in_glass_object: Option<u64> = .None
+    let in_glass_tint = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
     let indirect_clamp: f64 = 20.0
     let guide_subset = gi_guide_subset(sources.clone())
     let active_hdri: Option<HdriEnvironment> = if settings.environment && settings.sky.is_none() { s.hdri_environment() } else { .None }
@@ -1049,6 +1052,11 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
             throughput = throughput.scale(segment.1)
         }
         if hit.is_none() {
+            // If we refracted through an open single-sided sheet and missed, apply surface tint.
+            if in_glass_object.is_some() {
+                throughput = gi_mul(throughput, in_glass_tint)
+                in_glass_object = .None
+            }
             // Miss: environment (or background at the primary).
             let incoming = zero
             let mis_w = 1.0
@@ -1092,6 +1100,16 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
             return result
         }
         let found = hit ?? return result
+        // Beer-Lambert volumetric absorption across interior dielectric segments
+        // (and thin-sheet fallback when exiting onto a different object).
+        if in_glass_object is .Some(gid) {
+            if found.object == gid {
+                throughput = gi_mul(throughput, beer_lambert_transmittance(in_glass_tint, found.hit.t))
+            } else {
+                throughput = gi_mul(throughput, in_glass_tint)
+                in_glass_object = .None
+            }
+        }
         if bounce == 0 { result.hit = true }
         if bounce == 1 {
             result.secondary_object = found.object.to_f64().to_i64()
@@ -1234,7 +1252,7 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
         let coat_f_view = 0.04 + 0.96 * xv * xv * xv * xv * xv
         let coat_attenuate = 1.0 - surface.layers.clearcoat * coat_f_view
         let coat_weight = (1.0 - transmission_amount) * surface.layers.clearcoat * coat_f_view
-        let f_view = gi_fresnel(material, nv)
+        let f_view = ggx_surface_fresnel(material, surface.layers.ior, nv)
         let diffuse_weight = (1.0 - transmission_amount) * coat_attenuate * (1.0 - material.metallic) * gi_max_component(material.base)
         let specular_weight = (1.0 - transmission_amount) * coat_attenuate * gi_max_component(f_view).max(0.04)
         let total_weight = diffuse_weight + specular_weight + coat_weight + transmission_amount
@@ -1244,9 +1262,9 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
         let pick = gi_random(settings.seed, pixel, path, bounce, 0) * total_weight
         result.rays += 1
         if pick < transmission_amount {
-            // Dielectric continuation: Fresnel roulette between
-            // reflection and refraction using smooth surface normal;
-            // tint applies on entry only (not double-tinted on exit).
+            // Dielectric continuation: Fresnel roulette between reflection
+            // and refraction using smooth surface normal; interior path
+            // length is absorbed via Beer-Lambert on the next hit.
             if surface.transmission is .Some(record) {
                 let refract_n = optical_smooth_normal(ray.direction, surface.geometric, surface.normal)
                 if dielectric_scatter(ray.direction, refract_n, 1.0, record.ior) is .Some(scatter) {
@@ -1260,8 +1278,13 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
                             continue
                         }
                     } else if scatter.refracted is .Some(direction) {
-                        let tint_factor = if facing { record.tint } else { Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
-                        throughput = gi_mul(throughput, tint_factor).scale(total_weight)
+                        if facing {
+                            in_glass_object = .Some(found.object)
+                            in_glass_tint = record.tint
+                        } else {
+                            in_glass_object = .None
+                        }
+                        throughput = throughput.scale(total_weight)
                         segment_lobe = 2
                         prev_bsdf_pdf = 0.0
                         ray = Ray { origin: surface.point.add(direction.scale(bias)), direction: direction }
@@ -1331,12 +1354,12 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
             if direction_option is .Some(direction) {
                 if geometric.dot(direction) > 0.0 {
                     let vh_cos = if view.add(direction).unit() is .Some(h) { view.dot(h).max(0.0).min(1.0) } else { nv }
-                    let fresnel = gi_fresnel(material, vh_cos)
+                    let fresnel = ggx_surface_fresnel(material, surface.layers.ior, vh_cos)
                     let one = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
                     let albedo = material.base.scale(1.0 - surface.layers.subsurface)
                         .add(surface.layers.subsurface_color.scale(surface.layers.subsurface))
                         .add(surface.layers.sheen.scale(0.25))
-                    let factor = gi_mul(one.sub(fresnel), albedo).scale(coat_attenuate * (1.0 - transmission_amount) * (1.0 - material.metallic) * total_weight / diffuse_weight * guide_ratio)
+                    let factor = gi_mul(one.sub(fresnel), albedo).scale(surface.layers.ao * coat_attenuate * (1.0 - transmission_amount) * (1.0 - material.metallic) * total_weight / diffuse_weight * guide_ratio)
                     throughput = gi_mul(throughput, factor)
                     segment_lobe = 1
                     prev_bsdf_pdf = if used_guide { 0.0 } else { gi_bsdf_pdf(material, surface.layers, normal, view, direction, surface.tangent, transmission_amount) }
@@ -1346,7 +1369,7 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
             }
             return result
         }
-        // Base Heitz 2018 GGX VNDF specular lobe (supports anisotropy + height-correlated Smith G2).
+        // Base Heitz 2018 GGX VNDF specular lobe (anisotropic G2 + Turquin multi-scattering).
         let u1 = gi_random(settings.seed, pixel, path, bounce, 4)
         let u2 = gi_random(settings.seed, pixel, path, bounce, 5)
         let rough = material.roughness.max(0.045)
@@ -1362,9 +1385,11 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
                         let frame = ggx_rotated_frame(normal, surface.tangent, surface.layers.anisotropy_rotation)
                         let g1v = ggx_aniso_g1(nv, view.dot(frame.0), view.dot(frame.1), ax, ay).max(0.000001)
                         let g2 = ggx_aniso_g2(nv, view.dot(frame.0), view.dot(frame.1), nl, direction.dot(frame.0), direction.dot(frame.1), ax, ay)
-                        let fresnel = gi_fresnel(material, vh.max(0.0).min(1.0))
+                        let f0 = ggx_surface_f0(material, surface.layers.ior)
+                        let fresnel = ggx_surface_fresnel(material, surface.layers.ior, vh.max(0.0).min(1.0))
+                        let ms = ggx_multiscatter_scale(f0, nv, nl, material.roughness)
                         let weight = coat_attenuate * (g2 / g1v) * (1.0 - transmission_amount) * total_weight / specular_weight
-                        throughput = gi_mul(throughput, fresnel).scale(weight)
+                        throughput = gi_mul(throughput, gi_mul(fresnel, ms)).scale(weight)
                         segment_lobe = 2
                         prev_bsdf_pdf = gi_bsdf_pdf(material, surface.layers, normal, view, direction, surface.tangent, transmission_amount)
                         ray = Ray { origin: surface.point.add(geometric.scale(bias)), direction: direction }

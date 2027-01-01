@@ -100,7 +100,8 @@ pub fn Material.brdf(m: Material, normal: Vec3, view: Vec3, light: Vec3) -> Opti
                     let x = 1.0 - vh
                     let fresnel = f0.add(one.sub(f0).scale(x * x * x * x * x))
                     let diffuse = multiply(one.sub(fresnel), m.base).scale((1.0 - m.metallic) / std.f64.PI)
-                    let specular = fresnel.scale(distribution * gv * gl / (4.0 * nv * nl))
+                    let ms = ggx_multiscatter_scale(f0, nv, nl, m.roughness)
+                    let specular = multiply(fresnel, ms).scale(distribution * gv * gl / (4.0 * nv * nl))
                     let result = diffuse.add(specular)
                     if nonnegative(result) {
                         return .Some(result)
@@ -894,13 +895,17 @@ fn Scene.transmitted_radiance_render(s: Scene, tree: SceneAcceleration, object: 
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     let origin = p.add(direction.scale(render_shadow_bias(p)))
     let dir = direction
-    let throughput = t.tint
+    let throughput = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
     let result = zero
     for bounce in 0..8 {
         if trace_accelerated(s, tree, Ray { origin: origin, direction: dir }, 0.000001, std.f64.MAX) is .Some(h) {
             if h.object != object {
-                return result.add(multiply(throughput, s.optical_sample_render(tree, Ray { origin: origin, direction: dir }, lights, strata, sky, env_enabled, env_samples, background)))
+                // Single-sided sheet (no exit face on `object`): apply surface tint on first leg.
+                let eff = if bounce == 0 { multiply(throughput, t.tint) } else { throughput }
+                return result.add(multiply(eff, s.optical_sample_render(tree, Ray { origin: origin, direction: dir }, lights, strata, sky, env_enabled, env_samples, background)))
             }
+            // Volumetric Beer-Lambert absorption across interior segment length h.hit.t.
+            throughput = multiply(throughput, beer_lambert_transmittance(t.tint, h.hit.t))
             if s.instance_normals(h.object, h.face) is .Some(n) {
                 let smooth_n = n.interpolate(h.hit.u, h.hit.v) ?? n.geometric
                 let refract_n = optical_smooth_normal(dir, n.geometric, smooth_n)
@@ -919,7 +924,8 @@ fn Scene.transmitted_radiance_render(s: Scene, tree: SceneAcceleration, object: 
             }
             return result
         }
-        return result.add(multiply(throughput, s.optical_sample_render(tree, Ray { origin: origin, direction: dir }, lights, strata, sky, env_enabled, env_samples, background)))
+        let eff = if bounce == 0 { multiply(throughput, t.tint) } else { throughput }
+        return result.add(multiply(eff, s.optical_sample_render(tree, Ray { origin: origin, direction: dir }, lights, strata, sky, env_enabled, env_samples, background)))
     }
     result
 }
@@ -1274,6 +1280,7 @@ pub struct ImageTexture {
     pub width: u64
     pub height: u64
     priv texels: Vec<Vec3>
+    priv alpha: Vec<f64>
 }
 
 @derive(Copy)
@@ -1290,7 +1297,25 @@ pub fn ImageTexture.new(width: u64, height: u64, texels: Vec<Vec3>) -> Option<Im
         let c = texels[i]
         if !(c.x >= 0.0 && c.x <= 1.0 && c.y >= 0.0 && c.y <= 1.0 && c.z >= 0.0 && c.z <= 1.0) { return .None }
     }
-    .Some(ImageTexture { width: width, height: height, texels: texels.clone() })
+    .Some(ImageTexture { width: width, height: height, texels: texels.clone(), alpha: [] })
+}
+
+pub fn ImageTexture.new_rgba(width: u64, height: u64, texels: Vec<Vec3>, alpha: Vec<f64>) -> Option<ImageTexture> {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || texels.len() != width * height { return .None }
+    if alpha.len() != 0 && alpha.len() != width * height { return .None }
+    for i in 0..texels.len() {
+        let c = texels[i]
+        if !(c.x >= 0.0 && c.x <= 1.0 && c.y >= 0.0 && c.y <= 1.0 && c.z >= 0.0 && c.z <= 1.0) { return .None }
+    }
+    for i in 0..alpha.len() {
+        let a = alpha[i]
+        if !(a.is_finite() && a >= 0.0 && a <= 1.0) { return .None }
+    }
+    .Some(ImageTexture { width: width, height: height, texels: texels.clone(), alpha: alpha.clone() })
+}
+
+pub fn ImageTexture.has_alpha(t: ImageTexture) -> bool {
+    t.alpha.len() == t.width * t.height
 }
 
 /// HDR variant (EXR import, #158): texels are linear radiance and
@@ -1301,7 +1326,7 @@ pub fn ImageTexture.new_hdr(width: u64, height: u64, texels: Vec<Vec3>) -> Optio
         let c = texels[i]
         if !(c.x.is_finite() && c.y.is_finite() && c.z.is_finite() && c.x >= 0.0 && c.y >= 0.0 && c.z >= 0.0) { return .None }
     }
-    .Some(ImageTexture { width: width, height: height, texels: texels.clone() })
+    .Some(ImageTexture { width: width, height: height, texels: texels.clone(), alpha: [] })
 }
 
 fn texture_coordinate(x: f64, mode: u64) -> f64 {
@@ -1348,6 +1373,33 @@ pub fn ImageTexture.sample(t: ImageTexture, uv: Uv, wrap_u: u64, wrap_v: u64, li
     .Some(top.scale(1.0 - fy).add(bottom.scale(fy)))
 }
 
+pub fn ImageTexture.sample_alpha(t: ImageTexture, uv: Uv, wrap_u: u64, wrap_v: u64, linear: bool) -> Option<f64> {
+    if wrap_u > 2 || wrap_v > 2 || !uv.u.is_finite() || !uv.v.is_finite() || uv.u.abs() > 1000000000.0 || uv.v.abs() > 1000000000.0 { return .None }
+    if t.alpha.len() != t.width * t.height { return .Some(1.0) }
+    let u = texture_coordinate(uv.u, wrap_u)
+    let v = texture_coordinate(uv.v, wrap_v)
+    let x = u * t.width.to_f64()
+    let y = v * t.height.to_f64()
+    if !linear {
+        let ix = if x.to_u64() >= t.width { t.width - 1 } else { x.to_u64() }
+        let iy = if y.to_u64() >= t.height { t.height - 1 } else { y.to_u64() }
+        return .Some(t.alpha[iy * t.width + ix])
+    }
+    let sx = x + t.width.to_f64() - 0.5
+    let sy = y + t.height.to_f64() - 0.5
+    let ix = sx.to_u64()
+    let iy = sy.to_u64()
+    let fx = sx - ix.to_f64()
+    let fy = sy - iy.to_f64()
+    let a = texture_index(ix, t.width, wrap_u)
+    let b = texture_index(ix + 1, t.width, wrap_u)
+    let c = texture_index(iy, t.height, wrap_v)
+    let d = texture_index(iy + 1, t.height, wrap_v)
+    let top = t.alpha[c * t.width + a] * (1.0 - fx) + t.alpha[c * t.width + b] * fx
+    let bottom = t.alpha[d * t.width + a] * (1.0 - fx) + t.alpha[d * t.width + b] * fx
+    .Some(top * (1.0 - fy) + bottom * fy)
+}
+
 pub struct MipTexture {
     priv levels: Vec<ImageTexture>
 }
@@ -1360,24 +1412,30 @@ pub fn MipTexture.new(base: ImageTexture) -> MipTexture {
         let width = (source.width + 1) / 2
         let height = (source.height + 1) / 2
         let pixels: Vec<Vec3> = []
+        let has_a = source.alpha.len() == source.width * source.height
+        let alphas: Vec<f64> = []
         for y in 0..height {
             for x in 0..width {
                 let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                let a_sum: f64 = 0.0
                 let count: f64 = 0.0
                 for dy in 0..2 {
                     for dx in 0..2 {
                         let sx = x * 2 + dx
                         let sy = y * 2 + dy
                         if sx < source.width && sy < source.height {
-                            sum = sum.add(source.texels[sy * source.width + sx])
+                            let idx = sy * source.width + sx
+                            sum = sum.add(source.texels[idx])
+                            if has_a { a_sum += source.alpha[idx] }
                             count += 1.0
                         }
                     }
                 }
                 pixels.push(sum.scale(1.0 / count))
+                if has_a { alphas.push(a_sum / count) }
             }
         }
-        levels.push(ImageTexture { width: width, height: height, texels: move pixels })
+        levels.push(ImageTexture { width: width, height: height, texels: move pixels, alpha: move alphas })
     }
     MipTexture { levels: move levels }
 }
@@ -1407,6 +1465,20 @@ pub fn MipTexture.sample(t: MipTexture, uv: Uv, binding: TextureBinding, lod: f6
     .None
 }
 
+pub fn MipTexture.sample_alpha(t: MipTexture, uv: Uv, binding: TextureBinding, lod: f64, trilinear: bool) -> Option<f64> {
+    if !lod.is_finite() { return .None }
+    let level = lod.max(0.0).min((t.levels.len() - 1).to_f64())
+    let lo = level.to_u64()
+    if t.levels[lo].sample_alpha(uv, binding.wrap_u, binding.wrap_v, binding.linear || trilinear) is .Some(a) {
+        if !trilinear || lo + 1 >= t.levels.len() { return .Some(a) }
+        if t.levels[lo + 1].sample_alpha(uv, binding.wrap_u, binding.wrap_v, true) is .Some(b) {
+            let f = level - lo.to_f64()
+            return .Some(a * (1.0 - f) + b * f)
+        }
+    }
+    .None
+}
+
 pub fn srgb_decode(x: f64) -> f64 {
     if x <= 0.04045 { return x / 12.92 }
     let a = (x + 0.055) / 1.055
@@ -1424,6 +1496,18 @@ pub fn srgb_decode(x: f64) -> f64 {
 
 pub fn ImageTexture.from_srgb(width: u64, height: u64, pixels: Vec<Vec3>) -> Option<ImageTexture> {
     if ImageTexture.new(width, height, pixels) is .Some(base) {
+        let decoded = base.clone()
+        for i in 0..decoded.texels.len() {
+            let p = decoded.texels[i]
+            decoded.texels[i] = Vec3 { x: srgb_decode(p.x), y: srgb_decode(p.y), z: srgb_decode(p.z) }
+        }
+        return .Some(move decoded)
+    }
+    .None
+}
+
+pub fn ImageTexture.from_srgb_rgba(width: u64, height: u64, pixels: Vec<Vec3>, alpha: Vec<f64>) -> Option<ImageTexture> {
+    if ImageTexture.new_rgba(width, height, pixels, alpha) is .Some(base) {
         let decoded = base.clone()
         for i in 0..decoded.texels.len() {
             let p = decoded.texels[i]
