@@ -717,6 +717,7 @@ pub struct ShadeContext {
     pub uv: Uv
     pub normal: Vec3
     pub tangent: Vec3
+    pub bitangent_sign: f64
     pub view: Vec3
     pub position: Vec3
     /// Per-clone attributes (#163), filled by surface shading for
@@ -737,6 +738,7 @@ pub fn ShadeContext.new(uv: Uv, normal: Vec3, view: Vec3) -> ShadeContext {
     ShadeContext {
         uv: uv, normal: normal,
         tangent: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        bitangent_sign: 1.0,
         view: view,
         position: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
         has_clone: false, clone_id: 0.0, clone_fraction: 0.0,
@@ -825,11 +827,11 @@ fn shade_eval_node(g: ShadeGraph, node: ShadeNode, values: Vec<Vec3>, ctx: Shade
                     }
                     if found is .Some(index) {
                         let local = Uv { u: uv.u - tu, v: uv.v - tv }
-                        return shade_sample_image(g.images[index].clone(), local, node, ctx)
+                        return shade_sample_image(g.images[index], local, node, ctx)
                     }
                     return .None
                 }
-                return shade_sample_image(g.images[image].clone(), uv, node, ctx)
+                return shade_sample_image(g.images[image], uv, node, ctx)
             }
         }
         return .None
@@ -861,12 +863,18 @@ fn shade_eval_node(g: ShadeGraph, node: ShadeNode, values: Vec<Vec3>, ctx: Shade
     }
     if node.kind == shade_node_normal_perturb() {
         if ctx.normal.unit() is .Some(n) {
-            if ctx.tangent.sub(n.scale(n.dot(ctx.tangent))).unit() is .Some(t) {
-                let bitangent = n.cross(t)
+            if node.scalar == 0.0 { return .Some(n) }
+            let t_opt = ctx.tangent.sub(n.scale(n.dot(ctx.tangent))).unit()
+            if t_opt.is_none() {
+                let axis = if n.y.abs() < 0.9 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+                t_opt = axis.cross(n).unit()
+            }
+            if t_opt is .Some(t) {
+                let sign = if ctx.bitangent_sign < 0.0 { -1.0 } else { 1.0 }
+                let bitangent = n.cross(t).scale(sign)
                 let x = (a.x * 2.0 - 1.0) * node.scalar
                 let y = (a.y * 2.0 - 1.0) * node.scalar
                 let z = (a.z * 2.0 - 1.0).max(0.000001)
-                if node.scalar == 0.0 { return .Some(n) }
                 return t.scale(x).add(bitangent.scale(y)).add(n.scale(z)).unit()
             }
             return .Some(n)
@@ -1274,6 +1282,18 @@ pub fn Scene.shaded_material(s: Scene, material: u64, ctx: ShadeContext) -> Opti
     .Some(EvaluatedMaterial { material: s.materials[material], normal: .None, values: [], evaluated_nodes: 0, layers: MaterialLayers.none() })
 }
 
+pub fn CompiledShadeGraph.has_normal_output(c: CompiledShadeGraph) -> bool {
+    c.graph.nodes.len() > 0 && c.graph.outputs.normal.is_some()
+}
+
+pub fn Scene.has_material_graph_normal(s: Scene, material: u64) -> bool {
+    if material >= s.materials.len() { return false }
+    if s.material_graphs[material] is .Some(graph) {
+        return graph.has_normal_output()
+    }
+    false
+}
+
 /// Shade the effective material of one evaluated face at barycentric
 /// (u, v), using the face UV when assigned. Graph shading takes
 /// precedence; otherwise the existing map/pattern surface material
@@ -1286,6 +1306,25 @@ pub fn Scene.surface_shaded_material(s: Scene, object: u64, face: u64, u: f64, v
                 if uv.interpolate(u, v) is .Some(point) { coord = point }
             }
             let ctx = ShadeContext.new(coord, normal, view)
+            if s.world_triangle(object, face) is .Some(tri) {
+                let w = 1.0 - u - v
+                ctx.position = tri.a.scale(w).add(tri.b.scale(u)).add(tri.c.scale(v))
+                let set_tangent = false
+                if s.face_uv(object, face) is .Some(uv) {
+                    if SurfaceTangents.from_face(tri, uv) is .Some(tangents) {
+                        if tangents.frame(normal) is .Some(frame) {
+                            ctx.tangent = frame.tangent
+                            let ortho_b = frame.normal.cross(frame.tangent)
+                            ctx.bitangent_sign = if ortho_b.dot(frame.bitangent) < 0.0 { -1.0 } else { 1.0 }
+                            set_tangent = true
+                        }
+                    }
+                }
+                if !set_tangent {
+                    ctx.tangent = s.surface_tangent(object, face, normal)
+                    ctx.bitangent_sign = 1.0
+                }
+            }
             if s.cloner_instance_identity(object) is .Some(identity) {
                 ctx.has_clone = true
                 ctx.clone_id = identity.0.to_f64()
@@ -2813,6 +2852,81 @@ pub fn Scene.environment_reflection_layered_sky(s: Scene, tree: Option<SceneAcce
                             let coat_gloss = 1.0 - layers.clearcoat_roughness
                             let coat = incoming.scale(layers.clearcoat * coat_f * coat_gloss * coat_gloss)
                             return reflected.scale(1.0 - layers.clearcoat * coat_f).add(coat)
+                        }
+                        return reflected
+                    }
+                }
+            }
+        }
+    }
+    zero
+}
+
+/// Mirror reflection for RenderSettings: evaluates all RenderLight kinds
+/// (directional, point, spot, area), environment diffuse, and SunSky on
+/// the reflected hit.
+pub fn Scene.reflected_layered_render(s: Scene, tree: Option<SceneAcceleration>, m: Material, layers: MaterialLayers, p: Vec3, geometric: Vec3, normal: Vec3, view: Vec3, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64) -> Vec3 {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if !m.valid() || !layers.valid() { return zero }
+    if view.unit() is .Some(v) {
+        if normal.unit() is .Some(n) {
+            let nv = n.dot(v)
+            let dir = n.scale(2.0 * nv).sub(v)
+            if nv <= 0.0 || geometric.dot(dir) <= 0.0 || geometric.dot(v) <= 0.0 {
+                return zero
+            }
+            let bias = render_shadow_bias(p)
+            let origin = p.add(geometric.scale(bias))
+            let ray = Ray { origin: origin, direction: dir }
+            let hit = s.trace_ray_tree(tree, ray, bias, std.f64.MAX)
+            if hit is .Some(h) {
+                if s.geometric_normal(h.object, h.face) is .Some(g) {
+                    if s.mapped_normal(h.object, h.face, h.hit.u, h.hit.v) is .Some(shading) {
+                        let target = Material { base: Vec3 { x: 0.7, y: 0.7, z: 0.7 }, roughness: 0.5, metallic: 0.0, emission: zero }
+                        if s.face_material_id(h.object, h.face) is .Some(id) {
+                            if s.material(id) is .Some(mat) { target = mat }
+                        }
+                        let target_layers = MaterialLayers.none()
+                        let target_normal = shading
+                        let hit_view = dir.scale(-1.0)
+                        if s.surface_shaded_material(h.object, h.face, h.hit.u, h.hit.v, shading, hit_view, target) is .Some(shaded) {
+                            target = shaded.material
+                            target_layers = shaded.layers
+                            if shaded.normal is .Some(perturbed) { target_normal = perturbed }
+                        }
+                        if s.cloner_instance_attribute(h.object) is .Some(attribute) {
+                            target.base = shade_multiply(target.base, attribute.1)
+                        }
+                        if s.particle_instance_attribute(h.object) is .Some(attribute) {
+                            target.base = shade_multiply(target.base, attribute.1)
+                        }
+                        let tangent = s.surface_tangent(h.object, h.face, target_normal)
+                        let incoming = target.emission
+                        for i in 0..lights.len() {
+                            let contrib = direct_light(s, tree, target, target_layers, tangent, h.object, h.hit.point, h.hit.point, g, target_normal, hit_view, lights[i], strata)
+                            incoming = incoming.add(contrib.0)
+                        }
+                        if env_enabled {
+                            if sky is .Some(authored) {
+                                incoming = incoming.add(s.environment_diffuse_with_n(tree, authored.environment(), target, h.hit.point, g, target_normal, env_samples))
+                            } else if tree is .Some(accel) {
+                                incoming = incoming.add(s.environment_diffuse_tlas_n(accel, target, h.hit.point, g, target_normal, env_samples))
+                            } else {
+                                incoming = incoming.add(s.environment_diffuse_n(target, h.hit.point, g, target_normal, env_samples))
+                            }
+                        }
+                        let one = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+                        let f0 = one.scale(0.04 * (1.0 - m.metallic)).add(m.base.scale(m.metallic))
+                        let x = 1.0 - nv.min(1.0)
+                        let fresnel = f0.add(one.sub(f0).scale(x * x * x * x * x))
+                        let gloss = 1.0 - m.roughness
+                        let reflected = shade_multiply(incoming, fresnel).scale(gloss * gloss)
+                        if layers.clearcoat > 0.0 {
+                            let coat_f = 0.04 + 0.96 * x * x * x * x * x
+                            let coat_gloss = 1.0 - layers.clearcoat_roughness
+                            let coat = incoming.scale(layers.clearcoat * coat_f * coat_gloss * coat_gloss)
+                            let attenuate = 1.0 - layers.clearcoat * coat_f
+                            return reflected.scale(attenuate).add(coat)
                         }
                         return reflected
                     }
