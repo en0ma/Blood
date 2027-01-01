@@ -2,7 +2,7 @@
 
 At four samples per pixel, each camera ray still tests four points on
 each rectangular light. The four camera rays now cover 16 distinct
-locations together. The previous sampler visited the same four locations
+locations together away from the emitter plane. Within one coarse cell of that plane, offsets fade smoothly back to midpoint sampling to limit inverse-square spikes. The previous sampler visited the same four locations
 four times. Existing agents get the change through `render.image` with
 no scene edits or new options.
 
