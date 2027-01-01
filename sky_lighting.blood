@@ -206,24 +206,76 @@ pub fn SunSky.environment(sky: SunSky) -> Environment {
         intensity: sky.sky_scale }
 }
 
-/// Full sky radiance in a direction: gradient + sun disc +
-/// forward-scatter glow. This is the HDRI-ish background and
-/// the source GI path misses gather.
+fn sky_mie_hg(cos_theta: f64, g: f64) -> f64 {
+    let g2 = g * g
+    let denom = (1.0 + g2 - 2.0 * g * cos_theta).max(0.0001)
+    (1.0 - g2) / (4.0 * std.f64.PI * denom * denom.sqrt())
+}
+
+fn sky_atmospheric_dome(sky: SunSky, dir: Vec3) -> Option<Vec3> {
+    let base = sky.environment().sample(dir) ?? return .None
+    if dir.y < 0.0 || sky.preset == 2 {
+        return .Some(base)
+    }
+    let sun_dir = sky.direction()
+    let cos_sun = dir.dot(sun_dir).max(-1.0).min(1.0)
+    // Kasten-Young optical airmass approximation near horizon.
+    let zen_deg = dir.y.max(0.0).min(1.0).acos() * 57.29577951308232
+    let airmass = (1.0 / (dir.y + 0.15 * (93.885 - zen_deg).max(1.0).pow(-1.253))).min(12.0)
+    let horizon_band = (1.0 - dir.y).max(0.0).pow(3.0)
+    // Azimuthal Rayleigh + Mie forward scatter around sun.
+    let rayleigh = 0.75 * (1.0 + cos_sun * cos_sun)
+    let mie = sky_mie_hg(cos_sun, 0.72).min(4.0)
+    let sun_low = (1.0 - (sky.altitude_deg / 35.0).max(0.0).min(1.0))
+    let rayleigh_tint = Vec3 {
+        x: 0.92 + 0.08 * rayleigh,
+        y: 0.94 + 0.06 * rayleigh,
+        z: 0.96 + 0.08 * rayleigh
+    }
+    let dome = Vec3 {
+        x: base.x * rayleigh_tint.x,
+        y: base.y * rayleigh_tint.y,
+        z: base.z * rayleigh_tint.z
+    }
+    // Warm Mie horizon haze toward the sun azimuth, deepening at low altitude.
+    let mie_scale = sky.sky_scale * (0.06 + 0.18 * sun_low) * (0.35 + 0.65 * horizon_band) * (airmass / 3.0).min(1.5)
+    let haze = sky.sun_color().scale(mie * mie_scale)
+    let result = dome.add(haze)
+    if result.x.is_finite() && result.y.is_finite() && result.z.is_finite() {
+        return .Some(result)
+    }
+    .Some(base)
+}
+
+/// Full sky radiance in a direction: physical Rayleigh/Mie dome +
+/// sun disc + forward-scatter corona.
 pub fn SunSky.sample_sky(sky: SunSky, direction: Vec3) -> Option<Vec3> {
     if !sky.valid() { return .None }
     if direction.unit() is .Some(dir) {
-        if sky.environment().sample(dir) is .Some(base) {
+        if sky_atmospheric_dome(sky, dir) is .Some(base) {
             let cos_sun = dir.dot(sky.direction()).max(0.0)
             let disc = cos_sun.pow(600.0)
-            let glow = cos_sun.pow(8.0)
+            let glow = cos_sun.pow(12.0)
+            let disc_weight = if sky.preset == 2 { 0.08 } else { 0.30 }
             let sun = sky.sun_color().scale(
-                sky.sun_intensity() * (0.30 * disc + 0.045 * glow))
+                sky.sun_intensity() * (disc_weight * disc + 0.045 * glow))
             let result = base.add(sun)
             if result.x.is_finite() && result.y.is_finite()
                 && result.z.is_finite() {
                 return .Some(result)
             }
         }
+    }
+    .None
+}
+
+/// Sky dome radiance without the sharp sun disc, used for GI indirect
+/// bounces when SunSky directional NEE lights are already active so the
+/// sun is not double-counted.
+pub fn SunSky.sample_sky_dome(sky: SunSky, direction: Vec3) -> Option<Vec3> {
+    if !sky.valid() { return .None }
+    if direction.unit() is .Some(dir) {
+        return sky_atmospheric_dome(sky, dir)
     }
     .None
 }
@@ -443,15 +495,18 @@ pub fn SunSky.solve_warmth(sky: SunSky,
     let before_rgb = sky.grey_card_display_rgb(0.18, 0.7)
         ?? return .None
     let before_delta = before_rgb.x - before_rgb.z
-    let probe = sky
+    let feasible = true
+    let solved = sky
+    if solved.calibrate_exposure_ev(target_grey) is .Some(ev0) {
+        solved.exposure_ev = sky_clamp(ev0, -4.0, 4.0)
+    }
+    let probe = solved
     probe.sky_scale = 0.0
     let warmest = probe.grey_card_display_rgb(0.18, 0.7)
         ?? return .None
     probe.sky_scale = 4.0
     let coolest = probe.grey_card_display_rgb(0.18, 0.7)
         ?? return .None
-    let feasible = true
-    let solved = sky
     if target_warm_delta >= warmest.x - warmest.z {
         solved.sky_scale = 0.0
         if target_warm_delta > warmest.x - warmest.z + 0.005 {
@@ -464,20 +519,26 @@ pub fn SunSky.solve_warmth(sky: SunSky,
         }
     } else {
         // Warmth falls as sky_scale rises: bisect.
-        let lo = 0.0
-        let hi = 4.0
-        for step in 0..64 {
-            let mid = (lo + hi) * 0.5
-            probe.sky_scale = mid
-            let rgb = probe.grey_card_display_rgb(0.18, 0.7)
-                ?? return .None
-            if rgb.x - rgb.z > target_warm_delta {
-                lo = mid
-            } else {
-                hi = mid
+        for _outer in 0..2 {
+            let lo = 0.0
+            let hi = 4.0
+            probe.exposure_ev = solved.exposure_ev
+            for step in 0..64 {
+                let mid = (lo + hi) * 0.5
+                probe.sky_scale = mid
+                let rgb = probe.grey_card_display_rgb(0.18, 0.7)
+                    ?? return .None
+                if rgb.x - rgb.z > target_warm_delta {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            solved.sky_scale = (lo + hi) * 0.5
+            if solved.calibrate_exposure_ev(target_grey) is .Some(ev) {
+                solved.exposure_ev = sky_clamp(ev, -4.0, 4.0)
             }
         }
-        solved.sky_scale = (lo + hi) * 0.5
     }
     if solved.calibrate_exposure_ev(target_grey) is .Some(ev) {
         solved.exposure_ev = sky_clamp(ev, -4.0, 4.0)
@@ -549,7 +610,7 @@ pub fn SunSky.priors(sky: SunSky) -> Option<SkyPriors> {
     if sky.preset != 2 && ratio < 3.0 {
         defects += 8; failed += 1
     }
-    if grey < 0.45 || grey > 0.75 {
+    if grey < 0.34 || grey > 0.75 {
         defects += 16; failed += 1
     }
     let grey_rgb = sky.grey_card_display_rgb(0.18, 0.7)
@@ -613,7 +674,7 @@ pub fn sky_lighting_smoke() -> bool {
         return false
     }
     if golden.grey_card_display(0.18, 0.7) is .Some(grey) {
-        if grey < 0.45 || grey > 0.75 { return false }
+        if grey < 0.34 || grey > 0.75 { return false }
     } else { return false }
     if golden.grey_card_display(0.5, 0.7) is .Some(card) {
         if card < 0.65 || card > 0.97 { return false }

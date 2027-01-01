@@ -191,6 +191,9 @@ pub struct GiImage {
     /// specular + emission + volume == rgb. Zero when
     /// volumetrics is off or no smoke grid intersects.
     pub volume: Vec<Vec3>
+    /// Center-ray linear surface base albedo AOV for albedo-demodulated
+    /// GI denoising and multi-channel EXR export (Phase 5).
+    pub albedo: Vec<Vec3>
     /// Per-pixel luminance variance over paths (0 for one path).
     pub variance: Vec<f64>
     pub bounces: u64
@@ -345,11 +348,14 @@ fn gi_halton(index: u64, base: u64) -> f64 {
     result
 }
 
-fn gi_sample_offset(seed: u64, sample: u64, samples: u64) -> (f64, f64) {
+fn gi_sample_offset(seed: u64, pixel: u64, sample: u64, samples: u64) -> (f64, f64) {
     if samples <= 1 { return (0.5, 0.5) }
-    let index = sample + 1 + (seed % 251) * 64
-    let u = gi_halton(index, 2) + (seed % 97).to_f64() / 97.0
-    let v = gi_halton(index, 3) + (seed % 89).to_f64() / 89.0
+    let h = gi_mix(seed, pixel)
+    let jx = (h % 65536).to_f64() / 65536.0
+    let jy = ((h / 65536) % 65536).to_f64() / 65536.0
+    let index = sample + 1
+    let u = gi_halton(index, 2) + jx
+    let v = gi_halton(index, 3) + jy
     (u - u.floor(), v - v.floor())
 }
 
@@ -359,6 +365,14 @@ fn gi_mul(a: Vec3, b: Vec3) -> Vec3 {
 
 fn gi_max_component(c: Vec3) -> f64 {
     c.x.max(c.y).max(c.z)
+}
+
+fn gi_clamp_radiance(c: Vec3, limit: f64) -> Vec3 {
+    let peak = gi_max_component(c)
+    if peak > limit && peak > 0.0 {
+        return c.scale(limit / peak)
+    }
+    c
 }
 
 fn gi_tangent_frame(normal: Vec3) -> Option<(Vec3, Vec3)> {
@@ -377,25 +391,6 @@ pub fn gi_cosine_direction(normal: Vec3, u1: f64, u2: f64) -> Option<Vec3> {
             let phi = std.f64.TAU * u2
             let z = (1.0 - u1.max(0.0).min(1.0)).sqrt()
             return frame.0.scale(radius * phi.cos()).add(frame.1.scale(radius * phi.sin())).add(n.scale(z)).unit()
-        }
-    }
-    .None
-}
-
-/// GGX half-vector sample for roughness (alpha = roughness^2,
-/// floored like Material.brdf). Returns the half vector.
-pub fn gi_ggx_half(normal: Vec3, roughness: f64, u1: f64, u2: f64) -> Option<Vec3> {
-    if !roughness.is_finite() || roughness < 0.0 || roughness > 1.0 { return .None }
-    if normal.unit() is .Some(n) {
-        if gi_tangent_frame(n) is .Some(frame) {
-            let rough = roughness.max(0.045)
-            let alpha = rough * rough
-            let a2 = alpha * alpha
-            let u = u1.max(0.0).min(0.999999)
-            let cos_theta = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt()
-            let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt()
-            let phi = std.f64.TAU * u2
-            return frame.0.scale(sin_theta * phi.cos()).add(frame.1.scale(sin_theta * phi.sin())).add(n.scale(cos_theta)).unit()
         }
     }
     .None
@@ -427,7 +422,8 @@ pub fn Material.brdf_components(m: Material, normal: Vec3, view: Vec3, light: Ve
                     let x = 1.0 - vh
                     let fresnel = f0.add(one.sub(f0).scale(x * x * x * x * x))
                     let diffuse = gi_mul(one.sub(fresnel), m.base).scale((1.0 - m.metallic) / std.f64.PI)
-                    let specular = fresnel.scale(distribution * gv * gl / (4.0 * nv * nl))
+                    let ms = ggx_multiscatter_scale(f0, nv, nl, m.roughness)
+                    let specular = gi_mul(fresnel, ms).scale(distribution * gv * gl / (4.0 * nv * nl))
                     return .Some((diffuse, specular))
                 }
             }
@@ -453,17 +449,18 @@ struct GiSurface {
     priv normal: Vec3
     priv geometric: Vec3
     priv point: Vec3
+    priv shadow_origin: Vec3
     priv object: u64
 }
 
 // Resolve shading inputs for a hit exactly as shade_hit does in
 // render_image.blood (surface/mapped/graph normals, face material,
-// per-clone tint), plus the authored transmission record.
-fn gi_surface(s: Scene, hit: SceneHit, view: Vec3) -> Option<GiSurface> {
-    if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(unit) {
+// per-clone & per-particle tint), plus the authored transmission record.
+fn gi_surface(s: Scene, tables: Vec<Vec<Vec3>>, hit: SceneHit, view: Vec3) -> Option<GiSurface> {
+    if frame_normal(s, tables, hit) is .Some(unit) {
         if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
             let normal = unit
-            if s.mapped_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(mapped) {
+            if frame_mapped_normal(s, hit, unit) is .Some(mapped) {
                 normal = mapped
             }
             let material = Material { base: Vec3 { x: 0.7, y: 0.7, z: 0.7 }, roughness: 0.5, metallic: 0.0, emission: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
@@ -494,9 +491,13 @@ fn gi_surface(s: Scene, hit: SceneHit, view: Vec3) -> Option<GiSurface> {
             if s.cloner_instance_attribute(hit.object) is .Some(attribute) {
                 material.base = gi_mul(material.base, attribute.1)
             }
+            if s.particle_instance_attribute(hit.object) is .Some(attribute) {
+                material.base = gi_mul(material.base, attribute.1)
+            }
             if normal.unit() is .Some(n) {
                 if geometric.unit() is .Some(g) {
-                    return .Some(GiSurface { material: material, layers: layers, tangent: s.surface_tangent(hit.object, hit.face, n), transmission: transmission, normal: n, geometric: g, point: hit.hit.point, object: hit.object })
+                    let s_origin = shadow_terminator_origin(s, tables, hit, hit.hit.point, g, n)
+                    return .Some(GiSurface { material: material, layers: layers, tangent: s.surface_tangent(hit.object, hit.face, n), transmission: transmission, normal: n, geometric: g, point: hit.hit.point, shadow_origin: s_origin, object: hit.object })
                 }
             }
         }
@@ -795,7 +796,7 @@ fn gi_volume_segment(s: Scene, origin: Vec3, direction: Vec3, max_distance: f64)
 // (same light model, same area strata) so bounces == 0 direct
 // light matches the still path term for term. Returns
 // (diffuse, specular, lit, shadowed, shadow_rays).
-fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view: Vec3, lights: Vec<RenderLight>, strata: u64, sources: Vec<GiAreaSource>, source_power: f64, seed: u64, pixel: u64, path: u64, bounce: u64, volumetrics: bool) -> (Vec3, Vec3, u64, u64, u64) {
+fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view: Vec3, lights: Vec<RenderLight>, strata: u64, sources: Vec<GiAreaSource>, source_power: f64, seed: u64, pixel: u64, path: u64, bounce: u64, volumetrics: bool, has_hdri: bool, continues: bool, guide_strength: f64, guide_sources: Vec<GiAreaSource>, guide_power: f64) -> (Vec3, Vec3, u64, u64, u64) {
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     let diffuse = zero
     let specular = zero
@@ -805,75 +806,65 @@ fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view
     // Opaque direct light is scaled by the non-transmitted share;
     // the transmitted/reflected share is path-traced.
     let opaque_share = 1.0
+    let transmission_amount = 0.0
     if surface.transmission is .Some(record) {
+        transmission_amount = record.amount
         opaque_share = 1.0 - record.amount
     }
     if opaque_share <= 0.0 {
         return (zero, zero, 0, 0, 0)
     }
+    let bias = render_shadow_bias(surface.point)
     for li in 0..lights.len() {
-        let light = lights[li]
-        if !light.valid() || light.intensity == 0.0 {
-            continue
-        }
-        let evaluations: Vec<GiLightSample> = []
-        if light.kind == 0 {
-            if light.direction.unit() is .Some(direction) {
-                evaluations.push(GiLightSample { direction: direction, distance: std.f64.MAX, irradiance: light.color.scale(light.intensity) })
-            }
-        } else if light.kind == 3 {
-            let grid = if strata < 1 { 1 } else if strata > 4 { 4 } else { strata }
-            let area = light.area_size()
-            if light.direction.unit() is .Some(emission) {
-                for gy in 0..grid {
-                    for gx in 0..grid {
-                        let fu = ((gx.to_f64() + 0.5) / grid.to_f64()) * 2.0 - 1.0
-                        let fv = ((gy.to_f64() + 0.5) / grid.to_f64()) * 2.0 - 1.0
-                        let target = light.position.add(light.half_u.scale(fu)).add(light.half_v.scale(fv))
-                        let delta = target.sub(surface.point)
-                        let distance = delta.dot(delta).sqrt()
-                        if distance > 0.0 {
-                            if delta.unit() is .Some(direction) {
-                                let cos_light = emission.dot(direction.scale(-1.0))
-                                if cos_light > 0.0 {
-                                    let share = light.intensity * area * cos_light / (distance * distance) / (grid * grid).to_f64()
-                                    evaluations.push(GiLightSample { direction: direction, distance: distance, irradiance: light.color.scale(share) })
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let delta = light.position.sub(surface.point)
-            let distance = delta.dot(delta).sqrt()
-            if distance > 0.0 {
-                if delta.unit() is .Some(direction) {
-                    let falloff = 1.0
-                    if light.kind == 2 {
-                        if light.direction.unit() is .Some(axis) {
-                            let cos_angle = axis.dot(direction.scale(-1.0))
-                            falloff = gi_smoothstep(light.outer_angle.cos(), light.inner_angle.cos(), cos_angle)
-                        } else {
-                            falloff = 0.0
-                        }
-                    }
-                    if falloff > 0.0 {
-                        evaluations.push(GiLightSample { direction: direction, distance: distance, irradiance: light.color.scale(light.intensity * falloff / (distance * distance)) })
-                    }
-                }
-            }
-        }
+        let evaluations = ibl_light_samples(lights[li], surface.point, strata, seed, pixel, path.wrapping_add(bounce * 31 + li * 17))
         for i in 0..evaluations.len() {
             let evaluation = evaluations[i]
             let cosine = surface.normal.dot(evaluation.direction)
-            if cosine <= 0.0 || surface.geometric.dot(evaluation.direction) <= 0.0 {
+            let backlit = cosine <= 0.0 && surface.layers.subsurface > 0.0
+            if backlit {
+                let back_origin = surface.point.sub(surface.geometric.scale(bias))
+                let back_ray = Ray { origin: back_origin, direction: evaluation.direction }
+                rays += 1
+                let thickness_atten = 1.0
+                let blocked = false
+                if gi_trace(s, tree, back_ray, bias, evaluation.distance) is .Some(bh) {
+                    if bh.object != surface.object {
+                        blocked = true
+                    } else {
+                        let exit_origin = bh.hit.point.add(evaluation.direction.scale(bias))
+                        let rem = if evaluation.distance >= std.f64.MAX * 0.5 { std.f64.MAX } else { (evaluation.distance - bh.hit.t).max(0.0) }
+                        if rem > bias && gi_occluded(s, tree, Ray { origin: exit_origin, direction: evaluation.direction }, bias, rem) {
+                            blocked = true
+                        } else {
+                            thickness_atten = (0.0 - bh.hit.t / surface.layers.subsurface_radius.max(0.01)).exp()
+                        }
+                    }
+                }
+                if blocked {
+                    shadowed += 1
+                } else if layered_brdf_components(surface.material, surface.layers, surface.normal, view, evaluation.direction, surface.tangent) is .Some(components) {
+                    let volume_transmittance = if volumetrics {
+                        gi_volume_segment(s, back_origin, evaluation.direction, evaluation.distance).1
+                    } else { 1.0 }
+                    let incident = evaluation.irradiance.scale(thickness_atten * opaque_share * volume_transmittance)
+                    diffuse = diffuse.add(gi_mul(components.0, incident))
+                    specular = specular.add(gi_mul(components.1, incident))
+                    lit += 1
+                }
                 continue
             }
-            let origin = surface.point.add(surface.geometric.scale(0.000001))
+            if cosine <= 0.0 {
+                continue
+            }
+            let term = shadow_terminator_factor(s, surface.object, surface.geometric, surface.normal, evaluation.direction)
+            if term <= 0.0 {
+                continue
+            }
+            let origin = surface.shadow_origin.add(surface.geometric.scale(bias))
             let shadow_ray = Ray { origin: origin, direction: evaluation.direction }
             rays += 1
-            if gi_occluded(s, tree, shadow_ray, 0.000001, evaluation.distance) {
+            let trans = s.shadow_transmittance(tree, shadow_ray, bias, evaluation.distance)
+            if trans.x <= 0.0 && trans.y <= 0.0 && trans.z <= 0.0 {
                 shadowed += 1
             } else if (if surface.layers.is_default() {
                 surface.material.brdf_components(surface.normal, view, evaluation.direction)
@@ -883,18 +874,51 @@ fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view
                 let volume_transmittance = if volumetrics {
                     gi_volume_segment(s, origin, evaluation.direction, evaluation.distance).1
                 } else { 1.0 }
-                let incident = evaluation.irradiance.scale(cosine * opaque_share * volume_transmittance)
+                let incident = gi_mul(evaluation.irradiance, trans).scale(cosine * term * opaque_share * volume_transmittance)
                 diffuse = diffuse.add(gi_mul(components.0, incident))
                 specular = specular.add(gi_mul(components.1, incident))
                 lit += 1
             }
         }
     }
-    // Emissive-mesh / portal next-event sample (M16 slice 3):
-    // one source chosen by power, one point uniform on it.
-    // pdf_area = (power_i / total) / area_i, so the irradiance
-    // estimator is Le * cos_light / (dist^2 * pdf_area), the
-    // same convention as the stratified area-light term above.
+    // HDRI Environment next-event importance sample with power-heuristic MIS.
+    if has_hdri {
+        let eu1 = gi_random(seed, pixel, path, bounce, 30)
+        let eu2 = gi_random(seed, pixel, path, bounce, 31)
+        let sampled = s.hdri_importance(eu1, eu2) ?? (zero, zero, 0.0)
+        let dir = sampled.0
+        let env_rad = sampled.1
+        let env_pdf = sampled.2
+        if env_pdf > 0.0 {
+            let cosine = surface.normal.dot(dir)
+            let term = shadow_terminator_factor(s, surface.object, surface.geometric, surface.normal, dir)
+            if cosine > 0.0 && term > 0.0 {
+                let origin = surface.shadow_origin.add(surface.geometric.scale(bias))
+                let shadow_ray = Ray { origin: origin, direction: dir }
+                rays += 1
+                let trans = s.shadow_transmittance(tree, shadow_ray, bias, std.f64.MAX)
+                if trans.x <= 0.0 && trans.y <= 0.0 && trans.z <= 0.0 {
+                    shadowed += 1
+                } else if (if surface.layers.is_default() {
+                    surface.material.brdf_components(surface.normal, view, dir)
+                } else {
+                    layered_brdf_components(surface.material, surface.layers, surface.normal, view, dir, surface.tangent)
+                }) is .Some(components) {
+                    let bsdf_pdf = gi_bsdf_pdf(surface.material, surface.layers, surface.normal, view, dir, surface.tangent, transmission_amount)
+                    // Without a continuation no BSDF-sampled technique competes.
+                    let mis_w = if continues { mis_power_heuristic(env_pdf, bsdf_pdf) } else { 1.0 }
+                    let volume_transmittance = if volumetrics {
+                        gi_volume_segment(s, origin, dir, 1000000.0).1
+                    } else { 1.0 }
+                    let incident = gi_mul(env_rad, trans).scale(cosine * term * opaque_share * volume_transmittance * mis_w / env_pdf)
+                    diffuse = diffuse.add(gi_mul(components.0, incident))
+                    specular = specular.add(gi_mul(components.1, incident))
+                    lit += 1
+                }
+            }
+        }
+    }
+    // Emissive-mesh / portal next-event sample with power-heuristic MIS.
     if sources.len() > 0 && source_power > 0.0 {
         let pick = gi_random(seed, pixel, path, bounce, 20) * source_power
         let chosen = sources[0]
@@ -916,18 +940,31 @@ fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view
         let target = chosen.a.scale(wa).add(chosen.b.scale(wb)).add(chosen.c.scale(wc))
         let delta = target.sub(surface.point)
         let distance = delta.dot(delta).sqrt()
-        if distance > 0.000001 {
+        if distance > bias {
             if delta.unit() is .Some(direction) {
                 let cosine = surface.normal.dot(direction)
                 let cos_light_raw = chosen.normal.dot(direction.scale(-1.0))
                 let cos_light = if chosen.double_sided { cos_light_raw.abs() } else { cos_light_raw }
-                if cosine > 0.0 && surface.geometric.dot(direction) > 0.0 && cos_light > 0.0 {
+                let term = shadow_terminator_factor(s, surface.object, surface.geometric, surface.normal, direction)
+                if cosine > 0.0 && term > 0.0 && cos_light > 0.0 {
                     let pdf_area = (chosen.power / source_power) / chosen.area
-                    let irradiance = chosen.radiance.scale(cos_light / (distance * distance * pdf_area))
-                    let origin = surface.point.add(surface.geometric.scale(0.000001))
+                    let pdf_sa = pdf_area * (distance * distance) / cos_light
+                    let g_pdf = if guide_strength > 0.0 { gi_guide_pdf(surface.point, direction, guide_sources, guide_power) } else { 0.0 }
+                    let bsdf_pdf = gi_bsdf_pdf_guided(surface.material, surface.layers, surface.normal, view, direction, surface.tangent, transmission_amount, g_pdf, guide_strength)
+                    // Portals are not hit by geometry rays, so keep weight 1.0 when double_sided is false;
+                    // emissive mesh triangles (double_sided == true) combine via MIS power heuristic.
+                    let mis_w = if chosen.double_sided && continues { mis_power_heuristic(pdf_sa, bsdf_pdf) } else { 1.0 }
+                    let irradiance = chosen.radiance.scale(cos_light / (distance * distance * pdf_area) * mis_w)
+                    let origin = surface.shadow_origin.add(surface.geometric.scale(bias))
                     let shadow_ray = Ray { origin: origin, direction: direction }
+                    // Measure the ray parameter to the emitter's plane from `origin`
+                    // so `bias` / shadow-terminator lifts never make the ray hit the emitter itself.
+                    let denom = direction.dot(chosen.normal)
+                    let plane_t = if denom.abs() > 0.000001 { target.sub(origin).dot(chosen.normal) / denom } else { distance }
+                    let far_t = if plane_t > bias { plane_t * 0.999999 } else { distance * 0.999999 }
                     rays += 1
-                    if gi_occluded(s, tree, shadow_ray, 0.000001, distance * 0.999999) {
+                    let trans = s.shadow_transmittance(tree, shadow_ray, bias, far_t)
+                    if trans.x <= 0.0 && trans.y <= 0.0 && trans.z <= 0.0 {
                         shadowed += 1
                     } else if (if surface.layers.is_default() {
                         surface.material.brdf_components(surface.normal, view, direction)
@@ -935,9 +972,9 @@ fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view
                         layered_brdf_components(surface.material, surface.layers, surface.normal, view, direction, surface.tangent)
                     }) is .Some(components) {
                         let volume_transmittance = if volumetrics {
-                        gi_volume_segment(s, origin, direction, distance).1
-                    } else { 1.0 }
-                    let incident = irradiance.scale(cosine * opaque_share * volume_transmittance)
+                            gi_volume_segment(s, origin, direction, distance).1
+                        } else { 1.0 }
+                        let incident = gi_mul(irradiance, trans).scale(cosine * term * opaque_share * volume_transmittance)
                         diffuse = diffuse.add(gi_mul(components.0, incident))
                         specular = specular.add(gi_mul(components.1, incident))
                         lit += 1
@@ -969,7 +1006,7 @@ struct GiPathResult {
 
 // Trace one path from a primary ray. Bounce 0 is the primary
 // vertex; continuation segments are attributed to their lobe.
-fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: f64, far: f64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, pixel: u64, path: u64, strata: u64, sources: Vec<GiAreaSource>, source_power: f64) -> GiPathResult {
+fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, primary: Ray, near: f64, far: f64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, pixel: u64, path: u64, strata: u64, sources: Vec<GiAreaSource>, source_power: f64) -> GiPathResult {
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     let result = GiPathResult { diffuse: zero, specular: zero, emission: zero, indirect: zero, volume: zero, secondary_object: -1, secondary_material: -1, volume_steps: 0, guided_bounces: 0, hit: false, lit: 0, shadowed: 0, rays: 0 }
     let ray = primary
@@ -977,12 +1014,15 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
     // Lobe that generated the current segment: 0 primary,
     // 1 diffuse, 2 specular/transmission.
     let segment_lobe: u64 = 0
-    // Transmission amount at the previous vertex: emissive
-    // next-event sampling is scaled by the opaque share there,
-    // so gathered emission keeps the transmitted share (exact
-    // at amount 0 and 1, interpolated between).
+    // Previous vertex BSDF solid-angle PDF (0 for camera or delta transmission)
+    // used for Multiple Importance Sampling on HDRI and emissive mesh hits.
+    let prev_bsdf_pdf: f64 = 0.0
     let prev_transmission: f64 = 0.0
+    let in_glass_object: Option<u64> = .None
+    let in_glass_tint = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let indirect_clamp: f64 = 20.0
     let guide_subset = gi_guide_subset(sources.clone())
+    let active_hdri = settings.environment && settings.sky.is_none() && s.has_hdri()
     for bounce in 0..gi.bounces + 1 {
         let hit = gi_trace(s, tree, ray, if bounce == 0 { near } else { 0.000001 }, if bounce == 0 { far } else { std.f64.MAX })
         // Volumetric segment (M16 slice 4): inscatter along this
@@ -994,6 +1034,7 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
             } else if bounce == 0 { far } else { 1000000.0 }
             let segment = gi_volume_segment(s, ray.origin, ray.direction, segment_length)
             let inscatter = gi_mul(throughput, segment.0)
+            if bounce > 0 { inscatter = gi_clamp_radiance(inscatter, indirect_clamp) }
             result.volume = result.volume.add(inscatter)
             if bounce > 0 {
                 result.indirect = result.indirect.add(inscatter)
@@ -1002,14 +1043,29 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
             throughput = throughput.scale(segment.1)
         }
         if hit.is_none() {
+            // If we refracted through an open single-sided sheet and missed, apply surface tint.
+            if in_glass_object.is_some() {
+                throughput = gi_mul(throughput, in_glass_tint)
+                in_glass_object = .None
+            }
             // Miss: environment (or background at the primary).
             let incoming = zero
+            let mis_w = 1.0
             if settings.environment {
                 if settings.sky is .Some(sky) {
-                    // Authored sun/sky is the GI environment:
-                    // path misses gather gradient + sun glow.
-                    if sky.sample_sky(ray.direction) is .Some(sampled) {
+                    let sampled_opt = if bounce == 0 || lights.len() == 0 {
+                        sky.sample_sky(ray.direction)
+                    } else {
+                        sky.sample_sky_dome(ray.direction)
+                    }
+                    if sampled_opt is .Some(sampled) {
                         incoming = sampled
+                    }
+                } else if active_hdri {
+                    incoming = s.hdri_sample(ray.direction)
+                    if bounce > 0 && prev_bsdf_pdf > 0.0 {
+                        let env_pdf = s.hdri_pdf(ray.direction)
+                        mis_w = mis_power_heuristic(prev_bsdf_pdf, env_pdf)
                     }
                 } else if s.environment() is .Some(environment) {
                     if environment.sample(ray.direction) is .Some(sampled) {
@@ -1020,7 +1076,8 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
             if bounce == 0 && incoming.x == 0.0 && incoming.y == 0.0 && incoming.z == 0.0 {
                 incoming = settings.background
             }
-            let contribution = gi_mul(throughput, incoming)
+            let contribution = gi_mul(throughput, incoming).scale(mis_w)
+            if bounce > 0 { contribution = gi_clamp_radiance(contribution, indirect_clamp) }
             if segment_lobe == 1 {
                 result.diffuse = result.diffuse.add(contribution)
             } else if segment_lobe == 2 {
@@ -1034,6 +1091,16 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
             return result
         }
         let found = hit ?? return result
+        // Beer-Lambert volumetric absorption across interior dielectric segments
+        // (and thin-sheet fallback when exiting onto a different object).
+        if in_glass_object is .Some(gid) {
+            if found.object == gid {
+                throughput = gi_mul(throughput, beer_lambert_transmittance(in_glass_tint, found.hit.t))
+            } else {
+                throughput = gi_mul(throughput, in_glass_tint)
+                in_glass_object = .None
+            }
+        }
         if bounce == 0 { result.hit = true }
         if bounce == 1 {
             result.secondary_object = found.object.to_f64().to_i64()
@@ -1042,18 +1109,80 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
             }
         }
         let view = ray.direction.scale(-1.0)
-        let surface = gi_surface(s, found, view) ?? return result
-        // Emission on hit, weighted by path throughput. When
-        // emissive/portal next-event sampling is active it
-        // replaces this gather at bounce >= 1 (the estimator in
-        // gi_direct), so emitted light is never double counted;
-        // the primary hit always shows the emitter itself.
-        let gather_scale = if bounce == 0 || sources.len() == 0 { 1.0 } else { prev_transmission }
-        if gather_scale > 0.0 {
-            let emitted = gi_mul(throughput, surface.material.emission).scale(gather_scale)
-            result.emission = result.emission.add(emitted)
-            if bounce > 0 {
-                result.indirect = result.indirect.add(emitted)
+        let surface = gi_surface(s, tables, found, view) ?? return result
+        // Shadow catcher on primary hit: modulate background/environment by
+        // lit/unshadowed direct ratio so ground plane vanishes cleanly.
+        if bounce == 0 && s.is_shadow_catcher(found.object) {
+            let bias = render_shadow_bias(surface.point)
+            let lit_sum = zero
+            let unshadowed_sum = zero
+            for li in 0..lights.len() {
+                let evals = ibl_light_samples(lights[li], surface.point, strata, settings.seed, pixel, path + li)
+                for j in 0..evals.len() {
+                    let ev = evals[j]
+                    let cos_l = surface.normal.dot(ev.direction)
+                    if cos_l > 0.0 && surface.geometric.dot(ev.direction) > 0.0 {
+                        let contrib = ev.irradiance.scale(cos_l / std.f64.PI)
+                        unshadowed_sum = unshadowed_sum.add(contrib)
+                        let trans = s.shadow_transmittance(tree, Ray { origin: surface.shadow_origin.add(surface.geometric.scale(bias)), direction: ev.direction }, bias, ev.distance)
+                        lit_sum = lit_sum.add(gi_mul(contrib, trans))
+                        result.rays += 1
+                    }
+                }
+            }
+            if active_hdri {
+                let eu1 = gi_random(settings.seed, pixel, path, 0, 32)
+                let eu2 = gi_random(settings.seed, pixel, path, 0, 33)
+                let es = s.hdri_importance(eu1, eu2) ?? (Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 0.0)
+                let cos_l = surface.normal.dot(es.0)
+                if es.2 > 0.0 && cos_l > 0.0 && surface.geometric.dot(es.0) > 0.0 {
+                    let contrib = es.1.scale(cos_l / (std.f64.PI * es.2))
+                    unshadowed_sum = unshadowed_sum.add(contrib)
+                    let trans = s.shadow_transmittance(tree, Ray { origin: surface.shadow_origin.add(surface.geometric.scale(bias)), direction: es.0 }, bias, std.f64.MAX)
+                    lit_sum = lit_sum.add(gi_mul(contrib, trans))
+                    result.rays += 1
+                }
+            }
+            let bg = shade_background(s, ray, settings)
+            let rx = if unshadowed_sum.x > 0.0001 { (lit_sum.x / unshadowed_sum.x).max(0.0).min(1.0) } else { 1.0 }
+            let ry = if unshadowed_sum.y > 0.0001 { (lit_sum.y / unshadowed_sum.y).max(0.0).min(1.0) } else { 1.0 }
+            let rz = if unshadowed_sum.z > 0.0001 { (lit_sum.z / unshadowed_sum.z).max(0.0).min(1.0) } else { 1.0 }
+            result.diffuse = Vec3 { x: bg.x * rx, y: bg.y * ry, z: bg.z * rz }
+            return result
+        }
+        // Emission on hit with Multiple Importance Sampling when emissive
+        // next-event sampling is active: primary hits & delta transmission
+        // gather 100%; BSDF continuation bounces combine with NEE via the
+        // Veach power heuristic so glossy surfaces reflect emissive panels cleanly.
+        let em_lum = gi_luminance(surface.material.emission)
+        if em_lum > 0.0 {
+            let gather_scale = 1.0
+            if bounce > 0 && sources.len() > 0 && source_power > 0.0 {
+                if prev_bsdf_pdf <= 0.0 {
+                    gather_scale = if prev_transmission > 0.0 { prev_transmission } else { 1.0 }
+                } else if s.world_triangle(found.object, found.face) is .Some(tri) {
+                    let cross = tri.b.sub(tri.a).cross(tri.c.sub(tri.a))
+                    let area = 0.5 * cross.dot(cross).sqrt()
+                    let cos_light = surface.geometric.dot(view).abs()
+                    if area > 1.0e-12 && cos_light > 1.0e-6 {
+                        let tri_power = area * em_lum
+                        let pdf_area = (tri_power / source_power) / area
+                        let pdf_nee_sa = pdf_area * (found.hit.t * found.hit.t) / cos_light
+                        gather_scale = mis_power_heuristic(prev_bsdf_pdf, pdf_nee_sa)
+                    } else {
+                        gather_scale = 0.0
+                    }
+                } else {
+                    gather_scale = 0.0
+                }
+            }
+            if gather_scale > 0.0 {
+                let emitted = gi_mul(throughput, surface.material.emission).scale(gather_scale)
+                if bounce > 0 { emitted = gi_clamp_radiance(emitted, indirect_clamp) }
+                result.emission = result.emission.add(emitted)
+                if bounce > 0 {
+                    result.indirect = result.indirect.add(emitted)
+                }
             }
         }
         // Next-event direct light at this vertex. Back-facing
@@ -1065,8 +1194,9 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
         if !facing {
             shade_surface.normal = surface.normal.scale(-1.0)
             shade_surface.geometric = surface.geometric.scale(-1.0)
+            shade_surface.shadow_origin = surface.point
         }
-        let direct = gi_direct(s, tree, shade_surface, view, lights, strata, sources, source_power, settings.seed, pixel, path, bounce, gi.volumetrics)
+        let direct = gi_direct(s, tree, shade_surface, view, lights, strata, sources, source_power, settings.seed, pixel, path, bounce, gi.volumetrics, active_hdri, bounce < gi.bounces, if gi.guiding { gi.guide_strength } else { 0.0 }, guide_subset.0, guide_subset.1)
         result.rays += direct.4
         if bounce == 0 {
             result.lit += direct.2
@@ -1074,6 +1204,10 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
         }
         let direct_diffuse = gi_mul(throughput, direct.0)
         let direct_specular = gi_mul(throughput, direct.1)
+        if bounce > 0 {
+            direct_diffuse = gi_clamp_radiance(direct_diffuse, indirect_clamp)
+            direct_specular = gi_clamp_radiance(direct_specular, indirect_clamp)
+        }
         result.diffuse = result.diffuse.add(direct_diffuse)
         result.specular = result.specular.add(direct_specular)
         if bounce > 0 {
@@ -1098,56 +1232,96 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
         let normal = shade_surface.normal
         let geometric = shade_surface.geometric
         let nv = normal.dot(view).max(0.0).min(1.0)
-        // Lobe selection weights.
+        let bias = render_shadow_bias(surface.point)
+        // Lobe selection weights using view-dependent Fresnel to prevent
+        // grazing-angle variance spikes.
         let transmission_amount = 0.0
         if surface.transmission is .Some(record) {
             transmission_amount = record.amount
         }
-        let diffuse_weight = (1.0 - transmission_amount) * (1.0 - material.metallic) * gi_max_component(material.base)
-            * (1.0 - 0.5 * surface.layers.clearcoat)
-        let f0 = gi_fresnel(material, 1.0)
-        let specular_weight = (1.0 - transmission_amount) * (gi_max_component(f0) + surface.layers.clearcoat * 0.04)
-        let total_weight = diffuse_weight + specular_weight + transmission_amount
+        let xv = 1.0 - nv
+        let coat_f_view = 0.04 + 0.96 * xv * xv * xv * xv * xv
+        let coat_attenuate = 1.0 - surface.layers.clearcoat * coat_f_view
+        let coat_weight = (1.0 - transmission_amount) * surface.layers.clearcoat * coat_f_view
+        let f_view = ggx_surface_fresnel(material, surface.layers.ior, nv)
+        let diffuse_weight = (1.0 - transmission_amount) * coat_attenuate * (1.0 - material.metallic) * gi_max_component(material.base)
+        let specular_weight = (1.0 - transmission_amount) * coat_attenuate * gi_max_component(f_view).max(0.04)
+        let total_weight = diffuse_weight + specular_weight + coat_weight + transmission_amount
         if total_weight <= 0.0 {
             return result
         }
         let pick = gi_random(settings.seed, pixel, path, bounce, 0) * total_weight
         result.rays += 1
         if pick < transmission_amount {
-            // Dielectric continuation: Fresnel roulette between
-            // reflection and refraction through the authored
-            // record; tint applies to the refracted share.
+            // Dielectric continuation: Fresnel roulette between reflection
+            // and refraction using smooth surface normal; interior path
+            // length is absorbed via Beer-Lambert on the next hit.
             if surface.transmission is .Some(record) {
-                if dielectric_scatter(ray.direction, surface.geometric, 1.0, record.ior) is .Some(scatter) {
+                let refract_n = optical_smooth_normal(ray.direction, surface.geometric, surface.normal)
+                if dielectric_scatter(ray.direction, refract_n, 1.0, record.ior) is .Some(scatter) {
                     let choose_reflect = scatter.total_internal || gi_random(settings.seed, pixel, path, bounce, 1) < scatter.reflectance
                     if choose_reflect {
                         if scatter.reflected.unit() is .Some(direction) {
                             throughput = throughput.scale(total_weight)
                             segment_lobe = 2
-                            ray = Ray { origin: surface.point.add(direction.scale(0.000001)), direction: direction }
+                            prev_bsdf_pdf = 0.0
+                            ray = Ray { origin: surface.point.add(direction.scale(bias)), direction: direction }
                             continue
                         }
                     } else if scatter.refracted is .Some(direction) {
-                        throughput = gi_mul(throughput, record.tint).scale(total_weight)
+                        if facing {
+                            in_glass_object = .Some(found.object)
+                            in_glass_tint = record.tint
+                        } else {
+                            in_glass_object = .None
+                        }
+                        throughput = throughput.scale(total_weight)
                         segment_lobe = 2
-                        ray = Ray { origin: surface.point.add(direction.scale(0.000001)), direction: direction }
+                        prev_bsdf_pdf = 0.0
+                        ray = Ray { origin: surface.point.add(direction.scale(bias)), direction: direction }
                         continue
                     }
                 }
             }
             return result
         }
-        if pick < transmission_amount + diffuse_weight {
-            // Cosine diffuse: estimator (1-F) * base * (1-metallic)
-            // (f * cos / pdf with pdf = cos / pi), divided by the
-            // lobe selection probability. With guiding (slice 4)
-            // the direction comes from the cosine/guide mixture
-            // and the weight carries cos / (pi * mixture_pdf),
-            // which is 1 for the pure cosine proposal.
+        if pick < transmission_amount + coat_weight {
+            // Clearcoat Heitz 2018 GGX VNDF indirect lobe.
+            let u1 = gi_random(settings.seed, pixel, path, bounce, 10)
+            let u2 = gi_random(settings.seed, pixel, path, bounce, 11)
+            let c_rough = surface.layers.clearcoat_roughness.max(0.045)
+            let c_alpha = c_rough * c_rough
+            if ggx_vndf_half(normal, view, surface.tangent, c_alpha, c_alpha, 0.0, u1, u2) is .Some(half) {
+                let vh = view.dot(half)
+                if vh > 0.0 {
+                    if half.scale(2.0 * vh).sub(view).unit() is .Some(direction) {
+                        let nl = normal.dot(direction)
+                        if nl > 0.0 && geometric.dot(direction) > 0.0 {
+                            let frame = ggx_rotated_frame(normal, surface.tangent, 0.0)
+                            let g1v = ggx_aniso_g1(nv, view.dot(frame.0), view.dot(frame.1), c_alpha, c_alpha).max(0.000001)
+                            let g2 = ggx_aniso_g2(nv, view.dot(frame.0), view.dot(frame.1), nl, direction.dot(frame.0), direction.dot(frame.1), c_alpha, c_alpha)
+                            let xh = 1.0 - vh.max(0.0).min(1.0)
+                            let cf = 0.04 + 0.96 * xh * xh * xh * xh * xh
+                            let weight = surface.layers.clearcoat * cf * (g2 / g1v) * (1.0 - transmission_amount) * total_weight / coat_weight
+                            throughput = throughput.scale(weight)
+                            segment_lobe = 2
+                            prev_bsdf_pdf = gi_bsdf_pdf(material, surface.layers, normal, view, direction, surface.tangent, transmission_amount)
+                            ray = Ray { origin: surface.point.add(geometric.scale(bias)), direction: direction }
+                            continue
+                        }
+                    }
+                }
+            }
+            return result
+        }
+        if pick < transmission_amount + coat_weight + diffuse_weight {
+            // Cosine diffuse (with optional source guiding).
             let u1 = gi_random(settings.seed, pixel, path, bounce, 2)
             let u2 = gi_random(settings.seed, pixel, path, bounce, 3)
             let direction_option = gi_cosine_direction(normal, u1, u2)
             let guide_ratio = 1.0
+            let used_guide = false
+            let used_guide_raw_pdf = 0.0
             if gi.guiding && gi.guide_strength > 0.0 && sources.len() > 0 && source_power > 0.0 {
                 let subset = guide_subset
                 if gi_random(settings.seed, pixel, path, bounce, 6) < gi.guide_strength {
@@ -1164,50 +1338,54 @@ fn gi_trace_path(s: Scene, tree: Option<SceneAcceleration>, primary: Ray, near: 
                         if mixture > 0.0 {
                             guide_ratio = cos_theta / (3.141592653589793 * mixture)
                             result.guided_bounces += 1
+                            used_guide = true
+                            used_guide_raw_pdf = guide_pdf
                         }
                     }
                 }
             }
             if direction_option is .Some(direction) {
                 if geometric.dot(direction) > 0.0 {
-                    let fresnel = gi_fresnel(material, nv)
+                    let vh_cos = if view.add(direction).unit() is .Some(h) { view.dot(h).max(0.0).min(1.0) } else { nv }
+                    let fresnel = ggx_surface_fresnel(material, surface.layers.ior, vh_cos)
                     let one = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
-                    // Indirect diffuse albedo blends subsurface color
-                    // and sheen (direct term is exact layered BRDF).
                     let albedo = material.base.scale(1.0 - surface.layers.subsurface)
                         .add(surface.layers.subsurface_color.scale(surface.layers.subsurface))
                         .add(surface.layers.sheen.scale(0.25))
-                    let factor = gi_mul(one.sub(fresnel), albedo).scale((1.0 - transmission_amount) * (1.0 - material.metallic) * total_weight / diffuse_weight * guide_ratio)
+                    let factor = gi_mul(one.sub(fresnel), albedo).scale(surface.layers.ao * coat_attenuate * (1.0 - transmission_amount) * (1.0 - material.metallic) * total_weight / diffuse_weight * guide_ratio)
                     throughput = gi_mul(throughput, factor)
                     segment_lobe = 1
-                    ray = Ray { origin: surface.point.add(geometric.scale(0.000001)), direction: direction }
+                    prev_bsdf_pdf = if used_guide { gi_bsdf_pdf_guided(material, surface.layers, normal, view, direction, surface.tangent, transmission_amount, used_guide_raw_pdf, gi.guide_strength) } else { gi_bsdf_pdf(material, surface.layers, normal, view, direction, surface.tangent, transmission_amount) }
+                    ray = Ray { origin: surface.point.add(geometric.scale(bias)), direction: direction }
                     continue
                 }
             }
             return result
         }
-        // GGX specular: sample the half vector, reflect the view.
-        // Estimator weight F * G * vh / (nv * nh) (the D and pdf
-        // terms cancel), divided by lobe selection probability.
+        // Base Heitz 2018 GGX VNDF specular lobe (anisotropic G2 + Turquin multi-scattering).
         let u1 = gi_random(settings.seed, pixel, path, bounce, 4)
         let u2 = gi_random(settings.seed, pixel, path, bounce, 5)
-        if gi_ggx_half(normal, material.roughness, u1, u2) is .Some(half) {
+        let rough = material.roughness.max(0.045)
+        let alpha = rough * rough
+        let ax = if surface.layers.anisotropy != 0.0 { (alpha * (1.0 + surface.layers.anisotropy)).max(0.002) } else { alpha }
+        let ay = if surface.layers.anisotropy != 0.0 { (alpha * (1.0 - surface.layers.anisotropy)).max(0.002) } else { alpha }
+        if ggx_vndf_half(normal, view, surface.tangent, ax, ay, surface.layers.anisotropy_rotation, u1, u2) is .Some(half) {
             let vh = view.dot(half)
             if vh > 0.0 {
                 if half.scale(2.0 * vh).sub(view).unit() is .Some(direction) {
                     let nl = normal.dot(direction)
-                    let nh = normal.dot(half).max(0.0).min(1.0)
-                    if nl > 0.0 && nh > 0.0 && geometric.dot(direction) > 0.0 {
-                        let rough = material.roughness.max(0.045)
-                        let alpha = rough * rough
-                        let a2 = alpha * alpha
-                        let gv = 2.0 * nv / (nv + (a2 + (1.0 - a2) * nv * nv).sqrt())
-                        let gl = 2.0 * nl / (nl + (a2 + (1.0 - a2) * nl * nl).sqrt())
-                        let fresnel = gi_fresnel(material, vh.max(0.0).min(1.0))
-                        let weight = gv * gl * vh / (nv.max(0.000001) * nh) * (1.0 - transmission_amount) * total_weight / specular_weight
-                        throughput = gi_mul(throughput, fresnel).scale(weight)
+                    if nl > 0.0 && geometric.dot(direction) > 0.0 {
+                        let frame = ggx_rotated_frame(normal, surface.tangent, surface.layers.anisotropy_rotation)
+                        let g1v = ggx_aniso_g1(nv, view.dot(frame.0), view.dot(frame.1), ax, ay).max(0.000001)
+                        let g2 = ggx_aniso_g2(nv, view.dot(frame.0), view.dot(frame.1), nl, direction.dot(frame.0), direction.dot(frame.1), ax, ay)
+                        let f0 = ggx_surface_f0(material, surface.layers.ior)
+                        let fresnel = ggx_surface_fresnel(material, surface.layers.ior, vh.max(0.0).min(1.0))
+                        let ms = ggx_multiscatter_scale(f0, nv, nl, material.roughness)
+                        let weight = coat_attenuate * (g2 / g1v) * (1.0 - transmission_amount) * total_weight / specular_weight
+                        throughput = gi_mul(throughput, gi_mul(fresnel, ms)).scale(weight)
                         segment_lobe = 2
-                        ray = Ray { origin: surface.point.add(geometric.scale(0.000001)), direction: direction }
+                        prev_bsdf_pdf = gi_bsdf_pdf(material, surface.layers, normal, view, direction, surface.tangent, transmission_amount)
+                        ray = Ray { origin: surface.point.add(geometric.scale(bias)), direction: direction }
                         continue
                     }
                 }
@@ -1266,7 +1444,8 @@ fn gi_crypto_emit(ids: Vec<i64>, counts: Vec<u64>, total: u64, mut out_ids: Vec<
 // keep distortion (chief ray) and thin-lens aperture (lens ray);
 // the render camera is the pinhole equivalent used for near/far.
 fn gi_primary_ray(camera: RenderCamera, physical: Option<PhysicalCamera>, equirect: bool, settings: RenderSettings, x: u64, y: u64, sample: u64, aperture: u64, aperture_samples: u64) -> Option<Ray> {
-    let offset = gi_sample_offset(settings.seed, sample, settings.samples)
+    let pixel_index = y * settings.width + x
+    let offset = gi_sample_offset(settings.seed, pixel_index, sample, settings.samples)
     let u = x.to_f64() + offset.0
     let v = y.to_f64() + offset.1
     if physical is .Some(cam) {
@@ -1275,7 +1454,7 @@ fn gi_primary_ray(camera: RenderCamera, physical: Option<PhysicalCamera>, equire
             return cam.equirect_ray(settings.width, settings.height, u, v)
         }
         if aperture_samples > 1 {
-            if aperture_disk_sample(aperture, aperture_samples) is .Some(disk) {
+            if aperture_disk_sample_jittered(aperture, aperture_samples, settings.seed, pixel_index) is .Some(disk) {
                 return cam.lens_ray(settings.width, settings.height, u, v, disk.0, disk.1)
             }
             return .None
@@ -1301,6 +1480,7 @@ fn gi_crop_columns(gi: GiImage, x0: u64, x1: u64) -> Option<GiImage> {
     let emission: Vec<Vec3> = []
     let indirect: Vec<Vec3> = []
     let volume: Vec<Vec3> = []
+    let albedo: Vec<Vec3> = []
     let variance: Vec<f64> = []
     let sample_counts: Vec<u64> = []
     let crypto_object_ids: Vec<i64> = []
@@ -1321,6 +1501,7 @@ fn gi_crop_columns(gi: GiImage, x0: u64, x1: u64) -> Option<GiImage> {
             emission.push(gi.emission[i])
             indirect.push(gi.indirect[i])
             volume.push(if i < gi.volume.len() { gi.volume[i] } else { zero })
+            albedo.push(if i < gi.albedo.len() { gi.albedo[i] } else { Vec3 { x: 1.0, y: 1.0, z: 1.0 } })
             variance.push(gi.variance[i])
             sample_counts.push(gi.sample_counts[i])
             for rank in 0..gi.crypto_rank {
@@ -1347,6 +1528,7 @@ fn gi_crop_columns(gi: GiImage, x0: u64, x1: u64) -> Option<GiImage> {
     out.emission = emission
     out.indirect = indirect
     out.volume = volume
+    out.albedo = albedo
     out.variance = variance
     out.sample_counts = sample_counts
     out.crypto_object_ids = crypto_object_ids
@@ -1461,6 +1643,7 @@ fn gi_render_region(s: Scene, camera: RenderCamera, physical: Option<PhysicalCam
                 emission: emission
                 indirect: indirect
                 volume: volume
+                albedo: []
                 variance: variance
                 bounces: 0
                 path_samples: 1
@@ -1491,6 +1674,7 @@ fn gi_render_region(s: Scene, camera: RenderCamera, physical: Option<PhysicalCam
     let active = render_active_lights(s, lights)
     let staged = s.clone()
     let tree = staged.render_hierarchy()
+    let tables: Vec<Vec<Vec3>> = if tree.is_some() && y1 > y0 { render_normals(s, 250000) } else { [] }
     let area = gi_area_sources(s, gi, portals)
     let sources = area.0
     let source_power = area.1
@@ -1502,6 +1686,7 @@ fn gi_render_region(s: Scene, camera: RenderCamera, physical: Option<PhysicalCam
     let emission_out: Vec<Vec3> = []
     let indirect_out: Vec<Vec3> = []
     let volume_out: Vec<Vec3> = []
+    let albedo_out: Vec<Vec3> = []
     let variance_out: Vec<f64> = []
     let sample_counts: Vec<u64> = []
     let crypto_object_ids: Vec<i64> = []
@@ -1585,7 +1770,7 @@ fn gi_render_region(s: Scene, camera: RenderCamera, physical: Option<PhysicalCam
                     for spatial_index in 0..spatial {
                         if rays[spatial_index] is .Some(ray) {
                             let path_index = round * spatial + spatial_index
-                            let traced = gi_trace_path(s, tree, ray, camera.near, camera.far, active, settings, gi, pixel_index, path_index, strata, sources, source_power)
+                            let traced = gi_trace_path(s, tables, tree, ray, camera.near, camera.far, active, settings, gi, pixel_index, path_index, strata, sources, source_power)
                             diffuse_sum = diffuse_sum.add(traced.diffuse)
                             specular_sum = specular_sum.add(traced.specular)
                             emission_sum = emission_sum.add(traced.emission)
@@ -1635,6 +1820,7 @@ fn gi_render_region(s: Scene, camera: RenderCamera, physical: Option<PhysicalCam
             gi_crypto_emit(secondary_materials, secondary_material_counts, secondary_total, mut secondary_material_ids, mut secondary_material_coverage)
             // Synchronized AOVs from the pixel-center chief ray.
             let center = Pixel { valid: false, object: 0, face: 0, depth: 0.0, normal: zero, geometric_normal: zero, rgb: zero, material: .None, direct: zero, shadowed: 0, lit: 0 }
+            let center_albedo = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
             let center_ray = if physical is .Some(cam) {
                 if equirect {
                     cam.equirect_ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5)
@@ -1646,20 +1832,21 @@ fn gi_render_region(s: Scene, camera: RenderCamera, physical: Option<PhysicalCam
             }
             if center_ray is .Some(ray) {
                 if gi_trace(s, tree, ray, camera.near, camera.far) is .Some(hit) {
-                    if s.surface_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(unit) {
+                    if frame_normal(s, tables, hit) is .Some(unit) {
                         if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
                             let normal = unit
-                            if s.mapped_normal(hit.object, hit.face, hit.hit.u, hit.hit.v) is .Some(mapped) {
+                            if frame_mapped_normal(s, hit, unit) is .Some(mapped) {
                                 normal = mapped
                             }
+                            let fallback_mat = Material { base: Vec3 { x: 0.7, y: 0.7, z: 0.7 }, roughness: 0.5, metallic: 0.0, emission: zero }
                             if s.face_material_id(hit.object, hit.face) is .Some(id) {
-                                if s.has_material_graph(id) {
-                                    if s.material(id) is .Some(base) {
-                                        if s.surface_shaded_material(hit.object, hit.face, hit.hit.u, hit.hit.v, normal, ray.direction.scale(-1.0), base) is .Some(shaded) {
-                                            if shaded.normal is .Some(perturbed) { normal = perturbed }
-                                        }
-                                    }
-                                }
+                                if s.material(id) is .Some(base) { fallback_mat = base }
+                            }
+                            if s.surface_shaded_material(hit.object, hit.face, hit.hit.u, hit.hit.v, normal, ray.direction.scale(-1.0), fallback_mat) is .Some(shaded) {
+                                center_albedo = shaded.material.base
+                                if shaded.normal is .Some(perturbed) { normal = perturbed }
+                            } else {
+                                center_albedo = fallback_mat.base
                             }
                             center = Pixel { valid: true, object: hit.object, face: hit.face, depth: hit.hit.t, normal: normal, geometric_normal: geometric, rgb: zero, material: s.face_material_id(hit.object, hit.face), direct: zero, shadowed: 0, lit: 0 }
                         }
@@ -1676,6 +1863,7 @@ fn gi_render_region(s: Scene, camera: RenderCamera, physical: Option<PhysicalCam
             emission_out.push(emission)
             indirect_out.push(indirect_sum.scale(scale))
             volume_out.push(volume)
+            albedo_out.push(center_albedo)
             variance_out.push(if seen > 1 { m2 / (seen - 1).to_f64() * gain * gain } else { 0.0 })
             sample_counts.push(seen)
         }
@@ -1700,6 +1888,7 @@ fn gi_render_region(s: Scene, camera: RenderCamera, physical: Option<PhysicalCam
         emission: emission_out
         indirect: indirect_out
         volume: volume_out
+        albedo: albedo_out
         variance: variance_out
         bounces: gi.bounces
         path_samples: gi.path_samples
@@ -1797,18 +1986,14 @@ pub fn Scene.render_image_gi_physical_region(s: Scene, camera: PhysicalCamera, a
 // --- Color management: ACES fitted ------------------------------------------
 
 fn gi_aces_fit_channel(x: f64) -> f64 {
-    // Stephen Hill fitted ACES approximation (rational fit).
-    let a = 2.51
-    let b = 0.03
-    let c = 2.43
-    let d = 0.59
-    let e = 0.14
-    ((x * (a * x + b)) / (x * (c * x + d) + e)).max(0.0).min(1.0)
+    // Stephen Hill RRTAndODTFit matching ACESInputMat / ACESOutputMat.
+    let a = x * (x + 0.0245786) - 0.000090537
+    let b = x * (0.983729 * x + 0.4329510) + 0.238081
+    (a / b).max(0.0).min(1.0)
 }
 
-/// ACES filmic tone mapping with the ACES input/output matrices
-/// (linear sRGB primaries in, display linear out, clamped 0..1).
-/// Exposure is applied by the caller / DisplayTransform.
+/// ACES filmic tone mapping with Stephen Hill's ACES input/output matrices
+/// and matching RRTAndODTFit curve (linear sRGB in, display linear out).
 pub fn aces_tonemap(rgb: Vec3) -> Option<Vec3> {
     if !rgb.x.is_finite() || !rgb.y.is_finite() || !rgb.z.is_finite() {
         return .None
@@ -1816,7 +2001,7 @@ pub fn aces_tonemap(rgb: Vec3) -> Option<Vec3> {
     let r = rgb.x.max(0.0)
     let g = rgb.y.max(0.0)
     let b = rgb.z.max(0.0)
-    // ACES input matrix (sRGB -> AP1-ish working space).
+    // ACES input matrix (sRGB -> AP1 working space).
     let x = 0.59719 * r + 0.35458 * g + 0.04823 * b
     let y = 0.07600 * r + 0.90834 * g + 0.01566 * b
     let z = 0.02840 * r + 0.13383 * g + 0.83777 * b
@@ -1831,6 +2016,92 @@ pub fn aces_tonemap(rgb: Vec3) -> Option<Vec3> {
         x: out_r.max(0.0).min(1.0)
         y: out_g.max(0.0).min(1.0)
         z: out_b.max(0.0).min(1.0)
+    })
+}
+
+fn agx_contrast_approx(x: f64) -> f64 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    (15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232).max(0.0).min(1.0)
+}
+
+/// Troy Sobotka's AgX tone mapper (Benjamin Wrensch's closed-form fit with
+/// subtle Punchy contrast look): luminous highlight desaturation without hue
+/// skew on saturated primaries. Linear sRGB in -> display linear out.
+pub fn agx_tonemap(rgb: Vec3) -> Option<Vec3> {
+    if !rgb.x.is_finite() || !rgb.y.is_finite() || !rgb.z.is_finite() {
+        return .None
+    }
+    let r = rgb.x.max(0.0)
+    let g = rgb.y.max(0.0)
+    let b = rgb.z.max(0.0)
+    if r == 0.0 && g == 0.0 && b == 0.0 {
+        return .Some(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+    // AgX inset matrix.
+    let ix = 0.842479062253094 * r + 0.0784335999999992 * g + 0.0792237451477643 * b
+    let iy = 0.0423282422610123 * r + 0.878468636469772 * g + 0.0791661274605434 * b
+    let iz = 0.0423756549057051 * r + 0.0784336 * g + 0.879142973793104 * b
+    // Log2 encode over [-12.47393, +4.026069] EV.
+    let inv_ln2 = 1.4426950408889634
+    let lx = ((ix.max(1.0e-10).ln() * inv_ln2 + 12.47393) / 16.5).max(0.0).min(1.0)
+    let ly = ((iy.max(1.0e-10).ln() * inv_ln2 + 12.47393) / 16.5).max(0.0).min(1.0)
+    let lz = ((iz.max(1.0e-10).ln() * inv_ln2 + 12.47393) / 16.5).max(0.0).min(1.0)
+    let sx = agx_contrast_approx(lx)
+    let sy = agx_contrast_approx(ly)
+    let sz = agx_contrast_approx(lz)
+    // AgX outset matrix (output is ~gamma 2.2 display-encoded).
+    let or = (1.19687900512017 * sx - 0.0980208811401368 * sy - 0.0990297440797205 * sz).max(0.0).min(1.0)
+    let og = (-0.0528968517574562 * sx + 1.15190312990417 * sy - 0.0989611768448433 * sz).max(0.0).min(1.0)
+    let ob = (-0.0529716355144438 * sx - 0.0980434501171241 * sy + 1.15107367264116 * sz).max(0.0).min(1.0)
+    // Subtle Punchy contrast + linearize back to display linear (DisplayTransform handles sRGB).
+    let pr = or.pow(2.35)
+    let pg = og.pow(2.35)
+    let pb = ob.pow(2.35)
+    let luma = 0.2126 * pr + 0.7152 * pg + 0.0722 * pb
+    let sat = 1.08
+    .Some(Vec3 {
+        x: (luma + (pr - luma) * sat).max(0.0).min(1.0),
+        y: (luma + (pg - luma) * sat).max(0.0).min(1.0),
+        z: (luma + (pb - luma) * sat).max(0.0).min(1.0)
+    })
+}
+
+/// Khronos Group PBR Neutral tone mapper: exact 1:1 color preservation in
+/// the mid-tones (<0.76) with smooth highlight compression & desaturation.
+pub fn pbr_neutral_tonemap(rgb: Vec3) -> Option<Vec3> {
+    if !rgb.x.is_finite() || !rgb.y.is_finite() || !rgb.z.is_finite() {
+        return .None
+    }
+    let r = rgb.x.max(0.0)
+    let g = rgb.y.max(0.0)
+    let b = rgb.z.max(0.0)
+    let start_compression = 0.76
+    let desaturation = 0.15
+    let x = r.min(g).min(b)
+    let offset = if x < 0.08 { x - 6.25 * x * x } else { 0.04 }
+    let cr = r - offset
+    let cg = g - offset
+    let cb = b - offset
+    let peak = cr.max(cg).max(cb)
+    if peak < start_compression {
+        return .Some(Vec3 {
+            x: cr.max(0.0).min(1.0),
+            y: cg.max(0.0).min(1.0),
+            z: cb.max(0.0).min(1.0)
+        })
+    }
+    let d = 1.0 - start_compression
+    let new_peak = 1.0 - d * d / (peak + d - start_compression)
+    let scale = new_peak / peak
+    let sr = cr * scale
+    let sg = cg * scale
+    let sb = cb * scale
+    let gt = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0)
+    .Some(Vec3 {
+        x: (sr * (1.0 - gt) + new_peak * gt).max(0.0).min(1.0),
+        y: (sg * (1.0 - gt) + new_peak * gt).max(0.0).min(1.0),
+        z: (sb * (1.0 - gt) + new_peak * gt).max(0.0).min(1.0)
     })
 }
 
@@ -2177,6 +2448,105 @@ pub fn RenderImage.exr_bytes(image: RenderImage) -> Option<Vec<u8>> {
                 let rgb = image.pixels[y * image.width + x].rgb
                 let value = if channel == 0 { rgb.z } else if channel == 1 { rgb.y } else { rgb.x }
                 gi_push_u32le(mut out, gi_f32_bits(value))
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Multi-channel 32-bit float OpenEXR AOV export for production compositing:
+/// writes alphabetically sorted channels `B, G, R, Z, albedo.B/G/R,
+/// diffuse.B/G/R, emission.B/G/R, indirect.B/G/R, normal.X/Y/Z, specular.B/G/R`.
+pub fn GiImage.exr_aov_bytes(gi: GiImage) -> Option<Vec<u8>> {
+    let w = gi.image.width
+    let h = gi.image.height
+    let count = gi.image.pixels.len()
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || count != w * h { return .None }
+    if gi.diffuse.len() != count || gi.specular.len() != count || gi.emission.len() != count || gi.indirect.len() != count {
+        return .None
+    }
+    let names: Vec<str> = [
+        "B", "G", "R", "Z",
+        "albedo.B", "albedo.G", "albedo.R",
+        "diffuse.B", "diffuse.G", "diffuse.R",
+        "emission.B", "emission.G", "emission.R",
+        "indirect.B", "indirect.G", "indirect.R",
+        "normal.X", "normal.Y", "normal.Z",
+        "specular.B", "specular.G", "specular.R"
+    ]
+    let out: Vec<u8> = []
+    gi_push_u32le(mut out, 20000630)
+    gi_push_u32le(mut out, 2)
+    let channels: Vec<u8> = []
+    for name in names {
+        gi_push_cstr(mut channels, name)
+        gi_push_u32le(mut channels, 2)
+        channels.push(0); channels.push(0); channels.push(0); channels.push(0)
+        gi_push_u32le(mut channels, 1)
+        gi_push_u32le(mut channels, 1)
+    }
+    channels.push(0)
+    gi_exr_attr(mut out, "channels", "chlist", channels)
+    gi_exr_attr(mut out, "compression", "compression", [0])
+    let window: Vec<u8> = []
+    gi_push_u32le(mut window, 0); gi_push_u32le(mut window, 0)
+    gi_push_u32le(mut window, w - 1); gi_push_u32le(mut window, h - 1)
+    gi_exr_attr(mut out, "dataWindow", "box2i", window.clone())
+    gi_exr_attr(mut out, "displayWindow", "box2i", window)
+    gi_exr_attr(mut out, "lineOrder", "lineOrder", [0])
+    let aspect: Vec<u8> = []
+    gi_push_u32le(mut aspect, gi_f32_bits(1.0))
+    gi_exr_attr(mut out, "pixelAspectRatio", "float", aspect)
+    let center: Vec<u8> = []
+    gi_push_u32le(mut center, gi_f32_bits(0.0)); gi_push_u32le(mut center, gi_f32_bits(0.0))
+    gi_exr_attr(mut out, "screenWindowCenter", "v2f", center)
+    let screen_width: Vec<u8> = []
+    gi_push_u32le(mut screen_width, gi_f32_bits(1.0))
+    gi_exr_attr(mut out, "screenWindowWidth", "float", screen_width)
+    out.push(0)
+    let table_start = out.len()
+    for _ in 0..h { gi_push_u64le(mut out, 0) }
+    let has_albedo = gi.albedo.len() == count
+    let one = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let ch_count = names.len()
+    for y in 0..h {
+        let offset = out.len()
+        let entry = table_start + y * 8
+        let rest = offset
+        for i in 0..8 {
+            out[entry + i] = (rest % 256).to_u8()
+            rest = rest / 256
+        }
+        gi_push_u32le(mut out, y)
+        gi_push_u32le(mut out, w * ch_count * 4)
+        for ch in 0..ch_count {
+            for x in 0..w {
+                let idx = y * w + x
+                let px = gi.image.pixels[idx]
+                let alb = if has_albedo { gi.albedo[idx] } else { one }
+                let v = if ch == 0 { px.rgb.z }
+                    else if ch == 1 { px.rgb.y }
+                    else if ch == 2 { px.rgb.x }
+                    else if ch == 3 { px.depth }
+                    else if ch == 4 { alb.z }
+                    else if ch == 5 { alb.y }
+                    else if ch == 6 { alb.x }
+                    else if ch == 7 { gi.diffuse[idx].z }
+                    else if ch == 8 { gi.diffuse[idx].y }
+                    else if ch == 9 { gi.diffuse[idx].x }
+                    else if ch == 10 { gi.emission[idx].z }
+                    else if ch == 11 { gi.emission[idx].y }
+                    else if ch == 12 { gi.emission[idx].x }
+                    else if ch == 13 { gi.indirect[idx].z }
+                    else if ch == 14 { gi.indirect[idx].y }
+                    else if ch == 15 { gi.indirect[idx].x }
+                    else if ch == 16 { px.normal.x }
+                    else if ch == 17 { px.normal.y }
+                    else if ch == 18 { px.normal.z }
+                    else if ch == 19 { gi.specular[idx].z }
+                    else if ch == 20 { gi.specular[idx].y }
+                    else { gi.specular[idx].x }
+                gi_push_u32le(mut out, gi_f32_bits(v))
             }
         }
     }
