@@ -507,6 +507,138 @@ test "Phase 4: Multi-map uv.bake outputs AO, curvature, thickness, material tran
     assert sb.1 == 0 && aw_u64(sb.0, "hits") == 64
 }
 
+test "Phase 5: ACES RRTAndODTFit, AgX, and Khronos PBR Neutral tone mappers" {
+    // Mid-grey 0.18 maps cleanly without clipping across all three production tone mappers.
+    let mid = rf_vec(0.18, 0.18, 0.18)
+    let aces_mid = aces_tonemap(mid) ?? assert false
+    let agx_mid = agx_tonemap(mid) ?? assert false
+    let pbr_mid = pbr_neutral_tonemap(mid) ?? assert false
+    assert aces_mid.x > 0.08 && aces_mid.x < 0.28
+    assert agx_mid.x > 0.10 && agx_mid.x < 0.35
+    assert (pbr_mid.x - 0.14).abs() < 0.001
+    // Saturated bright red desaturates smoothly toward white under AgX and PBR Neutral (no neon clipping).
+    let hot_red = rf_vec(12.0, 0.2, 0.1)
+    let agx_hot = agx_tonemap(hot_red) ?? assert false
+    let pbr_hot = pbr_neutral_tonemap(hot_red) ?? assert false
+    let aces_hot = aces_tonemap(hot_red) ?? assert false
+    assert agx_hot.x <= 1.0 && agx_hot.y > 0.2 && agx_hot.z > 0.1
+    assert pbr_hot.x <= 1.0 && pbr_hot.y > 0.5 && pbr_hot.z > 0.5
+    assert aces_hot.x <= 1.0 && aces_hot.y > 0.0
+    // DisplayTransform routes curves 3 (ACES), 4 (AgX), and 5 (PBR Neutral), and rejects 6.
+    let d3 = DisplayTransform { exposure: 1.0, curve: 3, srgb: true }.apply(mid) ?? assert false
+    let d4 = DisplayTransform { exposure: 1.0, curve: 4, srgb: true }.apply(mid) ?? assert false
+    let d5 = DisplayTransform { exposure: 1.0, curve: 5, srgb: true }.apply(mid) ?? assert false
+    assert d3.x > 0.3 && d4.x > 0.3 && d5.x > 0.3
+    assert DisplayTransform { exposure: 1.0, curve: 6, srgb: true }.apply(mid).is_none()
+}
 
+test "Phase 5: HDR bloom, optical vignette, IGN dithering, and bilateral edge-stopping denoise" {
+    // Build a 16x16 synthetic linear image with an HDR spike at center (8,8) and a dark surround.
+    let w: u64 = 16
+    let h: u64 = 16
+    let pixels: Vec<Pixel> = []
+    let cov: Vec<f64> = []
+    let zero = rf_vec(0.0, 0.0, 0.0)
+    let nz = rf_vec(0.0, 0.0, 1.0)
+    for y in 0..h {
+        for x in 0..w {
+            let is_spike = x == 8 && y == 8
+            let rgb = if is_spike { rf_vec(20.0, 10.0, 4.0) } else { rf_vec(0.1, 0.1, 0.1) }
+            pixels.push(Pixel { valid: true, object: 0, face: 0, depth: 2.0, normal: nz, geometric_normal: nz, rgb: rgb, material: .Some(0), direct: rgb, shadowed: 0, lit: 1 })
+            cov.push(1.0)
+        }
+    }
+    let img = RenderImage {
+        revision: 1
+        width: w
+        height: h
+        samples: 1
+        seed: 1
+        pixels: pixels
+        coverage: cov
+        display: DisplayTransform { exposure: 1.0, curve: 4, srgb: true }
+        particle_system_ids: []
+        particle_ids: []
+        particle_coverage: []
+        particle_identity_alpha: []
+    }
+    let bloomed = img.apply_bloom_vignette(0.4, 1.0, 3, 0.0)
+    // Neighbor (9,8) must receive HDR bloom halo energy from (8,8).
+    assert bloomed.pixels[8 * w + 9].rgb.x > img.pixels[8 * w + 9].rgb.x + 0.05
+    // Vignette darkens corners relative to center while keeping center intact.
+    let vig = img.apply_bloom_vignette(0.0, 1.0, 0, 0.6)
+    assert vig.pixels[0].rgb.x < img.pixels[0].rgb.x * 0.5
+    assert (vig.pixels[8 * w + 8].rgb.x - img.pixels[8 * w + 8].rgb.x).abs() < 0.6
+    // Bilateral still denoise preserves a sharp material/luminance boundary on a flat surface.
+    let edge_pixels: Vec<Pixel> = []
+    for y in 0..h {
+        for x in 0..w {
+            let rgb = if x < 8 { rf_vec(0.05, 0.05, 0.05) } else { rf_vec(0.95, 0.95, 0.95) }
+            edge_pixels.push(Pixel { valid: true, object: 0, face: 0, depth: 2.0, normal: nz, geometric_normal: nz, rgb: rgb, material: .Some(0), direct: rgb, shadowed: 0, lit: 1 })
+        }
+    }
+    let edge_img = img.clone()
+    edge_img.pixels = edge_pixels
+    let denoised = edge_img.denoise_guided(2, 1.0) ?? assert false
+    let left_val = denoised.0.pixels[8 * w + 7].rgb.x
+    let right_val = denoised.0.pixels[8 * w + 8].rgb.x
+    // With bilateral luminance edge-stopping, left side stays dark and right side stays bright.
+    assert left_val < 0.25 && right_val > 0.75
+}
 
+test "Phase 5: GI albedo-demodulated denoise preserves checkerboard texture and exports multi-channel EXR AOVs" {
+    let s = Scene.new()
+    let mat = Material { base: rf_vec(0.8, 0.8, 0.8), roughness: 0.85, metallic: 0.0, emission: rf_vec(0.0, 0.0, 0.0) }
+    let mat_id = s.add_material(mat) ?? assert false
+    // Checkerboard shade graph so albedo has high-frequency contrast on a flat quad.
+    let g = ShadeGraph.new(mat)
+    let checker = ProceduralTexture.new(procedural_checker(), rf_vec(0.08, 0.08, 0.08), rf_vec(0.92, 0.92, 0.92), 6.0, 1)
+    g.nodes.push(ShadeNode.procedural(.None, checker))
+    g.outputs.base = .Some(0)
+    assert s.set_material_graph(s.revision(), mat_id, .Some(g))
+    let quad = rf_quad_mesh(rf_vec(-1.0, 0.0, -1.0), rf_vec(1.0, 0.0, -1.0), rf_vec(1.0, 0.0, 1.0), rf_vec(-1.0, 0.0, 1.0))
+    let oid = s.add(move quad, rf_id(), .None) ?? assert false
+    assert s.assign_material(oid, mat_id)
+    let uvs: Vec<FaceUv> = [
+        FaceUv { a: Uv { u: 0.0, v: 0.0 }, b: Uv { u: 1.0, v: 0.0 }, c: Uv { u: 1.0, v: 1.0 }, assigned: true },
+        FaceUv { a: Uv { u: 0.0, v: 0.0 }, b: Uv { u: 1.0, v: 1.0 }, c: Uv { u: 0.0, v: 1.0 }, assigned: true }
+    ]
+    assert s.set_uvs(s.revision(), oid, uvs)
+    let cam = RenderCamera.perspective(rf_vec(0.0, 2.2, 0.01), rf_vec(0.0, 0.0, 0.0), rf_vec(0.0, 0.0, -1.0), 35.0, 36.0, 0.1, 100.0)
+    let lights: Vec<RenderLight> = [RenderLight.directional(rf_vec(0.0, 1.0, 0.0), rf_vec(1.0, 1.0, 1.0), 3.0)]
+    let settings = RenderSettings.default(16, 16)
+    settings.samples = 2
+    settings.curve = 4
+    let gi = s.render_image_gi(cam, lights, settings, GiSettings.new(2, 4)) ?? assert false
+    assert gi.albedo.len() == 256
+    let den = gi.denoise(DenoiseSettings.new(2, 1.0)) ?? assert false
+    // Albedo-demodulated denoise must preserve bright vs dark checker contrast!
+    let min_l: f64 = 1000.0
+    let max_l: f64 = 0.0
+    for i in 0..den.gi.image.pixels.len() {
+        if den.gi.image.pixels[i].valid {
+            let l = den.gi.image.pixels[i].rgb.x
+            if l < min_l { min_l = l }
+            if l > max_l { max_l = l }
+        }
+    }
+    assert max_l > min_l * 3.0
+    // Multi-channel OpenEXR AOV export produces valid EXR magic + 22 channels (bigger than 3-channel EXR).
+    let exr_rgb = gi.image.exr_bytes() ?? assert false
+    let exr_aov = gi.exr_aov_bytes() ?? assert false
+    assert exr_aov.len() > exr_rgb.len() * 4
+    assert exr_aov[0] == 118 && exr_aov[1] == 47 && exr_aov[2] == 49 && exr_aov[3] == 1
+}
 
+test "Phase 5: Protocol render.image supports AgX, PBR Neutral, bloom/vignette, and exr_aov" {
+    let session = ProtocolSession.new()
+    let _ = aw_exec(mut session, "mesh.add_primitive", r#"{"kind":"uv_sphere","name":"ball","radius":0.6,"segments":12,"rings":8}"#)
+    let r_agx = aw_exec(mut session, "render.image", r#"{"width":16,"height":16,"samples":1,"curve":"agx","bloom_strength":0.25,"bloom_threshold":0.8,"bloom_radius":2,"vignette":0.2,"hdri":{"preset":"studio_softbox","intensity":1.2}}"#)
+    assert r_agx.1 == 0 && aw_text(r_agx.0, "format") == "png"
+    let r_pbr = aw_exec(mut session, "render.image", r#"{"width":16,"height":16,"samples":1,"curve":"pbr_neutral","hdri":{"preset":"studio_softbox","intensity":1.2}}"#)
+    assert r_pbr.1 == 0 && aw_text(r_pbr.0, "format") == "png"
+    let r_aov = aw_exec(mut session, "render.image", r#"{"width":12,"height":12,"samples":1,"gi_bounces":1,"gi_samples":2,"format":"exr_aov"}"#)
+    assert r_aov.1 == 0 && aw_text(r_aov.0, "format") == "exr_aov"
+    let aov_bytes = base64_decode(aw_text(r_aov.0, "image_base64")) ?? assert false
+    assert aov_bytes.len() > 1000 && aov_bytes[0] == 118 && aov_bytes[1] == 47 && aov_bytes[2] == 49 && aov_bytes[3] == 1
+}

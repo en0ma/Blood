@@ -292,7 +292,7 @@ pub fn RenderSettings.valid(s: RenderSettings) -> bool {
         if !sky.valid() { return false }
     }
     if s.env_samples != 1 && s.env_samples != 2 && s.env_samples != 4 && s.env_samples != 8 && s.env_samples != 16 && s.env_samples != 32 { return false }
-    s.exposure.is_finite() && s.exposure >= 0.0 && s.curve <= 3 && render_nonnegative(s.background)
+    s.exposure.is_finite() && s.exposure >= 0.0 && s.curve <= 5 && render_nonnegative(s.background)
 }
 
 pub struct RenderImage {
@@ -918,18 +918,121 @@ fn shade_hit(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, 
 
 // --- Image encoding -------------------------------------------------------
 
+fn ign_dither(x: u64, y: u64) -> f64 {
+    // Jimenez 2014 Interleaved Gradient Noise in [-0.5, +0.5] LSB.
+    let v = 0.06711056 * x.to_f64() + 0.00583715 * y.to_f64()
+    let f = 52.9829189 * (v - v.floor())
+    (f - f.floor()) - 0.5
+}
+
+fn dither_byte(channel: f64, dither: f64) -> u8 {
+    let c = channel.max(0.0).min(1.0)
+    if c <= 0.0 { return 0 }
+    if c >= 1.0 { return 255 }
+    (c * 255.0 + 0.5 + dither * 0.9).max(0.0).min(255.0).to_u64().to_u8()
+}
+
 fn display_bytes(image: RenderImage) -> Option<Vec<u8>> {
     let out: Vec<u8> = []
+    let w = if image.width > 0 { image.width } else { 1 }
     for i in 0..image.pixels.len() {
         if image.display.apply(image.pixels[i].rgb) is .Some(color) {
-            out.push((color.x.max(0.0).min(1.0) * 255.0 + 0.5).to_u64().to_u8())
-            out.push((color.y.max(0.0).min(1.0) * 255.0 + 0.5).to_u64().to_u8())
-            out.push((color.z.max(0.0).min(1.0) * 255.0 + 0.5).to_u64().to_u8())
+            let x = i % w
+            let y = i / w
+            let d = ign_dither(x, y)
+            out.push(dither_byte(color.x, d))
+            out.push(dither_byte(color.y, d))
+            out.push(dither_byte(color.z, d))
         } else {
             return .None
         }
     }
     .Some(out)
+}
+
+/// Physically-based scene-linear separable Gaussian HDR bloom + optical
+/// cos^4 vignette applied prior to display tone mapping.
+pub fn RenderImage.apply_bloom_vignette(image: RenderImage, bloom_strength: f64, bloom_threshold: f64, bloom_radius: u64, vignette: f64) -> RenderImage {
+    let w = image.width
+    let h = image.height
+    let count = image.pixels.len()
+    if w == 0 || h == 0 || count != w * h { return image.clone() }
+    let do_bloom = bloom_strength.is_finite() && bloom_strength > 0.0 && bloom_radius > 0
+    let do_vig = vignette.is_finite() && vignette > 0.0
+    if !do_bloom && !do_vig { return image.clone() }
+    let out = image.clone()
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if do_bloom {
+        let r = if bloom_radius > 24 { 24 } else { bloom_radius }
+        let thresh = bloom_threshold.max(0.0)
+        let sigma = (r.to_f64() * 0.45).max(0.8)
+        let inv2s2 = 1.0 / (2.0 * sigma * sigma)
+        let weights: Vec<f64> = []
+        let wsum: f64 = 0.0
+        for k in 0..(2 * r + 1) {
+            let d = k.to_f64() - r.to_f64()
+            let kw = (0.0 - d * d * inv2s2).exp()
+            weights.push(kw)
+            wsum += kw
+        }
+        for k in 0..weights.len() { weights[k] = weights[k] / wsum }
+        // Extract soft-knee HDR bright pass.
+        let bright: Vec<Vec3> = []
+        for i in 0..count {
+            let c = out.pixels[i].rgb
+            let lum = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+            if lum > thresh && lum > 0.000001 {
+                let knee = (lum - thresh) / lum
+                bright.push(c.scale(knee))
+            } else {
+                bright.push(zero)
+            }
+        }
+        // Separable horizontal pass.
+        let horiz: Vec<Vec3> = []
+        for y in 0..h {
+            let row = y * w
+            for x in 0..w {
+                let acc = zero
+                for k in 0..(2 * r + 1) {
+                    let sx_i = x.to_i64() + k.to_i64() - r.to_i64()
+                    let sx = if sx_i < 0 { 0 } else if sx_i >= w.to_i64() { w - 1 } else { sx_i.to_u64() }
+                    acc = acc.add(bright[row + sx].scale(weights[k]))
+                }
+                horiz.push(acc)
+            }
+        }
+        // Separable vertical pass + additive composite.
+        for y in 0..h {
+            let row = y * w
+            for x in 0..w {
+                let acc = zero
+                for k in 0..(2 * r + 1) {
+                    let sy_i = y.to_i64() + k.to_i64() - r.to_i64()
+                    let sy = if sy_i < 0 { 0 } else if sy_i >= h.to_i64() { h - 1 } else { sy_i.to_u64() }
+                    acc = acc.add(horiz[sy * w + x].scale(weights[k]))
+                }
+                out.pixels[row + x].rgb = out.pixels[row + x].rgb.add(acc.scale(bloom_strength))
+            }
+        }
+    }
+    if do_vig {
+        let strength = vignette.max(0.0).min(1.0)
+        let cx = w.to_f64() * 0.5
+        let cy = h.to_f64() * 0.5
+        let inv_r2 = 1.0 / (cx * cx + cy * cy).max(1.0)
+        for y in 0..h {
+            let dy = y.to_f64() + 0.5 - cy
+            for x in 0..w {
+                let dx = x.to_f64() + 0.5 - cx
+                let r2 = (dx * dx + dy * dy) * inv_r2
+                let fall = (1.0 - strength * r2).max(0.0)
+                let gain = fall * fall
+                out.pixels[y * w + x].rgb = out.pixels[y * w + x].rgb.scale(gain)
+            }
+        }
+    }
+    out
 }
 
 /// Binary PPM (P6) display image.
