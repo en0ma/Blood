@@ -1,0 +1,164 @@
+namespace spatial
+
+// Measure display-referred separation on the final sampled image using
+// centre-ray object IDs. No second render or alternate lighting model.
+struct ReadabilityRequest {
+    ids: Vec<u64>
+    min_pixels: u64
+    min_luma_delta: f64
+    min_fraction: f64
+    report_only: bool
+}
+
+fn readability_request(s:Scene,params:Json) -> Option<ReadabilityRequest> {
+    let raw = intent_field(params,"readability")
+    if check_known_fields(raw,["objects","min_pixels","min_luma_delta","min_fraction","report_only"]).is_some() { return .None }
+    let values = intent_arr(raw,"objects")
+    if values.len() == 0 || values.len() > 32 { return .None }
+    let ids:Vec<u64> = []
+    for value in values {
+        let id = value.clone().as_u64() ?? return .None
+        if !s.object_exists(id) { return .None }
+        for old in ids { if old == id { return .None } }
+        ids.push(id)
+    }
+    let pixels = intent_field(raw,"min_pixels").as_u64() ?? return .None
+    let delta = finite_number(intent_field(raw,"min_luma_delta")) ?? return .None
+    let fraction = finite_number(intent_field(raw,"min_fraction")) ?? return .None
+    if pixels == 0 || delta <= 0.0 || delta > 1.0 || fraction <= 0.0 || fraction > 1.0 { return .None }
+    let only = false
+    if raw.has_field("report_only") { only = intent_field(raw,"report_only").as_bool() ?? return .None }
+    if params.has_field("format") {
+        let format = intent_field(params,"format").as_text() ?? return .None
+        if format != "png" && format != "ppm" { return .None }
+    }
+    .Some(ReadabilityRequest { ids:move ids,min_pixels:pixels,min_luma_delta:delta,min_fraction:fraction,report_only:only })
+}
+
+// Only render.image accepts this extension. Keep other clients of the
+// shared render decoder strict, including previews and observation buffers.
+fn decode_image_request(s:Scene,params:Json,observe:bool) -> (Option<RenderRequest>,Option<ProtocolError>) {
+    if observe || !params.has_field("readability") { return decode_render_request(s,params) }
+    if readability_request(s,params).is_none() {
+        return (.None,.Some(invalid_params("readability needs 1..32 unique objects, positive min_pixels, min_luma_delta and min_fraction in (0,1], optional boolean report_only and PNG or PPM output")))
+    }
+    let plain = strip_params(params,["readability"]) ?? return (.None,.Some(invalid_params("expected render parameters")))
+    decode_render_request(s,plain)
+}
+
+struct ReadabilityStats {
+    pixels: u64
+    edges: u64
+    strong: u64
+    inside: f64
+    outside: f64
+    delta: f64
+    rgb_delta: f64
+    weakest: f64
+    at: u64
+    neighbor: u64
+    motion: f64
+    motion_count: u64
+}
+
+fn readability_rgb(bytes:Vec<u8>,i:u64) -> Vec3 {
+    Vec3 { x:bytes[3*i].to_u64().to_f64()/255.0,y:bytes[3*i+1].to_u64().to_f64()/255.0,z:bytes[3*i+2].to_u64().to_f64()/255.0 }
+}
+
+fn readability_edge(mut stats:ReadabilityStats,image:RenderImage,bytes:Vec<u8>,i:u64,j:u64,threshold:f64) {
+    let other = image.pixels[j]
+    if other.valid && other.object == image.pixels[i].object { return }
+    let a = readability_rgb(bytes,i)
+    let b = readability_rgb(bytes,j)
+    let x = aw3_luminance(a)
+    let y = aw3_luminance(b)
+    let delta = (x-y).abs()
+    let diff = a.sub(b)
+    stats.edges += 1
+    stats.inside += x
+    stats.outside += y
+    stats.delta += delta
+    stats.rgb_delta += diff.x.abs().max(diff.y.abs()).max(diff.z.abs())
+    if delta >= threshold { stats.strong += 1 }
+    if delta < stats.weakest {
+        stats.weakest = delta
+        stats.at = i
+        stats.neighbor = j
+    }
+}
+
+fn readability_row(id:u64,stats:ReadabilityStats,req:ReadabilityRequest,image:RenderImage) -> (Json,bool) {
+    let n = stats.edges.to_f64().max(1.0)
+    let fraction = stats.strong.to_f64()/n
+    let status = "ok"
+    let next = "review_render"
+    if stats.pixels == 0 {
+        status = "no_coverage"
+        next = "check_occlusion_or_framing"
+    } else if stats.pixels < req.min_pixels {
+        status = "too_small"
+        next = "test_closer_framing"
+    } else if stats.edges == 0 {
+        status = "no_boundary"
+        next = "check_crop"
+    } else if fraction < req.min_fraction {
+        status = "weak_boundary"
+        next = "test_material_value_or_rim_light"
+        if stats.inside/n < 0.1 && stats.outside/n < 0.1 { next = "test_fill_light" }
+        if stats.inside/n > 0.9 && stats.outside/n > 0.9 { next = "test_lower_exposure" }
+        if stats.motion_count > 0 && stats.motion/stats.motion_count.to_f64() >= stats.pixels.to_f64().sqrt() {
+            next = "compare_shorter_shutter"
+        }
+    }
+    let fields:Vec<JsonField> = [jf("object",ju(id)),jf("status",Json.Text(status.clone())),jf("next",Json.Text(next)),jf("pixels",ju(stats.pixels)),jf("edge_pairs",ju(stats.edges)),jf("strong_pairs",ju(stats.strong))]
+    if stats.motion_count > 0 { fields.push(jf("mean_motion_px",jn(stats.motion/stats.motion_count.to_f64()))) }
+    if stats.edges > 0 {
+        fields.push(jf("fraction",jn(fraction)))
+        fields.push(jf("mean_luma_delta",jn(stats.delta/n)))
+        fields.push(jf("mean_max_channel_delta",jn(stats.rgb_delta/n)))
+        fields.push(jf("mean_luma",Json.Array([jn(stats.inside/n),jn(stats.outside/n)])))
+        let neighbor = image.pixels[stats.neighbor]
+        let other = Json.Null
+        if neighbor.valid { other = ju(neighbor.object) }
+        let w = image.width
+        fields.push(jf("weakest",Json.Object([jf("pixel",Json.Array([ju(stats.at%w),ju(stats.at/w)])),jf("adjacent",Json.Array([ju(stats.neighbor%w),ju(stats.neighbor/w)])),jf("neighbor",other),jf("delta",jn(stats.weakest))])))
+    }
+    (Json.Object(move fields),status == "ok")
+}
+
+fn readability_report(s:Scene,image:RenderImage,req:ReadabilityRequest,temporal:Option<TemporalImage>) -> Option<Json> {
+    let bytes = display_bytes(image) ?? return .None
+    let slots:Vec<u64> = []
+    for _ in 0..s.object_count() { slots.push(req.ids.len()) }
+    let stats:Vec<ReadabilityStats> = []
+    for id in req.ids {
+        slots[id] = stats.len()
+        stats.push(ReadabilityStats { pixels:0,edges:0,strong:0,inside:0.0,outside:0.0,delta:0.0,rgb_delta:0.0,weakest:2.0,at:0,neighbor:0,motion:0.0,motion_count:0 })
+    }
+    let w = image.width
+    for i in 0..image.pixels.len() {
+        let p = image.pixels[i]
+        if !p.valid || p.object >= slots.len() { continue }
+        let k = slots[p.object]
+        if k == stats.len() { continue }
+        stats[k].pixels += 1
+        if temporal is .Some(frame) {
+            if i < frame.motion.len() && frame.motion[i].valid {
+                stats[k].motion += frame.motion[i].magnitude()
+                stats[k].motion_count += 1
+            }
+        }
+        if i%w > 0 { readability_edge(mut stats[k],image,bytes,i,i-1,req.min_luma_delta) }
+        if i%w+1 < w { readability_edge(mut stats[k],image,bytes,i,i+1,req.min_luma_delta) }
+        if i >= w { readability_edge(mut stats[k],image,bytes,i,i-w,req.min_luma_delta) }
+        if i+w < image.pixels.len() { readability_edge(mut stats[k],image,bytes,i,i+w,req.min_luma_delta) }
+    }
+    let rows:Vec<Json> = []
+    let failed:u64 = 0
+    for k in 0..stats.len() {
+        let row = readability_row(req.ids[k],stats[k],req,image)
+        if !row.1 { failed += 1 }
+        rows.push(row.0)
+    }
+    .Some(Json.Object([jf("failed",ju(failed)),jf("subjects",Json.Array(move rows))]))
+}
