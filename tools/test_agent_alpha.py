@@ -24,6 +24,38 @@ def run_engine(args, stdin=""):
 
 
 class ServeTransport(unittest.TestCase):
+    def test_subdivided_face_material_render(self):
+        # Equivalent object and per-face paint must shade identically,
+        # including after rebuilding the subdivided mesh on project open.
+        def render(material, paint):
+            from kite_portrait import serve
+            steps = [
+                ("object.create_box", dict(expected_revision=0, origin=[0, 0, -4], size=[2]*3)),
+                ("material.create", dict(expected_revision=1, base=[1, 0, 0])),
+                ("material.create", dict(expected_revision=2, base=[0, 0, 1])),
+                ("material.assign", dict(expected_revision=3, object=0, material=material)),
+            ]
+            if paint:
+                for face in range(12):
+                    steps.append(("material.assign", dict(expected_revision=4+face, object=0,
+                                                          face=face, material=1)))
+            steps.append(("surface.smooth", dict(expected_revision=len(steps), objects=[0],
+                                                 level=1, angle_deg=85)))
+            view = ("render.image", dict(width=48, height=48, samples=1, environment=False,
+                                         reflections=False, lights=[dict(kind="directional",
+                                             direction=[0, 0, 1], intensity=3, color=[1, 1, 1])]))
+            with tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "paint.json")
+                before = serve(steps + [view, ("project.save_file", dict(path=path))])[-2]
+                after = serve([("project.open_file", dict(path=path, expected_revision=0)), view])[-1]
+                self.assertEqual(before["image_base64"], after["image_base64"])
+                self.assertGreater(before["valid_pixels"], 0)
+                return before["image_base64"]
+
+        red, blue = render(0, False), render(1, False)
+        self.assertNotEqual(red, blue)
+        self.assertTrue(render(0, True) == blue, "Loop children lost the blue face bindings")
+
     def test_kite_portrait_rig(self):
         from pathlib import Path
         from kite_portrait import STUDY, verify
