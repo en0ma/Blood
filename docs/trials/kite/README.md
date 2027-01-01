@@ -15,6 +15,10 @@ The [attachment study](contacts.md) keeps six freckles on the moving face.
 The [visibility study](visibility.md) checks both cameras across the performance.
 The [readability study](readability.md) checks the rendered colours of those details.
 
+See the [portrait study](portrait/README.md) for the revised smile, eye direction, ears, materials and studio lights.
+
+The [surface study](surface/README.md) rounds the cheeks on the animated portrait and tests face materials through subdivision.
+
 ## Design and result
 
 ![Original generated design reference](concept.jpg)

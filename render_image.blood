@@ -471,6 +471,56 @@ struct LightSample {
     priv irradiance: Vec3
 }
 
+// One camera sample still visits every coarse light cell. Across a pixel,
+// interleave the visits so successive rays no longer repeat the same grid.
+// The absolute pixel index keeps tiles, resumed row jobs and replay aligned.
+@derive(Copy)
+struct LightVisit {
+    index: u64
+    count: u64
+    pixel: u64
+    seed: u64
+}
+
+fn light_visit(index:u64,count:u64,pixel:u64,seed:u64) -> LightVisit {
+    LightVisit { index:index,count:count,pixel:pixel,seed:seed }
+}
+
+fn light_scramble(key:u64) -> u64 {
+    let x = (key ^ (key >> 16)).wrapping_mul(2246822519)
+    let y = (x ^ (x >> 13)).wrapping_mul(3266489917)
+    y ^ (y >> 16)
+}
+
+// Coordinates in [0,1) within a coarse cell. Square sample counts give
+// one point in every fine square and one in every projected X and Y bin.
+// Each row/column gets a cyclic permutation of the perpendicular index.
+fn light_cell(visit:LightVisit,light:u64,grid:u64,gx:u64,gy:u64) -> (f64,f64) {
+    if visit.count <= 1 { return (0.5,0.5) }
+    let key = light_scramble(visit.seed ^ visit.pixel.wrapping_mul(2654435761) ^ light.wrapping_mul(1597334677))
+    let cell = light_scramble(key.wrapping_add(1+gy*grid+gx))
+    let n = visit.count.to_f64().sqrt().to_u64()
+    if n*n == visit.count {
+        let side = grid*n
+        // Cycle the first fine square by pixel and cell so partial
+        // coverage and early adaptive stops do not favor one corner.
+        let x = (visit.index%n + cell%n)%n
+        let y = (visit.index/n + visit.index%n + (cell >> 8)%n)%n
+        let col = gx*n+x
+        let row = gy*n+y
+        let a = light_scramble(key.wrapping_add(71+col))
+        let b = light_scramble(key.wrapping_add(193+row))
+        let u = ((row+a%side)%side).to_f64()+((a >> 8)%65536).to_f64()/65536.0
+        let v = ((col+b%side)%side).to_f64()+((b >> 8)%65536).to_f64()/65536.0
+        return ((x.to_f64()+u/side.to_f64())/n.to_f64(),(y.to_f64()+v/side.to_f64())/n.to_f64())
+    }
+    // A truncated square leaves empty rows. Rotate a progressive Halton
+    // sequence instead for arbitrary budgets, including joint shutter rays.
+    let u = halton(visit.index+1,2)+(cell%65536).to_f64()/65536.0
+    let v = halton(visit.index+1,3)+((cell >> 16)%65536).to_f64()/65536.0
+    (u-u.floor(),v-v.floor())
+}
+
 // One shadow-tested direct-light evaluation. Returns (radiance added,
 // lit count, shadowed count). Supports directional, point, spot,
 // jittered rectangular, disk, sphere, and tube area lights, plus
@@ -666,7 +716,8 @@ fn Scene.render_image_impl_tree(s: Scene, camera: RenderCamera, lights: Vec<Rend
             for sample in 0..settings.samples {
                 let offset = sample_offset(settings.seed, pixel_index, sample, settings.samples)
                 if camera.ray(settings.width, settings.height, x.to_f64() + offset.0, y.to_f64() + offset.1) is .Some(ray) {
-                    let shade = if settings.samples == 1 { shade_hit(s, tables, tree, ray, camera, active, legacy, settings, strata, center_hit, pixel_index, sample) } else { shade_ray(s, tables, tree, ray, camera, active, legacy, settings, strata, pixel_index, sample) }
+                    let visit = light_visit(sample,settings.samples,pixel_index,settings.seed)
+                    let shade = if settings.samples == 1 { shade_hit(s, tables, tree, ray, camera, active, legacy, settings, strata, center_hit, visit) } else { shade_ray(s, tables, tree, ray, camera, active, legacy, settings, strata, visit) }
                     sum = sum.add(shade.0)
                     if shade.1 { hits += 1 }
                     lit_total += shade.2
@@ -755,9 +806,9 @@ fn trace_accelerated(s: Scene, tree: SceneAcceleration, ray: Ray, near: f64, far
     .None
 }
 
-fn shade_ray(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, legacy: Vec<Light>, settings: RenderSettings, strata: u64, pixel: u64, sample_id: u64) -> (Vec3, bool, u64, u64) {
+fn shade_ray(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, legacy: Vec<Light>, settings: RenderSettings, strata: u64, visit: LightVisit) -> (Vec3, bool, u64, u64) {
     let primary = if tree is .Some(accel) { trace_accelerated(s, accel, ray, camera.near, camera.far) } else { s.trace_ray(ray, camera.near, camera.far) }
-    shade_hit(s, tables, tree, ray, camera, lights, legacy, settings, strata, primary, pixel, sample_id)
+    shade_hit(s, tables, tree, ray, camera, lights, legacy, settings, strata, primary, visit)
 }
 
 fn shade_background(s: Scene, ray: Ray, settings: RenderSettings) -> Vec3 {
@@ -779,7 +830,9 @@ fn shade_background(s: Scene, ray: Ray, settings: RenderSettings) -> Vec3 {
     settings.background
 }
 
-fn shade_hit(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, legacy: Vec<Light>, settings: RenderSettings, strata: u64, primary: Option<SceneHit>, pixel: u64, sample_id: u64) -> (Vec3, bool, u64, u64) {
+fn shade_hit(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, legacy: Vec<Light>, settings: RenderSettings, strata: u64, primary: Option<SceneHit>, visit: LightVisit) -> (Vec3, bool, u64, u64) {
+    let pixel = visit.pixel
+    let sample_id = visit.index
     if primary is .Some(hit) {
         if frame_normal(s, tables, hit) is .Some(unit) {
             if s.geometric_normal(hit.object, hit.face) is .Some(geometric) {
@@ -1174,13 +1227,13 @@ pub fn render_active_lights(s: Scene, lights: Vec<RenderLight>) -> Vec<RenderLig
 pub fn Scene.render_shade_ray(s: Scene, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, strata: u64) -> (Vec3, bool, u64, u64) {
     let staged = s.clone()
     let tree = staged.render_hierarchy()
-    shade_ray(s, [], tree, ray, camera, lights, legacy_lights(lights), settings, strata, 0, 0)
+    shade_ray(s, [], tree, ray, camera, lights, legacy_lights(lights), settings, strata, light_visit(0,1,0,0))
 }
 
 /// Shade one ray through a caller-built TLAS/BLAS hierarchy (the
 /// physical-camera path builds it once per render, like render_image).
 pub fn Scene.render_shade_ray_tree(s: Scene, tree: Option<SceneAcceleration>, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, strata: u64) -> (Vec3, bool, u64, u64) {
-    shade_ray(s, [], tree, ray, camera, lights, legacy_lights(lights), settings, strata, 0, 0)
+    shade_ray(s, [], tree, ray, camera, lights, legacy_lights(lights), settings, strata, light_visit(0,1,0,0))
 }
 
 /// Accelerated primary trace for AOV generation in the physical
@@ -1201,4 +1254,8 @@ pub fn production_render_smoke() -> bool {
     hd.samples = 64
     if hd.valid() { return false }
     true
+}
+
+fn Scene.render_sample_tree(s: Scene, tree: Option<SceneAcceleration>, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, strata: u64, visit: LightVisit) -> (Vec3, bool, u64, u64) {
+    shade_ray(s, [], tree, ray, camera, lights, legacy_lights(lights), settings, strata, visit)
 }
