@@ -24,6 +24,52 @@ def run_engine(args, stdin=""):
 
 
 class ServeTransport(unittest.TestCase):
+    def test_render_readability(self):
+        import base64
+
+        def rpc(op, **params):
+            return dict(jsonrpc="2.0", id=1, method=op, params=params)
+
+        limits = dict(objects=[0], min_pixels=4, min_luma_delta=0.18, min_fraction=0.5)
+        view = dict(width=96, height=64, background=[1, 1, 1], environment=False,
+                    reflections=False, format="ppm", readability=limits)
+        shot = dict(view, time=1, animation=0, temporal_samples=12)
+        keys = [dict(time=i, value=(i-1)*5, interp="linear") for i in range(3)]
+        commands = [
+            rpc("object.create_box", expected_revision=0, size=[0.45]*3, origin=[0, 0, -5]),
+            rpc("animate.create", expected_revision=1),
+            rpc("animate.bind", expected_revision=2, animation=0, target=0,
+                channel="position.x", layers=[dict(weight=1, mode="override", keys=keys)]),
+            rpc("render.image", **shot, shutter_seconds=0.4),
+            rpc("render.image", **shot, shutter_seconds=0.02),
+            rpc("render.image", **view),
+            rpc("job.submit", method="render.image", chunk_size=8, params=view),
+            rpc("job.poll", job=1, chunks=64),
+        ]
+        proc = run_engine(["serve"], "".join(json.dumps(c)+"\n" for c in commands))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        replies = [json.loads(line)["result"] for line in proc.stdout.splitlines()]
+        self.assertEqual(len(replies), len(commands))
+        self.assertEqual(replies[5]["readability"], replies[7]["result"]["readability"])
+        long, short = [result["readability"]["subjects"][0] for result in replies[3:5]]
+        self.assertEqual(long["pixels"], short["pixels"])
+        self.assertGreater(long["mean_motion_px"], short["mean_motion_px"])
+        self.assertEqual(long["next"], "compare_shorter_shutter")
+        self.assertEqual(long["strong_pairs"], 0)
+        self.assertEqual(short["strong_pairs"], short["edge_pairs"])
+        self.assertEqual(short["status"], "ok")
+        for result in replies[3:6]:
+            data = base64.b64decode(result["image_base64"]).split(b"\n", 3)[3]
+            self.assertEqual(len(data), 96*64*3)
+            pair = result["readability"]["subjects"][0]["weakest"]
+
+            def luma(xy):
+                i = (xy[1]*96+xy[0])*3
+                return sum(a*b for a, b in zip(data[i:i+3], (0.2126, 0.7152, 0.0722)))/255
+
+            self.assertAlmostEqual(pair["delta"], abs(luma(pair["pixel"])-luma(pair["adjacent"])))
+            self.assertEqual(result["revision"], 3)
+
     def test_facial_performance(self):
         with open(os.path.join(ROOT, "docs", "trials", "performance", "reaction.jsonl")) as f:
             setup = [json.loads(line) for line in f]
@@ -277,6 +323,31 @@ class ServeTransport(unittest.TestCase):
                     for row in report["rows"]:
                         self.assertGreaterEqual(row["exposure"], contacts["min_exposure"])
                         self.assertLessEqual(row["gap"], contacts["max_gap"])
+
+                # Same sculpt and cameras, before and after binding the details.
+                with open(os.path.join(folder, "visibility.json")) as f:
+                    visibility = json.load(f)
+                for path, revision, failed in [(edited, 135, 147), (attached, 141, 0)]:
+                    views = [rpc("observe.witnesses", expected_revision=revision,
+                                 sweep=visibility, width=view["width"], height=view["height"],
+                                 physical_camera=view["camera"]) for view in params["views"]]
+                    responses = serve([load(path)] + views + [check])
+                    self.assertEqual(responses[-1]["result"]["revision"], revision)
+                    for response in responses[1:-1]:
+                        summary = response["result"]
+                        self.assertEqual(summary["failed_object_frames"], failed)
+                        self.assertEqual([s["object"] for s in summary["subjects"]], visibility["objects"])
+                        for subject in summary["subjects"]:
+                            worst = subject["worst"]
+                            if failed and subject["object"] in (9, 10, 11):
+                                self.assertEqual(subject["ranges"], [[0, 48, "occluded", 2]])
+                                self.assertEqual(worst["visible"], 0)
+                                self.assertGreater(worst["witness"][2], 0)
+                                self.assertEqual(worst["blocker_pixels"], worst["isolated"])
+                            else:
+                                self.assertEqual(subject["ranges"], [])
+                                self.assertGreaterEqual(worst["visible"], visibility["min_pixels"])
+                                self.assertGreaterEqual(subject["lowest_fraction"], visibility["min_fraction"])
 
     def test_multiview_ear_fit(self):
         folder = os.path.join(ROOT, "docs", "trials", "kite")
