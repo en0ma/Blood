@@ -24,6 +24,19 @@ def run_engine(args, stdin=""):
 
 
 class ServeTransport(unittest.TestCase):
+    def test_kite_portrait_rig(self):
+        from pathlib import Path
+        from kite_portrait import STUDY, verify
+
+        with tempfile.TemporaryDirectory() as folder:
+            project = STUDY / "portrait.json.gz"
+            path = Path(folder) / "portrait.json"
+            path.write_bytes(gzip.decompress(project.read_bytes()))
+            result = verify(path)
+            self.assertEqual(result["frames"], 49)
+            self.assertLess(result["peak_stretch"], 2)
+            self.assertGreater(result["min_clearance_mm"], 0.3)
+
     def test_render_readability(self):
         import base64
 
