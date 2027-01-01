@@ -396,25 +396,6 @@ pub fn gi_cosine_direction(normal: Vec3, u1: f64, u2: f64) -> Option<Vec3> {
     .None
 }
 
-/// GGX half-vector sample for roughness (alpha = roughness^2,
-/// floored like Material.brdf). Returns the half vector.
-pub fn gi_ggx_half(normal: Vec3, roughness: f64, u1: f64, u2: f64) -> Option<Vec3> {
-    if !roughness.is_finite() || roughness < 0.0 || roughness > 1.0 { return .None }
-    if normal.unit() is .Some(n) {
-        if gi_tangent_frame(n) is .Some(frame) {
-            let rough = roughness.max(0.045)
-            let alpha = rough * rough
-            let a2 = alpha * alpha
-            let u = u1.max(0.0).min(0.999999)
-            let cos_theta = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt()
-            let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt()
-            let phi = std.f64.TAU * u2
-            return frame.0.scale(sin_theta * phi.cos()).add(frame.1.scale(sin_theta * phi.sin())).add(n.scale(cos_theta)).unit()
-        }
-    }
-    .None
-}
-
 /// Diffuse/specular split of Material.brdf; the components sum to
 /// Material.brdf exactly (same GGX/Smith/Schlick terms).
 pub fn Material.brdf_components(m: Material, normal: Vec3, view: Vec3, light: Vec3) -> Option<(Vec3, Vec3)> {
@@ -815,7 +796,7 @@ fn gi_volume_segment(s: Scene, origin: Vec3, direction: Vec3, max_distance: f64)
 // (same light model, same area strata) so bounces == 0 direct
 // light matches the still path term for term. Returns
 // (diffuse, specular, lit, shadowed, shadow_rays).
-fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view: Vec3, lights: Vec<RenderLight>, strata: u64, sources: Vec<GiAreaSource>, source_power: f64, seed: u64, pixel: u64, path: u64, bounce: u64, volumetrics: bool, hdri: Option<HdriEnvironment>) -> (Vec3, Vec3, u64, u64, u64) {
+fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view: Vec3, lights: Vec<RenderLight>, strata: u64, sources: Vec<GiAreaSource>, source_power: f64, seed: u64, pixel: u64, path: u64, bounce: u64, volumetrics: bool, has_hdri: bool, continues: bool) -> (Vec3, Vec3, u64, u64, u64) {
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     let diffuse = zero
     let specular = zero
@@ -901,10 +882,10 @@ fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view
         }
     }
     // HDRI Environment next-event importance sample with power-heuristic MIS.
-    if hdri is .Some(env) {
+    if has_hdri {
         let eu1 = gi_random(seed, pixel, path, bounce, 30)
         let eu2 = gi_random(seed, pixel, path, bounce, 31)
-        let sampled = env.importance_sample(eu1, eu2)
+        let sampled = s.hdri_importance(eu1, eu2) ?? (zero, zero, 0.0)
         let dir = sampled.0
         let env_rad = sampled.1
         let env_pdf = sampled.2
@@ -924,7 +905,8 @@ fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view
                     layered_brdf_components(surface.material, surface.layers, surface.normal, view, dir, surface.tangent)
                 }) is .Some(components) {
                     let bsdf_pdf = gi_bsdf_pdf(surface.material, surface.layers, surface.normal, view, dir, surface.tangent, transmission_amount)
-                    let mis_w = mis_power_heuristic(env_pdf, bsdf_pdf)
+                    // Without a continuation no BSDF-sampled technique competes.
+                    let mis_w = if continues { mis_power_heuristic(env_pdf, bsdf_pdf) } else { 1.0 }
                     let volume_transmittance = if volumetrics {
                         gi_volume_segment(s, origin, dir, 1000000.0).1
                     } else { 1.0 }
@@ -970,12 +952,17 @@ fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view
                     let bsdf_pdf = gi_bsdf_pdf(surface.material, surface.layers, surface.normal, view, direction, surface.tangent, transmission_amount)
                     // Portals are not hit by geometry rays, so keep weight 1.0 when double_sided is false;
                     // emissive mesh triangles (double_sided == true) combine via MIS power heuristic.
-                    let mis_w = if chosen.double_sided { mis_power_heuristic(pdf_sa, bsdf_pdf) } else { 1.0 }
+                    let mis_w = if chosen.double_sided && continues { mis_power_heuristic(pdf_sa, bsdf_pdf) } else { 1.0 }
                     let irradiance = chosen.radiance.scale(cos_light / (distance * distance * pdf_area) * mis_w)
                     let origin = surface.shadow_origin.add(surface.geometric.scale(bias))
                     let shadow_ray = Ray { origin: origin, direction: direction }
+                    // Measure the ray parameter to the emitter's plane from `origin`
+                    // so `bias` / shadow-terminator lifts never make the ray hit the emitter itself.
+                    let denom = direction.dot(chosen.normal)
+                    let plane_t = if denom.abs() > 0.000001 { target.sub(origin).dot(chosen.normal) / denom } else { distance }
+                    let far_t = if plane_t > bias { plane_t * 0.999999 } else { distance * 0.999999 }
                     rays += 1
-                    let trans = s.shadow_transmittance(tree, shadow_ray, bias, distance * 0.999999)
+                    let trans = s.shadow_transmittance(tree, shadow_ray, bias, far_t)
                     if trans.x <= 0.0 && trans.y <= 0.0 && trans.z <= 0.0 {
                         shadowed += 1
                     } else if (if surface.layers.is_default() {
@@ -1034,7 +1021,7 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
     let in_glass_tint = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
     let indirect_clamp: f64 = 20.0
     let guide_subset = gi_guide_subset(sources.clone())
-    let active_hdri: Option<HdriEnvironment> = if settings.environment && settings.sky.is_none() { s.hdri_environment() } else { .None }
+    let active_hdri = settings.environment && settings.sky.is_none() && s.has_hdri()
     for bounce in 0..gi.bounces + 1 {
         let hit = gi_trace(s, tree, ray, if bounce == 0 { near } else { 0.000001 }, if bounce == 0 { far } else { std.f64.MAX })
         // Volumetric segment (M16 slice 4): inscatter along this
@@ -1073,10 +1060,10 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
                     if sampled_opt is .Some(sampled) {
                         incoming = sampled
                     }
-                } else if active_hdri is .Some(hdri) {
-                    incoming = hdri.sample_dir(ray.direction)
+                } else if active_hdri {
+                    incoming = s.hdri_sample(ray.direction)
                     if bounce > 0 && prev_bsdf_pdf > 0.0 {
-                        let env_pdf = hdri.pdf(ray.direction)
+                        let env_pdf = s.hdri_pdf(ray.direction)
                         mis_w = mis_power_heuristic(prev_bsdf_pdf, env_pdf)
                     }
                 } else if s.environment() is .Some(environment) {
@@ -1142,10 +1129,10 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
                     }
                 }
             }
-            if active_hdri is .Some(hdri) {
+            if active_hdri {
                 let eu1 = gi_random(settings.seed, pixel, path, 0, 32)
                 let eu2 = gi_random(settings.seed, pixel, path, 0, 33)
-                let es = hdri.importance_sample(eu1, eu2)
+                let es = s.hdri_importance(eu1, eu2) ?? (Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 0.0)
                 let cos_l = surface.normal.dot(es.0)
                 if es.2 > 0.0 && cos_l > 0.0 && surface.geometric.dot(es.0) > 0.0 {
                     let contrib = es.1.scale(cos_l / (std.f64.PI * es.2))
@@ -1208,7 +1195,7 @@ fn gi_trace_path(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleratio
             shade_surface.geometric = surface.geometric.scale(-1.0)
             shade_surface.shadow_origin = surface.point
         }
-        let direct = gi_direct(s, tree, shade_surface, view, lights, strata, sources, source_power, settings.seed, pixel, path, bounce, gi.volumetrics, active_hdri)
+        let direct = gi_direct(s, tree, shade_surface, view, lights, strata, sources, source_power, settings.seed, pixel, path, bounce, gi.volumetrics, active_hdri, bounce < gi.bounces)
         result.rays += direct.4
         if bounce == 0 {
             result.lit += direct.2
