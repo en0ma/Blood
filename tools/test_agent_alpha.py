@@ -7816,11 +7816,15 @@ class PaintOver526(unittest.TestCase):
         self.assertEqual(out[3]["result"]["total"],401)
 
 class CheckMemoryWrapper(unittest.TestCase):
-    def test_seed_publish_and_exit_code(self):
+    def _load_mod(self):
         import importlib.util
         spec=importlib.util.spec_from_file_location(
             "blood_check", os.path.join(os.path.dirname(__file__),"blood_check.py"))
         mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        return mod
+
+    def test_seed_publish_and_exit_code(self):
+        mod=self._load_mod()
         with tempfile.TemporaryDirectory() as td:
             donor=os.path.join(td,"donor"); os.makedirs(os.path.join(donor,".blood","store"))
             open(os.path.join(donor,".blood","store","x"),"w").write("cache")
@@ -7840,6 +7844,58 @@ class CheckMemoryWrapper(unittest.TestCase):
             fake=os.path.join(td,"blood"); open(fake,"w").write("#!/bin/sh\necho ok: check\nexit 3\n")
             os.chmod(fake,0o755)
             self.assertEqual(mod.run_check(fake,checkout,[]),3)
+
+    def test_lean_check_seed_hardlinks_and_build_verb(self):
+        mod=self._load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            donor=os.path.join(td,"donor")
+            store=os.path.join(donor,".blood","store-main")
+            os.makedirs(os.path.join(store,"k2"))
+            os.makedirs(os.path.join(store,"k2-objects"))
+            os.makedirs(os.path.join(store,"k2-cache","std"))
+            os.makedirs(os.path.join(store,"k2-cache","build","std"))
+            backing=os.path.join(store,"k2","backing")
+            std_pack=os.path.join(store,"k2-cache","std","memo.pack")
+            mutable=os.path.join(store,"k2-cache","memo.a")
+            obj=os.path.join(store,"k2-objects","shard.o")
+            build_memo=os.path.join(store,"k2-cache","build","memo.a")
+            for p,txt in ((backing,"b"),(std_pack,"s"),(mutable,"m"),(obj,"o"),(build_memo,"bm")):
+                with open(p,"w") as f: f.write(txt)
+
+            # check seed skips build-only dirs and hardlinks immutable packs
+            chk=os.path.join(td,"chk"); os.makedirs(chk)
+            self.assertTrue(mod.seed_cache(chk,donor,verb="check"))
+            cstore=os.path.join(chk,".blood","store-main")
+            self.assertFalse(os.path.exists(os.path.join(cstore,"k2-objects")))
+            self.assertFalse(os.path.exists(os.path.join(cstore,"k2-cache","build")))
+            self.assertTrue(os.path.isfile(os.path.join(cstore,"k2-cache","memo.a")))
+            self.assertNotEqual(os.stat(mutable).st_ino,
+                                os.stat(os.path.join(cstore,"k2-cache","memo.a")).st_ino)
+            self.assertEqual(os.stat(backing).st_ino,
+                             os.stat(os.path.join(cstore,"k2","backing")).st_ino)
+            self.assertEqual(os.stat(std_pack).st_ino,
+                             os.stat(os.path.join(cstore,"k2-cache","std","memo.pack")).st_ino)
+
+            # build seed keeps build-only dirs and forwards verb
+            bld=os.path.join(td,"bld"); os.makedirs(bld)
+            self.assertTrue(mod.seed_cache(bld,donor,verb="build"))
+            bstore=os.path.join(bld,".blood","store-main")
+            self.assertTrue(os.path.isfile(os.path.join(bstore,"k2-objects","shard.o")))
+            self.assertTrue(os.path.isfile(os.path.join(bstore,"k2-cache","build","memo.a")))
+            log=os.path.join(td,"args.log")
+            fake=os.path.join(td,"blood")
+            with open(fake,"w") as f: f.write("#!/bin/sh\necho \"$@\" > %s\nexit 0\n" % log)
+            os.chmod(fake,0o755)
+            lock=os.path.join(td,"lock")
+            old_lock=os.environ.get("BLOOD_CHECK_LOCK")
+            os.environ["BLOOD_CHECK_LOCK"]=lock
+            try:
+                rc=mod.main(["--verb","build","--blood",fake,"--checkout",bld,"--","--dev"])
+            finally:
+                if old_lock is None: os.environ.pop("BLOOD_CHECK_LOCK",None)
+                else: os.environ["BLOOD_CHECK_LOCK"]=old_lock
+            self.assertEqual(rc,0)
+            with open(log) as f: self.assertEqual(f.read().strip(),"build --dev")
 
 
 if __name__ == "__main__":
