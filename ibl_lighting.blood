@@ -1,0 +1,785 @@
+namespace spatial
+
+// Phase 2: Production Lighting, HDRI IBL, Heitz GGX VNDF, MIS,
+// Colored Transparent Shadows, and Expanded Area Light Shapes.
+
+// --- Equirectangular HDRI Environment + 2D CDF Importance Sampling ----------
+
+pub struct HdriEnvironment {
+    pub width: u64
+    pub height: u64
+    pub texels: Vec<Vec3>
+    pub intensity: f64
+    pub rotation_rad: f64
+    priv marginal_cdf: Vec<f64>
+    priv conditional_cdf: Vec<f64>
+    priv total_weight: f64
+}
+
+fn hdri_luminance(c: Vec3) -> f64 {
+    (0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z).max(0.0)
+}
+
+fn hdri_valid_vec(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.x >= 0.0 && v.y >= 0.0 && v.z >= 0.0
+}
+
+fn hdri_dir_from_uv(u: f64, v: f64, rotation_rad: f64) -> Vec3 {
+    let theta = v.max(0.0).min(1.0) * std.f64.PI
+    let phi = (u - 0.5) * std.f64.TAU - rotation_rad
+    let sin_t = theta.sin()
+    Vec3 { x: sin_t * phi.sin(), y: theta.cos(), z: 0.0 - sin_t * phi.cos() }
+}
+
+fn hdri_uv_from_dir(dir: Vec3, rotation_rad: f64) -> (f64, f64, f64) {
+    let y = dir.y.max(-1.0).min(1.0)
+    let theta = y.acos()
+    let phi = dir.x.atan2(0.0 - dir.z) + rotation_rad
+    let u = phi / std.f64.TAU + 0.5
+    u = u - u.floor()
+    let v = (theta / std.f64.PI).max(0.0).min(1.0)
+    (u, v, theta.sin())
+}
+
+pub fn HdriEnvironment.from_texels(width: u64, height: u64, texels: Vec<Vec3>, intensity: f64, rotation_rad: f64) -> Option<HdriEnvironment> {
+    if width == 0 || height == 0 || width > 4096 || height > 2048 || texels.len() != width * height {
+        return .None
+    }
+    if !intensity.is_finite() || intensity < 0.0 || !rotation_rad.is_finite() {
+        return .None
+    }
+    let marginal_cdf: Vec<f64> = [0.0]
+    let conditional_cdf: Vec<f64> = []
+    let total_weight = 0.0
+    for y in 0..height {
+        let theta = (y.to_f64() + 0.5) / height.to_f64() * std.f64.PI
+        let sin_t = theta.sin().max(0.0001)
+        let row_sum = 0.0
+        conditional_cdf.push(0.0)
+        for x in 0..width {
+            let c = texels[y * width + x]
+            if !hdri_valid_vec(c) { return .None }
+            let w = (hdri_luminance(c) + 0.00001) * sin_t
+            row_sum += w
+            conditional_cdf.push(row_sum)
+        }
+        let row_base = y * (width + 1)
+        if row_sum > 0.0 {
+            for x in 1..width + 1 {
+                conditional_cdf[row_base + x] = conditional_cdf[row_base + x] / row_sum
+            }
+            conditional_cdf[row_base + width] = 1.0
+        }
+        total_weight += row_sum
+        marginal_cdf.push(total_weight)
+    }
+    if total_weight > 0.0 {
+        for y in 1..height + 1 {
+            marginal_cdf[y] = marginal_cdf[y] / total_weight
+        }
+        marginal_cdf[height] = 1.0
+    }
+    .Some(HdriEnvironment {
+        width: width, height: height, texels: texels.clone(),
+        intensity: intensity, rotation_rad: rotation_rad,
+        marginal_cdf: move marginal_cdf, conditional_cdf: move conditional_cdf,
+        total_weight: total_weight
+    })
+}
+
+/// Decode an HDRI environment from Radiance .hdr, OpenEXR .exr, or
+/// PNG/JPEG/PPM image bytes.
+pub fn HdriEnvironment.from_bytes(bytes: Vec<u8>, intensity: f64, rotation_rad: f64) -> Option<HdriEnvironment> {
+    if bytes.len() >= 2 && bytes[0] == 35 && bytes[1] == 63 {
+        if hdr_decode(bytes) is .Some(hdr) {
+            return HdriEnvironment.from_texels(hdr.width, hdr.height, hdr.pixels, intensity, rotation_rad)
+        }
+        return .None
+    }
+    if bytes.len() >= 4 && bytes[0] == 118 && bytes[1] == 47 && bytes[2] == 49 && bytes[3] == 1 {
+        if exr_decode(bytes) is .Some(exr) {
+            return HdriEnvironment.from_texels(exr.width, exr.height, exr.pixels, intensity, rotation_rad)
+        }
+        return .None
+    }
+    if parse_texture(bytes, true) is .Some(img) {
+        return HdriEnvironment.from_texels(img.width, img.height, img.texels, intensity, rotation_rad)
+    }
+    .None
+}
+
+fn hdri_softbox_bump(dir: Vec3, center: Vec3, half_cos: f64, softness: f64) -> f64 {
+    let c = dir.dot(center)
+    let edge0 = (half_cos - softness).max(-1.0)
+    let edge1 = (half_cos + softness).min(1.0)
+    if edge1 <= edge0 {
+        return if c >= edge1 { 1.0 } else { 0.0 }
+    }
+    let t = ((c - edge0) / (edge1 - edge0)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Built-in procedural studio & outdoor HDRI presets:
+/// 0 = studio_softbox, 1 = studio_rim, 2 = outdoor_sky, 3 = sunset_warm.
+pub fn HdriEnvironment.preset(kind: u64, intensity: f64, rotation_rad: f64) -> Option<HdriEnvironment> {
+    if kind > 3 { return .None }
+    let width: u64 = 64
+    let height: u64 = 32
+    if kind == 2 || kind == 3 {
+        let sky = if kind == 2 { SunSky.day() } else { SunSky.golden_hour() }
+        let texels = sky.bake_equirect(width, height) ?? return .None
+        return HdriEnvironment.from_texels(width, height, texels, intensity, rotation_rad)
+    }
+    let texels: Vec<Vec3> = []
+    let key_dir = Vec3 { x: 0.62, y: 0.58, z: 0.52 }.unit() ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let fill_dir = Vec3 { x: -0.74, y: 0.42, z: 0.52 }.unit() ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let rim_dir = Vec3 { x: -0.25, y: 0.65, z: -0.71 }.unit() ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let top_dir = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let right_strip = Vec3 { x: 0.92, y: 0.25, z: -0.30 }.unit() ?? Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    let left_strip = Vec3 { x: -0.92, y: 0.25, z: -0.30 }.unit() ?? Vec3 { x: -1.0, y: 0.0, z: 0.0 }
+    for y in 0..height {
+        let v = (y.to_f64() + 0.5) / height.to_f64()
+        for x in 0..width {
+            let u = (x.to_f64() + 0.5) / width.to_f64()
+            let dir = hdri_dir_from_uv(u, v, 0.0)
+            let rgb = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            if kind == 0 {
+                // Studio softbox: neutral cyclorama + warm key softbox +
+                // cool fill softbox + overhead hair strip + subtle bounce.
+                let up = dir.y.max(0.0)
+                let down = (0.0 - dir.y).max(0.0)
+                let base = Vec3 {
+                    x: 0.14 + 0.16 * up + 0.04 * down,
+                    y: 0.15 + 0.17 * up + 0.04 * down,
+                    z: 0.18 + 0.20 * up + 0.05 * down
+                }
+                let key = hdri_softbox_bump(dir, key_dir, 0.86, 0.05)
+                let fill = hdri_softbox_bump(dir, fill_dir, 0.84, 0.06)
+                let rim = hdri_softbox_bump(dir, rim_dir, 0.90, 0.04)
+                let top = hdri_softbox_bump(dir, top_dir, 0.92, 0.05)
+                rgb = base
+                    .add(Vec3 { x: 1.0, y: 0.92, z: 0.82 }.scale(11.0 * key))
+                    .add(Vec3 { x: 0.78, y: 0.88, z: 1.0 }.scale(4.5 * fill))
+                    .add(Vec3 { x: 0.95, y: 0.97, z: 1.0 }.scale(6.5 * rim))
+                    .add(Vec3 { x: 1.0, y: 0.98, z: 0.95 }.scale(5.0 * top))
+            } else {
+                // Studio rim: dramatic dark sweep with crisp specular strips
+                // for glossy glass & metallic product photography.
+                let up = dir.y.max(0.0)
+                let base = Vec3 { x: 0.03 + 0.06 * up, y: 0.035 + 0.065 * up, z: 0.045 + 0.08 * up }
+                let ls = hdri_softbox_bump(dir, left_strip, 0.91, 0.03)
+                let rs = hdri_softbox_bump(dir, right_strip, 0.91, 0.03)
+                let top = hdri_softbox_bump(dir, top_dir, 0.94, 0.03)
+                let key = hdri_softbox_bump(dir, key_dir, 0.93, 0.03)
+                rgb = base
+                    .add(Vec3 { x: 0.85, y: 0.93, z: 1.0 }.scale(14.0 * ls))
+                    .add(Vec3 { x: 1.0, y: 0.90, z: 0.78 }.scale(14.0 * rs))
+                    .add(Vec3 { x: 1.0, y: 1.0, z: 1.0 }.scale(10.0 * top))
+                    .add(Vec3 { x: 1.0, y: 0.96, z: 0.90 }.scale(9.0 * key))
+            }
+            texels.push(rgb)
+        }
+    }
+    HdriEnvironment.from_texels(width, height, texels, intensity, rotation_rad)
+}
+
+/// Bilinear equirectangular lookup along world direction `dir`.
+pub fn HdriEnvironment.sample_dir(env: HdriEnvironment, dir: Vec3) -> Vec3 {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if env.width == 0 || env.height == 0 || env.intensity <= 0.0 { return zero }
+    if dir.unit() is .Some(d) {
+        let coords = hdri_uv_from_dir(d, env.rotation_rad)
+        let fx = coords.0 * env.width.to_f64() - 0.5
+        let fy = coords.1 * env.height.to_f64() - 0.5
+        let x0_i = fx.floor().to_i64()
+        let y0_i = fy.floor().to_i64()
+        let tx = fx - x0_i.to_f64()
+        let ty = fy - y0_i.to_f64()
+        let w_i = env.width.to_i64()
+        let h_i = env.height.to_i64()
+        let x0 = (((x0_i % w_i) + w_i) % w_i).to_u64()
+        let x1 = (((x0_i + 1) % w_i + w_i) % w_i).to_u64()
+        let y0 = if y0_i < 0 { 0 } else if y0_i >= h_i { env.height - 1 } else { y0_i.to_u64() }
+        let y1 = if y0_i + 1 < 0 { 0 } else if y0_i + 1 >= h_i { env.height - 1 } else { (y0_i + 1).to_u64() }
+        let c00 = env.texels[y0 * env.width + x0]
+        let c10 = env.texels[y0 * env.width + x1]
+        let c01 = env.texels[y1 * env.width + x0]
+        let c11 = env.texels[y1 * env.width + x1]
+        let top = c00.scale(1.0 - tx).add(c10.scale(tx))
+        let bot = c01.scale(1.0 - tx).add(c11.scale(tx))
+        return top.scale(1.0 - ty).add(bot.scale(ty)).scale(env.intensity)
+    }
+    zero
+}
+
+fn hdri_binary_search(cdf: Vec<f64>, offset: u64, count: u64, u: f64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if cdf[offset + mid] <= u { lo = mid } else { hi = mid }
+    }
+    if lo >= count { count - 1 } else { lo }
+}
+
+/// Solid-angle probability density for sampling direction `dir` from this HDRI.
+pub fn HdriEnvironment.pdf(env: HdriEnvironment, dir: Vec3) -> f64 {
+    if env.total_weight <= 0.0 || env.width == 0 || env.height == 0 { return 0.0 }
+    if dir.unit() is .Some(d) {
+        let coords = hdri_uv_from_dir(d, env.rotation_rad)
+        let sin_t = coords.2.max(0.0001)
+        let x = (coords.0 * env.width.to_f64()).floor().to_u64()
+        let y = (coords.1 * env.height.to_f64()).floor().to_u64()
+        if x >= env.width { x = env.width - 1 }
+        if y >= env.height { y = env.height - 1 }
+        let c = env.texels[y * env.width + x]
+        let row_sin_t = ((y.to_f64() + 0.5) / env.height.to_f64() * std.f64.PI).sin().max(0.0001)
+        let w = (hdri_luminance(c) + 0.00001) * row_sin_t
+        let p_uv = (w / env.total_weight) * (env.width * env.height).to_f64()
+        return p_uv / (2.0 * std.f64.PI * std.f64.PI * sin_t)
+    }
+    0.0
+}
+
+/// Importance-sample the HDRI using the precomputed 2D CDF.
+/// Returns `(direction, radiance, solid_angle_pdf)`.
+pub fn HdriEnvironment.importance_sample(env: HdriEnvironment, u1: f64, u2: f64) -> (Vec3, Vec3, f64) {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if env.total_weight <= 0.0 || env.width == 0 || env.height == 0 {
+        return (Vec3 { x: 0.0, y: 1.0, z: 0.0 }, zero, 0.0)
+    }
+    let s1 = u1.max(0.0).min(0.999999999)
+    let s2 = u2.max(0.0).min(0.999999999)
+    let y = hdri_binary_search(env.marginal_cdf, 0, env.height, s1)
+    let row_base = y * (env.width + 1)
+    let x = hdri_binary_search(env.conditional_cdf, row_base, env.width, s2)
+    // Continuous sub-texel interpolation within the selected bin.
+    let m0 = env.marginal_cdf[y]
+    let m1 = env.marginal_cdf[y + 1]
+    let dv = if m1 > m0 { (s1 - m0) / (m1 - m0) } else { 0.5 }
+    let c0 = env.conditional_cdf[row_base + x]
+    let c1 = env.conditional_cdf[row_base + x + 1]
+    let du = if c1 > c0 { (s2 - c0) / (c1 - c0) } else { 0.5 }
+    let u = (x.to_f64() + du.max(0.0).min(1.0)) / env.width.to_f64()
+    let v = (y.to_f64() + dv.max(0.0).min(1.0)) / env.height.to_f64()
+    let dir = hdri_dir_from_uv(u, v, env.rotation_rad)
+    let theta = v * std.f64.PI
+    let sin_t = theta.sin().max(0.0001)
+    let texel = env.texels[y * env.width + x]
+    let w = (hdri_luminance(texel) + 0.00001) * ((y.to_f64() + 0.5) / env.height.to_f64() * std.f64.PI).sin().max(0.0001)
+    let p_uv = (w / env.total_weight) * (env.width * env.height).to_f64()
+    let pdf = p_uv / (2.0 * std.f64.PI * std.f64.PI * sin_t)
+    let radiance = env.sample_dir(dir)
+    (dir, radiance, pdf)
+}
+
+// --- Power Heuristic MIS & Heitz 2018 GGX VNDF ------------------------------
+
+/// Veach power heuristic (beta = 2) for Multiple Importance Sampling.
+pub fn mis_power_heuristic(pdf_a: f64, pdf_b: f64) -> f64 {
+    if pdf_a <= 0.0 { return 0.0 }
+    if pdf_b <= 0.0 { return 1.0 }
+    let a2 = pdf_a * pdf_a
+    let b2 = pdf_b * pdf_b
+    a2 / (a2 + b2)
+}
+
+fn ggx_rotated_frame(normal: Vec3, tangent: Vec3, rotation: f64) -> (Vec3, Vec3) {
+    let t0_opt = tangent.sub(normal.scale(normal.dot(tangent))).unit()
+    let t0 = if t0_opt is .Some(v) {
+        v
+    } else {
+        let axis = if normal.y.abs() < 0.9 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+        axis.cross(normal).unit() ?? Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    }
+    let b0 = normal.cross(t0)
+    if rotation == 0.0 { return (t0, b0) }
+    let c = rotation.cos()
+    let s = rotation.sin()
+    let t = t0.scale(c).add(b0.scale(s))
+    let b = normal.cross(t)
+    (t, b)
+}
+
+/// Anisotropic GGX normal distribution D(h) in local tangent frame.
+pub fn ggx_aniso_d(nh: f64, ht: f64, hb: f64, ax: f64, ay: f64) -> f64 {
+    if nh <= 0.0 { return 0.0 }
+    let tx = ht / ax
+    let ty = hb / ay
+    let term = tx * tx + ty * ty + nh * nh
+    1.0 / (std.f64.PI * ax * ay * term * term)
+}
+
+/// Anisotropic Smith lambda(w) for GGX.
+pub fn ggx_aniso_lambda(nz: f64, wx: f64, wy: f64, ax: f64, ay: f64) -> f64 {
+    if nz <= 0.0 { return 0.0 }
+    let term = (ax * wx) * (ax * wx) + (ay * wy) * (ay * wy)
+    0.5 * ((1.0 + term / (nz * nz)).sqrt() - 1.0)
+}
+
+/// Anisotropic Smith G1(w) for GGX.
+pub fn ggx_aniso_g1(nz: f64, wx: f64, wy: f64, ax: f64, ay: f64) -> f64 {
+    if nz <= 0.0 { return 0.0 }
+    1.0 / (1.0 + ggx_aniso_lambda(nz, wx, wy, ax, ay))
+}
+
+/// Height-correlated anisotropic Smith G2(v, l) for GGX.
+pub fn ggx_aniso_g2(nv: f64, vt: f64, vb: f64, nl: f64, lt: f64, lb: f64, ax: f64, ay: f64) -> f64 {
+    if nv <= 0.0 || nl <= 0.0 { return 0.0 }
+    1.0 / (1.0 + ggx_aniso_lambda(nv, vt, vb, ax, ay) + ggx_aniso_lambda(nl, lt, lb, ax, ay))
+}
+
+/// Heitz 2018 GGX VNDF half-vector sampling in world space (supports anisotropy).
+pub fn ggx_vndf_half(normal: Vec3, view: Vec3, tangent: Vec3, ax: f64, ay: f64, rotation: f64, u1: f64, u2: f64) -> Option<Vec3> {
+    let n = normal.unit() ?? return .None
+    let v = view.unit() ?? return .None
+    let frame = ggx_rotated_frame(n, tangent, rotation)
+    let t = frame.0
+    let b = frame.1
+    let ve = Vec3 { x: v.dot(t), y: v.dot(b), z: v.dot(n).max(0.0001) }
+    // Stretch view to hemisphere configuration.
+    let vh = Vec3 { x: ax * ve.x, y: ay * ve.y, z: ve.z }.unit() ?? Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let lensq = vh.x * vh.x + vh.y * vh.y
+    let t1 = if lensq > 1.0e-12 {
+        let inv = 1.0 / lensq.sqrt()
+        Vec3 { x: (0.0 - vh.y) * inv, y: vh.x * inv, z: 0.0 }
+    } else {
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    }
+    let t2 = vh.cross(t1)
+    let r = u1.max(0.0).min(0.999999).sqrt()
+    let phi = std.f64.TAU * u2
+    let p1 = r * phi.cos()
+    let p2_raw = r * phi.sin()
+    let s = 0.5 * (1.0 + vh.z)
+    let p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * p2_raw
+    let pz = (1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt()
+    let nh_local = t1.scale(p1).add(t2.scale(p2)).add(vh.scale(pz))
+    let ne = Vec3 { x: ax * nh_local.x, y: ay * nh_local.y, z: nh_local.z.max(0.0) }.unit() ?? return .None
+    t.scale(ne.x).add(b.scale(ne.y)).add(n.scale(ne.z)).unit()
+}
+
+/// Solid-angle PDF of sampling outgoing direction `dir` under our multi-lobe
+/// GI BSDF (cosine diffuse + base GGX VNDF + clearcoat GGX VNDF).
+pub fn gi_bsdf_pdf(m: Material, layers: MaterialLayers, normal: Vec3, view: Vec3, dir: Vec3, tangent: Vec3, transmission_amount: f64) -> f64 {
+    let n = normal.unit() ?? return 0.0
+    let v = view.unit() ?? return 0.0
+    let l = dir.unit() ?? return 0.0
+    let nv = n.dot(v).max(0.0).min(1.0)
+    let nl = n.dot(l).max(0.0).min(1.0)
+    if nv <= 0.0 || nl <= 0.0 { return 0.0 }
+    let xv = 1.0 - nv
+    let coat_f_view = 0.04 + 0.96 * xv * xv * xv * xv * xv
+    let coat_attenuate = 1.0 - layers.clearcoat * coat_f_view
+    let coat_weight = (1.0 - transmission_amount) * layers.clearcoat * coat_f_view
+    let f_view = gi_fresnel(m, nv)
+    let diffuse_weight = (1.0 - transmission_amount) * coat_attenuate * (1.0 - m.metallic) * gi_max_component(m.base)
+    let specular_weight = (1.0 - transmission_amount) * coat_attenuate * gi_max_component(f_view).max(0.04)
+    let total_weight = diffuse_weight + specular_weight + coat_weight + transmission_amount
+    if total_weight <= 0.0 { return 0.0 }
+    let pdf = 0.0
+    if diffuse_weight > 0.0 {
+        pdf += (diffuse_weight / total_weight) * (nl / std.f64.PI)
+    }
+    if v.add(l).unit() is .Some(h) {
+        let nh = n.dot(h).max(0.0).min(1.0)
+        if nh > 0.0 {
+            let rough = m.roughness.max(0.045)
+            let alpha = rough * rough
+            let ax = if layers.anisotropy != 0.0 { (alpha * (1.0 + layers.anisotropy)).max(0.002) } else { alpha }
+            let ay = if layers.anisotropy != 0.0 { (alpha * (1.0 - layers.anisotropy)).max(0.002) } else { alpha }
+            let frame = ggx_rotated_frame(n, tangent, layers.anisotropy_rotation)
+            let d = ggx_aniso_d(nh, h.dot(frame.0), h.dot(frame.1), ax, ay)
+            let g1 = ggx_aniso_g1(nv, v.dot(frame.0), v.dot(frame.1), ax, ay)
+            // VNDF reflection PDF: D(h) * G1(v) / (4 * nv)
+            let spec_pdf = d * g1 / (4.0 * nv.max(0.000001))
+            pdf += (specular_weight / total_weight) * spec_pdf
+            if coat_weight > 0.0 {
+                let c_rough = layers.clearcoat_roughness.max(0.045)
+                let c_alpha = c_rough * c_rough
+                let cd = ggx_aniso_d(nh, h.dot(frame.0), h.dot(frame.1), c_alpha, c_alpha)
+                let cg1 = ggx_aniso_g1(nv, v.dot(frame.0), v.dot(frame.1), c_alpha, c_alpha)
+                let coat_pdf = cd * cg1 / (4.0 * nv.max(0.000001))
+                pdf += (coat_weight / total_weight) * coat_pdf
+            }
+        }
+    }
+    pdf
+}
+
+// --- Still-Renderer Glossy & Diffuse HDRI/Sky IBL ---------------------------
+
+fn ibl_sample_env(s: Scene, sky: Option<SunSky>, dir: Vec3) -> Vec3 {
+    if sky is .Some(authored) {
+        if authored.sample_sky(dir) is .Some(c) { return c }
+    }
+    if s.hdri_environment() is .Some(hdri) {
+        return hdri.sample_dir(dir)
+    }
+    if s.environment() is .Some(env) {
+        if env.sample(dir) is .Some(c) { return c }
+    }
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Roughness-accurate glossy specular IBL for the still renderer using
+/// 8 deterministic Heitz GGX VNDF rays (base + clearcoat), honoring HDRI,
+/// SunSky, or legacy Environment with shadow occlusion.
+pub fn Scene.ibl_specular(s: Scene, tree: Option<SceneAcceleration>, sky: Option<SunSky>, m: Material, layers: MaterialLayers, tangent: Vec3, p: Vec3, geometric: Vec3, normal: Vec3, view: Vec3, seed: u64, pixel: u64) -> Vec3 {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if !m.valid() || !layers.valid() { return zero }
+    let has_env = sky.is_some() || s.hdri_environment().is_some() || s.environment().is_some()
+    if !has_env { return zero }
+    let n = normal.unit() ?? return zero
+    let v = view.unit() ?? return zero
+    let nv = n.dot(v).max(0.0).min(1.0)
+    if nv <= 0.0 || geometric.dot(v) <= 0.0 { return zero }
+    let rough = m.roughness.max(0.045)
+    let alpha = rough * rough
+    let ax = if layers.anisotropy != 0.0 { (alpha * (1.0 + layers.anisotropy)).max(0.002) } else { alpha }
+    let ay = if layers.anisotropy != 0.0 { (alpha * (1.0 - layers.anisotropy)).max(0.002) } else { alpha }
+    let frame = ggx_rotated_frame(n, tangent, layers.anisotropy_rotation)
+    let vt = v.dot(frame.0)
+    let vb = v.dot(frame.1)
+    let g1v = ggx_aniso_g1(nv, vt, vb, ax, ay).max(0.000001)
+    let bias = render_shadow_bias(p)
+    let origin = p.add(geometric.scale(bias))
+    let samples: u64 = if m.roughness < 0.06 { 1 } else { 8 }
+    let h_pix = gi_mix(seed.wrapping_add(7919u64), pixel)
+    let j1 = (h_pix % 65536).to_f64() / 65536.0
+    let j2 = ((h_pix / 65536) % 65536).to_f64() / 65536.0
+    let spec_sum = zero
+    for i in 0..samples {
+        let u1 = (i.to_f64() + 0.5) / samples.to_f64()
+        let u2 = gi_halton(i + 1, 2) + j2
+        u2 = u2 - u2.floor()
+        let su1 = u1 + j1 / samples.to_f64()
+        su1 = su1 - su1.floor()
+        if ggx_vndf_half(n, v, tangent, ax, ay, layers.anisotropy_rotation, su1, u2) is .Some(half) {
+            let vh = v.dot(half)
+            if vh > 0.0 {
+                if half.scale(2.0 * vh).sub(v).unit() is .Some(dir) {
+                    let nl = n.dot(dir)
+                    if nl > 0.0 && geometric.dot(dir) > 0.0 {
+                        if !s.occluded_alpha(tree, Ray { origin: origin, direction: dir }, bias, std.f64.MAX) {
+                            let env_rgb = ibl_sample_env(s, sky, dir)
+                            let g2 = ggx_aniso_g2(nv, vt, vb, nl, dir.dot(frame.0), dir.dot(frame.1), ax, ay)
+                            let f = gi_fresnel(m, vh.max(0.0).min(1.0))
+                            spec_sum = spec_sum.add(gi_mul(env_rgb, f).scale(g2 / g1v))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let result = spec_sum.scale(1.0 / samples.to_f64())
+    if layers.clearcoat > 0.0 {
+        let xv = 1.0 - nv
+        let coat_f_view = 0.04 + 0.96 * xv * xv * xv * xv * xv
+        let coat_rough = layers.clearcoat_roughness.max(0.045)
+        let c_alpha = coat_rough * coat_rough
+        let c_g1v = ggx_aniso_g1(nv, vt, vb, c_alpha, c_alpha).max(0.000001)
+        let c_samples: u64 = if layers.clearcoat_roughness < 0.06 { 1 } else { 4 }
+        let coat_sum = zero
+        for i in 0..c_samples {
+            let u1 = (i.to_f64() + 0.5) / c_samples.to_f64()
+            let u2 = gi_halton(i + 1, 3) + j1
+            u2 = u2 - u2.floor()
+            if ggx_vndf_half(n, v, tangent, c_alpha, c_alpha, 0.0, u1, u2) is .Some(half) {
+                let vh = v.dot(half)
+                if vh > 0.0 {
+                    if half.scale(2.0 * vh).sub(v).unit() is .Some(dir) {
+                        let nl = n.dot(dir)
+                        if nl > 0.0 && geometric.dot(dir) > 0.0 {
+                            if !s.occluded_alpha(tree, Ray { origin: origin, direction: dir }, bias, std.f64.MAX) {
+                                let env_rgb = ibl_sample_env(s, sky, dir)
+                                let g2 = ggx_aniso_g2(nv, vt, vb, nl, dir.dot(frame.0), dir.dot(frame.1), c_alpha, c_alpha)
+                                let xh = 1.0 - vh.max(0.0).min(1.0)
+                                let cf = 0.04 + 0.96 * xh * xh * xh * xh * xh
+                                coat_sum = coat_sum.add(env_rgb.scale(layers.clearcoat * cf * g2 / c_g1v))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        result = result.scale(1.0 - layers.clearcoat * coat_f_view).add(coat_sum.scale(1.0 / c_samples.to_f64()))
+    }
+    result
+}
+
+/// Cosine-weighted diffuse IBL against an equirectangular HDRI with
+/// occlusion rays.
+pub fn Scene.hdri_diffuse(s: Scene, tree: Option<SceneAcceleration>, hdri: HdriEnvironment, m: Material, p: Vec3, geometric: Vec3, normal: Vec3, samples: u64, seed: u64, pixel: u64) -> Vec3 {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if !m.valid() || m.metallic >= 1.0 { return zero }
+    let n = normal.unit() ?? return zero
+    let count = if samples < 1 { 1 } else if samples > 32 { 32 } else { samples }
+    let bias = render_shadow_bias(p)
+    let origin = p.add(geometric.scale(bias))
+    let h_pix = gi_mix(seed.wrapping_add(4099u64), pixel)
+    let j1 = (h_pix % 65536).to_f64() / 65536.0
+    let j2 = ((h_pix / 65536) % 65536).to_f64() / 65536.0
+    let sum = zero
+    for i in 0..count {
+        let u1 = (i.to_f64() + 0.5) / count.to_f64()
+        let u2 = gi_halton(i + 1, 2) + j2
+        u2 = u2 - u2.floor()
+        let su1 = u1 + j1 / count.to_f64()
+        su1 = su1 - su1.floor()
+        if gi_cosine_direction(n, su1, u2) is .Some(dir) {
+            if geometric.dot(dir) > 0.0 {
+                let trans = s.shadow_transmittance(tree, Ray { origin: origin, direction: dir }, bias, std.f64.MAX)
+                if trans.x > 0.0 || trans.y > 0.0 || trans.z > 0.0 {
+                    sum = sum.add(gi_mul(hdri.sample_dir(dir), trans))
+                }
+            }
+        }
+    }
+    let scale = 0.96 * (1.0 - m.metallic) / count.to_f64()
+    gi_mul(m.base, sum).scale(scale)
+}
+
+/// Unoccluded cosine-weighted diffuse irradiance from an HDRI (used by
+/// shadow catchers to compute the exact unshadowed illumination denominator).
+pub fn HdriEnvironment.diffuse_irradiance(hdri: HdriEnvironment, normal: Vec3, samples: u64, seed: u64, pixel: u64) -> Vec3 {
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let n = normal.unit() ?? return zero
+    let count = if samples < 1 { 1 } else if samples > 32 { 32 } else { samples }
+    let h_pix = gi_mix(seed.wrapping_add(4099u64), pixel)
+    let j1 = (h_pix % 65536).to_f64() / 65536.0
+    let j2 = ((h_pix / 65536) % 65536).to_f64() / 65536.0
+    let sum = zero
+    for i in 0..count {
+        let u1 = (i.to_f64() + 0.5) / count.to_f64()
+        let u2 = gi_halton(i + 1, 2) + j2
+        u2 = u2 - u2.floor()
+        let su1 = u1 + j1 / count.to_f64()
+        su1 = su1 - su1.floor()
+        if gi_cosine_direction(n, su1, u2) is .Some(dir) {
+            sum = sum.add(hdri.sample_dir(dir))
+        }
+    }
+    sum.scale(0.96 / count.to_f64())
+}
+
+// --- Colored Transparent Shadow Transmittance -------------------------------
+
+/// Trace shadow transmittance along `ray` in `[near, far)`:
+/// - Returns `(1,1,1)` if unoccluded
+/// - Returns `(0,0,0)` on the first opaque surface
+/// - Passes through alpha-cutout gaps and transmissive/glass surfaces
+///   (attenuating by per-surface tinted dielectric transmittance).
+pub fn Scene.shadow_transmittance(s: Scene, tree: Option<SceneAcceleration>, ray: Ray, near: f64, far: f64) -> Vec3 {
+    let trans = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let start = near
+    for _pass in 0..8 {
+        if start >= far { return trans }
+        let hit = s.trace_ray_tree(tree, ray, start, far)
+        if hit.is_none() { return trans }
+        let h = hit ?? return trans
+        let record: Option<Transmission> = .None
+        if s.face_material_id(h.object, h.face) is .Some(mid) {
+            if s.transmission(mid) is .Some(r) {
+                if r.valid() && r.amount > 0.001 { record = .Some(r) }
+            }
+            if record.is_none() && s.has_material_graph(mid) {
+                if s.material(mid) is .Some(base) {
+                    if s.geometric_normal(h.object, h.face) is .Some(gn) {
+                        if s.surface_shaded_material(h.object, h.face, h.hit.u, h.hit.v, gn, ray.direction.scale(-1.0), base) is .Some(shaded) {
+                            if shaded.layers.transmission_record() is .Some(gr) {
+                                if gr.amount > 0.001 { record = .Some(gr) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if record is .Some(t) {
+            let f0_r = (t.ior - 1.0) / (t.ior + 1.0)
+            let f0 = (f0_r * f0_r).max(0.0).min(0.95)
+            // Apply sqrt(tint) per surface crossing so entry + exit yields tint once.
+            let surf_tint = Vec3 {
+                x: t.tint.x.max(0.0).sqrt(),
+                y: t.tint.y.max(0.0).sqrt(),
+                z: t.tint.z.max(0.0).sqrt()
+            }
+            let atten = surf_tint.scale(t.amount * (1.0 - f0))
+            trans = gi_mul(trans, atten)
+            if trans.x <= 0.001 && trans.y <= 0.001 && trans.z <= 0.001 { return zero }
+            start = h.hit.t + render_shadow_bias(h.hit.point)
+            continue
+        }
+        return zero
+    }
+    trans
+}
+
+// --- Jittered Multi-Shape Light Evaluation (Dir/Point/Spot/Rect/Disk/Sphere/Tube) ---
+
+fn ibl_light_samples(light: RenderLight, point: Vec3, strata: u64, seed: u64, pixel: u64, sample_id: u64) -> Vec<LightSample> {
+    let evaluations: Vec<LightSample> = []
+    if !light.valid() || light.intensity == 0.0 {
+        return evaluations
+    }
+    let h = gi_mix(gi_mix(seed, pixel), sample_id)
+    let jx = (h % 65536).to_f64() / 65536.0
+    let jy = ((h / 65536) % 65536).to_f64() / 65536.0
+    if light.kind == 0 {
+        if light.direction.unit() is .Some(direction) {
+            evaluations.push(LightSample { direction: direction, distance: std.f64.MAX, irradiance: light.color.scale(light.intensity) })
+        }
+        return evaluations
+    }
+    if light.kind == 3 {
+        // Rectangular area light with jittered stratified sampling.
+        let grid = if strata < 1 { 1 } else if strata > 4 { 4 } else { strata }
+        let area = light.area_size()
+        if light.direction.unit() is .Some(emission) {
+            let inv_g = 1.0 / grid.to_f64()
+            let inv_n = 1.0 / (grid * grid).to_f64()
+            for gy in 0..grid {
+                for gx in 0..grid {
+                    let ru = if strata <= 1 { 0.5 } else { let t = gi_halton(gy * grid + gx + 1, 2) + jx; t - t.floor() }
+                    let rv = if strata <= 1 { 0.5 } else { let t = gi_halton(gy * grid + gx + 1, 3) + jy; t - t.floor() }
+                    let fu = ((gx.to_f64() + ru) * inv_g) * 2.0 - 1.0
+                    let fv = ((gy.to_f64() + rv) * inv_g) * 2.0 - 1.0
+                    let target = light.position.add(light.half_u.scale(fu)).add(light.half_v.scale(fv))
+                    let delta = target.sub(point)
+                    let distance = delta.dot(delta).sqrt()
+                    if distance > 0.0 {
+                        if delta.unit() is .Some(direction) {
+                            let cos_light = emission.dot(direction.scale(-1.0))
+                            if cos_light > 0.0 {
+                                let share = light.intensity * area * cos_light / (distance * distance) * inv_n
+                                evaluations.push(LightSample { direction: direction, distance: distance, irradiance: light.color.scale(share) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return evaluations
+    }
+    if light.kind == 4 {
+        // Single-sided disk area light (half_u, half_v span disk radius).
+        let grid = if strata < 1 { 1 } else if strata > 4 { 4 } else { strata }
+        let count = grid * grid
+        let area = light.area_size()
+        if light.direction.unit() is .Some(emission) {
+            for i in 0..count {
+                let u1 = (i.to_f64() + (if count <= 1 { 0.5 } else { jx })) / count.to_f64()
+                let u2 = if count <= 1 { 0.0 } else { let t = gi_halton(i + 1, 2) + jy; t - t.floor() }
+                let rad = u1.max(0.0).min(1.0).sqrt()
+                let phi = std.f64.TAU * u2
+                let target = light.position.add(light.half_u.scale(rad * phi.cos())).add(light.half_v.scale(rad * phi.sin()))
+                let delta = target.sub(point)
+                let distance = delta.dot(delta).sqrt()
+                if distance > 0.0 {
+                    if delta.unit() is .Some(direction) {
+                        let cos_light = emission.dot(direction.scale(-1.0))
+                        if cos_light > 0.0 {
+                            let share = light.intensity * area * cos_light / (distance * distance) / count.to_f64()
+                            evaluations.push(LightSample { direction: direction, distance: distance, irradiance: light.color.scale(share) })
+                        }
+                    }
+                }
+            }
+        }
+        return evaluations
+    }
+    if light.kind == 5 {
+        // Sphere area light: radius = |half_u|, samples visible hemisphere facing point.
+        let radius = light.half_u.dot(light.half_u).sqrt()
+        let to_center = light.position.sub(point)
+        let center_dist = to_center.dot(to_center).sqrt()
+        if center_dist > radius {
+            if to_center.unit() is .Some(axis) {
+                let grid = if strata < 1 { 1 } else if strata > 4 { 4 } else { strata }
+                let count = grid * grid
+                let hemi_area = 2.0 * std.f64.PI * radius * radius
+                let frame = gi_tangent_frame(axis.scale(-1.0)) ?? (Vec3 { x: 1.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+                let out_n = axis.scale(-1.0)
+                for i in 0..count {
+                    let u1 = (i.to_f64() + (if count <= 1 { 0.5 } else { jx })) / count.to_f64()
+                    let t2 = gi_halton(i + 1, 2) + jy
+                    let u2 = if count <= 1 { 0.0 } else { t2 - t2.floor() }
+                    let cos_t = u1.max(0.0).min(1.0)
+                    let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt()
+                    let phi = std.f64.TAU * u2
+                    let surf_n = frame.0.scale(sin_t * phi.cos()).add(frame.1.scale(sin_t * phi.sin())).add(out_n.scale(cos_t))
+                    let target = light.position.add(surf_n.scale(radius))
+                    let delta = target.sub(point)
+                    let distance = delta.dot(delta).sqrt()
+                    if distance > 0.0 {
+                        if delta.unit() is .Some(direction) {
+                            let cos_light = surf_n.dot(direction.scale(-1.0)).max(0.0)
+                            if cos_light > 0.0 {
+                                let share = light.intensity * hemi_area * cos_light / (distance * distance) / count.to_f64()
+                                evaluations.push(LightSample { direction: direction, distance: distance, irradiance: light.color.scale(share) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return evaluations
+    }
+    if light.kind == 6 {
+        // Tube / linear area light: half_u is half-axis, radius = |half_v|.
+        let half_len = light.half_u.dot(light.half_u).sqrt()
+        let radius = light.half_v.dot(light.half_v).sqrt()
+        if half_len > 0.0 {
+            let grid = if strata < 1 { 1 } else if strata > 4 { 4 } else { strata }
+            let count = grid * grid
+            // Projected effective radiating area = 2 * length * diameter = 8 * half_len * radius.
+            let eff_area = 4.0 * std.f64.PI * half_len * radius.max(0.01)
+            let axis_u = light.half_u.scale(1.0 / half_len)
+            for i in 0..count {
+                let s_t = ((i.to_f64() + (if count <= 1 { 0.5 } else { jx })) / count.to_f64()) * 2.0 - 1.0
+                let t2 = gi_halton(i + 1, 2) + jy
+                let phi = if count <= 1 { 0.0 } else { std.f64.TAU * (t2 - t2.floor()) }
+                let spine = light.position.add(light.half_u.scale(s_t))
+                let to_p = point.sub(spine)
+                let radial = to_p.sub(axis_u.scale(to_p.dot(axis_u)))
+                let rad_dir = radial.unit() ?? light.half_v.unit() ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+                let ortho = axis_u.cross(rad_dir).unit() ?? Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+                let surf_n = rad_dir.scale(phi.cos().abs()).add(ortho.scale(phi.sin())).unit() ?? rad_dir
+                let target = spine.add(surf_n.scale(radius))
+                let delta = target.sub(point)
+                let distance = delta.dot(delta).sqrt()
+                if distance > 0.0 {
+                    if delta.unit() is .Some(direction) {
+                        let cos_light = surf_n.dot(direction.scale(-1.0)).max(0.0)
+                        if cos_light > 0.0 {
+                            let share = light.intensity * eff_area * cos_light / (distance * distance) / count.to_f64()
+                            evaluations.push(LightSample { direction: direction, distance: distance, irradiance: light.color.scale(share) })
+                        }
+                    }
+                }
+            }
+        }
+        return evaluations
+    }
+    // Point (1) and Spot (2).
+    let delta = light.position.sub(point)
+    let distance = delta.dot(delta).sqrt()
+    if distance > 0.0 {
+        if delta.unit() is .Some(direction) {
+            let falloff = 1.0
+            if light.kind == 2 {
+                if light.direction.unit() is .Some(axis) {
+                    let cos_angle = axis.dot(direction.scale(-1.0))
+                    falloff = smoothstep(light.outer_angle.cos(), light.inner_angle.cos(), cos_angle)
+                } else {
+                    falloff = 0.0
+                }
+            }
+            if falloff > 0.0 {
+                evaluations.push(LightSample { direction: direction, distance: distance, irradiance: light.color.scale(light.intensity * falloff / (distance * distance)) })
+            }
+        }
+    }
+    evaluations
+}
