@@ -1992,7 +1992,7 @@ class AgentWorkflow2(unittest.TestCase):
         self.assertEqual(data["format"], "agent-workflow/1")
         self.assertEqual(data["status"], "pass")
         self.assertGreater(data["assertions"], 30)
-        self.assertEqual(data["evidence"]["operation_count"], 400)
+        self.assertEqual(data["evidence"]["operation_count"], 401)
         self.assertTrue(data["evidence"]["registry_digest"]
                         .startswith("fnv1a64:"))
         self.assertEqual(len(data["evidence"]["candidate_ranking"]), 2)
@@ -2666,7 +2666,7 @@ class CompositionDepth(unittest.TestCase):
                          "blood-composition-compare/1")
         self.assertEqual(compare["ranking"][0], "centred")
         self.assertEqual(len(compare["tradeoffs"]), 1)
-        self.assertEqual(out[3]["result"]["operation_count"], 400)
+        self.assertEqual(out[3]["result"]["operation_count"], 401)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2722,7 +2722,7 @@ class LightingDesign(unittest.TestCase):
         compare = out[2]["result"]
         self.assertTrue(compare["geometry_unchanged"])
         self.assertLess(compare["drift"][0]["drift_stops"], 0)
-        self.assertEqual(out[3]["result"]["operation_count"], 400)
+        self.assertEqual(out[3]["result"]["operation_count"], 401)
         self.assertTrue(out[3]["result"]["conforming"])
 
 
@@ -2837,7 +2837,7 @@ class Painterly(unittest.TestCase):
         self.assertEqual(len(report["histogram"]), 16)
         self.assertEqual(len(report["depth_layers"]), 4)
         self.assertEqual(len(report["palette_coverage"]), 1)
-        self.assertEqual(out[4]["result"]["operation_count"], 400)
+        self.assertEqual(out[4]["result"]["operation_count"], 401)
         self.assertTrue(out[4]["result"]["conforming"])
 
 
@@ -2900,7 +2900,7 @@ class SketchGuides(unittest.TestCase):
         self.assertIn("projected", statuses)
         house = [e for e in created if e["name"] == "house"][0]
         self.assertIsNotNone(house["object"])
-        self.assertEqual(out[4]["result"]["operation_count"], 400)
+        self.assertEqual(out[4]["result"]["operation_count"], 401)
 
 
 class ProductivityM39(unittest.TestCase):
@@ -2987,7 +2987,7 @@ class ProductivityM39(unittest.TestCase):
             merged["merged"]["lighting"]["intensity"], 1.2)
         self.assertEqual(
             merged["merged"]["framing"]["height"], 0.4)
-        self.assertEqual(out[6]["result"]["operation_count"], 400)
+        self.assertEqual(out[6]["result"]["operation_count"], 401)
 
 
 class IntentM41(unittest.TestCase):
@@ -3057,7 +3057,7 @@ class IntentM41(unittest.TestCase):
         self.assertEqual(out[3]["result"]["revision"], 4)
         self.assertEqual(
             out[4]["result"]["protected_changed"], [])
-        self.assertEqual(out[5]["result"]["operation_count"], 400)
+        self.assertEqual(out[5]["result"]["operation_count"], 401)
 
 
 class AttributesM03(unittest.TestCase):
@@ -3094,7 +3094,7 @@ class AttributesM03(unittest.TestCase):
         exported = json.dumps(out[3]["result"])
         self.assertIn("_WEAR", exported)
         self.assertIn("blood_attributes", exported)
-        self.assertEqual(out[4]["result"]["operation_count"], 400)
+        self.assertEqual(out[4]["result"]["operation_count"], 401)
 
 
 class McpAdapter(unittest.TestCase):
@@ -3649,7 +3649,7 @@ class CompositingM38(unittest.TestCase):
         self.assertEqual(out[1]["result"]["vertices"], 12)
         # Closed housing has no boundary loops to bridge.
         self.assertIn("error", out[2], out[2])
-        self.assertEqual(out[3]["result"]["total"], 400)
+        self.assertEqual(out[3]["result"]["total"], 401)
         names = [op["name"] for op in out[3]["result"]["operations"]]
         for name in ("modeling.bevel", "modeling.bridge",
                      "modeling.bridge_loops"):
@@ -3698,7 +3698,7 @@ class Foundation3(unittest.TestCase):
         self.assertTrue(out[4]["result"]["multi_shell_valid"])
         self.assertEqual(len(out[4]["result"]["shells"]), 2)
         self.assertIn("error", out[6], out[6])
-        self.assertEqual(out[7]["result"]["operation_count"], 400)
+        self.assertEqual(out[7]["result"]["operation_count"], 401)
         self.assertTrue(out[7]["result"]["conforming"])
 
 
@@ -3790,7 +3790,7 @@ class Animation3M06(unittest.TestCase):
         self.assertEqual(sequential["spring_pos"],
                          seeked["spring_pos"])
         self.assertEqual(sequential["residual"], seeked["residual"])
-        self.assertEqual(out[-1]["result"]["operation_count"], 400)
+        self.assertEqual(out[-1]["result"]["operation_count"], 401)
         self.assertTrue(out[-1]["result"]["conforming"])
 
 
@@ -3854,7 +3854,7 @@ class EvaluationM05(unittest.TestCase):
         self.assertGreater(agreement["valid_pixels"], 0)
         self.assertEqual(agreement["mismatches"], 0)
         self.assertEqual(out[8]["result"]["missing_producers"], 0)
-        self.assertEqual(out[9]["result"]["operation_count"], 400)
+        self.assertEqual(out[9]["result"]["operation_count"], 401)
         self.assertTrue(out[9]["result"]["conforming"])
 
 
@@ -3900,7 +3900,7 @@ class Softsim2M09(unittest.TestCase):
         self.assertLess(report["suffix_error"], 1e-9)
         self.assertEqual(report["invalidated_frames"], 61)
         self.assertGreater(report["shutter_max_displacement"], 0)
-        self.assertEqual(out[5]["result"]["operation_count"], 400)
+        self.assertEqual(out[5]["result"]["operation_count"], 401)
         self.assertTrue(out[5]["result"]["conforming"])
 
 
@@ -4008,7 +4008,7 @@ class RenderCompareM10(unittest.TestCase):
         self.assertEqual(converged["convergence"][-1]["rmse_rgb_error"], 0)
         for entry in out[4:7]:
             self.assertIn("error", entry, entry)
-        self.assertEqual(out[7]["result"]["operation_count"], 400)
+        self.assertEqual(out[7]["result"]["operation_count"], 401)
         self.assertTrue(out[7]["result"]["conforming"])
 
 
@@ -4248,7 +4248,7 @@ class DynamicsM08(unittest.TestCase):
                          diag["state_hash"])
         self.assertEqual(out[8]["result"]["state_hash"],
                          diag["state_hash"])
-        self.assertEqual(out[9]["result"]["operation_count"], 400)
+        self.assertEqual(out[9]["result"]["operation_count"], 401)
         self.assertTrue(out[9]["result"]["conforming"])
 
 class PerceptionM11(unittest.TestCase):
@@ -4299,7 +4299,7 @@ class PerceptionM11(unittest.TestCase):
         blocker = out[3]["result"]
         self.assertIn(blocker["state"], ("visible", "cropped"))
         self.assertIn("error", out[4])
-        self.assertEqual(out[5]["result"]["operation_count"], 400)
+        self.assertEqual(out[5]["result"]["operation_count"], 401)
         self.assertTrue(out[5]["result"]["conforming"])
 
 
@@ -4499,7 +4499,7 @@ class Materials3M15(unittest.TestCase):
         clear = out[1]["result"]
         self.assertGreater(clear["center_transmitted"][2], 0.8)
         self.assertIn("error", out[2])
-        self.assertEqual(out[3]["result"]["total"], 400)
+        self.assertEqual(out[3]["result"]["total"], 401)
 
 
 class ProductionM14(unittest.TestCase):
@@ -4529,7 +4529,7 @@ class ProductionM14(unittest.TestCase):
         self.assertEqual(len(report["matrix"]), 13)
         self.assertEqual(report["character_joints"][0], 24)
         self.assertIn("error", out[2])
-        self.assertEqual(out[3]["result"]["total"], 400)
+        self.assertEqual(out[3]["result"]["total"], 401)
 
     def test_production_fixture_external_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4617,7 +4617,7 @@ class RenderQualityM16(unittest.TestCase):
                         report["flicker_rmse"])
         self.assertEqual(report["invalid_pixels"], 0)
         self.assertIn("error", out[9])
-        self.assertEqual(out[10]["result"]["total"], 400)
+        self.assertEqual(out[10]["result"]["total"], 401)
 
 
 class ObservationB01(unittest.TestCase):
@@ -4659,7 +4659,7 @@ class ObservationB01(unittest.TestCase):
         # up to JSON spacing in this adapter's re-encode.
         self.assertGreater(snap["response_bytes"], 0)
         self.assertLess(snap["response_bytes"], 65536)
-        self.assertEqual(out[3]["result"]["total"], 400)
+        self.assertEqual(out[3]["result"]["total"], 401)
         handle = snap["handle"]
         # Second process: handles are session state, so an unknown
         # handle rejects with the observation recovery contract.
@@ -4759,7 +4759,7 @@ class MoGraph3M20(unittest.TestCase):
         self.assertEqual(report["revision"], 75)
         self.assertIn("error", out[5])
         document = out[6]["result"]["document"]
-        self.assertEqual(out[7]["result"]["total"], 400)
+        self.assertEqual(out[7]["result"]["total"], 401)
         # Restart: fresh process, reopen, delayed state identical.
         lines = [
             call(1, "project.open",
@@ -5055,7 +5055,7 @@ class Cameras4M17(unittest.TestCase):
             out[4]["result"]["previous_focal_mm"], 50)
         self.assertNotIn("error", out[5])
         self.assertEqual(out[6]["result"]["focal_mm"], 50)
-        self.assertEqual(out[7]["result"]["total"], 400)
+        self.assertEqual(out[7]["result"]["total"], 401)
 
 
 class DeltaB13(unittest.TestCase):
@@ -5128,7 +5128,7 @@ class RelationshipsB18(unittest.TestCase):
         self.assertAlmostEqual(report["evaluated_origin"][2], -1.0, places=9)
         self.assertIn("error", out[5])
         self.assertEqual(out[6]["result"]["count"], 1)
-        self.assertEqual(out[7]["result"]["total"], 400)
+        self.assertEqual(out[7]["result"]["total"], 401)
 
 
 class PreviewPickB07(unittest.TestCase):
@@ -5236,7 +5236,7 @@ class PreviewPickB07(unittest.TestCase):
         # Stale preview handle rejects.
         self.assertTrue(out[14]["result"]["isError"])
         self.assertEqual(out[15]["result"]["structuredContent"]["total"],
-                         400)
+                         401)
 
 
 
@@ -5487,7 +5487,7 @@ class MechanismA19(unittest.TestCase):
         self.assertEqual(out[4]["result"]["failed_anchors"], 0)
         self.assertEqual(len(out[5]["result"]["objects"]), 5)
         self.assertIn("error", out[6])
-        self.assertEqual(out[7]["result"]["total"], 400)
+        self.assertEqual(out[7]["result"]["total"], 401)
 
 class BodyA20(unittest.TestCase):
     def test_build_stress_revise_and_rejection(self):
@@ -5514,7 +5514,7 @@ class BodyA20(unittest.TestCase):
         self.assertIn("within_tolerance", out[2]["result"])
         self.assertIn("identity_preserved", out[3]["result"])
         self.assertIn("error", out[4])
-        self.assertEqual(out[5]["result"]["total"], 400)
+        self.assertEqual(out[5]["result"]["total"], 401)
         names = [op["name"] for op in out[5]["result"]["operations"]]
         for name in ("body.build", "body.stress", "body.revise"):
             self.assertIn(name, names)
@@ -5583,7 +5583,7 @@ class Evaluation3M05(unittest.TestCase):
         self.assertEqual(partial["project_identity"],
                          frame["project_identity"])
         self.assertIn("error", out[8])
-        self.assertEqual(out[9]["result"]["total"], 400)
+        self.assertEqual(out[9]["result"]["total"], 401)
 
 
 
@@ -5738,7 +5738,7 @@ class MeasureB04(unittest.TestCase):
         self.assertAlmostEqual(
             ortho["physical_height_ratio"],
             ratio["physical_height_ratio"], places=12)
-        self.assertEqual(out[7]["result"]["total"], 400)
+        self.assertEqual(out[7]["result"]["total"], 401)
 
 
 class CharacterHeadA06(unittest.TestCase):
@@ -5784,7 +5784,7 @@ class CharacterHeadA06(unittest.TestCase):
         self.assertGreater(edit["affected_vertices"], 0)
         self.assertEqual(edit["protected_drift"], 0)
         document = out[5]["result"]["document"]
-        self.assertEqual(out[6]["result"]["total"], 400)
+        self.assertEqual(out[6]["result"]["total"], 401)
         # Fresh process reopen: edited head mesh persists.
         lines2 = [
             call(1, "project.open",
@@ -5842,7 +5842,7 @@ class SurfaceRegionsB08(unittest.TestCase):
         self.assertFalse(out[3]["result"]["stale"])
         self.assertGreater(out[4]["result"]["affected"], 0)
         self.assertEqual(out[5]["result"]["provenance"], 1)
-        self.assertEqual(out[6]["result"]["total"], 400)
+        self.assertEqual(out[6]["result"]["total"], 401)
 
 
 
@@ -5872,7 +5872,7 @@ class TrackingB19(unittest.TestCase):
         self.assertAlmostEqual(revised["height_delta_m"], -0.3, places=9)
         self.assertEqual(revised["side"], -plan["side"])
         self.assertIn("error", out[2])
-        self.assertEqual(out[3]["result"]["total"], 400)
+        self.assertEqual(out[3]["result"]["total"], 401)
 
 class InteractionA21(unittest.TestCase):
     """A21 #414: interaction solve/revise/gait through protocol."""
@@ -5927,7 +5927,7 @@ class InteractionA21(unittest.TestCase):
         self.assertIn("error", out[5])
         authored = out[6]["result"]
         self.assertLess(authored["max_pedal_slip_m"], 1e-6)
-        self.assertEqual(out[7]["result"]["total"], 400)
+        self.assertEqual(out[7]["result"]["total"], 401)
 
 
 class TemporalExceptionsB09(unittest.TestCase):
@@ -6042,7 +6042,7 @@ class TemporalExceptionsB09(unittest.TestCase):
             if not tile["observed"]:
                 self.assertIsNone(tile["crop_min"])
                 self.assertIsNone(tile["crop_max"])
-        self.assertEqual(out[8]["result"]["total"], 400)
+        self.assertEqual(out[8]["result"]["total"], 401)
         # Baseline diff: identical rescan changes nothing; a
         # shallower ground plane changes only the ground peak.
         follow = serve(lines[:5] + [
@@ -6128,7 +6128,7 @@ class HumanLookA26(unittest.TestCase):
                             revise["fabric_luma_before"])
         self.assertIn("error", out[6])
         self.assertIn("error", out[7])
-        self.assertEqual(out[8]["result"]["total"], 400)
+        self.assertEqual(out[8]["result"]["total"], 401)
         names = {op["name"] for op in
                  out[8]["result"]["operations"]}
         self.assertTrue({"human.portrait", "human.sample",
@@ -6201,7 +6201,7 @@ class ConstrainedEdit278(unittest.TestCase):
         self.assertFalse(infeasible["committed"])
         self.assertTrue(any(c["kind"] == "locked_subject"
                             for c in infeasible["conflicts"]))
-        self.assertEqual(out[9]["result"]["total"], 400)
+        self.assertEqual(out[9]["result"]["total"], 401)
 
 
 
@@ -6262,7 +6262,7 @@ class PerspectiveDepthM30(unittest.TestCase):
         self.assertFalse(missing["known"])
         self.assertEqual(missing["status"], "missing_depth")
         self.assertIn("error", out[1])  # crop outside frame
-        self.assertEqual(out[2]["result"]["total"], 400)
+        self.assertEqual(out[2]["result"]["total"], 401)
         names = {op["name"] for op in out[2]["result"]["operations"]}
         self.assertIn("perspective.depth", names)
 
@@ -6325,7 +6325,7 @@ class ProxyRideB20(unittest.TestCase):
                                seq["camera_distance_min_m"], places=9)
         self.assertIn("error", out[5])
         self.assertIn("error", out[6])
-        self.assertEqual(out[7]["result"]["total"], 400)
+        self.assertEqual(out[7]["result"]["total"], 401)
         names = [op["name"] for op in out[7]["result"]["operations"]]
         self.assertIn("ride.frame", names)
         self.assertIn("ride.sequence", names)
@@ -6378,7 +6378,7 @@ class VisibleAssemblyB20(unittest.TestCase):
         self.assertIn("error", out[2])  # stale revision
         self.assertIn("error", out[3])  # non-ride scenario
         self.assertIn("error", out[4])  # frame out of range
-        self.assertEqual(out[5]["result"]["total"], 400)
+        self.assertEqual(out[5]["result"]["total"], 401)
         names = [op["name"] for op in out[5]["result"]["operations"]]
         self.assertIn("interaction.assemble", names)
         self.assertIn("interaction.posed", names)
@@ -6473,7 +6473,7 @@ class SmoothSurfacePQ1(unittest.TestCase):
         self.assertIn("error", out[3])
         assembled = out[4]["result"]
         self.assertGreater(assembled["faces"], 4000)
-        self.assertEqual(out[5]["result"]["total"], 400)
+        self.assertEqual(out[5]["result"]["total"], 401)
         names = [op["name"] for op in out[5]["result"]["operations"]]
         self.assertIn("surface.inspect", names)
         self.assertIn("surface.smooth", names)
@@ -6524,7 +6524,7 @@ class TrafficA24(unittest.TestCase):
         self.assertEqual(revised["unrelated_total"], 3)
         self.assertIn("error", out[4])
         self.assertEqual(out[5]["result"]["unreachable"], 1)
-        self.assertEqual(out[6]["result"]["total"], 400)
+        self.assertEqual(out[6]["result"]["total"], 401)
 
 
 class GpuA23(unittest.TestCase):
@@ -6550,7 +6550,7 @@ class GpuA23(unittest.TestCase):
         self.assertFalse(out[1]["result"]["accepted"])
         self.assertNotIn("error", out[2])
         self.assertNotIn("error", out[3])
-        self.assertEqual(out[4]["result"]["total"], 400)
+        self.assertEqual(out[4]["result"]["total"], 401)
         names = {op["name"] for op in out[4]["result"]["operations"]}
         self.assertTrue({"render.backends", "render.preview",
                          "render.partition"} <= names)
@@ -6618,7 +6618,7 @@ class VegetationA25(unittest.TestCase):
                         width=64, height=48)
             self.assertNotIn("error", mask)
             discover = call("protocol.discover", limit=512)["result"]
-            self.assertEqual(discover["total"], 400)
+            self.assertEqual(discover["total"], 401)
             names = {op["name"] for op in discover["operations"]}
             self.assertTrue({"vegetation.assemble",
                              "vegetation.inspect",
@@ -6680,7 +6680,7 @@ class SunSkyLighting(unittest.TestCase):
         self.assertNotIn("error", out[2])
         self.assertIn("error", out[3])
         self.assertNotIn("error", out[4])
-        self.assertEqual(out[7]["result"]["total"], 400)
+        self.assertEqual(out[7]["result"]["total"], 401)
         # R7: EV multiplies authored exposure; display mean moves.
         self.assertEqual(out[5]["result"]["exposure"], 0.25)
         self.assertEqual(out[6]["result"]["exposure"], 2)
@@ -6746,7 +6746,7 @@ class ArchitectureA22(unittest.TestCase):
         self.assertEqual(len(asm["materials"]), 2 * 4 + 10)
         self.assertGreater(len(asm["objects"]), 8)
         self.assertIn("error", out[4])
-        self.assertEqual(out[5]["result"]["total"], 400)
+        self.assertEqual(out[5]["result"]["total"], 401)
         names = {op["name"] for op in out[5]["result"]["operations"]}
         self.assertTrue({"architecture.build", "architecture.inspect",
                          "architecture.revise",
@@ -6829,7 +6829,7 @@ class GarmentFitPQ5(unittest.TestCase):
         assembled = out[4]["result"]
         self.assertEqual(len(assembled["rider_objects"]), 9)
         self.assertGreater(assembled["faces"], 1500)
-        self.assertEqual(out[5]["result"]["total"], 400)
+        self.assertEqual(out[5]["result"]["total"], 401)
         names = {op["name"] for op in out[5]["result"]["operations"]}
         self.assertTrue({"garment.fit", "garment.clearance"} <= names)
 
@@ -6865,7 +6865,7 @@ class AnatomyR2(unittest.TestCase):
         self.assertGreaterEqual(out[2]["result"]["changes"], 2)
         self.assertIn("error", out[3])
         self.assertEqual(len(out[4]["result"]["rider_objects"]), 9)
-        self.assertEqual(out[5]["result"]["total"], 400)
+        self.assertEqual(out[5]["result"]["total"], 401)
 
 
 class RealismR1(unittest.TestCase):
@@ -6909,7 +6909,7 @@ class RealismR1(unittest.TestCase):
         relaxed = out[4]["result"]
         relaxed_codes = {d["code"] for d in relaxed["defects"]}
         self.assertNotIn("low_detail_density", relaxed_codes)
-        self.assertEqual(out[5]["result"]["total"], 400)
+        self.assertEqual(out[5]["result"]["total"], 401)
         names = {op["name"]
                  for op in out[5]["result"]["operations"]}
         self.assertTrue({"realism.inspect", "realism.priors"}
@@ -6952,7 +6952,7 @@ class ClothDrapeR5(unittest.TestCase):
         self.assertIn("error", out[3])
         assembled = out[4]["result"]
         self.assertEqual(len(assembled["rider_objects"]), 9)
-        self.assertEqual(out[5]["result"]["total"], 400)
+        self.assertEqual(out[5]["result"]["total"], 401)
         names = {op["name"] for op in out[5]["result"]["operations"]}
         self.assertIn("garment.drape", names)
 
@@ -7074,7 +7074,7 @@ class TasteSolveT3(unittest.TestCase):
         self.assertTrue(out[2]["result"]["feasible"])
         self.assertEqual(out[3]["result"]["roughness"], 0.05)
         self.assertIn("error", out[4])
-        self.assertEqual(out[5]["result"]["total"], 400)
+        self.assertEqual(out[5]["result"]["total"], 401)
         names = {op["name"] for op in out[5]["result"]["operations"]}
         self.assertTrue({"solve.light", "solve.palette",
                          "solve.material"} <= names)
@@ -7120,7 +7120,7 @@ class LayoutSolveT4(unittest.TestCase):
         self.assertTrue(out[3]["result"]["feasible"])
         self.assertAlmostEqual(out[3]["result"]["subject_fraction"],
                                0.75, places=9)
-        self.assertEqual(out[4]["result"]["total"], 400)
+        self.assertEqual(out[4]["result"]["total"], 401)
         names = {op["name"] for op in out[4]["result"]["operations"]}
         self.assertTrue({"solve.layout", "solve.support",
                          "solve.framing"} <= names)
@@ -7165,7 +7165,7 @@ class ObservationReviewT2(unittest.TestCase):
         self.assertEqual(queue["ranked"][0]["code"], "wide")
         self.assertEqual(queue["best_frame"], 2)
         self.assertIn("error", out[3])
-        self.assertEqual(out[4]["result"]["total"], 400)
+        self.assertEqual(out[4]["result"]["total"], 401)
         names = {op["name"] for op in out[4]["result"]["operations"]}
         self.assertTrue({"observe.review", "observe.queue"} <= names)
 
@@ -7217,7 +7217,7 @@ class VariantSearchT5(unittest.TestCase):
         self.assertEqual(len(out[4]["result"]["values"]), 8)
         self.assertEqual(len(out[4]["result"]["sources"]), 8)
         self.assertIn("error", out[5])
-        self.assertEqual(out[6]["result"]["total"], 400)
+        self.assertEqual(out[6]["result"]["total"], 401)
         names = {op["name"] for op in out[6]["result"]["operations"]}
         self.assertTrue({"variant.generate", "variant.rank",
                          "variant.tournament",
@@ -7242,7 +7242,7 @@ class TasteMeasureT1(unittest.TestCase):
         self.assertEqual(r["violations"][0]["code"],"detail_density")
         self.assertLess(r["violations"][0]["distance"],0)
         self.assertIn("error",out[2])
-        self.assertEqual(out[3]["result"]["total"],400)
+        self.assertEqual(out[3]["result"]["total"],401)
 
 class GradeT7(unittest.TestCase):
     """T7 comp/grade: node chain, inverse, atmosphere, inspect."""
@@ -7298,7 +7298,7 @@ class GradeT7(unittest.TestCase):
         self.assertEqual(insp["count"], 2)
         self.assertGreaterEqual(insp["contrast_span"], 0)
         self.assertIn("error", out[3])
-        self.assertEqual(out[4]["result"]["total"], 400)
+        self.assertEqual(out[4]["result"]["total"], 401)
         names = {op["name"]
                  for op in out[4]["result"]["operations"]}
         self.assertTrue({"grade.apply", "grade.atmosphere",
@@ -7346,7 +7346,7 @@ class FieldDetailT6(unittest.TestCase):
         sc=out[3]["result"]; self.assertEqual(len(sc["points"]),16)
         self.assertGreaterEqual(sc["min_spacing"],0.3-1e-9)
         self.assertIn("error",out[4])
-        self.assertEqual(out[5]["result"]["total"],400)
+        self.assertEqual(out[5]["result"]["total"],401)
         names={op["name"] for op in out[5]["result"]["operations"]}
         self.assertTrue({"field.evaluate","field.scatter","detail.mask","detail.panel"} <= names)
 
@@ -7370,7 +7370,7 @@ class ImportCleanP4(unittest.TestCase):
         self.assertEqual(c["uv_assigned_after"],12)
         self.assertGreater(c["texel_density"],0)
         self.assertIn("error",out[3])
-        self.assertEqual(out[4]["result"]["total"],400)
+        self.assertEqual(out[4]["result"]["total"],401)
         names={op["name"] for op in out[4]["result"]["operations"]}
         self.assertTrue({"import.inspect","import.clean"} <= names)
 
@@ -7399,7 +7399,7 @@ class MaskShadingP2(unittest.TestCase):
         self.assertEqual(upd["wear_amount"],0.2)
         self.assertEqual(upd["dirt_amount"],0.6)
         self.assertIn("error",out[3])
-        self.assertEqual(out[4]["result"]["total"],400)
+        self.assertEqual(out[4]["result"]["total"],401)
 
 
 
@@ -7461,7 +7461,7 @@ class SculptRemeshP1(unittest.TestCase):
         # Sculpt stack present: simplify still commits or rejects cleanly,
         # never corrupts; revision accounting stays exact either way.
         self.assertTrue("result" in out[3] or "error" in out[3])
-        self.assertEqual(out[4]["result"]["total"],400)
+        self.assertEqual(out[4]["result"]["total"],401)
         names={op["name"] for op in out[4]["result"]["operations"]}
         self.assertIn("modeling.remesh",names)
 
@@ -7499,7 +7499,7 @@ class HeroDetailQ3(unittest.TestCase):
         self.assertIn("result",out[0])
         self.assertIn("result",out[1])
         self.assertGreater(out[1]["result"]["faces"],20000)
-        self.assertEqual(out[2]["result"]["total"],400)
+        self.assertEqual(out[2]["result"]["total"],401)
 
 class PostQ4(unittest.TestCase):
     """Q4 post stack + reference compare defect queue."""
@@ -7519,7 +7519,7 @@ class PostQ4(unittest.TestCase):
         codes={d["code"] for d in out[1]["result"]["defects"]}
         self.assertIn("too_cool",codes)
         self.assertEqual(out[2]["result"]["defects"],[])
-        self.assertEqual(out[3]["result"]["total"],400)
+        self.assertEqual(out[3]["result"]["total"],401)
 
 
 class ModelSheet525(unittest.TestCase):
@@ -7551,7 +7551,7 @@ class ModelSheet525(unittest.TestCase):
         self.assertEqual(r["views"][0]["unmatched"],1)
         self.assertIn("unmatched_guide",{d["code"] for d in r["defects"]})
         self.assertEqual(out[1]["result"]["classification"],"camera_mismatch")
-        self.assertEqual(out[2]["result"]["total"],400)
+        self.assertEqual(out[2]["result"]["total"],401)
 
 
 class GateBDeliverable(unittest.TestCase):
@@ -7656,7 +7656,7 @@ class RigStress537(unittest.TestCase):
         self.assertNotEqual(r["digest"],out[4]["result"]["digest"])
         self.assertIn("error",out[5])
         self.assertIn("error",out[6])
-        self.assertEqual(out[7]["result"]["total"],400)
+        self.assertEqual(out[7]["result"]["total"],401)
 
 class SculptBatch534(unittest.TestCase):
     """#534 batched sculpt: grid candidates, mask/protected, digest."""
@@ -7705,8 +7705,44 @@ class AnimatedLod538(unittest.TestCase):
         self.assertEqual(len(r["sweep"]["selected_levels"]),3)
         self.assertEqual(r["digest"],out[3]["result"]["digest"])
         self.assertIn("error",out[4])
-        self.assertEqual(out[5]["result"]["total"],400)
+        self.assertEqual(out[5]["result"]["total"],401)
 
+
+class PaintOver526(unittest.TestCase):
+    """#526 paint-over: jaw plan, stale reject, protected bound."""
+    def test_paint_over_plan(self):
+        def call(i,m,params): return {"jsonrpc":"2.0","id":i,"method":m,"params":params}
+        frame={"digest":"f1","expected_digest":"f1","revision":7,"expected_revision":7,
+               "camera_id":"front","width":200,"height":200,"crop":[0,0,200,200],
+               "scale_m_per_px":0.001}
+        samples=[{"name":"jaw_l","region":"jaw","object_id":3,"point":[40,80],"target":[46,80]},
+                 {"name":"jaw_r","region":"jaw","object_id":3,"point":[60,80],"target":[54,80]},
+                 {"name":"edge","region":"jaw","object_id":3,"point":[30,80],"target":[90,80],"ambiguous":True}]
+        base={"frame":frame,"samples":samples,"strengths":[0.5,1.0],
+              "limits":{"max_displacement_px":20,"max_protected_px":1,"min_improvement_px":1},
+              "preserved_object_ids":[9,10]}
+        stale=dict(base); stale["frame"]=dict(frame,expected_digest="f0")
+        impossible=dict(base); impossible["samples"]=[
+            {"name":"prop","region":"body","object_id":5,"point":[20,100],"target":[120,100]}]
+        lines=[call(1,"paint_over.plan",base),call(2,"paint_over.plan",stale),
+               call(3,"paint_over.plan",impossible),
+               call(4,"protocol.discover",{"limit":512})]
+        proc=run_engine(["serve"],"\n".join(json.dumps(l) for l in lines)+"\n")
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        out=[json.loads(l) for l in proc.stdout.splitlines()]
+        r=out[0]["result"]
+        self.assertEqual(r["version"],"blood-paint-over/1")
+        self.assertTrue(r["feasible"])
+        self.assertEqual(r["selected_strength"],1.0)
+        self.assertEqual(r["mapped"],2)
+        self.assertEqual(r["ambiguous"],1)
+        self.assertEqual(r["regions"][0]["region"],"jaw")
+        self.assertEqual(r["preserved_object_ids"],[9,10])
+        self.assertEqual(len(r["plan_digest"]),16)
+        self.assertIn("error",out[1])
+        self.assertFalse(out[2]["result"]["feasible"])
+        self.assertEqual(out[2]["result"]["regions"],[])
+        self.assertEqual(out[3]["result"]["total"],401)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
