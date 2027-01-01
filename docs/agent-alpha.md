@@ -17,10 +17,10 @@ blood-engine discover   # operation registry as JSON
 blood-agent script ~/.local/share/blood/examples/district.jsonl
 ```
 
-`install.sh` downloads the pinned Blood v0.0.22 toolchain (SHA-256
+`install.sh` downloads the pinned Blood v0.0.30 toolchain (SHA-256
 verified, same pin as CI), builds the engine, and installs
 `blood-engine`, `blood-mcp` and `blood-agent`. Other platforms: install
-Blood v0.0.22 manually, `blood build`, use `./app` as the engine binary
+Blood v0.0.30 manually, `blood build`, use `./app` as the engine binary
 and `tools/*.py` as the adapters (`BLOOD_ENGINE=/path/to/app`).
 
 ## Connect an agent
