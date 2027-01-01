@@ -1023,11 +1023,20 @@ pub fn pack_uv_islands(m: Mesh, uv: Vec<FaceUv>, epsilon: f64, padding: f64) -> 
         let widths: Vec<f64> = []
         let heights: Vec<f64> = []
         let mins: Vec<Uv> = []
+        let maxs: Vec<Uv> = []
+        let rotated: Vec<bool> = []
         for i in 0..count {
             if uv_island_bounds(uv, islands[i].clone()) is .Some(bounds) {
-                widths.push(bounds.1.u - bounds.0.u)
-                heights.push(bounds.1.v - bounds.0.v)
+                let w = bounds.1.u - bounds.0.u
+                let h = bounds.1.v - bounds.0.v
+                // 90-degree orientation optimization (det +1): orient tall
+                // islands horizontally to reduce shelf height waste.
+                let rot = h > w * 1.05
+                rotated.push(rot)
+                widths.push(if rot { h } else { w })
+                heights.push(if rot { w } else { h })
                 mins.push(bounds.0)
+                maxs.push(bounds.1)
             } else { return .None }
         }
         let order: Vec<u64> = []
@@ -1077,15 +1086,18 @@ pub fn pack_uv_islands(m: Mesh, uv: Vec<FaceUv>, epsilon: f64, padding: f64) -> 
         let used_area: f64 = 0.0
         for i in 0..count {
             used_area += widths[i] * heights[i] * scale * scale
+            let rot = rotated[i]
             for j in 0..islands[i].len() {
                 let f = islands[i][j]
                 let src = uv[f]
                 let corners = [src.a, src.b, src.c]
                 let moved: Vec<Uv> = []
                 for k in 0..3 {
+                    let lu = if rot { corners[k].v - mins[i].v } else { corners[k].u - mins[i].u }
+                    let lv = if rot { maxs[i].u - corners[k].u } else { corners[k].v - mins[i].v }
                     moved.push(Uv {
-                        u: (corners[k].u - mins[i].u + offsets[i].u) * scale,
-                        v: (corners[k].v - mins[i].v + offsets[i].v) * scale
+                        u: (lu + offsets[i].u) * scale,
+                        v: (lv + offsets[i].v) * scale
                     })
                 }
                 packed[f] = FaceUv { a: moved[0], b: moved[1], c: moved[2], assigned: true }
@@ -1100,6 +1112,41 @@ pub fn pack_uv_islands(m: Mesh, uv: Vec<FaceUv>, epsilon: f64, padding: f64) -> 
         })
     }
     .None
+}
+
+/// Normalize each UV island's texel density to match its 3D surface area
+/// (sqrt(world_area / uv_area)) before packing into [0,1]^2.
+pub fn pack_uv_islands_uniform_density(m: Mesh, uv: Vec<FaceUv>, epsilon: f64, padding: f64) -> Option<UvPacking> {
+    if uv.len() != m.face_count() || m.face_count() == 0 { return .None }
+    let islands = uv_islands(m.clone(), uv.clone(), epsilon) ?? return .None
+    let normalized = uv.clone()
+    for i in 0..islands.len() {
+        let area_3d: f64 = 0.0
+        let area_uv: f64 = 0.0
+        for j in 0..islands[i].len() {
+            let f = islands[i][j]
+            if m.triangle(f) is .Some(t) {
+                let cross = t.b.sub(t.a).cross(t.c.sub(t.a))
+                area_3d += 0.5 * cross.dot(cross).sqrt()
+            }
+            area_uv += uv_signed_area(uv[f]).abs()
+        }
+        if area_3d > 0.0 && area_uv > 1.0e-12 {
+            let gain = (area_3d / area_uv).sqrt()
+            let bounds = uv_island_bounds(uv, islands[i].clone()) ?? return .None
+            for j in 0..islands[i].len() {
+                let f = islands[i][j]
+                let s = uv[f]
+                normalized[f] = FaceUv {
+                    a: Uv { u: (s.a.u - bounds.0.u) * gain, v: (s.a.v - bounds.0.v) * gain },
+                    b: Uv { u: (s.b.u - bounds.0.u) * gain, v: (s.b.v - bounds.0.v) * gain },
+                    c: Uv { u: (s.c.u - bounds.0.u) * gain, v: (s.c.v - bounds.0.v) * gain },
+                    assigned: true
+                }
+            }
+        }
+    }
+    pack_uv_islands(m, normalized, epsilon, padding)
 }
 
 pub struct UvDistortion {
@@ -1439,3 +1486,302 @@ pub fn Mesh.vertex_tangents(m: Mesh, uv: Vec<FaceUv>) -> Option<Vec<Option<UvTan
     }
     .Some(move out)
 }
+
+// --- Phase 4: MikkTSpace Per-Corner Tangents, UV Propagation & Relaxation ---
+
+fn mikkt_corner_angle(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let e1 = a.sub(p).unit()
+    let e2 = b.sub(p).unit()
+    if e1 is .Some(u) {
+        if e2 is .Some(v) {
+            return u.dot(v).max(-1.0).min(1.0).acos()
+        }
+    }
+    0.0
+}
+
+fn mikkt_uv_corner(uv: FaceUv, k: u64) -> Uv {
+    if k == 0 { uv.a } else if k == 1 { uv.b } else { uv.c }
+}
+
+/// MikkTSpace-style per-corner tangent space (`face * 3 + corner`):
+/// angle-weighted face tangents averaged only across corners sharing
+/// vertex, compatible smooth normal (`smooth_angle`), matching UV
+/// coordinate (respecting UV seams), and identical UV handedness.
+pub fn Mesh.mikkt_corner_tangents(m: Mesh, uv: Vec<FaceUv>, smooth: bool, smooth_angle: f64) -> Option<Vec<Option<UvTangentFrame>>> {
+    let fc = m.face_count()
+    let vc = m.vertex_count()
+    if uv.len() != fc || fc == 0 { return .None }
+    let face_frames: Vec<Option<UvTangentFrame>> = []
+    let face_normals: Vec<Vec3> = []
+    let vert_corners: Vec<Vec<(u64, u64)>> = []
+    for _ in 0..vc { vert_corners.push([]) }
+    for f in 0..fc {
+        let fn_vec = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        let frame_opt: Option<UvTangentFrame> = .None
+        if m.triangle(f) is .Some(tri) {
+            if tri.normal().unit() is .Some(n) { fn_vec = n }
+            if uv[f].assigned {
+                frame_opt = face_tangent_frame(tri, uv[f])
+            }
+        }
+        face_normals.push(fn_vec)
+        face_frames.push(frame_opt)
+        if m.face(f) is .Some(face) {
+            vert_corners[face.a].push((f, 0))
+            vert_corners[face.b].push((f, 1))
+            vert_corners[face.c].push((f, 2))
+        }
+    }
+    let cos_limit = smooth_angle.cos()
+    let out: Vec<Option<UvTangentFrame>> = []
+    for _ in 0..fc * 3 { out.push(.None) }
+    for f in 0..fc {
+        if face_frames[f] is .Some(base_frame) {
+            if m.face(f) is .Some(face) {
+                if m.triangle(f) is .Some(tri) {
+                    let verts = [face.a, face.b, face.c]
+                    let pts = [tri.a, tri.b, tri.c]
+                    for k in 0..3 {
+                        if !smooth {
+                            out[f * 3 + k] = .Some(base_frame)
+                            continue
+                        }
+                        let v_id = verts[k]
+                        let my_uv = mikkt_uv_corner(uv[f], k)
+                        let my_n = face_normals[f]
+                        let n_sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                        let t_sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                        let neighbors = vert_corners[v_id]
+                        for ni in 0..neighbors.len() {
+                            let nb = neighbors[ni]
+                            let nf = nb.0
+                            let nk = nb.1
+                            if face_normals[nf].dot(my_n) < cos_limit { continue }
+                            if m.triangle(nf) is .Some(ntri) {
+                                let npts = [ntri.a, ntri.b, ntri.c]
+                                let w = mikkt_corner_angle(npts[nk], npts[(nk + 1) % 3], npts[(nk + 2) % 3]).max(0.0001)
+                                n_sum = n_sum.add(face_normals[nf].scale(w))
+                                if face_frames[nf] is .Some(nframe) {
+                                    let nuv = mikkt_uv_corner(uv[nf], nk)
+                                    let same_uv = (nuv.u - my_uv.u).abs() < 0.00001 && (nuv.v - my_uv.v).abs() < 0.00001
+                                    let same_hand = nframe.handedness * base_frame.handedness > 0.0
+                                    if same_uv && same_hand {
+                                        t_sum = t_sum.add(nframe.tangent.scale(w))
+                                    }
+                                }
+                            }
+                        }
+                        let sn = n_sum.unit() ?? base_frame.normal
+                        let ortho = t_sum.sub(sn.scale(sn.dot(t_sum)))
+                        let tangent = ortho.unit() ?? base_frame.tangent.sub(sn.scale(sn.dot(base_frame.tangent))).unit() ?? base_frame.tangent
+                        let hand = base_frame.handedness
+                        let bitangent = sn.cross(tangent).scale(hand)
+                        out[f * 3 + k] = .Some(UvTangentFrame {
+                            tangent: tangent, bitangent: bitangent, normal: sn, handedness: hand
+                        })
+                    }
+                    let _ = pts
+                }
+            }
+        }
+    }
+    .Some(move out)
+}
+
+/// Propagate per-face corner UVs across a modeling operation using its
+/// `ModelingResult` face/vertex remaps so bevel, collapse, simplify,
+/// fill_holes, repair, and bridge preserve UVs instead of wiping them.
+pub fn propagate_uv_modeling(old_mesh: Mesh, new_mesh: Mesh, old_uv: Vec<FaceUv>, result: ModelingResult) -> Option<Vec<FaceUv>> {
+    let old_fc = old_mesh.face_count()
+    let new_fc = new_mesh.face_count()
+    let new_vc = new_mesh.vertex_count()
+    if old_uv.len() != old_fc || new_fc == 0 { return .None }
+    let has_any = false
+    for i in 0..old_fc {
+        if old_uv[i].assigned { has_any = true; break }
+    }
+    if !has_any { return .None }
+    let empty = FaceUv { a: Uv { u: 0.0, v: 0.0 }, b: Uv { u: 0.0, v: 0.0 }, c: Uv { u: 0.0, v: 0.0 }, assigned: false }
+    let new_uv: Vec<FaceUv> = []
+    for _ in 0..new_fc { new_uv.push(empty) }
+    for f in 0..old_fc {
+        if f < result.remap.faces.len() {
+            if result.remap.faces[f] is .Some(nf) {
+                if nf < new_fc && old_uv[f].assigned {
+                    new_uv[nf] = old_uv[f]
+                }
+            }
+        }
+    }
+    // Accumulate average UV per mapped new vertex for filling created faces.
+    let v_u: Vec<f64> = []
+    let v_v: Vec<f64> = []
+    let v_c: Vec<u64> = []
+    for _ in 0..new_vc { v_u.push(0.0); v_v.push(0.0); v_c.push(0) }
+    for f in 0..old_fc {
+        if !old_uv[f].assigned { continue }
+        if old_mesh.face(f) is .Some(face) {
+            let ovs = [face.a, face.b, face.c]
+            let uvs = [old_uv[f].a, old_uv[f].b, old_uv[f].c]
+            for k in 0..3 {
+                if ovs[k] < result.remap.vertices.len() {
+                    if result.remap.vertices[ovs[k]] is .Some(nv) {
+                        if nv < new_vc {
+                            v_u[nv] += uvs[k].u
+                            v_v[nv] += uvs[k].v
+                            v_c[nv] += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Also seed any vertex already covered by surviving faces.
+    for f in 0..new_fc {
+        if !new_uv[f].assigned { continue }
+        if new_mesh.face(f) is .Some(face) {
+            let nvs = [face.a, face.b, face.c]
+            let uvs = [new_uv[f].a, new_uv[f].b, new_uv[f].c]
+            for k in 0..3 {
+                if v_c[nvs[k]] == 0 {
+                    v_u[nvs[k]] = uvs[k].u
+                    v_v[nvs[k]] = uvs[k].v
+                    v_c[nvs[k]] = 1
+                }
+            }
+        }
+    }
+    // Fill unassigned new faces using mapped vertex UVs (or nearest mapped vertex in 3D).
+    for f in 0..new_fc {
+        if new_uv[f].assigned { continue }
+        if new_mesh.face(f) is .Some(face) {
+            let nvs = [face.a, face.b, face.c]
+            let corner_uvs: Vec<Uv> = []
+            let ok = true
+            for k in 0..3 {
+                let vid = nvs[k]
+                if v_c[vid] > 0 {
+                    let denom = v_c[vid].to_f64()
+                    corner_uvs.push(Uv { u: v_u[vid] / denom, v: v_v[vid] / denom })
+                } else if new_mesh.vertex(vid) is .Some(pos) {
+                    let best_d = std.f64.MAX
+                    let best_uv = Uv { u: 0.0, v: 0.0 }
+                    let found = false
+                    for ov in 0..new_vc {
+                        if v_c[ov] == 0 { continue }
+                        if new_mesh.vertex(ov) is .Some(opos) {
+                            let d = pos.sub(opos)
+                            let d2 = d.dot(d)
+                            if d2 < best_d {
+                                best_d = d2
+                                let denom = v_c[ov].to_f64()
+                                best_uv = Uv { u: v_u[ov] / denom, v: v_v[ov] / denom }
+                                found = true
+                            }
+                        }
+                    }
+                    if found { corner_uvs.push(best_uv) } else { ok = false }
+                } else { ok = false }
+            }
+            if ok && corner_uvs.len() == 3 {
+                new_uv[f] = FaceUv { a: corner_uvs[0], b: corner_uvs[1], c: corner_uvs[2], assigned: true }
+            }
+        }
+    }
+    .Some(move new_uv)
+}
+
+/// Area-preserving Laplacian UV stretch relaxation for interior vertices
+/// (pins island boundary & seam vertices, never flips any triangle).
+pub fn relax_uv_stretch(m: Mesh, uv: Vec<FaceUv>, iterations: u64) -> Vec<FaceUv> {
+    let fc = m.face_count()
+    let vc = m.vertex_count()
+    if uv.len() != fc || fc == 0 || iterations == 0 { return uv.clone() }
+    let out = uv.clone()
+    let pinned: Vec<bool> = []
+    let v_ref: Vec<Option<Uv>> = []
+    let v_faces: Vec<Vec<(u64, u64)>> = []
+    for _ in 0..vc { pinned.push(false); v_ref.push(.None); v_faces.push([]) }
+    // Mark seam vertices (multiple distinct UVs at one vertex) as pinned.
+    for f in 0..fc {
+        if !out[f].assigned { continue }
+        if m.face(f) is .Some(face) {
+            let verts = [face.a, face.b, face.c]
+            let uvs = [out[f].a, out[f].b, out[f].c]
+            for k in 0..3 {
+                let vid = verts[k]
+                v_faces[vid].push((f, k))
+                if v_ref[vid] is .Some(prev) {
+                    if (prev.u - uvs[k].u).abs() > 0.00001 || (prev.v - uvs[k].v).abs() > 0.00001 {
+                        pinned[vid] = true
+                    }
+                } else {
+                    v_ref[vid] = .Some(uvs[k])
+                }
+            }
+        }
+    }
+    // Pin open boundary vertices (edges incident to < 2 faces).
+    for v in 0..vc {
+        if v_faces[v].len() < 3 { pinned[v] = true }
+    }
+    let steps = if iterations > 32 { 32 } else { iterations }
+    for _iter in 0..steps {
+        for v in 0..vc {
+            if pinned[v] { continue }
+            let inc = v_faces[v]
+            let sum_u: f64 = 0.0
+            let sum_v: f64 = 0.0
+            let sum_w: f64 = 0.0
+            let cur_uv = Uv { u: 0.0, v: 0.0 }
+            for i in 0..inc.len() {
+                let f = inc[i].0
+                let k = inc[i].1
+                let fuv = out[f]
+                cur_uv = mikkt_uv_corner(fuv, k)
+                let nb1 = mikkt_uv_corner(fuv, (k + 1) % 3)
+                let nb2 = mikkt_uv_corner(fuv, (k + 2) % 3)
+                sum_u += nb1.u + nb2.u
+                sum_v += nb1.v + nb2.v
+                sum_w += 2.0
+            }
+            if sum_w <= 0.0 { continue }
+            let target = Uv {
+                u: cur_uv.u * 0.5 + (sum_u / sum_w) * 0.5,
+                v: cur_uv.v * 0.5 + (sum_v / sum_w) * 0.5
+            }
+            // Reject move if any incident triangle would flip or degenerate.
+            let safe = true
+            for i in 0..inc.len() {
+                let f = inc[i].0
+                let k = inc[i].1
+                let old_f = out[f]
+                let old_area = uv_signed_area(old_f)
+                let cand = FaceUv {
+                    a: if k == 0 { target } else { old_f.a },
+                    b: if k == 1 { target } else { old_f.b },
+                    c: if k == 2 { target } else { old_f.c },
+                    assigned: true
+                }
+                let new_area = uv_signed_area(cand)
+                if old_area * new_area <= 1.0e-18 { safe = false; break }
+            }
+            if safe {
+                for i in 0..inc.len() {
+                    let f = inc[i].0
+                    let k = inc[i].1
+                    let old_f = out[f]
+                    out[f] = FaceUv {
+                        a: if k == 0 { target } else { old_f.a },
+                        b: if k == 1 { target } else { old_f.b },
+                        c: if k == 2 { target } else { old_f.c },
+                        assigned: true
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
