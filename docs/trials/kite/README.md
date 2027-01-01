@@ -13,6 +13,7 @@ The [chin study](sculpt.md) edits a connected region of the rigged face.
 The [cheek study](region.md) fits both silhouettes directly from two concept crops.
 The [attachment study](contacts.md) keeps six freckles on the moving face.
 The [visibility study](visibility.md) checks both cameras across the performance.
+The [readability study](readability.md) checks the rendered colours of those details.
 
 ## Design and result
 

@@ -485,6 +485,36 @@ protocol version 0.2:
   or null. These opaque geometry tests ignore transparency, lighting,
   blur and subpixel coverage. Review a render for readability.
   See the [Kite camera trial](trials/kite/visibility.md).
+
+- **Rendered detail readability**. Pass an optional `readability` object
+  to `render.image` (PNG or PPM, also supported in render jobs). Supply
+  1–32 distinct `objects`, positive integer `min_pixels`, and
+  `min_luma_delta` and `min_fraction` in (0, 1]. Set `report_only: true`
+  to skip returning image bytes while retaining render statistics and
+  the report. The render still runs. For an animation, use the visibility
+  sweep first and render selected frames at the delivery resolution.
+
+  The object mask comes from the renderer's centre-ray IDs. For each
+  selected pixel, compare its final display colour with each in-frame
+  horizontal or vertical neighbour belonging to another object or the
+  background. Each such pair contributes once for that subject. Compute
+  luma as 0.2126 R + 0.7152 G + 0.0722 B on the same normalized 8-bit
+  display values used by the encoder. A strong pair has absolute luma
+  difference at least `min_luma_delta`. The fraction of strong pairs
+  must reach `min_fraction`. This test measures value separation.
+  Equal-luma colours can still be distinguishable.
+
+  Each subject reports `status` (`ok`, `no_coverage`, `too_small`,
+  `no_boundary` or `weak_boundary`), counts and a suggested experiment
+  in `next`. When boundaries exist, the report includes mean inside and
+  outside luma, mean absolute luma difference, mean maximum absolute
+  channel difference, and the weakest pair's zero-based pixel coordinates
+  with neighbouring ID (null for background). Where available,
+  `mean_motion_px` averages valid shutter displacements. Thresholds apply
+  to the final sampled colours. A blurred trail can extend outside the
+  centre-ray mask. Review the actual render before changing the shot.
+  See the [Kite material trial](trials/kite/readability.md).
+
 - **Multi-view outline fitting**. Use `camera.fit_outline` on a visible
   leaf mesh outside the rig. Pass `object`, an evaluated vertex index as
   `anchor`, and `max_scale_delta` as three local-axis bounds from 0 to 0.5.
