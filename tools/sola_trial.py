@@ -27,15 +27,22 @@ def serve(engine, requests):
     return [row["result"] for row in rows]
 
 
-def verify(engine, project, revision_image):
+def studio_requests():
     requests = [json.loads(line) for line in (TRIAL / "studio.jsonl").read_text().splitlines()]
+    requests.insert(-1, json.loads((TRIAL / "amber.jsonl").read_text()))
+    return requests
+
+
+def verify(engine, project, revision_image):
+    requests = studio_requests()
     view = requests.pop()
-    saved = serve(engine, requests + [rpc("project.save_file", path=str(project))])[-1]
+    original, saved = serve(engine, requests + [view, rpc("project.save_file", path=str(project))])[-2:]
     assert saved["ok"], saved
     load = rpc("project.open_file", path=str(project), expected_revision=0)
     opened, frame = serve(engine, [load, view])
     assert opened["ok"], opened
-    expected = (TRIAL / "after.png").read_bytes()
+    expected = base64.b64decode(original["image_base64"])
+    assert expected == (TRIAL / "amber.png").read_bytes()
     assert base64.b64decode(frame["image_base64"]) == expected
     change = rpc("material.update", material=4, base=[0.055, 0.35, 0.32],
                  expected_revision=opened["revision"])

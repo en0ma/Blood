@@ -1,13 +1,12 @@
 """Author and audit a two-second camera move through Blood's JSON-RPC API."""
 import base64
-import json
 from pathlib import Path
 
-from sola_trial import ROOT, TRIAL, rpc, serve
+from sola_trial import ROOT, rpc, serve, studio_requests
 
 
 def shot(end_z):
-    requests = [json.loads(line) for line in (TRIAL / "studio.jsonl").read_text().splitlines()]
+    requests = studio_requests()
     view = requests.pop()["params"]
     # Extend the tabletop to cover the opening three-quarter view.
     table = requests[36]

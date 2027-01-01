@@ -9,7 +9,56 @@ used as geometry, textures or backgrounds. The bottle, contents, cap,
 collar and gold disc are five editable spline lathes. The liquid is a
 separate static mesh. This is a development exercise for #158 and #172.
 
-## Same requests before and after
+## Production transmission and tint distance
+
+| Main 883e2e5 | Same requests with continued transmission | Liquid tint at 40 mm |
+| --- | --- | --- |
+| ![Opaque shading behind the glass](main657.png) | ![One metre default](unit.png) | ![Amber at product scale](amber.png) |
+
+The production renderer stopped at the next surface after leaving glass.
+The original two-pane regression exercised a different light path. These
+first two images replay the same [studio requests](studio.jsonl) before
+and after the production fix. The second image shows why a tint measured
+at one metre looks nearly clear through a few centimetres of liquid.
+
+For the third image, insert [one material update](amber.jsonl) before
+the final render. The chosen 40 mm reference distance is an artistic
+setting. At 40 mm the target transmittance is (1, 0.57, 0.15). At 80 mm
+each channel transmits the square of that value, before interface losses.
+The bottle, lights, camera and 144 × 180 resolution stay fixed.
+
+| Sample region, inclusive | Main | One metre | 40 mm |
+| --- | --- | --- | --- |
+| Clear glass, x 57–86 and y 75–86 | 126,120,109 | 201,176,145 | 201,176,145 |
+| Liquid, x 57–86 and y 94–98 | 148,91,30 | 177,150,118 | 180,106,41 |
+
+Values are rounded mean display RGB. The clear region stays unchanged
+when only the liquid distance changes. On a shared CPU a single run of
+the original requests took 12.6 s on main and 15.3 s with continuation.
+These timings are indicative.
+
+[Editable revised project](amber.json.gz) · [Camera replay](../../../tools/sola_reveal.py)
+
+![Timed stills with an extended tabletop and amber liquid](amber.gif)
+
+The new preview uses 17 distinct Blood stills at 96 × 120, 8 fps and
+one sample per pixel. FFmpeg encodes the GIF. The tabletop covers the
+opening corner and the five-pixel margin audit passes. Run
+`python3 tools/sola_reveal.py --frames /tmp/sola` after building.
+
+### Agent controls and limits
+
+Set `attenuation_distance` on `material.set_graph` alongside the graph
+that drives `transmission_tint`. Use a positive distance in metres.
+The default is 1. Read it back with `material.inspect`. Project files
+omit the default for compatibility. The production direct renderer
+uses segment length for closed objects and one tint for a sheet without
+a matching exit. Secondary paths stop after 12 hits and assume separated
+media. Intersecting volumes, secondary reflection branches beyond total
+internal reflection, GI parity and caustics remain open. This shot uses
+static liquid geometry. The original comparisons below are historical.
+
+## Original trial before and after #653
 
 | Main 03c2770 | Updated renderer and lathes | Label revision |
 | --- | --- | --- |
@@ -52,7 +101,7 @@ to rebuild, save and reopen in a fresh process, verify the PNG and
 change only label material 4. Run
 `blood test -k 'lathe caps' -k 'optical sample'` for the native checks.
 
-## Limits
+## Original trial limits
 
 Secondary continuation is bounded to 12 hits and assumes air gaps
 between dielectric objects. It follows total internal reflection but
@@ -73,7 +122,7 @@ resolution together. Use the matched frames above to isolate the engine
 change. The render took 312 seconds while tests shared the machine.
 Noise remains visible on the cap and glass shoulder.
 
-## Two-second camera move · #172
+## Earlier two-second camera move · #172
 
 | Original last frame | Revised move |
 | --- | --- |
