@@ -2620,6 +2620,209 @@ fn fl_blackbody(temperature: f64) -> Vec3 {
 /// directional single scatter (density-gradient shading), and
 /// temperature emission. Marching stops at max_distance (surface
 /// depth) so volumes composite correctly over opaque geometry.
+/// Precomputed tight active bounds and 4x4x4 macrocell occupancy
+/// grid for empty-space skipping in `SmokeGrid.render_ray_accelerated`.
+pub struct SmokeAcceleration {
+    pub empty: bool
+    pub bounds_min: Vec3
+    pub bounds_max: Vec3
+    pub mx: u64
+    pub my: u64
+    pub mz: u64
+    pub macro_cell: f64
+    pub occ: Vec<bool>
+}
+
+pub fn SmokeGrid.build_acceleration(g: SmokeGrid) -> SmokeAcceleration {
+    let mx = (g.nx + 3) / 4
+    let my = (g.ny + 3) / 4
+    let mz = (g.nz + 3) / 4
+    let occ: Vec<bool> = []
+    for _ in 0..(mx * my * mz) { occ.push(false) }
+    let min_x = g.nx
+    let min_y = g.ny
+    let min_z = g.nz
+    let max_x: u64 = 0
+    let max_y: u64 = 0
+    let max_z: u64 = 0
+    let any = false
+    for z in 0..g.nz {
+        for y in 0..g.ny {
+            for x in 0..g.nx {
+                let idx = (z * g.ny + y) * g.nx + x
+                let d = g.density[idx]
+                let temp = g.temperature[idx]
+                if d > 0.000001 || temp > g.ambient + 0.1 {
+                    any = true
+                    if x < min_x { min_x = x }
+                    if y < min_y { min_y = y }
+                    if z < min_z { min_z = z }
+                    if x > max_x { max_x = x }
+                    if y > max_y { max_y = y }
+                    if z > max_z { max_z = z }
+                    // Mark macrocells covering [x-1..x+1] for 1-cell trilinear halo.
+                    let tx0 = if x > 0 { (x - 1) / 4 } else { 0 }
+                    let ty0 = if y > 0 { (y - 1) / 4 } else { 0 }
+                    let tz0 = if z > 0 { (z - 1) / 4 } else { 0 }
+                    let tx1 = (x + 1) / 4; if tx1 >= mx { tx1 = mx - 1 }
+                    let ty1 = (y + 1) / 4; if ty1 >= my { ty1 = my - 1 }
+                    let tz1 = (z + 1) / 4; if tz1 >= mz { tz1 = mz - 1 }
+                    for tz in tz0..tz1 + 1 {
+                        for ty in ty0..ty1 + 1 {
+                            for tx in tx0..tx1 + 1 {
+                                occ[(tz * my + ty) * mx + tx] = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !any {
+        return SmokeAcceleration {
+            empty: true, bounds_min: g.origin, bounds_max: g.origin,
+            mx: mx, my: my, mz: mz, macro_cell: g.cell * 4.0, occ: occ
+        }
+    }
+    let hx0 = if min_x > 0 { min_x - 1 } else { 0 }
+    let hy0 = if min_y > 0 { min_y - 1 } else { 0 }
+    let hz0 = if min_z > 0 { min_z - 1 } else { 0 }
+    let hx1 = if max_x + 2 <= g.nx { max_x + 2 } else { g.nx }
+    let hy1 = if max_y + 2 <= g.ny { max_y + 2 } else { g.ny }
+    let hz1 = if max_z + 2 <= g.nz { max_z + 2 } else { g.nz }
+    let bmin = Vec3 {
+        x: g.origin.x + hx0.to_f64() * g.cell,
+        y: g.origin.y + hy0.to_f64() * g.cell,
+        z: g.origin.z + hz0.to_f64() * g.cell
+    }
+    let bmax = Vec3 {
+        x: g.origin.x + hx1.to_f64() * g.cell,
+        y: g.origin.y + hy1.to_f64() * g.cell,
+        z: g.origin.z + hz1.to_f64() * g.cell
+    }
+    SmokeAcceleration {
+        empty: false, bounds_min: bmin, bounds_max: bmax,
+        mx: mx, my: my, mz: mz, macro_cell: g.cell * 4.0, occ: occ
+    }
+}
+
+/// Accelerated ray-march through `SmokeGrid` using precomputed tight
+/// active bounds, 4x4x4 macrocell empty-space skipping, and stochastic
+/// `jitter` in [0, 1) to suppress wood-grain banding at coarse steps.
+pub fn SmokeGrid.render_ray_accelerated(g: SmokeGrid, accel: SmokeAcceleration, ray_origin: Vec3, ray_direction: Vec3, max_distance: f64, settings: VolumeRenderSettings, jitter: f64) -> Option<VolumeSample> {
+    if !settings.valid() || !fl_finite(ray_origin) || !(max_distance > 0.0 && max_distance.is_finite()) { return .None }
+    let direction = ray_direction.unit() ?? return .None
+    if accel.empty {
+        return .Some(VolumeSample { color: fl_zero(), transmittance: 1.0, optical_depth: 0.0, steps: 0 })
+    }
+    let t_enter: f64 = 0.0
+    let t_exit = max_distance
+    let axes_origin = [ray_origin.x, ray_origin.y, ray_origin.z]
+    let axes_dir = [direction.x, direction.y, direction.z]
+    let axes_min = [accel.bounds_min.x, accel.bounds_min.y, accel.bounds_min.z]
+    let axes_max = [accel.bounds_max.x, accel.bounds_max.y, accel.bounds_max.z]
+    for axis in 0..3 {
+        if axes_dir[axis].abs() < 0.000000001 {
+            if axes_origin[axis] < axes_min[axis] || axes_origin[axis] > axes_max[axis] {
+                return .Some(VolumeSample { color: fl_zero(), transmittance: 1.0, optical_depth: 0.0, steps: 0 })
+            }
+        } else {
+            let t0 = (axes_min[axis] - axes_origin[axis]) / axes_dir[axis]
+            let t1 = (axes_max[axis] - axes_origin[axis]) / axes_dir[axis]
+            let near = t0.min(t1)
+            let far = t0.max(t1)
+            if near > t_enter { t_enter = near }
+            if far < t_exit { t_exit = far }
+        }
+    }
+    if t_exit <= t_enter {
+        return .Some(VolumeSample { color: fl_zero(), transmittance: 1.0, optical_depth: 0.0, steps: 0 })
+    }
+    let step = g.cell * settings.step_scale
+    let j = fl_clamp(jitter, 0.0, 0.999999)
+    let light_dir = settings.light_direction.unit() ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let transmittance: f64 = 1.0
+    let optical_depth = 0.0
+    let color = fl_zero()
+    let steps: u64 = 0
+    let t: f64 = t_enter + step * j
+    let inv_macro = if accel.macro_cell > 0.0 { 1.0 / accel.macro_cell } else { 0.0 }
+    while t < t_exit && transmittance > 0.001 {
+        let p = ray_origin.add(direction.scale(t))
+        // Check 4x4x4 macrocell occupancy; skip empty bricks in one jump.
+        let fx = (p.x - g.origin.x) * inv_macro
+        let fy = (p.y - g.origin.y) * inv_macro
+        let fz = (p.z - g.origin.z) * inv_macro
+        let tx = if fx >= 0.0 { fx.floor().to_u64() } else { 0 }
+        let ty = if fy >= 0.0 { fy.floor().to_u64() } else { 0 }
+        let tz = if fz >= 0.0 { fz.floor().to_u64() } else { 0 }
+        if tx < accel.mx && ty < accel.my && tz < accel.mz {
+            if !accel.occ[(tz * accel.my + ty) * accel.mx + tx] {
+                let bx0 = g.origin.x + tx.to_f64() * accel.macro_cell
+                let bx1 = bx0 + accel.macro_cell
+                let by0 = g.origin.y + ty.to_f64() * accel.macro_cell
+                let by1 = by0 + accel.macro_cell
+                let bz0 = g.origin.z + tz.to_f64() * accel.macro_cell
+                let bz1 = bz0 + accel.macro_cell
+                let dt_skip = accel.macro_cell
+                if direction.x > 0.000000001 { dt_skip = dt_skip.min((bx1 - p.x) / direction.x) }
+                else if direction.x < -0.000000001 { dt_skip = dt_skip.min((bx0 - p.x) / direction.x) }
+                if direction.y > 0.000000001 { dt_skip = dt_skip.min((by1 - p.y) / direction.y) }
+                else if direction.y < -0.000000001 { dt_skip = dt_skip.min((by0 - p.y) / direction.y) }
+                if direction.z > 0.000000001 { dt_skip = dt_skip.min((bz1 - p.z) / direction.z) }
+                else if direction.z < -0.000000001 { dt_skip = dt_skip.min((bz0 - p.z) / direction.z) }
+                let advance = if dt_skip > step { dt_skip + step * 0.25 } else { step }
+                t += advance
+                steps += 1
+                if steps > 4096 { break }
+                continue
+            }
+        }
+        let density = g.sample_density(p)
+        if density > 0.000001 {
+            let sigma = settings.absorption * density
+            let segment = (-sigma * step).exp()
+            let alpha = 1.0 - segment
+            let e = g.cell
+            let grad = Vec3 {
+                x: g.sample_density(p.add(Vec3 { x: e, y: 0.0, z: 0.0 })) - g.sample_density(p.sub(Vec3 { x: e, y: 0.0, z: 0.0 }))
+                y: g.sample_density(p.add(Vec3 { x: 0.0, y: e, z: 0.0 })) - g.sample_density(p.sub(Vec3 { x: 0.0, y: e, z: 0.0 }))
+                z: g.sample_density(p.add(Vec3 { x: 0.0, y: 0.0, z: e })) - g.sample_density(p.sub(Vec3 { x: 0.0, y: 0.0, z: e }))
+            }
+            let shade = 0.5
+            if grad.unit() is .Some(normal) {
+                shade = fl_clamp(0.5 - 0.5 * normal.dot(light_dir), 0.0, 1.0)
+            }
+            let light_transmittance: f64 = 1.0
+            if settings.shadow_steps > 0 {
+                let shadow_step = g.cell * settings.step_scale
+                let shadow_depth = 0.0
+                for si in 1..settings.shadow_steps + 1 {
+                    let sp = p.add(light_dir.scale(shadow_step * si.to_f64()))
+                    shadow_depth += settings.absorption * g.sample_density(sp) * shadow_step
+                    if shadow_depth > 12.0 { break }
+                }
+                light_transmittance = (-shadow_depth).exp()
+                shade *= light_transmittance
+            }
+            let scatter_color = settings.ambient.add(settings.light_color.scale(shade))
+            if settings.multiple_scatter > 0.0 {
+                let fill = settings.multiple_scatter * (1.0 - light_transmittance) * fl_clamp(density, 0.0, 1.0)
+                scatter_color = scatter_color.add(settings.ambient.scale(fill))
+            }
+            let emission = fl_blackbody(g.sample_temperature(p) - g.ambient).scale(settings.emission_strength)
+            let source = scatter_color.scale(settings.scatter).add(emission)
+            color = color.add(source.scale(transmittance * alpha))
+            optical_depth += sigma * step
+            transmittance *= segment
+        }
+        steps += 1
+        t += step
+        if steps > 4096 { break }
+    }
+    .Some(VolumeSample { color: color, transmittance: transmittance, optical_depth: optical_depth, steps: steps })
+}
+
 pub fn SmokeGrid.render_ray(g: SmokeGrid, ray_origin: Vec3, ray_direction: Vec3, max_distance: f64, settings: VolumeRenderSettings) -> Option<VolumeSample> {
     if !settings.valid() || !fl_finite(ray_origin) || !(max_distance > 0.0 && max_distance.is_finite()) { return .None }
     let direction = ray_direction.unit() ?? return .None
