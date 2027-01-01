@@ -12,6 +12,7 @@ See the [two-view ear study](outline.md) for a constrained edit of this saved pr
 The [chin study](sculpt.md) edits a connected region of the rigged face.
 The [cheek study](region.md) fits both silhouettes directly from two concept crops.
 The [attachment study](contacts.md) keeps six freckles on the moving face.
+The [visibility study](visibility.md) checks both cameras across the performance.
 
 ## Design and result
 

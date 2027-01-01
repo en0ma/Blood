@@ -453,6 +453,38 @@ protocol version 0.2:
   atomically. Check again after animation evaluation. A centre line cannot
   certify visibility or full contact, particularly on hollow or concave
   details. See [Kite's freckles](trials/kite/contacts.md).
+
+- **Character visibility over time**. Use `observe.witnesses` with a
+  `sweep` instead of the single-still `object` parameter. Supply a
+  `physical_camera` or stored `camera_id`, plus `width,height` in pixels
+  (1–16384 per axis, default 1920 × 1080). Use an undistorted pinhole
+  camera. A stored take follows its animated camera channels. The
+  operation evaluates on a private scene copy. It accepts an optional
+  `expected_revision` and returns the original scene revision.
+
+  The sweep takes `objects` (1–32 distinct object IDs), `start_frame`
+  (0–10000000), `frame_count` (1–240), `fps` (0.001–10000), `min_pixels`
+  (1 to image area) and `min_fraction` (0–1). Supply the `animation`
+  ID to evaluate at frame/fps. Without it, a single frame measures the
+  current pose. Limits are 2048 object-frames and two million candidate
+  pixels over all projected bounds. Use shorter intervals for close-ups.
+
+  A pixel counts as visible if the closest scene hit belongs to the
+  subject. Fraction is visible pixels divided by the subject's isolated
+  in-frame coverage, or zero without coverage. Both thresholds must pass.
+  Each subject has inclusive failing `ranges` of [first, last, status,
+  leading blocker ID or null]. Status can be `hidden`, `depth_clipped`,
+  `offscreen`, `no_coverage`, `too_small`, `ambiguous` or `occluded`.
+  Offscreen and depth clipping require the entire bounding box to be
+  outside. No coverage means no isolated pixel-centre hit.
+
+  `worst` prioritizes failed frames, then fewer visible pixels, lower
+  fraction and earlier frame. The minimum fraction and its frame are
+  also returned independently. A blocker requires a nearer hit.
+  `witness` is [zero-based column, row, ray-distance gap in metres]
+  or null. These opaque geometry tests ignore transparency, lighting,
+  blur and subpixel coverage. Review a render for readability.
+  See the [Kite camera trial](trials/kite/visibility.md).
 - **Multi-view outline fitting**. Use `camera.fit_outline` on a visible
   leaf mesh outside the rig. Pass `object`, an evaluated vertex index as
   `anchor`, and `max_scale_delta` as three local-axis bounds from 0 to 0.5.

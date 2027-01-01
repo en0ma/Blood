@@ -278,6 +278,31 @@ class ServeTransport(unittest.TestCase):
                         self.assertGreaterEqual(row["exposure"], contacts["min_exposure"])
                         self.assertLessEqual(row["gap"], contacts["max_gap"])
 
+                # Same sculpt and cameras, before and after binding the details.
+                with open(os.path.join(folder, "visibility.json")) as f:
+                    visibility = json.load(f)
+                for path, revision, failed in [(edited, 135, 147), (attached, 141, 0)]:
+                    views = [rpc("observe.witnesses", expected_revision=revision,
+                                 sweep=visibility, width=view["width"], height=view["height"],
+                                 physical_camera=view["camera"]) for view in params["views"]]
+                    responses = serve([load(path)] + views + [check])
+                    self.assertEqual(responses[-1]["result"]["revision"], revision)
+                    for response in responses[1:-1]:
+                        summary = response["result"]
+                        self.assertEqual(summary["failed_object_frames"], failed)
+                        self.assertEqual([s["object"] for s in summary["subjects"]], visibility["objects"])
+                        for subject in summary["subjects"]:
+                            worst = subject["worst"]
+                            if failed and subject["object"] in (9, 10, 11):
+                                self.assertEqual(subject["ranges"], [[0, 48, "occluded", 2]])
+                                self.assertEqual(worst["visible"], 0)
+                                self.assertGreater(worst["witness"][2], 0)
+                                self.assertEqual(worst["blocker_pixels"], worst["isolated"])
+                            else:
+                                self.assertEqual(subject["ranges"], [])
+                                self.assertGreaterEqual(worst["visible"], visibility["min_pixels"])
+                                self.assertGreaterEqual(subject["lowest_fraction"], visibility["min_fraction"])
+
     def test_multiview_ear_fit(self):
         folder = os.path.join(ROOT, "docs", "trials", "kite")
         with open(os.path.join(folder, "outline.jsonl")) as f:
