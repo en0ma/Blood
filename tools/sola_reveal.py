@@ -9,6 +9,10 @@ from sola_trial import ROOT, TRIAL, rpc, serve
 def shot(end_z):
     requests = [json.loads(line) for line in (TRIAL / "studio.jsonl").read_text().splitlines()]
     view = requests.pop()["params"]
+    # Extend the tabletop to cover the opening three-quarter view.
+    table = requests[36]
+    assert table["method"] == "object.create_box"
+    table["params"]["size"] = [0.38, 0.025, 0.26]
     camera = view.pop("camera")
     camera.update(sensor_height_mm=45, focus_distance_m=0.30)
     requests.append(rpc("camera.add", camera=camera, expected_revision=len(requests)))
@@ -18,7 +22,7 @@ def shot(end_z):
         requests.append(rpc("animate.bind", expected_revision=len(requests), animation=0,
                             target=0, channel="camera.eye." + axis,
                             layers=[dict(weight=1, mode="override", keys=keys)]))
-    view.update(width=96, height=120, camera_id=0, animation=0, temporal_samples=1, shutter_seconds=0)
+    view.update(width=96, height=120, camera_id=0, animation=0)
     sweep = dict(objects=[0, 2], animation=0, start_frame=0, frame_count=17,
                  fps=8, min_pixels=20, min_fraction=0.2)
     requests.append(rpc("observe.witnesses", width=96, height=120, camera_id=0, sweep=sweep))

@@ -107,8 +107,24 @@ visibility failures retain priority. Omitting the threshold preserves
 existing pass/fail decisions. Measurements use undistorted pinhole
 pixel centres and exclude lens blur and secondary light paths.
 
-Run `python3 tools/sola_reveal.py` after building to verify all three
-takes without rendering. Add `--frames /tmp/sola` to render the revised
-move. Use `temporal_samples: 1` and `shutter_seconds: 0` to evaluate
-animation at the requested time in `render.image`. With only time and
-animation supplied, the still path returned the same view at both ends.
+## Timed stills and set coverage
+
+On 971cdaa the same animated take at 0 and 2 seconds produced identical
+PNGs unless we requested temporal sampling. The preview above used
+`temporal_samples: 1` and `shutter_seconds: 0`. The revised script uses
+ordinary still requests with `camera_id: 0`, `animation: 0` and
+`time: frame / 8`. The tabletop also grows from 260 × 165 mm to
+380 × 260 mm to cover the lower-right corner. Its height and the
+camera keys stay fixed. Table size is a scene edit.
+
+For ordinary stills Blood evaluates the requested animation and then
+cloners on a private scene, reads the evaluated camera take and keeps
+the authored revision. This applies to `render.image`, `observe.buffers`,
+their row jobs and observation streams. Time alone does not choose an
+animation. Temporal sampling, motion vectors and dedicated camera
+outputs retain their own evaluation paths.
+
+Run `python3 tools/sola_reveal.py` after building to audit all three
+takes. Add `--frames /tmp/sola` to render the revised move as individual
+stills and check for repeated frames. Use `blood test -k 'timed still'`
+for the box camera and animated cloner regressions.

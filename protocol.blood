@@ -2148,9 +2148,9 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("shutter_phase", "number", false, "Shutter placement 0..1: 0 closes at frame time, 0.5 centered (default), 1 opens at frame time")
             param("temporal_samples", "integer", false, "Stratified subframe samples 1..64 (default 8 when shutter_seconds given, else 1)")
             param("aperture_samples", "integer", false, "Lens-disk samples for depth of field 1..64 (default 1 = pinhole; needs physical_camera/camera_id for authored f-stop/focus)")
-            param("time", "number", false, "Frame time in seconds for temporal evaluation (default 0)")
-            param("animation", "integer|null", false, "Animation ID evaluated at subframe times (temporal renders)")
-            param("cloners", "array", false, "Cloner IDs re-evaluated at subframe times (max 64, no duplicates)")
+            param("time", "number", false, "Frame time in seconds for animation, cloners and particles (default 0)")
+            param("animation", "integer|null", false, "Animation ID evaluated at time on a private scene for ordinary stills, at subframes for temporal renders")
+            param("cloners", "array", false, "Cloner IDs evaluated after animation at time or subframes (max 64, no duplicates)")
             param("particles", "array", false, "Particle system IDs evaluated to time (subframe times when temporal) and rendered/composited by render mode (max 64, no duplicates; M21 slice 2)")
             param("camera_output", "string", false, "M17 dedicated output: mono (default) | stereo_sbs | stereo_tb | anaglyph | equirect | equirect_stereo | rolling_shutter; needs physical_camera/camera_id; combines with GI and temporal (slice 3), rolling evaluates scene motion over rolling_readout_s; not volumes")
             param("stereo_baseline_m", "number", false, "Stereo baseline meters 0.001..10 (default 0.065)")
@@ -2187,9 +2187,9 @@ pub fn operation_registry() -> Vec<OperationSpec> {
             param("shutter_phase", "number", false, "Shutter placement 0..1 (default 0.5 centered)")
             param("temporal_samples", "integer", false, "Stratified subframe samples 1..64")
             param("aperture_samples", "integer", false, "Lens-disk samples for depth of field 1..64 (default 1)")
-            param("time", "number", false, "Frame time in seconds for temporal evaluation (default 0)")
-            param("animation", "integer|null", false, "Animation ID evaluated at subframe times (temporal renders)")
-            param("cloners", "array", false, "Cloner IDs re-evaluated at subframe times (max 64, no duplicates)")
+            param("time", "number", false, "Frame time in seconds for animation, cloners and particles (default 0)")
+            param("animation", "integer|null", false, "Animation ID evaluated at time on a private scene for ordinary stills, at subframes for temporal renders")
+            param("cloners", "array", false, "Cloner IDs evaluated after animation at time or subframes (max 64, no duplicates)")
             param("particles", "array", false, "Particle system IDs evaluated to time (subframe times when temporal) and rendered/composited by render mode (max 64, no duplicates; M21 slice 2)")
             param("camera_output", "string", false, "M17 dedicated output: mono (default) | stereo_sbs | stereo_tb | anaglyph | equirect | equirect_stereo | rolling_shutter; needs physical_camera/camera_id; combines with GI and temporal (slice 3)")
             param("stereo_baseline_m", "number", false, "Stereo baseline meters 0.001..10 (default 0.065)")
@@ -11610,16 +11610,40 @@ fn render_result_json(s: Scene, image: RenderImage, camera: RenderCamera, params
     (.None, .Some(rejected("render rejected (invalid evaluated scene or settings)")))
 }
 
-// Evaluate animation/cloners/particles to the request time on a
-// staged clone for render.image/observe.buffers with particles
-// listed (M21 slice 2). The live scene is never mutated.
-fn evaluate_render_particles(mut staged: Scene, request: RenderRequest) -> bool {
+// Still requests sample the timeline once. Temporal and dedicated
+// outputs already have their own time samplers.
+fn needs_still_pose(request: RenderRequest, params: Json) -> bool {
+    request.camera_output == 0 && (request.animation.is_some() || request.cloners.len() > 0) &&
+        !render_request_temporal(request) && !render_request_wants_motion(params)
+}
+
+fn evaluate_still_channels(mut staged: Scene, request: RenderRequest) -> bool {
     if request.animation is .Some(id) {
         if !staged.evaluate_animation(staged.revision(), id, request.time) { return false }
     }
     for i in 0..request.cloners.len() {
         if !staged.evaluate_cloner(staged.revision(), request.cloners[i], request.time) { return false }
     }
+    true
+}
+
+// Called only on private copies. The stored take must be read back
+// after animation since its pose and lens can both change.
+fn stage_still_pose(mut staged: Scene, mut request: RenderRequest) -> bool {
+    if !evaluate_still_channels(mut staged, request) { return false }
+    if request.camera_id is .Some(id) {
+        let physical = staged.scene_camera(id) ?? return false
+        request.camera = physical.to_render_camera() ?? return false
+        request.physical = .Some(physical)
+    }
+    // The particle pass must not evaluate this pose a second time.
+    request.animation = .None
+    request.cloners = []
+    true
+}
+
+fn evaluate_render_particles(mut staged: Scene, request: RenderRequest) -> bool {
+    if !evaluate_still_channels(mut staged, request) { return false }
     for i in 0..request.particles.len() {
         if !staged.particle_evaluate_to(staged.revision(), request.particles[i], request.time) { return false }
     }
@@ -13405,8 +13429,9 @@ fn execute_render(mut s: Scene, params: Json, observe: bool) -> (Option<Json>, O
     (.None, .Some(invalid_params("render request rejected")))
 }
 
-fn execute_render_inner(mut s: Scene, params: Json, observe: bool, request: RenderRequest) -> (Option<Json>, Option<ProtocolError>) {
+fn execute_render_inner(mut s: Scene, params: Json, observe: bool, authored: RenderRequest) -> (Option<Json>, Option<ProtocolError>) {
     {
+        let request = authored
         // P5: prepare cached BLAS/TLAS once on the session scene;
         // repeat renders refit instead of rebuilding acceleration.
         // Derived cache only: revision and authored state unchanged.
@@ -13507,6 +13532,9 @@ fn execute_render_inner(mut s: Scene, params: Json, observe: bool, request: Rend
                 return (.None, .Some(invalid_params("protocol GI budget: width * height * samples * aperture_samples * gi_samples <= 1048576 (33554432 production)")))
             }
             let staged = s.clone()
+            if needs_still_pose(request, params) && !stage_still_pose(mut staged, mut request) {
+                return (.None, .Some(rejected("cannot evaluate still pose at requested time")))
+            }
             if request.particles.len() > 0 {
                 if !evaluate_render_particles(mut staged, request.clone()) {
                     return (.None, .Some(rejected("particle evaluation rejected (time >= 0); scene unchanged")))
@@ -13544,6 +13572,7 @@ fn execute_render_inner(mut s: Scene, params: Json, observe: bool, request: Rend
             if rendered is .Some(result) {
                 let denoised = finish_gi_result(request.clone(), move result, request.physical, request.gi_denoise)
                 let gi_result = denoised.0
+                gi_result.image.revision = s.revision()
                 if request.particles.len() > 0 && request.camera_output == 0 {
                     if staged.composite_particles(move gi_result.image.clone(), request.camera, request.particles.clone(), 1.0) is .Some(composited) {
                         for i in 0..composited.pixels.len() {
@@ -13616,6 +13645,9 @@ fn execute_render_inner(mut s: Scene, params: Json, observe: bool, request: Rend
             }
         }
         let staged = s.clone()
+        if needs_still_pose(request, params) && !stage_still_pose(mut staged, mut request) {
+            return (.None, .Some(rejected("cannot evaluate still pose at requested time")))
+        }
         if request.particles.len() > 0 || request.camera_output != 0 {
             if !evaluate_render_particles(mut staged, request.clone()) {
                 return (.None, .Some(rejected("particle evaluation rejected (time >= 0); scene unchanged")))
@@ -13663,7 +13695,9 @@ fn execute_render_inner(mut s: Scene, params: Json, observe: bool, request: Rend
         } else if request.adaptive_samples {
             let min_samples = if request.adaptive_min_samples < request.settings.samples { request.adaptive_min_samples } else { request.settings.samples }
             if staged.render_image_adaptive(request.camera, request.lights.clone(), request.settings, min_samples, request.adaptive_threshold, if request.denoise { request.denoise_radius } else { 0 }, if request.denoise { request.denoise_strength } else { 0.0 }) is .Some(result) {
-                return render_result_json(s, result.0, request.camera, params, observe, .None, .None, .None, .Some(result.1))
+                let adaptive_image = result.0
+                adaptive_image.revision = s.revision()
+                return render_result_json(s, adaptive_image, request.camera, params, observe, .None, .None, .None, .Some(result.1))
             }
             .None
         } else {
@@ -13673,6 +13707,7 @@ fn execute_render_inner(mut s: Scene, params: Json, observe: bool, request: Rend
             // Denoise-only (incl. draft default) post-processes the
             // single render; adaptive renders denoise internally.
             let final_image = rendered
+            final_image.revision = s.revision()
             let denoise_stats: Option<(f64, f64)> = .None
             if request.denoise && !request.adaptive_samples && request.camera_output == 0 && request.physical.is_none() && !request.volumes {
                 if final_image.clone().denoise_guided(request.denoise_radius, request.denoise_strength) is .Some(result) {
