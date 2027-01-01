@@ -10,12 +10,12 @@
 #
 # Usage: ./install.sh [PREFIX]     (default: ~/.local)
 # Run from a Blood checkout. Linux x86_64 only for now (the pinned
-# toolchain archive CI uses); other platforms: install Blood v0.0.22
+# toolchain archive CI uses); other platforms: install Blood v0.0.30
 # manually, `blood build`, then copy app + tools/ yourself.
 set -eu
 
 PREFIX="${1:-$HOME/.local}"
-VER="0.0.22"
+VER="0.0.30"
 ARCHIVE="blood-$VER-linux-x86_64.tar.gz"
 BASE="https://github.com/anomalyco/blood/releases/download/v$VER"
 ROOT="$(cd "$(dirname "$0")" && pwd)"

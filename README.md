@@ -48,7 +48,7 @@ or raw line-delimited JSON-RPC (`blood-engine serve`). See
 
 ## Building
 
-Requires Blood v0.0.22 and Clang 16+.
+Requires Blood v0.0.30 and Clang 16+.
 
 ```sh
 blood test    # native test suite
