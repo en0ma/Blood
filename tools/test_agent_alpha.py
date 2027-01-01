@@ -24,6 +24,26 @@ def run_engine(args, stdin=""):
 
 
 class ServeTransport(unittest.TestCase):
+    def test_kite_readability_comparison(self):
+        from kite_readability import compare, read
+
+        rows = [dict(object=obj, pixels=10, edge_pairs=8, strong_pairs=6, status="ok")
+                for obj in read("readability.json")["objects"]]
+        weak = [dict(row, strong_pairs=1, status="weak_boundary") for row in rows]
+        missing = [dict(row, pixels=0, edge_pairs=0, strong_pairs=0, status="no_coverage")
+                   for row in rows]
+        result = compare([0, 19, 48], [weak, rows, missing], [rows, rows, missing])
+        self.assertEqual(result["summary"]["original"],
+                         dict(failed_object_frames=12, failed_frames=[0, 48]))
+        self.assertEqual(result["summary"]["darker"],
+                         dict(failed_object_frames=6, failed_frames=[48]))
+        self.assertEqual(result["samples"][0]["original"], 1)
+        self.assertEqual(result["samples"][0]["darker"], 6)
+        with self.assertRaisesRegex(ValueError, "Coverage changed"):
+            compare([0], [weak], [missing])
+        with self.assertRaisesRegex(ValueError, "Unexpected subject"):
+            compare([0], [rows], [rows[::-1]])
+
     def test_render_readability(self):
         import base64
 

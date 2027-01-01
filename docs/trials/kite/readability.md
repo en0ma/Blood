@@ -59,6 +59,41 @@ At 0.02 s all 16 did. Average shutter displacement fell from 19.10 to
 0.95 pixels. The test also checks the weakest pair against actual PPM
 bytes and compares a row-chunked job with a one-shot render.
 
-The measurements describe a single rendered frame. They do not validate
-colour perception, every frame of the performance or any grading applied
-after the render.
+## Check the material through the performance
+
+Run `python3 tools/kite_readability.py` from the repository root after
+`blood build` with Python 3.10 or newer. The script rebuilds the bound
+sculpt from the shipped project and cheek guides in a temporary directory.
+It opens a fresh copy for each material and evaluates animation 0 at 24 fps.
+Both runs use the front camera and lighting above. Each pose uses a full
+512 × 512 render at four samples per pixel. Report-only mode keeps the
+replies small but still shades the image.
+
+Pass frame numbers to narrow the check, for example
+`python3 tools/kite_readability.py 14 19`. To test all 49 samples including
+the loop endpoint, use `python3 tools/kite_readability.py $(seq 0 48)`.
+This costs two renders per frame.
+
+The JSON lists failures by material and frame. Each sample gives the
+original and darker counts of passing pairs for one object. Divide by
+`edge_pairs` for the fraction when a boundary exists. Check the status
+first because a missing or undersized spot can also fail. The comparison
+stops if object order, covered pixel counts or boundary counts differ
+between materials.
+
+### Five sampled poses
+
+| Frame | Pose | Original failing objects | Lowest passing fraction with darker material |
+| ---: | --- | --- | --- |
+| 0 | Start | 20, 22 | 18/22 (object 22) |
+| 14 | Open jaw | 20 | 18/22 (object 22) |
+| 19 | Blink | 20, 22 | 23/32 (object 11) |
+| 32 | Smile | 20, 22 | 14/26 (object 22) |
+| 48 | Loop endpoint | 20, 22 | 18/22 (object 22) |
+
+The original had 9 weak boundaries in 30 object-frame checks. The darker
+candidate had zero. Pixel and boundary counts matched between versions
+for every check. At frame 32, object 22 cleared the required 13 pairs by
+just one pair. Review the surrounding smile frames before approving the
+whole shot. These samples leave 44 frames unchecked and cannot establish
+perceptual quality or predict contrast after external grading.
