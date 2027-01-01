@@ -61,7 +61,7 @@ and is independent of distance. Intersecting media, true volumetric
 absorption and caustics remain open. The planar label and simplified
 logo, shoulder highlights and dark glass edges differ from the reference.
 The reference's 70% annotation is a visual fill target, not a measured
-volume. A timed commercial reveal and independent review are pending.
+volume. Independent review and a finished commercial remain pending.
 
 ## Closer pack shot
 
@@ -72,3 +72,43 @@ per pixel. This version changes the camera, lighting and radial mesh
 resolution together. Use the matched frames above to isolate the engine
 change. The render took 312 seconds while tests shared the machine.
 Noise remains visible on the cap and glass shoulder.
+
+## Two-second camera move · #172
+
+| Original last frame | Revised move |
+| --- | --- |
+| ![Cap and base cropped](cropped.png) | ![Camera push toward the bottle](reveal.gif) |
+
+The camera moves from an elevated three-quarter view to the front.
+The animation keys drive the stored camera in Blood. Each of the 17
+frames is a native 96 × 120 render at 1 sample per pixel. FFmpeg encodes
+the preview at 8 fps. The first and last samples are two seconds apart.
+The glass and cap stay still. The opening frame exposes the edge of the
+table at lower right. This is a framing study, with no fluid motion,
+motion blur or final lighting pass.
+
+The original visibility thresholds passed every frame even with the
+cap and base cut off. The visible fraction uses only pixels inside the
+image. An agent can now set `observe.witnesses` → `sweep.min_margin_px`
+to require clear rows and columns around each isolated silhouette.
+The threshold here is five pixels. Only the camera's final Z key changes.
+
+| End Z | Failed subject-frames out of 34 | Minimum base clearance | Minimum cap clearance |
+| --- | ---: | ---: | ---: |
+| 190 mm | 14 | 0 px | 0 px |
+| 285 mm | 1 | 4 px | 8 px |
+| 300 mm | 0 | 7 px | 10 px |
+
+In the first take the body fails on frames 9–16 and cap on 11–16.
+Each subject's `tightest` reports the earliest minimum, edge and
+margin in pixels, or null if no isolated samples hit. Zero means
+edge contact. It cannot quantify geometry beyond the image. Other
+visibility failures retain priority. Omitting the threshold preserves
+existing pass/fail decisions. Measurements use undistorted pinhole
+pixel centres and exclude lens blur and secondary light paths.
+
+Run `python3 tools/sola_reveal.py` after building to verify all three
+takes without rendering. Add `--frames /tmp/sola` to render the revised
+move. Use `temporal_samples: 1` and `shutter_seconds: 0` to evaluate
+animation at the requested time in `render.image`. With only time and
+animation supplied, the still path returned the same view at both ends.
