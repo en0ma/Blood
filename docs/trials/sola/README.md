@@ -62,3 +62,13 @@ absorption and caustics remain open. The planar label and simplified
 logo, shoulder highlights and dark glass edges differ from the reference.
 The reference's 70% annotation is a visual fill target, not a measured
 volume. A timed commercial reveal and independent review are pending.
+
+## Closer pack shot
+
+![SOLA bottle with a black cap and amber fill](hero.png)
+
+Replay [hero.jsonl](hero.jsonl) for the 216 × 288 frame at four samples
+per pixel. This version changes the camera, lighting and radial mesh
+resolution together. Use the matched frames above to isolate the engine
+change. The render took 312 seconds while tests shared the machine.
+Noise remains visible on the cap and glass shoulder.
