@@ -1,0 +1,3041 @@
+namespace spatial
+
+@derive(Copy)
+struct TraversalEntry {
+    node: u64
+    entry: f64
+}
+
+fn push_visit(mut stack: Vec<TraversalEntry>, mut cursor: u64, entry: TraversalEntry) {
+    if cursor == stack.len() {
+        stack.push(entry)
+    } else {
+        stack[cursor] = entry
+    }
+    cursor += 1
+}
+
+fn GeometryBvh.push_children(g: GeometryBvh, r: Ray, near: f64, distance: f64, node: BvhNode, mut stack: Vec<TraversalEntry>, mut cursor: u64, mut stats: TraversalStats) {
+                    stats.bounds_tests += 2
+                    let left = g.nodes[node.left].bounds.ray_entry(r, near, distance)
+                    let right = g.nodes[node.right].bounds.ray_entry(r, near, distance)
+                    if left is .Some(l) {
+                        if right is .Some(rr) {
+                            if l <= rr {
+                                push_visit(mut stack, mut cursor, TraversalEntry { node: node.right, entry: rr })
+                                push_visit(mut stack, mut cursor, TraversalEntry { node: node.left, entry: l })
+                            } else {
+                                push_visit(mut stack, mut cursor, TraversalEntry { node: node.left, entry: l })
+                                push_visit(mut stack, mut cursor, TraversalEntry { node: node.right, entry: rr })
+                            }
+                        } else {
+                            push_visit(mut stack, mut cursor, TraversalEntry { node: node.left, entry: l })
+                        }
+                    } else if right is .Some(rr) {
+                        push_visit(mut stack, mut cursor, TraversalEntry { node: node.right, entry: rr })
+                    }
+}
+
+// Normalized half surface area avoids overflow for large finite bounds.
+fn split_area(b: Bounds, scale: f64) -> f64 {
+    let size = b.size()
+    let x = size.x / scale
+    let y = size.y / scale
+    let z = size.z / scale
+    x * y + y * z + z * x
+}
+
+// Evaluate seven candidate partitions along the sorted axis.
+// Keep each child at least one eighth of the parent to bound tree depth.
+fn GeometryBvh.choose_split(g: GeometryBvh, start: u64, end: u64, bounds: Bounds) -> u64 {
+    let count = end - start
+    let median = start + count / 2
+    let size = bounds.size()
+    let scale = size.x.max(size.y).max(size.z)
+    if !scale.is_finite() || scale <= 0.0 {
+        return median
+    }
+    let best = median
+    let cost = std.f64.MAX
+    for candidate in 1..8 {
+        let mid = start + count / 8 * candidate + (count % 8) * candidate / 8
+        if mid <= start || mid >= end {
+            continue
+        }
+        let left = g.faces[start].bounds
+        for i in (start + 1)..mid {
+            left = union_bounds(left, g.faces[i].bounds)
+        }
+        let right = g.faces[mid].bounds
+        for i in (mid + 1)..end {
+            right = union_bounds(right, g.faces[i].bounds)
+        }
+        let score = split_area(left, scale) * (mid - start).to_f64() + split_area(right, scale) * (end - mid).to_f64()
+        if score < cost || (score == cost && mid == median) {
+            cost = score
+            best = mid
+        }
+    }
+    best
+}
+
+pub fn Scene.geometry_cache_refits(s: Scene) -> u64 {
+    s.cache_refits
+}
+
+// Validate the entire face mapping before changing any cached geometry.
+fn GeometryBvh.refit(mut g: GeometryBvh, snapshot: GeometrySnapshot, scene: Scene) -> bool {
+    if g.faces.len() != snapshot.faces.len() {
+        return false
+    }
+    for i in 0..snapshot.faces.len() {
+        let f = snapshot.faces[i]
+        if f.object + 1 >= g.offsets.len() {
+            return false
+        }
+        let start = g.offsets[f.object]
+        let end = g.offsets[f.object + 1]
+        if f.face >= end - start {
+            return false
+        }
+        let old = g.faces[g.indices[start + f.face]]
+        if old.object != f.object || old.face != f.face {
+            return false
+        }
+    }
+    g.refit_faces = 0
+    let dirty: Vec<bool> = []
+    for i in 0..g.nodes.len() {
+        dirty.push(false)
+    }
+    let dirty_objects = scene.dirty_lookup()
+    for i in 0..snapshot.faces.len() {
+        let f = snapshot.faces[i]
+        if scene.object_dirty_in(dirty_objects, f.object) {
+            let index = g.indices[g.offsets[f.object] + f.face]
+            g.faces[index] = f
+            g.refit_faces += 1
+            let node = g.leaves[index]
+            while !dirty[node] {
+                dirty[node] = true
+                if node == 0 {
+                    break
+                }
+                node = g.parents[node]
+            }
+        }
+    }
+    g.refit_nodes = 0
+    if g.nodes.len() > 0 {
+        g.refit_branch(0, dirty)
+    }
+    g.revision = snapshot.revision
+    g.geometry_revision = snapshot.geometry_revision
+    true
+}
+
+// Append-only dirty marking (#169): the previous deduplicating scan
+// made bulk placement edits quadratic (10k-clone seek spent ~36 ms
+// mostly scanning the dirty list). Duplicates are tolerated here and
+// collapsed once by dirty_lookup when the cache is prepared, so
+// marking is O(1) and lookup construction is O(objects + edits).
+fn Scene.mark_dirty(mut s: Scene, object: u64) {
+    if s.dirty_objects.len() > 0 && s.dirty_objects[s.dirty_objects.len() - 1] == object {
+        return
+    }
+    s.dirty_objects.push(object)
+    // Compact occasionally so repeated edits without a cache prepare
+    // cannot grow the list (and every checkpoint clone of it) without
+    // bound. Amortized O(1) per mark.
+    if s.dirty_objects.len() > s.objects.len() * 2 + 64 {
+        let lookup = s.dirty_lookup()
+        let compacted: Vec<u64> = []
+        for i in 0..lookup.len() {
+            if lookup[i] {
+                compacted.push(i)
+            }
+        }
+        s.dirty_objects = move compacted
+    }
+}
+
+fn Scene.dirty_lookup(s: Scene) -> Vec<bool> {
+    let lookup: Vec<bool> = []
+    for i in 0..s.objects.len() {
+        lookup.push(false)
+    }
+    for i in 0..s.dirty_objects.len() {
+        let id = s.dirty_objects[i]
+        if id < lookup.len() {
+            lookup[id] = true
+        }
+    }
+    lookup
+}
+
+// An object is dirty when it or any ancestor was marked.
+fn Scene.object_dirty_in(s: Scene, lookup: Vec<bool>, object: u64) -> bool {
+    let cursor: Option<u64> = .Some(object)
+    for depth in 0..s.objects.len() {
+        if cursor is .Some(id) {
+            if id < lookup.len() && lookup[id] {
+                return true
+            }
+            cursor = s.objects[id].parent
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+fn GeometryBvh.index_nodes(mut g: GeometryBvh) {
+    for i in 0..g.nodes.len() {
+        g.parents.push(0)
+    }
+    for i in 0..g.faces.len() {
+        g.leaves.push(0)
+    }
+    for i in 0..g.nodes.len() {
+        let node = g.nodes[i]
+        if node.left == i {
+            for face in node.start..node.end {
+                g.leaves[face] = i
+            }
+        } else {
+            g.parents[node.left] = i
+            g.parents[node.right] = i
+        }
+    }
+}
+
+pub fn Scene.geometry_refit_nodes(s: Scene) -> u64 {
+    if s.cached_bvh is .Some(tree) {
+        return tree.refit_nodes
+    }
+    0
+}
+
+fn GeometryBvh.refit_branch(mut g: GeometryBvh, id: u64, dirty: Vec<bool>) {
+    if !dirty[id] {
+        return
+    }
+    let node = g.nodes[id]
+    let bounds = g.faces[node.start].bounds
+    if node.left == id {
+        for i in node.start..node.end {
+            bounds = union_bounds(bounds, g.faces[i].bounds)
+        }
+    } else {
+        g.refit_branch(node.left, dirty)
+        g.refit_branch(node.right, dirty)
+        bounds = union_bounds(g.nodes[node.left].bounds, g.nodes[node.right].bounds)
+    }
+    g.nodes[id] = BvhNode { bounds: bounds, start: node.start, end: node.end, left: node.left, right: node.right }
+    g.refit_nodes += 1
+}
+
+pub fn Scene.geometry_refit_faces(s: Scene) -> u64 {
+    if s.cached_bvh is .Some(tree) {
+        return tree.refit_faces
+    }
+    0
+}
+
+fn GeometryBvh.quality_cost(g: GeometryBvh) -> f64 {
+    if g.nodes.len() == 0 {
+        return 0.0
+    }
+    let size = g.nodes[0].bounds.size()
+    let scale = size.x.max(size.y).max(size.z)
+    if !scale.is_finite() || scale <= 0.0 {
+        return 0.0
+    }
+    let root = split_area(g.nodes[0].bounds, scale)
+    if root <= 0.0 {
+        return 0.0
+    }
+    let cost = 0.0
+    for i in 0..g.nodes.len() {
+        let node = g.nodes[i]
+        let weight = if node.left == i { (node.end - node.start).to_f64() } else { 1.0 }
+        cost += split_area(node.bounds, scale) / root * weight
+    }
+    cost
+}
+
+fn GeometryBvh.quality_ratio(g: GeometryBvh) -> f64 {
+    if g.baseline_cost <= 0.0 {
+        return 1.0
+    }
+    g.quality_cost() / g.baseline_cost
+}
+
+pub fn Scene.geometry_quality_ratio(s: Scene) -> f64 {
+    if s.cached_bvh is .Some(tree) {
+        return tree.quality_ratio()
+    }
+    1.0
+}
+
+pub struct ObjectAcceleration {
+    pub mesh_revision: u64
+    pub object: u64
+    pub geometry_revision: u64
+    priv tree: GeometryBvh
+}
+
+pub fn Scene.object_acceleration(s: Scene, object: u64) -> Option<ObjectAcceleration> {
+    if object >= s.object_count() || !s.evaluation_valid(object) {
+        return .None
+    }
+    let faces: Vec<EvaluatedFace> = []
+    for face in 0..s.evaluated_face_count(object) {
+        if s.evaluated_triangle(object, face) is .Some(t) {
+            faces.push(EvaluatedFace { object: 0, face: face, triangle: t, bounds: t.bounds(), normals: .None })
+        } else {
+            return .None
+        }
+    }
+    let snapshot = GeometrySnapshot { revision: s.revision(), geometry_revision: s.geometry_revision(), faces: move faces }
+    .Some(ObjectAcceleration { mesh_revision: s.objects[s.geometry_owner(object)].mesh_revision, object: object, geometry_revision: s.geometry_revision(), tree: snapshot.bvh() })
+}
+
+pub fn ObjectAcceleration.trace(a: ObjectAcceleration, pose: Transform, ray: Ray, near: f64, far: f64) -> Option<SceneHit> {
+    if pose.inverse() is .Some(inv) {
+        return a.trace_with_inverse(inv, ray, near, far)
+    }
+    .None
+}
+
+fn ObjectAcceleration.trace_with_inverse(a: ObjectAcceleration, inv: Transform, ray: Ray, near: f64, far: f64) -> Option<SceneHit> {
+    if !near.is_finite() || !far.is_finite() || near < 0.0 || far <= near {
+        return .None
+    }
+    if ray.direction.unit() is .Some(direction) {
+        let local = inv.vector(direction)
+        let scale = local.dot(local).sqrt()
+        if scale.is_finite() && scale > 0.0 {
+            // Saturate instead of overflowing: unbounded rays
+            // (far = f64.MAX, e.g. reflection traces) against
+            // downscaled placements would otherwise produce an
+            // infinite local far limit, which the BLAS trace
+            // rejects and the hit is lost entirely.
+            let local_near = if near >= std.f64.MAX / scale { std.f64.MAX } else { near * scale }
+            let local_far = if far >= std.f64.MAX / scale { std.f64.MAX } else { far * scale }
+            if a.tree.trace(Ray { origin: inv.point(ray.origin), direction: local }, local_near, local_far) is .Some(h) {
+                let distance = h.hit.t / scale
+                return .Some(SceneHit { object: a.object, face: h.face, hit: Hit { t: distance, u: h.hit.u, v: h.hit.v, point: ray.origin.add(direction.scale(distance)) } })
+            }
+        }
+    }
+    .None
+}
+
+pub fn ObjectAcceleration.world_bounds(a: ObjectAcceleration, pose: Transform) -> Option<Bounds> {
+    if a.tree.nodes.len() == 0 {
+        return .None
+    }
+    let b = a.tree.nodes[0].bounds
+    let p = pose.point(b.min)
+    let bounds = Bounds { min: p, max: p }
+    for i in 0..8 {
+        let x = if i % 2 == 0 { b.min.x } else { b.max.x }
+        let y = if i / 2 % 2 == 0 { b.min.y } else { b.max.y }
+        let z = if i / 4 == 0 { b.min.z } else { b.max.z }
+        let q = pose.point(Vec3 { x: x, y: y, z: z })
+        if !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() {
+            return .None
+        }
+        bounds = union_bounds(bounds, Bounds { min: q, max: q })
+    }
+    .Some(bounds)
+}
+
+struct ObjectPlacement {
+    priv object: u64
+    priv acceleration: u64
+    priv pose: Transform
+    // Cached pose inverse: recomputing it per ray per candidate
+    // placement dominated TLAS traversal cost at instance scale.
+    priv inverse: Transform
+    priv bounds: Bounds
+}
+
+pub struct SceneAcceleration {
+    pub geometry_revision: u64
+    priv baseline_cost: f64
+    priv parents: Vec<u64>
+    priv leaves: Vec<u64>
+    priv refit_nodes: u64
+    priv refit_objects: u64
+    priv accelerations: Vec<ObjectAcceleration>
+    priv placements: Vec<ObjectPlacement>
+    priv order: Vec<u64>
+    priv nodes: Vec<BvhNode>
+}
+
+pub fn Scene.object_hierarchy(s: Scene) -> Option<SceneAcceleration> {
+    let placements: Vec<ObjectPlacement> = []
+    let accelerations: Vec<ObjectAcceleration> = []
+    let slots: Vec<u64> = []
+    for i in 0..s.object_count() { slots.push(s.object_count()) }
+    for id in 0..s.object_count() {
+        if s.visible(id) {
+            let owner = s.geometry_owner(id)
+            if slots[owner] == s.object_count() {
+                if s.object_acceleration(owner) is .Some(source) {
+                    slots[owner] = accelerations.len()
+                    accelerations.push(source.clone())
+                } else { return .None }
+            }
+            let slot = slots[owner]
+            let a = accelerations[slot]
+                if s.world(id) is .Some(pose) {
+                    if pose.inverse() is .Some(inverse) {
+                        if a.world_bounds(pose) is .Some(bounds) {
+                            placements.push(ObjectPlacement { object: id, acceleration: slot, pose: pose, inverse: inverse, bounds: bounds })
+                        } else {
+                            if s.evaluated_face_count(id) > 0 {
+                                return .None
+                            }
+                        }
+                    } else {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+        }
+    }
+    let tree = SceneAcceleration { geometry_revision: s.geometry_revision(), accelerations: move accelerations, placements: move placements, order: [], nodes: [], baseline_cost: 0.0, parents: [], leaves: [], refit_nodes: 0, refit_objects: 0 }
+    for i in 0..tree.placements.len() {
+        tree.order.push(i)
+    }
+    if tree.order.len() > 0 {
+        tree.build_node(0, tree.order.len())
+        tree.index_placements()
+        tree.baseline_cost = tree.quality_cost()
+    }
+    .Some(move tree)
+}
+
+@derive(Copy)
+pub struct ObjectTraversalStats {
+    pub bounds_tests: u64
+    pub object_tests: u64
+    pub local_queries: u64
+}
+
+pub struct ObjectTraceReport {
+    pub hit: Option<SceneHit>
+    pub stats: ObjectTraversalStats
+}
+
+pub fn SceneAcceleration.trace(a: SceneAcceleration, ray: Ray, near: f64, far: f64) -> Option<SceneHit> {
+    a.trace_measured(ray, near, far).hit
+}
+
+pub fn SceneAcceleration.trace_measured(a: SceneAcceleration, ray: Ray, near: f64, far: f64) -> ObjectTraceReport {
+    let stats = ObjectTraversalStats { bounds_tests: 0, object_tests: 0, local_queries: 0 }
+    if a.nodes.len() == 0 || !near.is_finite() || !far.is_finite() || near < 0.0 || far <= near {
+        return ObjectTraceReport { hit: .None, stats: stats }
+    }
+    if ray.direction.unit() is .Some(direction) {
+        let normalized = Ray { origin: ray.origin, direction: direction }
+        let best: Option<SceneHit> = .None
+        let distance = far
+        a.trace_node(0, normalized, near, far, mut distance, mut best, mut stats)
+        return ObjectTraceReport { hit: best, stats: stats }
+    }
+    ObjectTraceReport { hit: .None, stats: stats }
+}
+
+fn SceneAcceleration.center(a: SceneAcceleration, index: u64, axis: u64) -> f64 {
+    let b = a.placements[index].bounds
+    if axis == 0 { return b.min.x * 0.5 + b.max.x * 0.5 }
+    if axis == 1 { return b.min.y * 0.5 + b.max.y * 0.5 }
+    b.min.z * 0.5 + b.max.z * 0.5
+}
+
+fn SceneAcceleration.build_node(mut a: SceneAcceleration, start: u64, end: u64) -> u64 {
+    let bounds = a.placements[a.order[start]].bounds
+    for i in start..end {
+        bounds = union_bounds(bounds, a.placements[a.order[i]].bounds)
+    }
+    let id = a.nodes.len()
+    a.nodes.push(BvhNode { bounds: bounds, start: start, end: end, left: id, right: id })
+    if end - start > 4 {
+        let size = bounds.size()
+        let axis: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+        a.sort_objects(start, end, axis)
+        let mid = start + (end - start) / 2
+        let left = a.build_node(start, mid)
+        let right = a.build_node(mid, end)
+        a.nodes[id] = BvhNode { bounds: bounds, start: start, end: end, left: left, right: right }
+    }
+    id
+}
+
+fn SceneAcceleration.trace_node(a: SceneAcceleration, id: u64, ray: Ray, near: f64, far: f64, mut distance: f64, mut best: Option<SceneHit>, mut stats: ObjectTraversalStats) {
+    stats.bounds_tests += 1
+    let node = a.nodes[id]
+    if !node.bounds.intersects_ray(ray, near, distance) { return }
+    if node.left == id {
+        for i in node.start..node.end {
+            stats.object_tests += 1
+            let p = a.placements[a.order[i]]
+            if p.bounds.intersects_ray(ray, near, distance) {
+                stats.local_queries += 1
+                if a.accelerations[p.acceleration].trace_with_inverse(p.inverse, ray, near, far) is .Some(hit) {
+                    let h = hit
+                    h.object = p.object
+                    let replace = h.hit.t < distance
+                    if h.hit.t == distance {
+                        if best is .Some(old) {
+                            replace = h.object < old.object || (h.object == old.object && h.face < old.face)
+                        }
+                    }
+                    if replace {
+                        distance = h.hit.t
+                        best = .Some(h)
+                    }
+                }
+            }
+        }
+    } else {
+        let first = node.left
+        let second = node.right
+        stats.bounds_tests += 1
+        if a.nodes[node.right].bounds.ray_entry(ray, near, distance) is .Some(r) {
+            stats.bounds_tests += 1
+            if a.nodes[node.left].bounds.ray_entry(ray, near, distance) is .Some(l) {
+                if r < l {
+                    first = node.right
+                    second = node.left
+                }
+            } else {
+                first = node.right
+                second = node.left
+            }
+        }
+        a.trace_node(first, ray, near, far, mut distance, mut best, mut stats)
+        a.trace_node(second, ray, near, far, mut distance, mut best, mut stats)
+    }
+}
+
+pub fn SceneAcceleration.node_count(a: SceneAcceleration) -> u64 {
+    a.nodes.len()
+}
+
+
+fn SceneAcceleration.object_before(a: SceneAcceleration, left: u64, right: u64, axis: u64) -> bool {
+    let l = a.center(left, axis)
+    let r = a.center(right, axis)
+    l < r || (l == r && left < right)
+}
+
+fn SceneAcceleration.sift_objects(mut a: SceneAcceleration, start: u64, count: u64, root: u64, axis: u64) {
+    let r = root
+    while r < count / 2 {
+        let child = r * 2 + 1
+        if child + 1 < count {
+            if a.object_before(a.order[start + child], a.order[start + child + 1], axis) {
+                child += 1
+            }
+        }
+        if !a.object_before(a.order[start + r], a.order[start + child], axis) {
+            break
+        }
+        let tmp = a.order[start + r]
+        a.order[start + r] = a.order[start + child]
+        a.order[start + child] = tmp
+        r = child
+    }
+}
+
+fn SceneAcceleration.sort_objects(mut a: SceneAcceleration, start: u64, end: u64, axis: u64) {
+    let count = end - start
+    let root = count / 2
+    while root > 0 {
+        root -= 1
+        a.sift_objects(start, count, root, axis)
+    }
+    let remaining = count
+    while remaining > 1 {
+        remaining -= 1
+        let tmp = a.order[start]
+        a.order[start] = a.order[start + remaining]
+        a.order[start + remaining] = tmp
+        a.sift_objects(start, remaining, 0, axis)
+    }
+}
+
+pub fn Scene.mesh_revision(s: Scene, object: u64) -> Option<u64> {
+    let object = s.geometry_owner(object)
+    if object < s.objects.len() {
+        return .Some(s.objects[object].mesh_revision)
+    }
+    .None
+}
+
+pub fn Scene.placement_revision(s: Scene) -> u64 {
+    s.placement_revision
+}
+
+pub fn ObjectAcceleration.mesh_current(a: ObjectAcceleration, s: Scene) -> bool {
+    if s.mesh_revision(a.object) is .Some(revision) {
+        return revision == a.mesh_revision
+    }
+    false
+}
+
+pub fn Scene.object_hierarchy_cached(mut s: Scene) -> Option<SceneAcceleration> {
+    let placements: Vec<ObjectPlacement> = []
+    let accelerations: Vec<ObjectAcceleration> = []
+    let slots: Vec<u64> = []
+    for i in 0..s.object_count() { slots.push(s.object_count()) }
+    for id in 0..s.object_count() {
+        if s.visible(id) {
+            let owner = s.geometry_owner(id)
+            if slots[owner] == s.object_count() {
+                if !s.prepare_object_acceleration(owner) { return .None }
+                if s.objects[owner].local_cache is .Some(source) {
+                    slots[owner] = accelerations.len()
+                    accelerations.push(source.clone())
+                } else { return .None }
+            }
+            let slot = slots[owner]
+            let a = accelerations[slot]
+                if s.world(id) is .Some(pose) {
+                    if pose.inverse() is .Some(inverse) {
+                        if a.world_bounds(pose) is .Some(bounds) {
+                            placements.push(ObjectPlacement { object: id, acceleration: slot, pose: pose, inverse: inverse, bounds: bounds })
+                        } else {
+                            if s.evaluated_face_count(id) > 0 {
+                                return .None
+                            }
+                        }
+                    } else {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+        }
+    }
+    let tree = SceneAcceleration { geometry_revision: s.geometry_revision(), accelerations: move accelerations, placements: move placements, order: [], nodes: [], baseline_cost: 0.0, parents: [], leaves: [], refit_nodes: 0, refit_objects: 0 }
+    for i in 0..tree.placements.len() {
+        tree.order.push(i)
+    }
+    if tree.order.len() > 0 {
+        tree.build_node(0, tree.order.len())
+        tree.index_placements()
+        tree.baseline_cost = tree.quality_cost()
+    }
+    .Some(move tree)
+}
+
+pub fn Scene.prepare_object_acceleration(mut s: Scene, id: u64) -> bool {
+    if id >= s.objects.len() {
+        return false
+    }
+    if s.objects[id].local_cache is .Some(a) {
+        if a.mesh_current(s) {
+            return true
+        }
+    }
+    let owner = s.geometry_owner(id)
+    if owner != id {
+        if !s.prepare_object_acceleration(owner) { return false }
+        if s.objects[owner].local_cache is .Some(source) {
+            let instance = source.clone()
+            instance.object = id
+            s.objects[id].local_cache = .Some(move instance)
+            return true
+        }
+        return false
+    }
+    if !s.prepare_displacement(id) { return false }
+    if s.objects[id].displacement.is_some() {
+        if s.objects[id].local_cache is .Some(old) {
+            let updated = old.clone()
+            if updated.refit_displacement(s, id) {
+                s.objects[id].local_cache = .Some(move updated)
+                s.objects[id].dirty_base = .None
+                s.objects[id].dirty_vertices = []
+                return true
+            }
+        }
+    }
+    if s.object_acceleration(id) is .Some(a) {
+        s.objects[id].local_cache = .Some(a.clone())
+        s.blas_builds += 1
+        s.objects[id].dirty_base = .None
+        s.objects[id].dirty_vertices = []
+        return true
+    }
+    false
+}
+
+pub fn Scene.object_cache_builds(s: Scene) -> u64 {
+    s.blas_builds
+}
+
+pub fn Scene.prepare_object_hierarchy(mut s: Scene) -> bool {
+    if s.cached_tlas is .Some(tree) {
+        if tree.geometry_revision == s.geometry_revision {
+            return true
+        }
+    }
+    if s.cached_tlas is .Some(old) {
+        let updated = old.clone()
+        if s.refresh_displacement_accelerations(mut updated) && updated.refit_placements(s) && updated.quality_ratio() <= 2.0 {
+            s.cached_tlas = .Some(move updated)
+            s.tlas_refits += 1
+            return true
+        }
+    }
+    if s.object_hierarchy_cached() is .Some(tree) {
+        s.cached_tlas = .Some(tree.clone())
+        s.tlas_builds += 1
+        return true
+    }
+    false
+}
+
+/// The prepared cached TLAS, for render paths that prepare once and
+/// refit across frames. Only meaningful immediately after a
+/// successful prepare_object_hierarchy on this scene value: the
+/// returned tree is a snapshot of that preparation, and any later
+/// geometry/placement edit requires preparing again (the geometry
+/// revision check inside prepare is what makes reuse sound).
+pub fn Scene.cached_hierarchy(s: Scene) -> Option<SceneAcceleration> {
+    if s.cached_tlas is .Some(tree) {
+        return .Some(tree.clone())
+    }
+    .None
+}
+
+pub fn Scene.trace_objects_cached(mut s: Scene, ray: Ray, near: f64, far: f64) -> Option<SceneHit> {
+    if !s.prepare_object_hierarchy() {
+        return .None
+    }
+    if s.cached_tlas is .Some(tree) {
+        return tree.trace(ray, near, far)
+    }
+    .None
+}
+
+pub fn Scene.object_hierarchy_builds(s: Scene) -> u64 {
+    s.tlas_builds
+}
+
+fn SceneAcceleration.refit_placements(mut a: SceneAcceleration, s: Scene) -> bool {
+    let index: u64 = 0
+    let dirty: Vec<bool> = []
+    for i in 0..a.nodes.len() {
+        dirty.push(false)
+    }
+    a.refit_nodes = 0
+    a.refit_objects = 0
+    for id in 0..s.object_count() {
+        if !s.visible(id) { continue }
+        if index >= a.placements.len() { return false }
+        if a.placements[index].object != id { return false }
+        if !a.accelerations[a.placements[index].acceleration].mesh_current(s) { return false }
+        if s.world(id) is .Some(pose) {
+            let old = a.placements[index].pose
+            if !same_placement(old, pose) {
+                if pose.inverse() is .Some(inverse) {
+                    a.placements[index].inverse = inverse
+                } else { return false }
+                if a.accelerations[a.placements[index].acceleration].world_bounds(pose) is .Some(bounds) {
+                    a.placements[index].pose = pose
+                    a.placements[index].bounds = bounds
+                    a.refit_objects += 1
+                    let node = a.leaves[index]
+                    while !dirty[node] {
+                        dirty[node] = true
+                        if node == 0 { break }
+                        node = a.parents[node]
+                    }
+                } else { return false }
+            }
+        } else { return false }
+        index += 1
+    }
+    if index != a.placements.len() { return false }
+    if a.nodes.len() > 0 {
+        a.refit_object_branch(0, dirty)
+    }
+    a.geometry_revision = s.geometry_revision()
+    true
+}
+
+pub fn Scene.object_hierarchy_refits(s: Scene) -> u64 {
+    s.tlas_refits
+}
+
+fn same_placement_vector(a: Vec3, b: Vec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+fn same_placement(a: Transform, b: Transform) -> bool {
+    same_placement_vector(a.x, b.x) && same_placement_vector(a.y, b.y) && same_placement_vector(a.z, b.z) && same_placement_vector(a.origin, b.origin)
+}
+
+fn SceneAcceleration.index_placements(mut a: SceneAcceleration) {
+    for i in 0..a.nodes.len() { a.parents.push(0) }
+    for i in 0..a.placements.len() { a.leaves.push(0) }
+    for i in 0..a.nodes.len() {
+        let node = a.nodes[i]
+        if node.left == i {
+            for j in node.start..node.end {
+                a.leaves[a.order[j]] = i
+            }
+        } else {
+            a.parents[node.left] = i
+            a.parents[node.right] = i
+        }
+    }
+}
+
+fn SceneAcceleration.refit_object_branch(mut a: SceneAcceleration, id: u64, dirty: Vec<bool>) {
+    if !dirty[id] { return }
+    let node = a.nodes[id]
+    let bounds = node.bounds
+    if node.left == id {
+        bounds = a.placements[a.order[node.start]].bounds
+        for i in node.start..node.end {
+            bounds = union_bounds(bounds, a.placements[a.order[i]].bounds)
+        }
+    } else {
+        a.refit_object_branch(node.left, dirty)
+        a.refit_object_branch(node.right, dirty)
+        bounds = union_bounds(a.nodes[node.left].bounds, a.nodes[node.right].bounds)
+    }
+    a.nodes[id] = BvhNode { bounds: bounds, start: node.start, end: node.end, left: node.left, right: node.right }
+    a.refit_nodes += 1
+}
+
+pub fn Scene.object_hierarchy_refit_nodes(s: Scene) -> u64 {
+    if s.cached_tlas is .Some(a) { return a.refit_nodes }
+    0
+}
+
+pub fn Scene.object_hierarchy_refit_objects(s: Scene) -> u64 {
+    if s.cached_tlas is .Some(a) { return a.refit_objects }
+    0
+}
+
+fn SceneAcceleration.quality_cost(g: SceneAcceleration) -> f64 {
+    if g.nodes.len() == 0 {
+        return 0.0
+    }
+    let size = g.nodes[0].bounds.size()
+    let scale = size.x.max(size.y).max(size.z)
+    if !scale.is_finite() || scale <= 0.0 {
+        return 0.0
+    }
+    let root = split_area(g.nodes[0].bounds, scale)
+    if root <= 0.0 {
+        return 0.0
+    }
+    let cost = 0.0
+    for i in 0..g.nodes.len() {
+        let node = g.nodes[i]
+        let weight = if node.left == i { (node.end - node.start).to_f64() } else { 1.0 }
+        cost += split_area(node.bounds, scale) / root * weight
+    }
+    cost
+}
+
+fn SceneAcceleration.quality_ratio(g: SceneAcceleration) -> f64 {
+    if g.baseline_cost <= 0.0 {
+        return 1.0
+    }
+    g.quality_cost() / g.baseline_cost
+}
+
+pub fn Scene.object_hierarchy_quality_ratio(s: Scene) -> f64 {
+    if s.cached_tlas is .Some(tree) {
+        return tree.quality_ratio()
+    }
+    1.0
+}
+
+fn Scene.geometry_owner(s: Scene, object: u64) -> u64 {
+    if object < s.objects.len() {
+        if s.objects[object].source is .Some(source) { return source }
+    }
+    object
+}
+
+pub fn Scene.instance_source(s: Scene, object: u64) -> Option<u64> {
+    if object < s.objects.len() { return s.objects[object].source }
+    .None
+}
+
+pub fn Scene.add_instance(mut s: Scene, expected: u64, source: u64, local: Transform, parent: Option<u64>) -> Option<u64> {
+    if expected != s.revision || source >= s.object_count() { return .None }
+    let owner = s.geometry_owner(source)
+    let mesh = Mesh.new()
+    if s.add(move mesh, local, parent) is .Some(id) {
+        s.objects[id].source = .Some(owner)
+        s.objects[id].material = s.objects[source].material
+        s.objects[id].smooth = s.objects[source].smooth
+        s.objects[id].smooth_angle = s.objects[source].smooth_angle
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn SceneAcceleration.acceleration_count(a: SceneAcceleration) -> u64 {
+    a.accelerations.len()
+}
+
+pub fn Scene.detach_instance(mut s: Scene, expected: u64, object: u64) -> bool {
+    if expected != s.revision || object >= s.object_count() { return false }
+    let owner = s.geometry_owner(object)
+    if owner == object { return false }
+    let mesh = s.objects[owner].mesh.clone()
+    let generated = s.objects[owner].generated.clone()
+    let modifiers = s.objects[owner].modifiers.clone()
+    let fields = s.objects[owner].fields.clone()
+    let modes = s.objects[owner].modes.clone()
+    let subdivision = s.objects[owner].subdivision
+    s.objects[object].mesh = move mesh
+    s.objects[object].generated = move generated
+    s.objects[object].modifiers = move modifiers
+    s.objects[object].fields = move fields
+    s.objects[object].modes = move modes
+    s.objects[object].subdivision = subdivision
+    let uv = s.objects[owner].uv.clone()
+    let valid_uv = s.objects[owner].uv_revision == s.objects[owner].mesh_revision
+    s.objects[object].displacement = s.objects[owner].displacement
+    s.objects[object].base_uv = s.objects[owner].base_uv.clone()
+    s.objects[object].topology_revision += 1
+    s.objects[object].displacement_cache = .None
+    s.objects[object].dirty_base = .None
+    s.objects[object].dirty_vertices = []
+    s.objects[object].selections = []
+    s.objects[object].source = .None
+    s.objects[object].mesh_revision = s.objects[owner].mesh_revision + 1
+    if valid_uv {
+        s.objects[object].uv = move uv
+        s.objects[object].uv_revision = s.objects[object].mesh_revision
+    }
+    s.objects[object].local_cache = .None
+    s.cached_tlas = .None
+    s.cached_bvh = .None
+    s.dirty_objects = []
+    s.revision += 1
+    s.geometry_revision += 1
+    true
+}
+
+pub fn SceneAcceleration.occluded(a: SceneAcceleration, ray: Ray, near: f64, far: f64) -> bool {
+    if a.nodes.len() == 0 || !near.is_finite() || !far.is_finite() || near >= far { return false }
+    return a.occluded_branch(0, ray, near, far)
+}
+
+fn SceneAcceleration.occluded_branch(a: SceneAcceleration, id: u64, ray: Ray, near: f64, far: f64) -> bool {
+    let node = a.nodes[id]
+    if !node.bounds.intersects_ray(ray, near, far) { return false }
+    if node.left != id {
+        return a.occluded_branch(node.left, ray, near, far) || a.occluded_branch(node.right, ray, near, far)
+    }
+    for i in node.start..node.end {
+        let p = a.placements[a.order[i]]
+        if p.bounds.intersects_ray(ray, near, far) {
+            // The local direction is deliberately unnormalized:
+            // intersection parameters then stay in world-ray
+            // units, so near/far pass through unchanged.
+            if a.accelerations[p.acceleration].tree.occluded(Ray { origin: p.inverse.point(ray.origin), direction: p.inverse.vector(ray.direction) }, near, far) { return true }
+        }
+    }
+    false
+}
+
+/// Alpha-aware any-hit occlusion through the TLAS (Q1): same
+/// traversal as occluded, but BLAS candidates only block where
+/// the placed object's cutout mask is visible.
+pub fn SceneAcceleration.occluded_alpha(a: SceneAcceleration, s: Scene, ray: Ray, near: f64, far: f64) -> bool {
+    if a.nodes.len() == 0 || !near.is_finite() || !far.is_finite() || near >= far { return false }
+    return a.occluded_alpha_branch(s, 0, ray, near, far)
+}
+
+fn SceneAcceleration.occluded_alpha_branch(a: SceneAcceleration, s: Scene, id: u64, ray: Ray, near: f64, far: f64) -> bool {
+    let node = a.nodes[id]
+    if !node.bounds.intersects_ray(ray, near, far) { return false }
+    if node.left != id {
+        return a.occluded_alpha_branch(s, node.left, ray, near, far) || a.occluded_alpha_branch(s, node.right, ray, near, far)
+    }
+    for i in node.start..node.end {
+        let p = a.placements[a.order[i]]
+        if p.bounds.intersects_ray(ray, near, far) {
+            if a.accelerations[p.acceleration].tree.occluded_alpha(s, p.object, Ray { origin: p.inverse.point(ray.origin), direction: p.inverse.vector(ray.direction) }, near, far) { return true }
+        }
+    }
+    false
+}
+
+pub fn SceneAcceleration.camera_pick(a: SceneAcceleration, c: Camera, pose: Transform, u: f64, v: f64) -> Option<SceneHit> {
+    a.camera_pick_measured(c, pose, u, v).hit
+}
+
+pub fn SceneAcceleration.camera_pick_measured(a: SceneAcceleration, c: Camera, pose: Transform, u: f64, v: f64) -> ObjectTraceReport {
+    if c.ray(u, v) is .Some(ray) {
+        let direction = pose.vector(ray.direction)
+        let scale = direction.dot(direction).sqrt()
+        if scale.is_finite() && scale > 0.0 {
+            let report = a.trace_measured(Ray { origin: pose.origin, direction: direction }, c.near * scale, c.far * scale)
+            if report.hit is .Some(h) {
+                return ObjectTraceReport { hit: .Some(SceneHit { object: h.object, face: h.face, hit: Hit { t: h.hit.t / scale, u: h.hit.u, v: h.hit.v, point: h.hit.point } }), stats: report.stats }
+            }
+            return report
+        }
+    }
+    ObjectTraceReport { hit: .None, stats: ObjectTraversalStats { bounds_tests: 0, object_tests: 0, local_queries: 0 } }
+}
+
+pub fn Scene.instance_normals(s: Scene, object: u64, face: u64) -> Option<FaceNormals> {
+    if s.world_triangle(object, face) is .Some(t) {
+        if t.normal().unit() is .Some(g) {
+            if !s.smooth_shading(object) { return .Some(FaceNormals { geometric: g, a: g, b: g, c: g }) }
+            if s.generator_face(object, face) is .Some(f) {
+                if s.corner_normal(object, face, f.a) is .Some(a) {
+                    if s.corner_normal(object, face, f.b) is .Some(b) {
+                        if s.corner_normal(object, face, f.c) is .Some(c) {
+                            return .Some(FaceNormals { geometric: g, a: a, b: b, c: c })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Scene.set_transmission(mut s: Scene, expected: u64, material: u64, value: Option<Transmission>) -> bool {
+    if expected != s.revision || material >= s.materials.len() { return false }
+    if value is .Some(t) {
+        if !t.valid() { return false }
+    }
+    s.transmissions[material] = value
+    s.revision += 1
+    true
+}
+
+pub fn Scene.transmission(s: Scene, material: u64) -> Option<Transmission> {
+    if material < s.transmissions.len() { return s.transmissions[material] }
+    .None
+}
+
+/// Authored alpha-cutout record for one material (P3 spray
+/// cards). Revision-guarded, validated, atomic; .None clears.
+pub fn Scene.set_alpha_cutout(mut s: Scene, expected: u64,
+    material: u64, value: Option<AlphaCutout>) -> bool {
+    if expected != s.revision || material >= s.materials.len() {
+        return false
+    }
+    if value is .Some(c) {
+        if !c.valid() { return false }
+    }
+    while s.alpha_cutouts.len() <= material {
+        s.alpha_cutouts.push(.None)
+    }
+    s.alpha_cutouts[material] = value
+    s.revision += 1
+    true
+}
+
+pub fn Scene.alpha_cutout(s: Scene, material: u64)
+    -> Option<AlphaCutout> {
+    if material < s.alpha_cutouts.len() {
+        return s.alpha_cutouts[material]
+    }
+    .None
+}
+
+/// Is a hit on this face visible under its material's alpha
+/// cutout? No cutout, or no assigned UVs, means opaque --
+/// a cutout record alone never deletes untextured geometry.
+pub fn Scene.alpha_visible(s: Scene, object: u64, face: u64,
+    u: f64, v: f64) -> bool {
+    if s.face_material_id(object, face) is .Some(id) {
+        if s.alpha_cutout(id) is .Some(cutout) {
+            if s.face_uv(object, face) is .Some(uv) {
+                if uv.interpolate(u, v) is .Some(coord) {
+                    return cutout.mask(coord) >= cutout.threshold
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Alpha-aware trace: nearest hit that survives its
+/// material's cutout, advancing past discarded card hits
+/// (bounded, so stacked sprays terminate). With no tree this
+/// is the brute-force trace, which is itself alpha-aware.
+pub fn Scene.trace_alpha(s: Scene,
+    tree: Option<SceneAcceleration>, ray: Ray, near: f64,
+    far: f64) -> Option<SceneHit> {
+    if tree is .None {
+        return s.trace_ray(ray, near, far)
+    }
+    if tree is .Some(accel) {
+        let start = near
+        for _pass in 0..64 {
+            if start >= far { return .None }
+            if accel.trace(ray, start, far) is .Some(hit) {
+                if s.alpha_visible(hit.object, hit.face,
+                    hit.hit.u, hit.hit.v) {
+                    return .Some(hit)
+                }
+                start = hit.hit.t + 0.000001
+                continue
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// True when any material carries an alpha-cutout record.
+pub fn Scene.has_alpha_cutouts(s: Scene) -> bool {
+    for i in 0..s.alpha_cutouts.len() {
+        if s.alpha_cutouts[i].is_some() { return true }
+    }
+    false
+}
+
+/// Alpha-aware occlusion for shadow/environment rays: a spray
+/// card only blocks where its mask is visible. Q1 any-hit:
+/// accelerated traversal early-exits on the first visible
+/// blocker instead of tracing the nearest hit and advancing
+/// past discarded cards (trace_alpha, up to 64 retraces).
+/// Brute-force fallback is Scene.blocked, already alpha-aware
+/// any-hit. Boolean result is identical to the old definition.
+pub fn Scene.occluded_alpha(s: Scene,
+    tree: Option<SceneAcceleration>, ray: Ray, near: f64,
+    far: f64) -> bool {
+    if tree is .Some(accel) {
+        // No cutouts: nearest-hit trace is equivalent and
+        // avoids per-face alpha checks in any-hit traversal.
+        if !s.has_alpha_cutouts() {
+            return s.trace_alpha(tree, ray, near, far).is_some()
+        }
+        return accel.occluded_alpha(s, ray, near, far)
+    }
+    s.blocked(ray, near, far)
+}
+
+/// Bulk UV assignment for card geometry (spray/grass cards
+/// carry thousands of faces; per-face set_uv would be a
+/// revision per face). Revision-guarded and atomic: length
+/// must match evaluated face count exactly.
+pub fn Scene.set_uvs(mut s: Scene, expected: u64, object: u64,
+    values: Vec<FaceUv>) -> bool {
+    if expected != s.revision || object >= s.object_count()
+        || s.geometry_owner(object) != object { return false }
+    if values.len() != s.evaluated_face_count(object) {
+        return false
+    }
+    for i in 0..values.len() {
+        if !values[i].valid() { return false }
+    }
+    let stored: Vec<FaceUv> = []
+    for i in 0..values.len() {
+        let f = values[i]
+        f.assigned = true
+        stored.push(f)
+    }
+    s.objects[object].uv = move stored
+    s.objects[object].uv_revision = s.objects[object].mesh_revision
+    s.revision += 1
+    true
+}
+
+pub fn Scene.set_uv(mut s: Scene, expected: u64, object: u64, face: u64, uv: FaceUv) -> bool {
+    if expected != s.revision || object >= s.object_count() || s.geometry_owner(object) != object || face >= s.evaluated_face_count(object) || !uv.valid() { return false }
+    if s.objects[object].uv_revision != s.objects[object].mesh_revision {
+        s.objects[object].uv = []
+    }
+    while s.objects[object].uv.len() <= face {
+        s.objects[object].uv.push(FaceUv { a: Uv { u: 0.0, v: 0.0 }, b: Uv { u: 0.0, v: 0.0 }, c: Uv { u: 0.0, v: 0.0 }, assigned: false })
+    }
+    let value = uv
+    value.assigned = true
+    s.objects[object].uv[face] = value
+    s.objects[object].uv_revision = s.objects[object].mesh_revision
+    if s.objects[object].displacement.is_some() {
+        if s.generator_face(object, face) is .Some(f) {
+            s.record_vertex_edits(object, [f.a, f.b, f.c])
+            s.advance_positions_local(object)
+            s.geometry_revision += 1
+            s.cached_bvh = .None
+            s.dirty_objects = []
+        }
+    }
+    s.revision += 1
+    true
+}
+
+pub fn Scene.face_uv(s: Scene, object: u64, face: u64) -> Option<FaceUv> {
+    let owner = s.geometry_owner(object)
+    if owner >= s.object_count() || s.objects[owner].uv_revision != s.objects[owner].mesh_revision || face >= s.objects[owner].uv.len() { return .None }
+    let uv = s.objects[owner].uv[face]
+    if uv.assigned { return .Some(uv) }
+    .None
+}
+
+pub fn Scene.project_uv(mut s: Scene, expected: u64, object: u64, projection: Transform, cylindrical: bool) -> bool {
+    if expected != s.revision || object >= s.object_count() || s.geometry_owner(object) != object { return false }
+    if projection.inverse() is .Some(inv) {
+        let values: Vec<FaceUv> = []
+        for face in 0..s.evaluated_face_count(object) {
+            if s.evaluated_triangle(object, face) is .Some(t) {
+                if project_face_uv(t.transform(inv), cylindrical) is .Some(uv) {
+                    values.push(uv)
+                    continue
+                }
+            }
+            return false
+        }
+        s.objects[object].uv = move values
+        s.objects[object].uv_revision = s.objects[object].mesh_revision
+        s.invalidate_displacement_uv(object)
+    s.revision += 1
+        return true
+    }
+    false
+}
+
+pub fn Scene.set_uv_pattern(mut s: Scene, expected: u64, material: u64, pattern: Option<UvPattern>) -> bool {
+    if expected != s.revision || material >= s.materials.len() { return false }
+    if pattern is .Some(p) { if !p.valid() { return false } }
+    s.patterns[material] = pattern
+    s.revision += 1
+    true
+}
+
+/// Authored procedural PBR detail for one material (kind none =
+/// flat legacy material). Revision-guarded, validated, atomic.
+pub fn Scene.set_material_detail(mut s: Scene, expected: u64, material: u64, detail: PbrDetail) -> bool {
+    if expected != s.revision || material >= s.materials.len() || !detail.valid() { return false }
+    while s.material_details.len() <= material { s.material_details.push(PbrDetail.none()) }
+    s.material_details[material] = detail
+    s.revision += 1
+    true
+}
+
+pub fn Scene.material_detail(s: Scene, material: u64) -> PbrDetail {
+    if material < s.material_details.len() { return s.material_details[material] }
+    PbrDetail.none()
+}
+
+/// World-space point + geometric normal of one evaluated face at
+/// barycentric (u, v): the anchor procedural detail is evaluated
+/// at, so detail needs no UVs and is stable across revisions.
+pub fn Scene.surface_point(s: Scene, object: u64, face: u64, u: f64, v: f64) -> Option<(Vec3, Vec3)> {
+    if s.world_triangle(object, face) is .Some(t) {
+        let w = 1.0 - u - v
+        let point = t.a.scale(w).add(t.b.scale(u)).add(t.c.scale(v))
+        if t.b.sub(t.a).cross(t.c.sub(t.a)).unit() is .Some(n) {
+            return .Some((point, n))
+        }
+    }
+    .None
+}
+
+pub fn Scene.surface_material(s: Scene, object: u64, face: u64, u: f64, v: f64, fallback: Material) -> Material {
+    let m = fallback
+    if s.face_material_id(object,face) is .Some(id) {
+        if s.material(id) is .Some(mat) { m = mat }
+        let maps = s.material_maps[id]
+        if s.face_uv(object, face) is .Some(uv) {
+            if uv.interpolate(u, v) is .Some(coord) {
+                if maps.roughness is .Some(b) {
+                    if s.images[b.image].sample(coord, b, maps.lod, maps.trilinear) is .Some(c) { m.roughness = c.x }
+                }
+                if maps.metallic is .Some(b) {
+                    if s.images[b.image].sample(coord, b, maps.lod, maps.trilinear) is .Some(c) { m.metallic = c.x }
+                }
+                if maps.emission is .Some(b) {
+                    if s.images[b.image].sample(coord, b, maps.lod, maps.trilinear) is .Some(c) { m.emission = c }
+                }
+            }
+        }
+        if s.texture_bindings[id] is .Some(binding) {
+            if s.face_uv(object, face) is .Some(uv) {
+                if uv.interpolate(u, v) is .Some(coord) {
+                    if s.images[binding.image].sample(coord, binding, maps.lod, maps.trilinear) is .Some(color) {
+                        m.base = color
+                        return s.apply_material_detail(id, object, face, u, v, m)
+                    }
+                }
+            }
+        }
+        if s.patterns[id] is .Some(pattern) {
+            if s.face_uv(object, face) is .Some(uv) {
+                if uv.interpolate(u, v) is .Some(coord) {
+                    if pattern.sample_mode(coord, s.pattern_modes[id]) is .Some(color) { m.base = color }
+                }
+            }
+        }
+        return s.apply_material_detail(id, object, face, u, v, m)
+    }
+    m
+}
+
+/// Anchor point + geometric normal for procedural detail:
+/// world space (anchor 0, legacy) or object space (anchor 1,
+/// evaluated local triangle, so the pattern travels with the
+/// object transform instead of sliding through world space).
+pub fn Scene.detail_anchor(s: Scene, object: u64, face: u64, u: f64, v: f64, detail: PbrDetail) -> Option<(Vec3, Vec3)> {
+    if detail.anchor == 1 {
+        if s.evaluated_triangle(object, face) is .Some(t) {
+            let w = 1.0 - u - v
+            let point = t.a.scale(w).add(t.b.scale(u)).add(t.c.scale(v))
+            if t.b.sub(t.a).cross(t.c.sub(t.a)).unit() is .Some(n) {
+                return .Some((point, n))
+            }
+        }
+        return .None
+    }
+    s.surface_point(object, face, u, v)
+}
+
+/// Wear/dirt/panel mask values at one shading point, measured
+/// from geometry: curvature from corner-normal spread, cavity
+/// proxy from interpolated-vs-geometric normal divergence,
+/// slope/height from the geometric normal and anchor height.
+/// Panel grooves are the declared anchor-space grid. This is
+/// field_detail's detail_mask_at/detail_panel_at wired into
+/// shading (P2), not per-sample values for the caller.
+pub fn Scene.detail_masks(s: Scene, object: u64, face: u64, u: f64, v: f64, detail: PbrDetail, anchor_point: Vec3, geometric: Vec3) -> (f64, f64, f64) {
+    let wear = 0.0
+    let dirt = 0.0
+    let panel = 0.0
+    if detail.panel_amount > 0.0 {
+        panel = detail_panel_at_surface(anchor_point, geometric,
+            Vec3 { x: detail.panel_spacing, y: detail.panel_spacing,
+                z: detail.panel_spacing }, detail.panel_width)
+    }
+    if detail.wear_amount > 0.0 || detail.dirt_amount > 0.0 {
+        let curvature = 0.0
+        let cavity = 0.0
+        if s.instance_normals(object, face) is .Some(normals) {
+            let ab = normals.a.dot(normals.b)
+            let bc = normals.b.dot(normals.c)
+            let ca = normals.c.dot(normals.a)
+            let spread = 1.0 - ab.min(bc).min(ca)
+            curvature = (spread * 8.0).clamp(0.0, 4.0)
+            if normals.interpolate(u, v) is .Some(interp) {
+                cavity = ((1.0 - interp.dot(normals.geometric))
+                    * 6.0).clamp(0.0, 1.0)
+            }
+        }
+        let slope = (1.0 - geometric.y.max(0.0)).clamp(0.0, 1.0)
+        let masks = detail_mask_at(
+            DetailSample { curvature: curvature, cavity: cavity,
+                slope: slope, height: anchor_point.y },
+            DetailWeights { wear: 1.0, dirt: 1.0,
+                height_lo: detail.height_lo,
+                height_hi: detail.height_hi })
+        wear = masks.0
+        dirt = masks.1
+    }
+    (wear, dirt, panel)
+}
+
+/// Procedural detail layer over an already-resolved surface
+/// material (maps / texture / pattern / graph result), plus
+/// P2 wear/dirt/panel mask shading measured from geometry.
+pub fn Scene.apply_material_detail(s: Scene, material: u64, object: u64, face: u64, u: f64, v: f64, m: Material) -> Material {
+    let detail = s.material_detail(material)
+    if detail.kind == 0 && !pbr_detail_masks_active(detail) { return m }
+    if s.detail_anchor(object, face, u, v, detail) is .Some(anchor) {
+        let shaded = pbr_detail_apply(detail, m, anchor.0, anchor.1)
+        if pbr_detail_masks_active(detail) {
+            let masks = s.detail_masks(object, face, u, v, detail,
+                anchor.0, anchor.1)
+            return pbr_mask_shade(detail, shaded,
+                masks.0, masks.1, masks.2)
+        }
+        return shaded
+    }
+    m
+}
+
+/// Panel-groove normal perturbation: gradient of the groove
+/// mask in anchor space, mapped to world, tilted into the
+/// shading normal so grooves catch light as recesses.
+pub fn Scene.panel_groove_normal(s: Scene, object: u64, detail: PbrDetail, anchor_point: Vec3, base: Vec3) -> Vec3 {
+    if detail.panel_amount <= 0.0 { return base }
+    let spacing = Vec3 { x: detail.panel_spacing,
+        y: detail.panel_spacing, z: detail.panel_spacing }
+    let eps = (detail.panel_width * 0.25).max(0.0005)
+    let c = detail_panel_at_surface(anchor_point, base, spacing, detail.panel_width)
+    let gx = (detail_panel_at_surface(
+        anchor_point.add(Vec3 { x: eps, y: 0.0, z: 0.0 }), base,
+        spacing, detail.panel_width) - c) / eps
+    let gy = (detail_panel_at_surface(
+        anchor_point.add(Vec3 { x: 0.0, y: eps, z: 0.0 }), base,
+        spacing, detail.panel_width) - c) / eps
+    let gz = (detail_panel_at_surface(
+        anchor_point.add(Vec3 { x: 0.0, y: 0.0, z: eps }), base,
+        spacing, detail.panel_width) - c) / eps
+    let grad = Vec3 { x: gx, y: gy, z: gz }
+    let world_grad = grad
+    if detail.anchor == 1 {
+        if s.world(object) is .Some(t) { world_grad = t.vector(grad) }
+    }
+    // Tilt away from groove centre: normal -= tangent gradient.
+    let tangent = world_grad.sub(base.scale(world_grad.dot(base)))
+    let strength = detail.panel_amount * detail.panel_width * 1.6
+    if base.sub(tangent.scale(strength)).unit() is .Some(unit) {
+        if unit.dot(base) > 0.35 { return unit }
+    }
+    base
+}
+
+pub fn Scene.transform_uv(mut s: Scene, expected: u64, object: u64, offset: Uv, scale: Uv, angle: f64) -> bool {
+    if expected != s.revision || object >= s.object_count() || s.geometry_owner(object) != object || s.objects[object].uv_revision != s.objects[object].mesh_revision || !angle.is_finite() { return false }
+    let values = s.objects[object].uv.clone()
+    for i in 0..values.len() {
+        let f = values[i]
+        if !f.assigned { continue }
+        f.a = f.a.transformed(offset, scale, angle)
+        f.b = f.b.transformed(offset, scale, angle)
+        f.c = f.c.transformed(offset, scale, angle)
+        if !f.valid() { return false }
+        values[i] = f
+    }
+    s.objects[object].uv = move values
+    s.invalidate_displacement_uv(object)
+    s.revision += 1
+    true
+}
+
+pub fn Scene.project_spherical_uv(mut s: Scene, expected: u64, object: u64, projection: Transform) -> bool {
+    if expected != s.revision || object >= s.object_count() || s.geometry_owner(object) != object { return false }
+    if projection.inverse() is .Some(inv) {
+        let values: Vec<FaceUv> = []
+        for face in 0..s.evaluated_face_count(object) {
+            if s.evaluated_triangle(object, face) is .Some(t) {
+                if spherical_face_uv(t.transform(inv)) is .Some(uv) {
+                    values.push(uv)
+                    continue
+                }
+            }
+            return false
+        }
+        s.objects[object].uv = move values
+        s.objects[object].uv_revision = s.objects[object].mesh_revision
+        s.invalidate_displacement_uv(object)
+    s.revision += 1
+        return true
+    }
+    false
+}
+
+/// Mesh-level UV unwrap (M03): method 0 planar, 1 box, 2 cylindrical,
+/// 3 spherical; see `Mesh.unwrap_uv`. With `pack`, islands are shelf
+/// packed into the unit square with certified non-overlap. Revision
+/// guarded and atomic: any rejection leaves UVs and revision untouched.
+/// Requires an unsubdivided object whose evaluated faces are its mesh
+/// faces, so island topology is the authored topology.
+pub fn Scene.unwrap_uv(mut s: Scene, expected: u64, object: u64, method: u64, center: Vec3, axis: Vec3, scale: f64, pack: bool, padding: f64) -> bool {
+    if expected != s.revision || object >= s.object_count() || s.geometry_owner(object) != object { return false }
+    if s.objects[object].subdivision != 0 { return false }
+    if s.evaluated_face_count(object) != s.objects[object].mesh.face_count() { return false }
+    if s.objects[object].mesh.clone().unwrap_uv(method, center, axis, scale) is .Some(unwrap) {
+        let values = unwrap.uv.clone()
+        if pack {
+            if pack_uv_islands(s.objects[object].mesh.clone(), unwrap.uv.clone(), 0.000000001, padding) is .Some(packing) {
+                values = packing.uv.clone()
+            } else { return false }
+        }
+        s.objects[object].uv = move values
+        s.objects[object].uv_revision = s.objects[object].mesh_revision
+        s.invalidate_displacement_uv(object)
+        s.revision += 1
+        return true
+    }
+    false
+}
+
+/// Distortion/overlap report for the object's current UV layout;
+/// `.None` when no current layout exists. See `uv_distortion`.
+pub fn Scene.uv_report(s: Scene, object: u64) -> Option<UvDistortion> {
+    let owner = s.geometry_owner(object)
+    if owner >= s.object_count() { return .None }
+    if s.objects[owner].uv_revision != s.objects[owner].mesh_revision { return .None }
+    if s.objects[owner].uv.len() != s.objects[owner].mesh.face_count() { return .None }
+    uv_distortion(s.objects[owner].mesh.clone(), s.objects[owner].uv.clone())
+}
+
+/// Conformal (LSCM) unwrap with seam cutting. Seams come from the
+/// caller (marked edges) and/or dihedral angle when
+/// `angle_threshold` is in [0, pi]; closed islands get an automatic
+/// seam path. With `pack`, islands are shelf-packed into the unit
+/// square. Revision-guarded and atomic.
+pub fn Scene.unwrap_uv_conformal(mut s: Scene, expected: u64, object: u64, seams: Vec<SelectionEdge>, angle_threshold: f64, pack: bool, padding: f64) -> Option<ConformalUnwrap> {
+    if expected != s.revision || object >= s.object_count() || s.geometry_owner(object) != object { return .None }
+    if s.objects[object].subdivision != 0 { return .None }
+    if s.evaluated_face_count(object) != s.objects[object].mesh.face_count() { return .None }
+    let cut = seams.clone()
+    if angle_threshold >= 0.0 {
+        if s.objects[object].mesh.seam_edges_by_angle(angle_threshold) is .Some(feature) {
+            for i in 0..feature.len() { cut.push(feature[i]) }
+        } else { return .None }
+    }
+    if s.objects[object].mesh.clone().unwrap_uv_conformal(cut) is .Some(unwrap) {
+        let values = unwrap.uv.clone()
+        if pack {
+            if pack_uv_islands(s.objects[object].mesh.clone(), unwrap.uv.clone(), 0.000000001, padding) is .Some(packing) {
+                values = packing.uv.clone()
+            } else { return .None }
+        }
+        s.objects[object].uv = move values
+        s.objects[object].uv_revision = s.objects[object].mesh_revision
+        s.invalidate_displacement_uv(object)
+        s.revision += 1
+        return .Some(unwrap)
+    }
+    .None
+}
+
+/// Shell census of an object's authored mesh (pinched multi-shell
+/// contract evidence): shells, pinch vertices, validity.
+pub fn Scene.shell_report(s: Scene, object: u64, epsilon: f64) -> Option<(Vec<ShellInfo>, bool)> {
+    let owner = s.geometry_owner(object)
+    if owner >= s.objects.len() { return .None }
+    let mesh = s.objects[owner].mesh.clone()
+    .Some((mesh.shells(), mesh.multi_shell_valid(epsilon)))
+}
+
+pub fn Scene.set_pattern_mode(mut s: Scene, expected: u64, material: u64, mode: u64) -> bool {
+    if expected != s.revision || material >= s.materials.len() || mode > 2 { return false }
+    s.pattern_modes[material] = mode
+    s.revision += 1
+    true
+}
+
+pub fn Scene.add_image(mut s: Scene, expected: u64, width: u64, height: u64, texels: Vec<Vec3>) -> Option<u64> {
+    if expected != s.revision { return .None }
+    if ImageTexture.new(width, height, texels) is .Some(image) {
+        let id = s.images.len()
+        s.images.push(MipTexture.new(image))
+        s.revision += 1
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn Scene.image_count(s: Scene) -> u64 {
+    s.images.len()
+}
+
+pub fn Scene.set_texture(mut s: Scene, expected: u64, material: u64, binding: Option<TextureBinding>) -> bool {
+    if expected != s.revision || material >= s.materials.len() { return false }
+    if binding is .Some(b) {
+        if b.image >= s.images.len() || b.wrap_u > 2 || b.wrap_v > 2 { return false }
+    }
+    s.texture_bindings[material] = binding
+    s.revision += 1
+    true
+}
+
+pub fn Scene.texture(s: Scene, material: u64) -> Option<TextureBinding> {
+    if material < s.texture_bindings.len() { return s.texture_bindings[material] }
+    .None
+}
+
+pub fn Scene.add_srgb_image(mut s: Scene, expected: u64, width: u64, height: u64, pixels: Vec<Vec3>) -> Option<u64> {
+    if expected != s.revision { return .None }
+    if ImageTexture.from_srgb(width, height, pixels) is .Some(image) {
+        let id = s.images.len()
+        s.images.push(MipTexture.new(image))
+        s.revision += 1
+        return .Some(id)
+    }
+    .None
+}
+
+fn Scene.valid_map(s: Scene, binding: Option<TextureBinding>) -> bool {
+    if binding is .Some(b) { return b.image < s.images.len() && b.wrap_u <= 2 && b.wrap_v <= 2 }
+    true
+}
+
+pub fn Scene.set_material_maps(mut s: Scene, expected: u64, material: u64, maps: MaterialMaps) -> bool {
+    if expected != s.revision || material >= s.materials.len() || !maps.lod.is_finite() || maps.lod < 0.0 || !s.valid_map(maps.roughness) || !s.valid_map(maps.metallic) || !s.valid_map(maps.emission) { return false }
+    s.material_maps[material] = maps
+    s.revision += 1
+    true
+}
+
+pub fn Scene.image_texture(s: Scene, image: u64) -> Option<ImageTexture> {
+    if image >= s.images.len() { return .None }
+    .Some(s.images[image].base())
+}
+
+pub fn Scene.image_levels(s: Scene, image: u64) -> u64 {
+    if image < s.images.len() { return s.images[image].count() }
+    0
+}
+
+pub fn Scene.set_normal_maps(mut s: Scene, expected: u64, material: u64, maps: NormalMaps) -> bool {
+    if expected != s.revision || material >= s.materials.len() || !s.valid_map(maps.normal) || !s.valid_map(maps.height) || !maps.normal_strength.is_finite() || maps.normal_strength < 0.0 || maps.normal_strength > 16.0 || !maps.height_strength.is_finite() || maps.height_strength.abs() > 1000.0 || !maps.step.is_finite() || maps.step < 0.000001 || maps.step > 1.0 { return false }
+    s.normal_maps[material] = maps
+    s.revision += 1
+    true
+}
+
+pub fn Scene.mapped_normal(s: Scene, object: u64, face: u64, u: f64, v: f64) -> Option<Vec3> {
+    if s.instance_normals(object, face) is .Some(normals) {
+        if normals.interpolate(u, v) is .Some(base) {
+            let n = base
+            if s.face_material_id(object,face) is .Some(id) {
+                let maps = s.normal_maps[id]
+                if maps.normal.is_none() && maps.height.is_none() {
+                    let detail = s.material_detail(id)
+                    if detail.kind != 0 || detail.panel_amount > 0.0 {
+                        if s.detail_anchor(object, face, u, v, detail) is .Some(anchor) {
+                            let perturbed = pbr_detail_normal(detail, anchor.0, base)
+                            let grooved = s.panel_groove_normal(object, detail, anchor.0, perturbed)
+                            if grooved.dot(normals.geometric) > 0.0 { return .Some(grooved) }
+                        }
+                    }
+                    return .Some(base)
+                }
+                let sampling = s.material_maps[id]
+                if s.face_uv(object, face) is .Some(uv) {
+                    if uv.interpolate(u, v) is .Some(coord) {
+                        if s.world_triangle(object, face) is .Some(t) {
+                            if SurfaceTangents.from_face(t, uv) is .Some(tangents) {
+                                if maps.height is .Some(b) {
+                                    let d = maps.step
+                                    if s.images[b.image].sample(Uv { u: coord.u + d, v: coord.v }, b, sampling.lod, sampling.trilinear) is .Some(right) {
+                                        if s.images[b.image].sample(Uv { u: coord.u - d, v: coord.v }, b, sampling.lod, sampling.trilinear) is .Some(left) {
+                                            if s.images[b.image].sample(Uv { u: coord.u, v: coord.v + d }, b, sampling.lod, sampling.trilinear) is .Some(up) {
+                                                if s.images[b.image].sample(Uv { u: coord.u, v: coord.v - d }, b, sampling.lod, sampling.trilinear) is .Some(down) {
+                                                    if tangents.bump(n, (right.x - left.x) * maps.height_strength / (2.0 * d), (up.x - down.x) * maps.height_strength / (2.0 * d)) is .Some(bumped) { n = bumped }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if maps.normal is .Some(b) {
+                                    if tangents.frame(n) is .Some(frame) {
+                                        if s.images[b.image].sample(coord, b, sampling.lod, sampling.trilinear) is .Some(color) {
+                                            if frame.map_normal(color, maps.normal_strength) is .Some(mapped) { n = mapped }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if n.dot(normals.geometric) <= 0.0 { return .Some(base) }
+            if s.face_material_id(object,face) is .Some(id) {
+                let detail = s.material_detail(id)
+                if detail.kind != 0 || detail.panel_amount > 0.0 {
+                    if s.detail_anchor(object, face, u, v, detail) is .Some(anchor) {
+                        let perturbed = pbr_detail_normal(detail, anchor.0, n)
+                        let grooved = s.panel_groove_normal(object, detail, anchor.0, perturbed)
+                        if grooved.dot(normals.geometric) > 0.0 { return .Some(grooved) }
+                    }
+                }
+            }
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct Displacement {
+    pub texture: TextureBinding
+    pub axis: Vec3
+    pub along_normal: bool
+    pub scale: f64
+    pub bias: f64
+    pub lod: f64
+}
+
+fn Scene.invalidate_displacement_uv(mut s: Scene, object: u64) {
+    if s.objects[object].displacement.is_some() {
+        s.objects[object].dirty_base = .None
+    s.objects[object].dirty_vertices = []
+    s.objects[object].mesh_revision += 1
+        s.objects[object].uv_revision = s.objects[object].mesh_revision
+        s.geometry_revision += 1
+        s.cached_bvh = .None
+        
+        s.dirty_objects = []
+    }
+}
+
+pub fn Scene.set_displacement(mut s: Scene, expected: u64, object: u64, value: Option<Displacement>) -> bool {
+    if expected != s.revision || object >= s.object_count() || s.geometry_owner(object) != object { return false }
+    if value is .Some(d) {
+        if !s.valid_map(.Some(d.texture)) || !d.scale.is_finite() || d.scale.abs() > 1000000.0 || !d.bias.is_finite() || d.bias.abs() > 1000000.0 || !d.lod.is_finite() || d.lod < 0.0 || (!d.along_normal && d.axis.unit().is_none()) { return false }
+    }
+    if value.is_none() && s.objects[object].displacement.is_none() { return true }
+    if value is .Some(next) {
+        if s.objects[object].displacement is .Some(old) {
+            if same_displacement(old, next) { return true }
+        }
+    }
+    let uv_current = s.objects[object].uv_revision == s.objects[object].mesh_revision
+    s.objects[object].displacement = value
+    s.objects[object].dirty_base = .None
+    s.objects[object].dirty_vertices = []
+    s.objects[object].mesh_revision += 1
+    if uv_current { s.objects[object].uv_revision = s.objects[object].mesh_revision }
+    s.geometry_revision += 1
+    s.revision += 1
+    s.cached_bvh = .None
+    
+    s.dirty_objects = []
+    true
+}
+
+pub fn Scene.displacement(s: Scene, object: u64) -> Option<Displacement> {
+    let owner = s.geometry_owner(object)
+    if owner < s.object_count() { return s.objects[owner].displacement }
+    .None
+}
+
+fn Scene.displace_vertex(s: Scene, object: u64, vertex: u64, p: Vec3) -> Option<Vec3> {
+    if s.objects[object].displacement is .Some(d) {
+        let sum: f64 = 0.0
+        let count: f64 = 0.0
+        let normal = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let incident = s.displacement_incident_faces(object, vertex)
+        let indexed = incident.len() > 0
+        let limit = if indexed { incident.len() } else { s.evaluated_face_count(object) }
+        for k in 0..limit {
+            let face = if indexed { incident[k] } else { k }
+            if s.generator_face(object, face) is .Some(f) {
+                if f.a != vertex && f.b != vertex && f.c != vertex { continue }
+                if d.along_normal {
+                    if s.undeformed_displacement_vertex(object, f.a) is .Some(a) {
+                        if s.undeformed_displacement_vertex(object, f.b) is .Some(b) {
+                            if s.undeformed_displacement_vertex(object, f.c) is .Some(c) {
+                                normal = normal.add(b.sub(a).cross(c.sub(a)))
+                            }
+                        }
+                    }
+                }
+                if s.face_uv(object, face) is .Some(uv) {
+                    let coord = if f.a == vertex { uv.a } else if f.b == vertex { uv.b } else { uv.c }
+                    if s.images[d.texture.image].sample(coord, d.texture, d.lod, false) is .Some(color) {
+                        sum += color.x
+                        count += 1.0
+                    }
+                }
+            }
+        }
+        if count == 0.0 { return .Some(p) }
+        let axis = if d.along_normal { normal } else { d.axis }
+        if axis.unit() is .Some(n) {
+            let q = p.add(n.scale((sum / count - d.bias) * d.scale))
+            if q.x.is_finite() && q.y.is_finite() && q.z.is_finite() { return .Some(q) }
+            return .None
+        }
+    }
+    .Some(p)
+}
+
+struct DisplacementCache {
+    priv topology: u64
+    priv revision: u64
+    priv points: Vec<Vec3>
+    priv updated_vertices: u64
+    priv offsets: Vec<u64>
+    priv faces: Vec<u64>
+}
+
+pub fn Scene.prepare_displacement(mut s: Scene, object: u64) -> bool {
+    let owner = s.geometry_owner(object)
+    if owner >= s.object_count() { return false }
+    if s.objects[owner].displacement.is_none() { return true }
+    if s.objects[owner].displacement_cache is .Some(c) {
+        if c.revision == s.objects[owner].mesh_revision { return true }
+    }
+    if s.prepare_sparse_displacement(owner) { return true }
+    let points: Vec<Vec3> = []
+    let counts: Vec<u64> = []
+    let normals: Vec<Vec3> = []
+    let sums: Vec<f64> = []
+    let weights: Vec<f64> = []
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for v in 0..s.evaluated_vertex_count(owner) {
+        if s.undeformed_displacement_vertex(owner, v) is .Some(p) { points.push(p) } else { return false }
+        counts.push(0)
+        normals.push(zero)
+        sums.push(0.0)
+        weights.push(0.0)
+    }
+    if s.objects[owner].displacement is .Some(d) {
+        for face in 0..s.evaluated_face_count(owner) {
+            if s.generator_face(owner, face) is .Some(f) {
+                let n = points[f.b].sub(points[f.a]).cross(points[f.c].sub(points[f.a]))
+                let ids: Vec<u64> = [f.a, f.b, f.c]
+                for k in 0..3 {
+                    let v = ids[k]
+                    counts[v] += 1
+                    normals[v] = normals[v].add(n)
+                    if s.face_uv(owner, face) is .Some(uv) {
+                        let coord = if k == 0 { uv.a } else if k == 1 { uv.b } else { uv.c }
+                        if s.images[d.texture.image].sample(coord, d.texture, d.lod, false) is .Some(c) {
+                            sums[v] += c.x
+                            weights[v] += 1.0
+                        }
+                    }
+                }
+            } else { return false }
+        }
+        let offsets: Vec<u64> = [0]
+        let cursor: Vec<u64> = []
+        let faces: Vec<u64> = []
+        for v in 0..counts.len() {
+            if weights[v] > 0.0 {
+                let axis = if d.along_normal { normals[v] } else { d.axis }
+                if axis.unit() is .Some(n) {
+                    let p = points[v].add(n.scale((sums[v] / weights[v] - d.bias) * d.scale))
+                    if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() { return false }
+                    points[v] = p
+                }
+            }
+        }
+        let reused = false
+        if s.objects[owner].displacement_cache is .Some(old) {
+            if old.topology == s.objects[owner].topology_revision {
+                offsets = old.offsets.clone()
+                faces = old.faces.clone()
+                reused = true
+            }
+        }
+        if !reused {
+            for v in 0..counts.len() {
+                cursor.push(offsets[v])
+                offsets.push(offsets[v] + counts[v])
+                for k in 0..counts[v] { faces.push(0) }
+            }
+        for face in 0..s.evaluated_face_count(owner) {
+            if s.generator_face(owner, face) is .Some(f) {
+                let ids: Vec<u64> = [f.a, f.b, f.c]
+                for k in 0..3 {
+                    let v = ids[k]
+                    faces[cursor[v]] = face
+                    cursor[v] += 1
+                }
+            }
+        }
+
+        }
+        s.objects[owner].displacement_cache = .Some(DisplacementCache { topology: s.objects[owner].topology_revision, revision: s.objects[owner].mesh_revision, points: move points, updated_vertices: s.evaluated_vertex_count(owner), offsets: move offsets, faces: move faces })
+        return true
+    }
+    false
+}
+
+pub fn Scene.displacement_incident_faces(s: Scene, object: u64, vertex: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let owner = s.geometry_owner(object)
+    if owner < s.object_count() {
+        if s.objects[owner].displacement_cache is .Some(c) {
+            if c.topology == s.objects[owner].topology_revision && vertex < c.offsets.len() - 1 {
+                for i in c.offsets[vertex]..c.offsets[vertex + 1] { out.push(c.faces[i]) }
+            }
+        }
+    }
+    out
+}
+
+fn uv_mid(a: Uv, b: Uv) -> Uv {
+    Uv { u: (a.u + b.u) * 0.5, v: (a.v + b.v) * 0.5 }
+}
+
+fn subdivide_corner_uvs(values: Vec<FaceUv>) -> Vec<FaceUv> {
+    let out: Vec<FaceUv> = []
+    for i in 0..values.len() {
+        let f = values[i]
+        let ab = uv_mid(f.a, f.b)
+        let bc = uv_mid(f.b, f.c)
+        let ca = uv_mid(f.c, f.a)
+        out.push(FaceUv { a: f.a, b: ab, c: ca, assigned: f.assigned })
+        out.push(FaceUv { a: f.b, b: bc, c: ab, assigned: f.assigned })
+        out.push(FaceUv { a: f.c, b: ca, c: bc, assigned: f.assigned })
+        out.push(FaceUv { a: ab, b: bc, c: ca, assigned: f.assigned })
+    }
+    out
+}
+
+fn ObjectAcceleration.refit_displacement(mut a: ObjectAcceleration, s: Scene, object: u64) -> bool {
+    if a.tree.faces.len() != s.evaluated_face_count(object) { return false }
+    let sparse = false
+    if s.objects[object].dirty_base is .Some(base) {
+        if s.objects[object].displacement_cache is .Some(c) {
+            sparse = base == a.mesh_revision && c.topology == s.objects[object].topology_revision
+        }
+    }
+    let selected = s.dirty_face_ids(object)
+    let mask: Vec<bool> = []
+    for i in 0..a.tree.faces.len() { mask.push(!sparse) }
+    if sparse {
+        for i in 0..selected.len() { mask[selected[i]] = true }
+    }
+    let dirty: Vec<bool> = []
+    for i in 0..a.tree.nodes.len() { dirty.push(false) }
+    a.tree.refit_faces = 0
+    for i in 0..a.tree.faces.len() {
+        if !mask[a.tree.faces[i].face] { continue }
+        let f = a.tree.faces[i]
+        if s.evaluated_triangle(object, f.face) is .Some(t) {
+            f.triangle = t
+            f.bounds = t.bounds()
+            a.tree.faces[i] = f
+            a.tree.refit_faces += 1
+            let node = a.tree.leaves[i]
+            while !dirty[node] {
+                dirty[node] = true
+                if node == 0 { break }
+                node = a.tree.parents[node]
+            }
+        } else { return false }
+    }
+    a.tree.refit_nodes = 0
+    if a.tree.nodes.len() > 0 { a.tree.refit_branch(0, dirty) }
+    if a.tree.quality_ratio() > 2.0 { return false }
+    a.mesh_revision = s.objects[object].mesh_revision
+    a.geometry_revision = s.geometry_revision()
+    a.tree.geometry_revision = s.geometry_revision()
+    a.tree.revision = s.revision()
+    true
+}
+
+fn Scene.advance_positions(mut s: Scene, object: u64) {
+    s.objects[object].dirty_base = .None
+    s.objects[object].dirty_vertices = []
+    s.advance_positions_local(object)
+}
+
+fn Scene.advance_positions_local(mut s: Scene, object: u64) {
+    let current = s.objects[object].uv_revision == s.objects[object].mesh_revision
+    s.objects[object].mesh_revision += 1
+    if current { s.objects[object].uv_revision = s.objects[object].mesh_revision }
+}
+
+pub fn Scene.topology_revision(s: Scene, object: u64) -> u64 {
+    let owner = s.geometry_owner(object)
+    if owner < s.object_count() { return s.objects[owner].topology_revision }
+    0
+}
+
+fn Scene.refresh_displacement_accelerations(mut s: Scene, mut tree: SceneAcceleration) -> bool {
+    for i in 0..tree.accelerations.len() {
+        let old = tree.accelerations[i]
+        if old.mesh_current(s) { continue }
+        let owner = s.geometry_owner(old.object)
+        if owner >= s.object_count() || s.objects[owner].displacement.is_none() { return false }
+        if !s.prepare_object_acceleration(owner) { return false }
+        if s.objects[owner].local_cache is .Some(updated) {
+            tree.accelerations[i] = updated.clone()
+        } else { return false }
+        for j in 0..tree.placements.len() {
+            if tree.placements[j].acceleration == i {
+                // Force a bounds refresh even when the world pose is unchanged.
+                tree.placements[j].pose.origin.x = if tree.placements[j].pose.origin.x == std.f64.MAX { 0.0 } else { std.f64.MAX }
+            }
+        }
+    }
+    true
+}
+
+fn same_displacement(a: Displacement, b: Displacement) -> bool {
+    a.texture.image == b.texture.image && a.texture.wrap_u == b.texture.wrap_u && a.texture.wrap_v == b.texture.wrap_v && a.texture.linear == b.texture.linear && a.axis.x == b.axis.x && a.axis.y == b.axis.y && a.axis.z == b.axis.z && a.along_normal == b.along_normal && a.scale == b.scale && a.bias == b.bias && a.lod == b.lod
+}
+
+fn Scene.record_vertex_edits(mut s: Scene, object: u64, selection: Vec<u64>) {
+    if s.objects[object].dirty_base.is_none() {
+        s.objects[object].dirty_base = .Some(s.objects[object].mesh_revision)
+        s.objects[object].dirty_vertices = []
+    }
+    for i in 0..selection.len() {
+        let v = selection[i]
+        let found = false
+        for j in 0..s.objects[object].dirty_vertices.len() {
+            if s.objects[object].dirty_vertices[j] == v { found = true }
+        }
+        if !found { s.objects[object].dirty_vertices.push(v) }
+    }
+}
+
+pub fn Scene.dirty_vertex_ids(s: Scene, object: u64) -> Vec<u64> {
+    let owner = s.geometry_owner(object)
+    if owner < s.object_count() { return s.objects[owner].dirty_vertices.clone() }
+    []
+}
+
+fn Scene.affected_vertices(s: Scene, object: u64, cache: DisplacementCache) -> Vec<bool> {
+    let mask: Vec<bool> = []
+    for i in 0..cache.points.len() { mask.push(false) }
+    for i in 0..s.objects[object].dirty_vertices.len() {
+        let v = s.objects[object].dirty_vertices[i]
+        if v >= mask.len() { continue }
+        mask[v] = true
+        for k in cache.offsets[v]..cache.offsets[v + 1] {
+            if s.generator_face(object, cache.faces[k]) is .Some(f) {
+                mask[f.a] = true
+                mask[f.b] = true
+                mask[f.c] = true
+            }
+        }
+    }
+    mask
+}
+
+pub fn Scene.dirty_face_ids(s: Scene, object: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let owner = s.geometry_owner(object)
+    if owner >= s.object_count() { return out }
+    if s.objects[owner].displacement_cache is .Some(c) {
+        if c.topology == s.objects[owner].topology_revision {
+            let mask = s.affected_vertices(owner, c)
+            for i in 0..s.evaluated_face_count(owner) {
+                if s.generator_face(owner, i) is .Some(f) {
+                    if mask[f.a] || mask[f.b] || mask[f.c] { out.push(i) }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn Scene.prepare_sparse_displacement(mut s: Scene, owner: u64) -> bool {
+    if s.objects[owner].dirty_base is .Some(base) {
+        if s.objects[owner].displacement_cache is .Some(old) {
+            if old.revision != base || old.topology != s.objects[owner].topology_revision { return false }
+            let cache = old.clone()
+            let mask = s.affected_vertices(owner, cache)
+            let count: u64 = 0
+            for v in 0..mask.len() {
+                if !mask[v] { continue }
+                if s.undeformed_displacement_vertex(owner, v) is .Some(p) {
+                    if s.displace_vertex(owner, v, p) is .Some(q) {
+                        cache.points[v] = q
+                        count += 1
+                        continue
+                    }
+                }
+                return false
+            }
+            cache.revision = s.objects[owner].mesh_revision
+            cache.updated_vertices = count
+            s.objects[owner].displacement_cache = .Some(move cache)
+            return true
+        }
+    }
+    false
+}
+
+pub fn Scene.displacement_updated_vertices(s: Scene, object: u64) -> u64 {
+    let owner = s.geometry_owner(object)
+    if owner < s.object_count() {
+        if s.objects[owner].displacement_cache is .Some(c) {
+            if c.revision == s.objects[owner].mesh_revision { return c.updated_vertices }
+        }
+    }
+    0
+}
+
+pub fn Scene.local_refit_faces(s: Scene, object: u64) -> u64 {
+    let owner = s.geometry_owner(object)
+    if owner < s.object_count() {
+        if s.objects[owner].local_cache is .Some(a) {
+            if a.mesh_current(s) { return a.tree.refit_faces }
+        }
+    }
+    0
+}
+
+pub fn Scene.local_refit_nodes(s: Scene, object: u64) -> u64 {
+    let owner = s.geometry_owner(object)
+    if owner < s.object_count() {
+        if s.objects[owner].local_cache is .Some(a) {
+            if a.mesh_current(s) { return a.tree.refit_nodes }
+        }
+    }
+    0
+}
+
+pub fn Scene.set_vertex_position(mut s: Scene, expected: u64, object: u64, vertex: u64, position: Vec3) -> bool {
+    if expected != s.revision || object >= s.object_count() || s.geometry_owner(object) != object || s.objects[object].subdivision != 0 { return false }
+    if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() { return false }
+    if s.objects[object].mesh.vertex(vertex) is .Some(old) {
+        let delta = position.sub(old)
+        if delta.x == 0.0 && delta.y == 0.0 && delta.z == 0.0 { return true }
+        return s.edit_vertices(expected, object, [vertex], Transform { x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, z: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, origin: delta })
+    }
+    false
+}
+
+@derive(Copy)
+pub struct SelectionEdge {
+    pub a: u64
+    pub b: u64
+}
+
+pub struct MeshSelection {
+    pub domain: u64
+    pub vertices: Vec<u64>
+    pub edges: Vec<SelectionEdge>
+    pub faces: Vec<u64>
+    priv topology: u64
+}
+
+pub fn MeshSelection.new(domain: u64) -> MeshSelection {
+    MeshSelection { domain: domain, vertices: [], edges: [], faces: [], topology: 0 }
+}
+
+fn selection_has(ids: Vec<u64>, id: u64) -> bool {
+    for i in 0..ids.len() { if ids[i] == id { return true } }
+    false
+}
+
+fn selection_edge_has(edges: Vec<SelectionEdge>, a: u64, b: u64) -> bool {
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if (e.a == a && e.b == b) || (e.a == b && e.b == a) { return true }
+    }
+    false
+}
+
+fn Scene.selection_edge_exists(s: Scene, object: u64, a: u64, b: u64) -> bool {
+    if a == b { return false }
+    for i in 0..s.evaluated_face_count(object) {
+        if s.generator_face(object, i) is .Some(f) {
+            if (f.a == a || f.b == a || f.c == a) && (f.a == b || f.b == b || f.c == b) { return true }
+        }
+    }
+    false
+}
+
+fn Scene.normalize_selection(s: Scene, object: u64, value: MeshSelection) -> Option<MeshSelection> {
+    if object >= s.object_count() || value.domain > 2 { return .None }
+    let out = MeshSelection.new(value.domain)
+    out.topology = s.topology_revision(object)
+    if value.domain == 0 {
+        if value.edges.len() != 0 || value.faces.len() != 0 { return .None }
+        for i in 0..value.vertices.len() {
+            let v = value.vertices[i]
+            if v >= s.evaluated_vertex_count(object) { return .None }
+            if !selection_has(out.vertices, v) { out.vertices.push(v) }
+        }
+    } else if value.domain == 1 {
+        if value.vertices.len() != 0 || value.faces.len() != 0 { return .None }
+        for i in 0..value.edges.len() {
+            let e = value.edges[i]
+            if !s.selection_edge_exists(object, e.a, e.b) { return .None }
+            if !selection_edge_has(out.edges, e.a, e.b) {
+                out.edges.push(if e.a < e.b { e } else { SelectionEdge { a: e.b, b: e.a } })
+            }
+        }
+    } else {
+        if value.vertices.len() != 0 || value.edges.len() != 0 { return .None }
+        for i in 0..value.faces.len() {
+            let f = value.faces[i]
+            if f >= s.evaluated_face_count(object) { return .None }
+            if !selection_has(out.faces, f) { out.faces.push(f) }
+        }
+    }
+    .Some(move out)
+}
+
+pub fn Scene.add_selection(mut s: Scene, expected: u64, object: u64, value: MeshSelection) -> Option<u64> {
+    if expected != s.revision || object >= s.object_count() { return .None }
+    if s.normalize_selection(object, value) is .Some(clean) {
+        let id = s.objects[object].selections.len()
+        s.objects[object].selections.push(move clean)
+        s.revision += 1
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn Scene.selection(s: Scene, object: u64, id: u64) -> Option<MeshSelection> {
+    if object >= s.object_count() || id >= s.objects[object].selections.len() { return .None }
+    let value = s.objects[object].selections[id]
+    if value.topology != s.topology_revision(object) { return .None }
+    .Some(value.clone())
+}
+
+pub fn Scene.replace_selection(mut s: Scene, expected: u64, object: u64, id: u64, value: MeshSelection) -> bool {
+    if expected != s.revision || object >= s.object_count() || id >= s.objects[object].selections.len() { return false }
+    if s.normalize_selection(object, value) is .Some(clean) {
+        s.objects[object].selections[id] = move clean
+        s.revision += 1
+        return true
+    }
+    false
+}
+
+fn selection_keep(present: bool, operation: u64) -> bool {
+    operation == 0 || (operation == 1 && present) || (operation == 2 && !present)
+}
+
+pub fn Scene.combine_selections(s: Scene, object: u64, first: u64, second: u64, operation: u64) -> Option<MeshSelection> {
+    if operation > 2 { return .None }
+    if s.selection(object, first) is .Some(a) {
+        if s.selection(object, second) is .Some(b) {
+            if a.domain != b.domain { return .None }
+            let out = MeshSelection.new(a.domain)
+            for i in 0..a.vertices.len() {
+                let v = a.vertices[i]
+                if selection_keep(selection_has(b.vertices, v), operation) { out.vertices.push(v) }
+            }
+            for i in 0..a.edges.len() {
+                let e = a.edges[i]
+                if selection_keep(selection_edge_has(b.edges, e.a, e.b), operation) { out.edges.push(e) }
+            }
+            for i in 0..a.faces.len() {
+                let f = a.faces[i]
+                if selection_keep(selection_has(b.faces, f), operation) { out.faces.push(f) }
+            }
+            if operation == 0 {
+                for i in 0..b.vertices.len() {
+                    let v = b.vertices[i]
+                    if !selection_has(out.vertices, v) { out.vertices.push(v) }
+                }
+                for i in 0..b.edges.len() {
+                    let e = b.edges[i]
+                    if !selection_edge_has(out.edges, e.a, e.b) { out.edges.push(e) }
+                }
+                for i in 0..b.faces.len() {
+                    let f = b.faces[i]
+                    if !selection_has(out.faces, f) { out.faces.push(f) }
+                }
+            }
+            out.topology = s.topology_revision(object)
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+fn Scene.selection_universe(s: Scene, object: u64, domain: u64) -> MeshSelection {
+    let out = MeshSelection.new(domain)
+    out.topology = s.topology_revision(object)
+    if domain == 0 {
+        for i in 0..s.evaluated_vertex_count(object) { out.vertices.push(i) }
+    } else if domain == 2 {
+        for i in 0..s.evaluated_face_count(object) { out.faces.push(i) }
+    } else {
+        for i in 0..s.evaluated_face_count(object) {
+            if s.generator_face(object, i) is .Some(f) {
+                let ids: Vec<u64> = [f.a, f.b, f.c]
+                for k in 0..3 {
+                    let a = ids[k]
+                    let b = ids[(k + 1) % 3]
+                    if !selection_edge_has(out.edges, a, b) {
+                        out.edges.push(if a < b { SelectionEdge { a: a, b: b } } else { SelectionEdge { a: b, b: a } })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn face_contains(f: Face, v: u64) -> bool {
+    f.a == v || f.b == v || f.c == v
+}
+
+fn Scene.selection_neighbors(s: Scene, object: u64, universe: MeshSelection, i: u64, j: u64) -> bool {
+    if i == j { return false }
+    if universe.domain == 0 { return s.selection_edge_exists(object, universe.vertices[i], universe.vertices[j]) }
+    if universe.domain == 1 {
+        let a = universe.edges[i]
+        let b = universe.edges[j]
+        return a.a == b.a || a.a == b.b || a.b == b.a || a.b == b.b
+    }
+    if s.generator_face(object, universe.faces[i]) is .Some(a) {
+        if s.generator_face(object, universe.faces[j]) is .Some(b) {
+            let count: u64 = 0
+            if face_contains(b, a.a) { count += 1 }
+            if face_contains(b, a.b) { count += 1 }
+            if face_contains(b, a.c) { count += 1 }
+            return count >= 2
+        }
+    }
+    false
+}
+
+fn selection_size(a: MeshSelection) -> u64 {
+    if a.domain == 0 { return a.vertices.len() }
+    if a.domain == 1 { return a.edges.len() }
+    a.faces.len()
+}
+
+fn selection_member(a: MeshSelection, universe: MeshSelection, i: u64) -> bool {
+    if a.domain == 0 { return selection_has(a.vertices, universe.vertices[i]) }
+    if a.domain == 1 {
+        let e = universe.edges[i]
+        return selection_edge_has(a.edges, e.a, e.b)
+    }
+    selection_has(a.faces, universe.faces[i])
+}
+
+fn selection_append(mut a: MeshSelection, universe: MeshSelection, i: u64) {
+    if a.domain == 0 { a.vertices.push(universe.vertices[i]) }
+    else if a.domain == 1 { a.edges.push(universe.edges[i]) }
+    else { a.faces.push(universe.faces[i]) }
+}
+
+pub fn Scene.morph_selection(s: Scene, object: u64, id: u64, steps: u64, grow: bool) -> Option<MeshSelection> {
+    if steps > 256 { return .None }
+    if s.selection(object, id) is .Some(value) {
+        let universe = s.selection_universe(object, value.domain)
+        let mask: Vec<bool> = []
+        for i in 0..selection_size(universe) { mask.push(selection_member(value, universe, i)) }
+        for step in 0..steps {
+            let next = mask.clone()
+            for i in 0..mask.len() {
+                if mask[i] == grow { continue }
+                for j in 0..mask.len() {
+                    if mask[j] == grow && s.selection_neighbors(object, universe, i, j) {
+                        next[i] = grow
+                        break
+                    }
+                }
+            }
+            mask = move next
+        }
+        let out = MeshSelection.new(value.domain)
+        out.topology = s.topology_revision(object)
+        for i in 0..mask.len() { if mask[i] { selection_append(mut out, universe, i) } }
+        return .Some(move out)
+    }
+    .None
+}
+
+pub fn Scene.connected_selection(s: Scene, object: u64, id: u64) -> Option<MeshSelection> {
+    if s.selection(object, id) is .Some(value) {
+        let universe = s.selection_universe(object, value.domain)
+        let mask: Vec<bool> = []
+        let queue: Vec<u64> = []
+        for i in 0..selection_size(universe) {
+            let selected = selection_member(value, universe, i)
+            mask.push(selected)
+            if selected { queue.push(i) }
+        }
+        let head: u64 = 0
+        while head < queue.len() {
+            let i = queue[head]
+            head += 1
+            for j in 0..mask.len() {
+                if !mask[j] && s.selection_neighbors(object, universe, i, j) {
+                    mask[j] = true
+                    queue.push(j)
+                }
+            }
+        }
+        let out = MeshSelection.new(value.domain)
+        out.topology = s.topology_revision(object)
+        for i in 0..mask.len() { if mask[i] { selection_append(mut out, universe, i) } }
+        return .Some(move out)
+    }
+    .None
+}
+
+pub fn Scene.boundary_selection(s: Scene, object: u64, domain: u64) -> Option<MeshSelection> {
+    if object >= s.object_count() || domain > 2 { return .None }
+    let edges = s.selection_universe(object, 1)
+    let out = MeshSelection.new(domain)
+    out.topology = s.topology_revision(object)
+    for i in 0..edges.edges.len() {
+        let e = edges.edges[i]
+        let count: u64 = 0
+        let face: u64 = 0
+        for j in 0..s.evaluated_face_count(object) {
+            if s.generator_face(object, j) is .Some(f) {
+                if face_contains(f, e.a) && face_contains(f, e.b) {
+                    count += 1
+                    face = j
+                }
+            }
+        }
+        if count != 1 { continue }
+        if domain == 0 {
+            if !selection_has(out.vertices, e.a) { out.vertices.push(e.a) }
+            if !selection_has(out.vertices, e.b) { out.vertices.push(e.b) }
+        } else if domain == 1 { out.edges.push(e) }
+        else if !selection_has(out.faces, face) { out.faces.push(face) }
+    }
+    .Some(move out)
+}
+
+fn selection_add_vertex(mut out: MeshSelection, v: u64) {
+    if !selection_has(out.vertices, v) { out.vertices.push(v) }
+}
+
+fn selection_add_edge(mut out: MeshSelection, a: u64, b: u64) {
+    if !selection_edge_has(out.edges, a, b) {
+        out.edges.push(if a < b { SelectionEdge { a: a, b: b } } else { SelectionEdge { a: b, b: a } })
+    }
+}
+
+fn Scene.selection_vertices(s: Scene, object: u64, value: MeshSelection) -> MeshSelection {
+    let out = MeshSelection.new(0)
+    out.topology = s.topology_revision(object)
+    if value.domain == 0 { out.vertices = value.vertices.clone() }
+    else if value.domain == 1 {
+        for i in 0..value.edges.len() {
+            selection_add_vertex(mut out, value.edges[i].a)
+            selection_add_vertex(mut out, value.edges[i].b)
+        }
+    } else {
+        for i in 0..value.faces.len() {
+            if s.generator_face(object, value.faces[i]) is .Some(f) {
+                selection_add_vertex(mut out, f.a)
+                selection_add_vertex(mut out, f.b)
+                selection_add_vertex(mut out, f.c)
+            }
+        }
+    }
+    out
+}
+
+pub fn Scene.convert_selection(s: Scene, object: u64, id: u64, target: u64, complete: bool) -> Option<MeshSelection> {
+    if target > 2 { return .None }
+    if s.selection(object, id) is .Some(value) {
+        if target == value.domain { return .Some(move value) }
+        if target == 0 { return .Some(s.selection_vertices(object, value)) }
+        let out = MeshSelection.new(target)
+        out.topology = s.topology_revision(object)
+        if value.domain == 2 && target == 1 {
+            for i in 0..value.faces.len() {
+                if s.generator_face(object, value.faces[i]) is .Some(f) {
+                    selection_add_edge(mut out, f.a, f.b)
+                    selection_add_edge(mut out, f.b, f.c)
+                    selection_add_edge(mut out, f.c, f.a)
+                }
+            }
+        } else if target == 1 {
+            let universe = s.selection_universe(object, 1)
+            for i in 0..universe.edges.len() {
+                let e = universe.edges[i]
+                let a = selection_has(value.vertices, e.a)
+                let b = selection_has(value.vertices, e.b)
+                if (complete && a && b) || (!complete && (a || b)) { out.edges.push(e) }
+            }
+        } else {
+            for i in 0..s.evaluated_face_count(object) {
+                if s.generator_face(object, i) is .Some(f) {
+                    let a = false
+                    let b = false
+                    let c = false
+                    if value.domain == 0 {
+                        a = selection_has(value.vertices, f.a)
+                        b = selection_has(value.vertices, f.b)
+                        c = selection_has(value.vertices, f.c)
+                    } else {
+                        a = selection_edge_has(value.edges, f.a, f.b)
+                        b = selection_edge_has(value.edges, f.b, f.c)
+                        c = selection_edge_has(value.edges, f.c, f.a)
+                    }
+                    if (complete && a && b && c) || (!complete && (a || b || c)) { out.faces.push(i) }
+                }
+            }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+pub fn Scene.invert_selection(s: Scene, object: u64, id: u64) -> Option<MeshSelection> {
+    if s.selection(object, id) is .Some(value) {
+        let universe = s.selection_universe(object, value.domain)
+        let out = MeshSelection.new(value.domain)
+        out.topology = s.topology_revision(object)
+        for i in 0..selection_size(universe) {
+            if !selection_member(value, universe, i) { selection_append(mut out, universe, i) }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+fn Scene.transform_selection(mut s: Scene, expected: u64, object: u64, id: u64, transform: Transform) -> bool {
+    if expected != s.revision || object >= s.object_count() || s.geometry_owner(object) != object || s.objects[object].subdivision != 0 { return false }
+    if s.selection(object, id) is .Some(value) {
+        let selected = s.selection_vertices(object, value)
+        if selected.vertices.len() == 0 { return true }
+        return s.edit_vertices(expected, object, selected.vertices, transform)
+    }
+    false
+}
+
+pub fn Scene.translate_selection(mut s: Scene, expected: u64, object: u64, id: u64, delta: Vec3) -> bool {
+    if !delta.x.is_finite() || !delta.y.is_finite() || !delta.z.is_finite() { return false }
+    s.transform_selection(expected, object, id, Transform { x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, z: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, origin: delta })
+}
+
+pub fn Scene.rotate_selection(mut s: Scene, expected: u64, object: u64, id: u64, pivot: Vec3, axis: Vec3, radians: f64) -> bool {
+    if !pivot.x.is_finite() || !pivot.y.is_finite() || !pivot.z.is_finite() { return false }
+    if Quaternion.axis_angle(axis, radians) is .Some(q) {
+        if Transform.trs(pivot, q, Vec3 { x: 1.0, y: 1.0, z: 1.0 }) is .Some(basis) {
+            let t = basis
+            t.origin = pivot.sub(t.vector(pivot))
+            return s.transform_selection(expected, object, id, t)
+        }
+    }
+    false
+}
+
+pub fn Scene.scale_selection(mut s: Scene, expected: u64, object: u64, id: u64, pivot: Vec3, scale: Vec3) -> bool {
+    if !pivot.x.is_finite() || !pivot.y.is_finite() || !pivot.z.is_finite() || !scale.x.is_finite() || !scale.y.is_finite() || !scale.z.is_finite() { return false }
+    let t = Transform { x: Vec3 { x: scale.x, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: scale.y, z: 0.0 }, z: Vec3 { x: 0.0, y: 0.0, z: scale.z }, origin: pivot }
+    t.origin = pivot.sub(t.vector(pivot))
+    s.transform_selection(expected, object, id, t)
+}
+
+fn Scene.commit_region(mut s: Scene, object: u64, move mesh: Mesh, map: MeshRemap) {
+    let old = s.topology_revision(object)
+    s.objects[object].mesh = move mesh
+    s.objects[object].topology_revision += 1
+    s.objects[object].mesh_revision += 1
+    s.objects[object].base_uv = []
+    s.objects[object].dirty_base = .None
+    s.objects[object].dirty_vertices = []
+    s.objects[object].displacement_cache = .None
+    s.objects[object].local_cache = .None
+    s.cached_tlas = .None
+    s.cached_bvh = .None
+    s.dirty_objects = []
+    s.revision += 1
+    s.geometry_revision += 1
+    for o in 0..s.object_count() {
+        if s.geometry_owner(o) != object { continue }
+        for i in 0..s.objects[o].selections.len() {
+            let value = s.objects[o].selections[i]
+            if value.topology != old { continue }
+            let out = MeshSelection.new(value.domain)
+            for j in 0..value.vertices.len() {
+                let v = value.vertices[j]
+                if v < map.vertices.len() {
+                    if map.vertices[v] is .Some(k) { selection_add_vertex(mut out, k) }
+                }
+            }
+            for j in 0..value.faces.len() {
+                let v = value.faces[j]
+                if v < map.faces.len() {
+                    if map.faces[v] is .Some(k) {
+                        if !selection_has(out.faces, k) { out.faces.push(k) }
+                    }
+                }
+            }
+            for j in 0..value.edges.len() {
+                let e = value.edges[j]
+                if e.a < map.vertices.len() && e.b < map.vertices.len() {
+                    if map.vertices[e.a] is .Some(a) {
+                        if map.vertices[e.b] is .Some(b) {
+                            if s.selection_edge_exists(o, a, b) { selection_add_edge(mut out, a, b) }
+                        }
+                    }
+                }
+            }
+            out.topology = s.topology_revision(o)
+            s.objects[o].selections[i] = move out
+        }
+    }
+}
+
+fn Scene.region_editable(s: Scene, expected: u64, object: u64) -> bool {
+    expected == s.revision && object < s.object_count() && s.geometry_owner(object) == object && s.objects[object].subdivision == 0
+}
+
+/// Operations: delete, duplicate, extrude, inset, reverse, split, weld, compact.
+pub fn Scene.edit_region(mut s: Scene, expected: u64, object: u64, id: u64, operation: u64, offset: Vec3, fraction: f64, target: u64) -> bool {
+    if !s.region_editable(expected, object) || operation > 7 { return false }
+    if s.selection(object, id) is .Some(value) {
+        let mesh = s.objects[object].mesh.clone()
+        let map = mesh.identity_remap()
+        if operation == 7 {
+            map = mesh.compact_vertices()
+        } else if operation == 5 {
+            if value.domain != 1 || !mesh.split_edges(value.edges, fraction) { return false }
+        } else if operation == 6 {
+            if value.domain != 0 || !mesh.weld_group(value.vertices, target) { return false }
+            for i in 0..value.vertices.len() { map.vertices[value.vertices[i]] = .Some(target) }
+        } else {
+            if value.domain != 2 { return false }
+            if operation == 0 {
+                if mesh.delete_faces(value.faces) is .Some(remap) { map = move remap } else { return false }
+            } else if operation == 1 {
+                if !mesh.duplicate_faces(value.faces, offset) { return false }
+            } else if operation == 2 {
+                if !mesh.region_offset(value.faces, offset, 0.0) { return false }
+            } else if operation == 3 {
+                if !(fraction > 0.0 && fraction < 1.0) || !mesh.region_offset(value.faces, offset.scale(0.0), fraction) { return false }
+            } else if !mesh.reverse_faces(value.faces) { return false }
+        }
+        s.commit_region(object, move mesh, map)
+        return true
+    }
+    false
+}
+
+pub fn Scene.extract_selection(mut s: Scene, expected: u64, object: u64, id: u64) -> Option<u64> {
+    if !s.region_editable(expected, object) { return .None }
+    if s.selection(object, id) is .Some(value) {
+        if value.domain != 2 { return .None }
+        if s.objects[object].mesh.extract_faces(value.faces) is .Some(mesh) {
+            let local = s.objects[object].local
+            let parent = s.objects[object].parent
+            let material = s.objects[object].material
+            if s.add(move mesh, local, parent) is .Some(next) {
+                s.objects[next].material = material
+                return .Some(next)
+            }
+        }
+    }
+    .None
+}
+
+pub struct SplineAsset {
+    pub curve: Spline
+    pub revision: u64
+}
+
+pub struct GeneratorAsset {
+    pub object: u64
+    pub spec: GeneratorSpec
+    pub stamps: Vec<u64>
+    pub active: bool
+    pub evaluations: u64
+}
+
+pub struct GeneratorSpec {
+    pub kind: u64
+    pub sources: Vec<u64>
+    pub profile: Vec<Vec3>
+    pub radii: Vec<f64>
+    pub resolution: u64
+    pub taper: f64
+    pub twist: f64
+    pub offset: Vec3
+    pub up: Vec3
+    pub caps: bool
+    pub closed: bool
+    pub angle: f64
+    pub material_source: Option<u64>
+}
+
+pub fn Scene.add_spline(mut s: Scene, expected: u64, curve: Spline) -> Option<u64> {
+    if expected != s.revision { return .None }
+    if Spline.new(curve.points,curve.kind,curve.closed) is .Some(valid) {
+        let id = s.splines.len()
+        s.splines.push(SplineAsset { curve: move valid, revision: 0 })
+        s.revision += 1
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn Scene.spline(s: Scene, id: u64) -> Option<SplineAsset> {
+    s.splines.get_cloned(id)
+}
+
+pub fn Scene.replace_spline(mut s: Scene, expected: u64, id: u64, curve: Spline) -> bool {
+    if expected != s.revision || id >= s.splines.len() { return false }
+    if Spline.new(curve.points,curve.kind,curve.closed) is .Some(valid) {
+        s.splines[id].curve = move valid
+        s.splines[id].revision += 1
+        s.revision += 1
+        return true
+    }
+    false
+}
+
+pub fn Scene.edit_spline_point(mut s: Scene, expected: u64, id: u64, index: u64, point: Vec3, operation: u64) -> bool {
+    if expected != s.revision || id >= s.splines.len() || operation > 2 { return false }
+    let curve = s.splines[id].curve.clone()
+    if index > curve.points.len() || (operation != 1 && index == curve.points.len()) { return false }
+    let points: Vec<Vec3> = []
+    for i in 0..curve.points.len()+1 {
+        if i == index && operation != 2 { points.push(point) }
+        if i < curve.points.len() && (i != index || operation == 1) { points.push(curve.points[i]) }
+    }
+    if Spline.new(points,curve.kind,curve.closed) is .Some(next) { return s.replace_spline(expected,id,next) }
+    false
+}
+
+pub fn Scene.generator(s: Scene, id: u64) -> Option<GeneratorAsset> {
+    s.generators.get_cloned(id)
+}
+
+pub fn Scene.generator_dependencies(s: Scene, spec: GeneratorSpec) -> Option<Vec<u64>> {
+    let stamps: Vec<u64> = []
+    for i in 0..spec.sources.len() {
+        let id = spec.sources[i]
+        if id >= s.splines.len() { return .None }
+        stamps.push(s.splines[id].revision)
+    }
+    if spec.material_source is .Some(o) { if o >= s.object_count() { return .None } }
+    .Some(move stamps)
+}
+
+pub fn Scene.generator_dirty(s: Scene, id: u64) -> bool {
+    if s.generator(id) is .Some(g) {
+        if !g.active { return false }
+        if s.generator_dependencies(g.spec) is .Some(stamps) {
+            if stamps.len() != g.stamps.len() { return true }
+            for i in 0..stamps.len() { if stamps[i] != g.stamps[i] { return true } }
+            return false
+        }
+        return true
+    }
+    false
+}
+
+fn Scene.build_generator(s: Scene, spec: GeneratorSpec) -> Option<ParametricSurface> {
+    if s.generator_dependencies(spec).is_none() || spec.resolution < 2 || spec.resolution > 1024 { return .None }
+    if spec.kind == 0 && spec.sources.len() == 1 {
+        if s.splines[spec.sources[0]].curve.frames(spec.resolution,spec.up,true) is .Some(frames) {
+            return ParametricSurface.sweep(spec.profile,frames,spec.radii,spec.taper,spec.twist,spec.closed,spec.caps)
+        }
+    }
+    if spec.kind == 1 && spec.sources.len() >= 2 {
+        let profiles: Vec<Vec<Vec3>> = []
+        for i in 0..spec.sources.len() {
+            let c = s.splines[spec.sources[i]].curve
+            if c.closed != spec.closed { return .None }
+            if c.samples(spec.resolution) is .Some(p) {
+                let row: Vec<Vec3> = []
+                let n = if c.closed { p.len()-1 } else { p.len() }
+                for j in 0..n { row.push(p[j]) }
+                profiles.push(move row)
+            } else { return .None }
+        }
+        return ParametricSurface.loft(profiles,1,spec.closed,spec.caps)
+    }
+    if spec.kind == 2 && spec.sources.len() == 1 { return ParametricSurface.extrude(s.splines[spec.sources[0]].curve,spec.resolution,spec.offset,spec.caps) }
+    if spec.kind == 3 && spec.sources.len() == 1 {
+        if s.splines[spec.sources[0]].curve.samples(spec.resolution) is .Some(p) { return ParametricSurface.revolve(p,spec.resolution,spec.angle) }
+    }
+    if spec.kind == 4 && spec.sources.len() == 0 {
+        let points: Vec<Vec3> = []
+        for j in 0..spec.resolution+1 {
+            for i in 0..spec.resolution+1 {
+                points.push(Vec3 { x: spec.offset.x*(i.to_f64()/spec.resolution.to_f64()-0.5), y: spec.offset.y*(j.to_f64()/spec.resolution.to_f64()-0.5), z: 0.0 })
+            }
+        }
+        return ParametricSurface.rows(points,spec.resolution+1,spec.resolution+1,false,false)
+    }
+    if spec.kind == 5 && spec.sources.len() == 0 {
+        return ParametricSurface.extrude(Spline { points: spec.profile.clone(), kind: 0, closed: spec.closed },spec.resolution,spec.offset,spec.caps)
+    }
+    .None
+}
+
+pub fn Scene.add_generator(mut s: Scene, expected: u64, spec: GeneratorSpec, pose: Transform, parent: Option<u64>) -> Option<u64> {
+    if expected != s.revision { return .None }
+    if s.generator_dependencies(spec) is .Some(stamps) {
+        if s.build_generator(spec) is .Some(surface) {
+            if s.add(move surface.mesh,pose,parent) is .Some(o) {
+                s.objects[o].uv = move surface.uv
+                s.objects[o].uv_revision = s.objects[o].mesh_revision
+                if spec.material_source is .Some(m) { s.objects[o].material = s.objects[m].material }
+                let id = s.generators.len()
+                s.generators.push(GeneratorAsset { object: o, spec: spec.clone(), stamps: move stamps, active: true, evaluations: 1 })
+                return .Some(id)
+            }
+        }
+    }
+    .None
+}
+
+pub fn Scene.set_generator(mut s: Scene, expected: u64, id: u64, spec: GeneratorSpec) -> bool {
+    if expected != s.revision || id >= s.generators.len() || !s.generators[id].active { return false }
+    let o = s.generators[id].object
+    if !s.region_editable(expected,o) { return false }
+    if spec.material_source is .Some(m) { if m == o { return false } }
+    if s.generator_dependencies(spec) is .Some(stamps) {
+        if s.build_generator(spec) is .Some(surface) {
+            let map = MeshRemap { vertices: [], faces: [] }
+            s.commit_region(o,move surface.mesh,map)
+            s.objects[o].uv = move surface.uv
+            s.objects[o].uv_revision = s.objects[o].mesh_revision
+            if spec.material_source is .Some(m) { s.objects[o].material = s.objects[m].material }
+            s.generators[id].spec = spec.clone()
+            s.generators[id].stamps = move stamps
+            s.generators[id].evaluations += 1
+            return true
+        }
+    }
+    false
+}
+
+pub fn Scene.evaluate_generator(mut s: Scene, expected: u64, id: u64) -> bool {
+    if expected != s.revision || id >= s.generators.len() || !s.generators[id].active { return false }
+    if !s.generator_dirty(id) { return true }
+    let spec = s.generators[id].spec.clone()
+    s.set_generator(expected,id,spec)
+}
+
+pub fn Scene.evaluate_generators(mut s: Scene, expected: u64) -> bool {
+    if expected != s.revision { return false }
+    for i in 0..s.generators.len() {
+        if s.generator_dirty(i) {
+            if !s.evaluate_generator(s.revision,i) { return false }
+        }
+    }
+    true
+}
+
+pub fn Scene.bake_generator(mut s: Scene, expected: u64, id: u64) -> bool {
+    if !s.evaluate_generator(expected,id) { return false }
+    s.generators[id].active = false
+    s.revision += 1
+    true
+}
+
+@derive(Copy)
+pub struct GeneratorLink {
+    pub source: u64
+    pub target: u64
+    pub channel: u64
+    pub metric: u64
+    pub scale: f64
+    pub bias: f64
+}
+
+pub fn Scene.generator_count(s: Scene) -> u64 { s.generators.len() }
+pub fn Scene.spline_count(s: Scene) -> u64 { s.splines.len() }
+pub fn Scene.generator_link_count(s: Scene) -> u64 { s.procedural_links.len() }
+
+pub fn Scene.generator_link(s: Scene, id: u64) -> Option<GeneratorLink> {
+    s.procedural_links.get_cloned(id)
+}
+
+pub fn Scene.generator_for_object(s: Scene, object: u64) -> Option<u64> {
+    let owner = s.geometry_owner(object)
+    for i in 0..s.generators.len() {
+        if s.generators[i].active && s.generators[i].object == owner { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Scene.generator_reachable(s: Scene, source: u64, target: u64) -> bool {
+    if source >= s.generator_count() || target >= s.generator_count() { return false }
+    let visited: Vec<bool> = []
+    for i in 0..s.generator_count() { visited.push(false) }
+    visited[source] = true
+    for pass in 0..s.generator_count() {
+        for i in 0..s.procedural_links.len() {
+            let e = s.procedural_links[i]
+            if visited[e.source] { visited[e.target] = true }
+        }
+    }
+    visited[target]
+}
+
+pub fn Scene.add_generator_link(mut s: Scene, expected: u64, link: GeneratorLink) -> bool {
+    if expected != s.revision || link.source >= s.generator_count() || link.target >= s.generator_count() || link.channel > 5 || link.metric > 5 || !link.scale.is_finite() || !link.bias.is_finite() { return false }
+    if !s.generators[link.source].active || !s.generators[link.target].active || s.generator_reachable(link.target,link.source) { return false }
+    for i in 0..s.procedural_links.len() {
+        let e = s.procedural_links[i]
+        if e.target == link.target && e.channel == link.channel { return false }
+    }
+    s.procedural_links.push(link)
+    s.revision += 1
+    true
+}
+
+pub fn Scene.remove_generator_link(mut s: Scene, expected: u64, id: u64) -> bool {
+    if expected != s.revision || id >= s.procedural_links.len() { return false }
+    let next: Vec<GeneratorLink> = []
+    for i in 0..s.procedural_links.len() { if i != id { next.push(s.procedural_links[i]) } }
+    s.procedural_links = move next
+    s.revision += 1
+    true
+}
+
+pub fn Scene.generator_order(s: Scene) -> Option<Vec<u64>> {
+    let done: Vec<bool> = []
+    let out: Vec<u64> = []
+    for i in 0..s.generator_count() { done.push(false) }
+    for pass in 0..s.generator_count() {
+        for i in 0..s.generator_count() {
+            if done[i] { continue }
+            let ready = true
+            for j in 0..s.procedural_links.len() {
+                let e = s.procedural_links[j]
+                if e.target == i && !done[e.source] { ready = false }
+            }
+            if ready { done[i] = true
+                out.push(i) }
+        }
+    }
+    if out.len() != s.generator_count() { return .None }
+    .Some(move out)
+}
+
+pub fn Scene.evaluate_generator_graph(mut s: Scene, expected: u64) -> bool {
+    if expected != s.revision { return false }
+    if s.generator_order() is .Some(order) {
+        for k in 0..order.len() {
+            let id = order[k]
+            if !s.generators[id].active { continue }
+            let spec = s.generators[id].spec.clone()
+            let changed = s.generator_dirty(id)
+            for j in 0..s.procedural_links.len() {
+                let e = s.procedural_links[j]
+                if e.target != id { continue }
+                if s.bounds(s.generators[e.source].object) is .Some(b) {
+                    let size = b.max.sub(b.min)
+                    let input = if e.metric == 0 { size.x } else if e.metric == 1 { size.y } else if e.metric == 2 { size.z } else if e.metric == 3 { size.dot(size).sqrt() } else if e.metric == 4 { s.evaluated_vertex_count(s.generators[e.source].object).to_f64() } else { s.evaluated_face_count(s.generators[e.source].object).to_f64() }
+                    let v = input*e.scale+e.bias
+                    if !v.is_finite() { return false }
+                    if e.channel == 0 && spec.taper != v { spec.taper = v
+                        changed = true }
+                    if e.channel == 1 && spec.twist != v { spec.twist = v
+                        changed = true }
+                    if e.channel == 2 && spec.offset.x != v { spec.offset.x = v
+                        changed = true }
+                    if e.channel == 3 && spec.offset.y != v { spec.offset.y = v
+                        changed = true }
+                    if e.channel == 4 && spec.offset.z != v { spec.offset.z = v
+                        changed = true }
+                    if e.channel == 5 && spec.angle != v { spec.angle = v
+                        changed = true }
+                } else { return false }
+            }
+            if changed && !s.set_generator(s.revision,id,spec) { return false }
+        }
+        return true
+    }
+    false
+}
+
+pub fn Scene.generator_inputs(s: Scene, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.procedural_links.len() {
+        let e = s.procedural_links[i]
+        if e.target == id && !selection_has(out,e.source) { out.push(e.source) }
+    }
+    out
+}
+
+pub fn Scene.generator_outputs(s: Scene, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.procedural_links.len() {
+        let e = s.procedural_links[i]
+        if e.source == id && !selection_has(out,e.target) { out.push(e.target) }
+    }
+    out
+}
+
+pub fn Scene.generator_descendants(s: Scene, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.generator_count() {
+        if i != id && s.generator_reachable(id,i) { out.push(i) }
+    }
+    out
+}
+
+pub fn Scene.generator_ancestors(s: Scene, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.generator_count() {
+        if i != id && s.generator_reachable(i,id) { out.push(i) }
+    }
+    out
+}
+
+pub fn Scene.clear_generator_links(mut s: Scene, expected: u64, id: u64) -> bool {
+    if expected != s.revision || id >= s.generator_count() { return false }
+    let next: Vec<GeneratorLink> = []
+    for i in 0..s.procedural_links.len() {
+        let e = s.procedural_links[i]
+        if e.source != id && e.target != id { next.push(e) }
+    }
+    if next.len() != s.procedural_links.len() {
+        s.procedural_links = move next
+        s.revision += 1
+    }
+    true
+}
+
+pub fn Scene.evaluate_graph_atomic(mut s: Scene, expected: u64) -> bool {
+    if expected != s.revision { return false }
+    let staged = s.clone()
+    if !staged.evaluate_generator_graph(expected) { return false }
+    s = move staged
+    true
+}
+
+pub struct CompositionSpec {
+    pub sources: Vec<u64>
+    pub poses: Vec<Transform>
+    pub world_space: bool
+}
+
+pub struct CompositionAsset {
+    pub object: u64
+    pub spec: CompositionSpec
+    pub packet: GeometryPacket
+    pub stamps: Vec<u64>
+    pub worlds: Vec<Transform>
+    pub materials: Vec<Option<u64>>
+    pub evaluations: u64
+    pub active: bool
+}
+
+pub fn Scene.geometry_packet(s: Scene, object: u64, world_space: bool) -> Option<GeometryPacket> {
+    if object >= s.object_count() { return .None }
+    let p = GeometryPacket.new()
+    let t = composition_identity()
+    if world_space {
+        if s.world(object) is .Some(w) { t = w } else { return .None }
+    }
+    for i in 0..s.evaluated_vertex_count(object) {
+        if s.evaluated_vertex(object,i) is .Some(v) { p.mesh.add_vertex(t.point(v)) } else { return .None }
+    }
+    let flip = t.x.dot(t.y.cross(t.z)) < 0.0
+    for i in 0..s.evaluated_face_count(object) {
+        if s.generator_face(object,i) is .Some(f) {
+            let face = if flip { Face { a: f.a,b: f.c,c: f.b } } else { f }
+            if p.mesh.add_face(face).is_none() { return .None }
+            let zero = Uv { u: 0.0,v: 0.0 }
+            let uv = FaceUv { a: zero,b: zero,c: zero,assigned: false }
+            if s.face_uv(object,i) is .Some(v) { uv = v }
+            if flip { p.uv.push(FaceUv { a: uv.a,b: uv.c,c: uv.b,assigned: uv.assigned }) } else { p.uv.push(uv) }
+            if s.packet_face_origin(object,i) is .Some(origin) { p.origins.push(FaceOrigin { object: origin.object,face: origin.face,copy: origin.copy,material: s.face_material_id(object,i) }) }
+            else { p.origins.push(FaceOrigin { object: object,face: i,copy: 0,material: s.face_material_id(object,i) }) }
+        } else { return .None }
+    }
+    if !p.valid() { return .None }
+    .Some(move p)
+}
+
+pub fn Scene.compose_geometry(s: Scene, spec: CompositionSpec) -> Option<GeometryPacket> {
+    if spec.sources.len() == 0 || spec.sources.len() > 10000 || spec.sources.len() != spec.poses.len() { return .None }
+    let out = GeometryPacket.new()
+    for i in 0..spec.sources.len() {
+        if s.geometry_packet(spec.sources[i],spec.world_space) is .Some(p) {
+            if !out.append(p,spec.poses[i],i) { return .None }
+        } else { return .None }
+    }
+    .Some(move out)
+}
+

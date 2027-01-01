@@ -7840,6 +7840,11 @@ class CheckMemoryWrapper(unittest.TestCase):
             fake=os.path.join(td,"blood"); open(fake,"w").write("#!/bin/sh\necho ok: check\nexit 3\n")
             os.chmod(fake,0o755)
             self.assertEqual(mod.run_check(fake,checkout,[]),3)
+            # build verb is passed through, exit code preserved
+            fake2=os.path.join(td,"blood2"); open(fake2,"w").write("#!/bin/sh\necho verb:$1\nexit 0\n")
+            os.chmod(fake2,0o755)
+            self.assertEqual(mod.run_check(fake2,checkout,[],verb="build"),0)
+            self.assertEqual(mod.main(["--verb","build","--blood",fake2,"--checkout",checkout]),0)
 
 
 if __name__ == "__main__":

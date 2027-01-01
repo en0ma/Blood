@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Memory-aware `blood check` wrapper.
+"""Memory-aware `blood check`/`blood build` wrapper.
 
 Measured on this repo (385 .blood files, ~254k lines, Blood v0.0.22):
   cold check (no .blood cache): ~1.04 GB peak RSS, ~36 s
@@ -32,8 +32,15 @@ It only avoids redundant cold work:
    check is visible instead of mysterious.
 
 Usage:
-  python3 tools/blood_check.py [--seed-from DIR] [--publish-to DIR]
-                               [--blood PATH] [--] [blood check args...]
+  python3 tools/blood_check.py [--verb check|build]
+                               [--seed-from DIR] [--publish-to DIR]
+                               [--blood PATH] [--] [blood args...]
+
+`--verb build` applies the same seed/serialize/publish discipline to
+`blood build` (cold ~1.86 GB peak RSS, ~309 s measured 2027-01-01;
+test files are already in their own batch that builds skip, so that
+peak is production code plus toolchain store loading). Builds always
+serialize, cached or not: four parallel cold builds need ~7.4 GB.
 Environment: BLOOD_BIN, BLOOD_CHECK_SEED, BLOOD_CHECK_PUBLISH,
              BLOOD_CHECK_LOCK.
 """
@@ -113,9 +120,9 @@ def publish_cache(checkout, publish_to):
     return True
 
 
-def run_check(blood, checkout, extra_args):
+def run_check(blood, checkout, extra_args, verb="check"):
     start = time.time()
-    proc = subprocess.run([blood, "check"] + extra_args, cwd=checkout)
+    proc = subprocess.run([blood, verb] + extra_args, cwd=checkout)
     wall = time.time() - start
     peak_mb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0
     print(
@@ -128,6 +135,7 @@ def run_check(blood, checkout, extra_args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--verb", choices=["check", "build"], default="check")
     parser.add_argument("--seed-from", default=os.environ.get("BLOOD_CHECK_SEED"))
     parser.add_argument(
         "--publish-to", default=os.environ.get("BLOOD_CHECK_PUBLISH")
@@ -151,10 +159,10 @@ def main(argv=None):
     cold = not os.path.exists(os.path.join(checkout, ".blood"))
 
     lock_file = None
-    if cold and not args.no_serialize:
+    if (cold or args.verb == "build") and not args.no_serialize:
         lock_path = os.environ.get("BLOOD_CHECK_LOCK", "/tmp/blood-check.lock")
         lock_file = open(lock_path, "w")
-        print("blood_check: cold cache, waiting for check lock", file=sys.stderr)
+        print("blood_check: waiting for %s lock" % args.verb, file=sys.stderr)
         fcntl.flock(lock_file, fcntl.LOCK_EX)
     try:
         if seed_cache(checkout, args.seed_from):
@@ -162,10 +170,11 @@ def main(argv=None):
             cold = False
         if cold:
             print(
-                "blood_check: WARNING cold check, expect ~1GB peak RSS",
+                "blood_check: WARNING cold %s, expect ~%s peak RSS"
+                % (args.verb, "1.9GB" if args.verb == "build" else "1GB"),
                 file=sys.stderr,
             )
-        code = run_check(blood, checkout, extra)
+        code = run_check(blood, checkout, extra, verb=args.verb)
         if code == 0 and publish_cache(checkout, args.publish_to):
             print("blood_check: published .blood cache", file=sys.stderr)
         return code
