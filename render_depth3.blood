@@ -890,13 +890,84 @@ fn rd3_clamp_vec3(v: Vec3, lo: Vec3, hi: Vec3) -> Vec3 {
     }
 }
 
-pub fn GiImage.denoise_temporal_svgf(gi: GiImage, curr_camera: RenderCamera, mut history: GiTemporalHistory, settings: DenoiseSettings) -> Option<DenoisedImage> {
+fn rd3_barycentric(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (f64, f64, f64) {
+    let v0 = b.sub(a)
+    let v1 = c.sub(a)
+    let v2 = p.sub(a)
+    let d00 = v0.dot(v0)
+    let d01 = v0.dot(v1)
+    let d11 = v1.dot(v1)
+    let d20 = v2.dot(v0)
+    let d21 = v2.dot(v1)
+    let denom = d00 * d11 - d01 * d01
+    if denom.abs() <= 1.0e-12 {
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    }
+    let v = (d11 * d20 - d01 * d21) / denom
+    let w = (d00 * d21 - d01 * d20) / denom
+    let u = 1.0 - v - w
+    (u, v, w)
+}
+
+/// Compute subpixel screen-space optical flow (`dx, dy` from current pixel center
+/// `(x + 0.5, y + 0.5)` to previous frame pixel coordinate) tracking camera motion,
+/// rigid transforms, and deforming/skinned vertex displacements via barycentric
+/// coordinates on `(object, face)` (#656, #159).
+pub fn Scene.compute_optical_flow(s: Scene, curr_img: RenderImage, curr_cam: RenderCamera, prev_scene: Scene, prev_cam: RenderCamera) -> Vec<MotionVector> {
+    let w = curr_img.width
+    let h = curr_img.height
+    let flow: Vec<MotionVector> = []
+    if !curr_cam.valid() || !prev_cam.valid() || w == 0 || h == 0 || curr_img.pixels.len() != w * h {
+        return flow
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            let px = curr_img.pixels[i]
+            let mv = MotionVector { dx: 0.0, dy: 0.0, valid: false }
+            if px.valid {
+                if curr_cam.ray(w, h, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                    let wp = ray.origin.add(ray.direction.scale(px.depth))
+                    let wp_prev = wp
+                    if s.world_triangle(px.object, px.face) is .Some(ctri) {
+                        if prev_scene.world_triangle(px.object, px.face) is .Some(ptri) {
+                            let b = rd3_barycentric(wp, ctri.a, ctri.b, ctri.c)
+                            wp_prev = ptri.a.scale(b.0).add(ptri.b.scale(b.1)).add(ptri.c.scale(b.2))
+                        }
+                    }
+                    if prev_cam.project(wp_prev, w, h) is .Some(puv) {
+                        if puv.0.is_finite() && puv.1.is_finite() {
+                            mv.dx = puv.0 - (x.to_f64() + 0.5)
+                            mv.dy = puv.1 - (y.to_f64() + 0.5)
+                            mv.valid = true
+                        }
+                    }
+                }
+            }
+            flow.push(mv)
+        }
+    }
+    flow
+}
+
+fn rd3_svgf_tap_ok(cpx: Pixel, ppx: Pixel) -> bool {
+    if !rd3_same_surface(cpx, ppx) { return false }
+    if cpx.normal.dot(ppx.normal) < 0.85 { return false }
+    let dtol = 0.12 * (1.0 + cpx.depth.abs())
+    (cpx.depth - ppx.depth).abs() <= dtol
+}
+
+pub fn GiImage.denoise_temporal_svgf_flow(gi: GiImage, curr_camera: RenderCamera, motion: Option<Vec<MotionVector>>, mut history: GiTemporalHistory, settings: DenoiseSettings) -> Option<DenoisedImage> {
     if !curr_camera.valid() || !settings.valid() { return .None }
     let w = gi.image.width
     let h = gi.image.height
     let count = w * h
     if count == 0 || gi.image.pixels.len() != count || gi.diffuse.len() != count || gi.variance.len() != count {
         return .None
+    }
+    let use_flow = false
+    if motion is .Some(mv_check) {
+        if mv_check.len() == count { use_flow = true }
     }
     let blended = gi.clone()
     let next_hlen: Vec<u64> = []
@@ -914,37 +985,100 @@ pub fn GiImage.denoise_temporal_svgf(gi: GiImage, curr_camera: RenderCamera, mut
     if can_reproject {
         let pgi = history.prev_gi.clone() ?? return .None
         let pcam = history.prev_camera ?? return .None
+        let flow_vecs = motion ?? []
         for y in 0..h {
             for x in 0..w {
                 let i = y * w + x
                 let cpx = gi.image.pixels[i]
                 let clum = rd3_luminance(gi.image.pixels[i].rgb)
-                let matched = false
-                let qx: u64 = 0
-                let qy: u64 = 0
+                let pu = -1.0
+                let pv = -1.0
+                let have_uv = false
                 if cpx.valid {
-                    if curr_camera.ray(w, h, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                    if use_flow {
+                        if flow_vecs[i].valid {
+                            pu = x.to_f64() + 0.5 + flow_vecs[i].dx
+                            pv = y.to_f64() + 0.5 + flow_vecs[i].dy
+                            have_uv = true
+                        }
+                    } else if curr_camera.ray(w, h, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
                         let wp = ray.origin.add(ray.direction.scale(cpx.depth))
                         if pcam.project(wp, w, h) is .Some(uv) {
-                            let pu = uv.0.floor()
-                            let pv = uv.1.floor()
-                            if pu >= 0.0 && pv >= 0.0 && pu < w.to_f64() && pv < h.to_f64() {
-                                qx = pu.to_u64()
-                                qy = pv.to_u64()
-                                let qi = qy * w + qx
-                                let ppx = pgi.image.pixels[qi]
-                                if rd3_same_surface(cpx, ppx) && cpx.normal.dot(ppx.normal) >= 0.85 {
-                                    let dtol = 0.12 * (1.0 + cpx.depth.abs())
-                                    if (cpx.depth - ppx.depth).abs() <= dtol {
-                                        matched = true
-                                    }
-                                }
+                            pu = uv.0
+                            pv = uv.1
+                            have_uv = true
+                        }
+                    }
+                }
+                let w_sum = 0.0
+                let acc_diff = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                let acc_spec = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                let acc_emis = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                let acc_ind = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                let acc_vol = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                let acc_m1 = 0.0
+                let acc_m2 = 0.0
+                let acc_hlen = 0.0
+                if have_uv && pu >= 0.0 && pv >= 0.0 && pu < w.to_f64() && pv < h.to_f64() {
+                    let fx = (pu - 0.5).max(0.0).min((w - 1).to_f64())
+                    let fy = (pv - 0.5).max(0.0).min((h - 1).to_f64())
+                    let x0 = fx.floor().to_u64()
+                    let y0 = fy.floor().to_u64()
+                    let tx = fx - x0.to_f64()
+                    let ty = fy - y0.to_f64()
+                    for oy in 0..2 {
+                        let sy = y0 + oy
+                        if sy >= h { continue }
+                        let wy = if oy == 0 { 1.0 - ty } else { ty }
+                        for ox in 0..2 {
+                            let sx = x0 + ox
+                            if sx >= w { continue }
+                            let wx = if ox == 0 { 1.0 - tx } else { tx }
+                            let wt = wx * wy
+                            let qi = sy * w + sx
+                            if wt > 0.0 && rd3_svgf_tap_ok(cpx, pgi.image.pixels[qi]) {
+                                w_sum += wt
+                                acc_diff = acc_diff.add(pgi.diffuse[qi].scale(wt))
+                                acc_spec = acc_spec.add(pgi.specular[qi].scale(wt))
+                                acc_emis = acc_emis.add(pgi.emission[qi].scale(wt))
+                                acc_ind = acc_ind.add(pgi.indirect[qi].scale(wt))
+                                acc_vol = acc_vol.add(pgi.volume[qi].scale(wt))
+                                acc_m1 += history.moment1[qi] * wt
+                                acc_m2 += history.moment2[qi] * wt
+                                acc_hlen += history.history_len[qi].to_f64() * wt
+                            }
+                        }
+                    }
+                    if w_sum <= 1.0e-6 {
+                        // Nearest integer texel fallback when bilinear taps straddle an edge.
+                        let nx = pu.floor().to_u64()
+                        let ny = pv.floor().to_u64()
+                        if nx < w && ny < h {
+                            let qi = ny * w + nx
+                            if rd3_svgf_tap_ok(cpx, pgi.image.pixels[qi]) {
+                                w_sum = 1.0
+                                acc_diff = pgi.diffuse[qi]
+                                acc_spec = pgi.specular[qi]
+                                acc_emis = pgi.emission[qi]
+                                acc_ind = pgi.indirect[qi]
+                                acc_vol = pgi.volume[qi]
+                                acc_m1 = history.moment1[qi]
+                                acc_m2 = history.moment2[qi]
+                                acc_hlen = history.history_len[qi].to_f64()
                             }
                         }
                     }
                 }
-                if matched {
-                    let qi = qy * w + qx
+                if w_sum > 1.0e-6 {
+                    let inv_w = 1.0 / w_sum
+                    let prev_diff_raw = acc_diff.scale(inv_w)
+                    let prev_spec_raw = acc_spec.scale(inv_w)
+                    let prev_emis_raw = acc_emis.scale(inv_w)
+                    let prev_ind_raw = acc_ind.scale(inv_w)
+                    let prev_vol_raw = acc_vol.scale(inv_w)
+                    let prev_m1 = acc_m1 * inv_w
+                    let prev_m2 = acc_m2 * inv_w
+                    let prev_h = (acc_hlen * inv_w).round().max(1.0).to_u64()
                     // Compute local 3x3 same-surface bounding box to prevent ghosting.
                     let bmin = Vec3 { x: 1.0e30, y: 1.0e30, z: 1.0e30 }
                     let bmax = Vec3 { x: -1.0e30, y: -1.0e30, z: -1.0e30 }
@@ -968,17 +1102,17 @@ pub fn GiImage.denoise_temporal_svgf(gi: GiImage, curr_camera: RenderCamera, mut
                             smax = Vec3 { x: smax.x.max(cs.x), y: smax.y.max(cs.y), z: smax.z.max(cs.z) }
                         }
                     }
-                    let hlen = if history.history_len[qi] < 16 { history.history_len[qi] + 1 } else { 16 }
+                    let hlen = if prev_h < 16 { prev_h + 1 } else { 16 }
                     let alpha = (1.0 / hlen.to_f64()).max(0.0625)
-                    let prev_d = rd3_clamp_vec3(pgi.diffuse[qi], bmin, bmax)
-                    let prev_s = rd3_clamp_vec3(pgi.specular[qi], smin, smax)
+                    let prev_d = rd3_clamp_vec3(prev_diff_raw, bmin, bmax)
+                    let prev_s = rd3_clamp_vec3(prev_spec_raw, smin, smax)
                     blended.diffuse[i] = prev_d.scale(1.0 - alpha).add(gi.diffuse[i].scale(alpha))
                     blended.specular[i] = prev_s.scale(1.0 - alpha).add(gi.specular[i].scale(alpha))
-                    blended.emission[i] = pgi.emission[qi].scale(1.0 - alpha).add(gi.emission[i].scale(alpha))
-                    blended.indirect[i] = pgi.indirect[qi].scale(1.0 - alpha).add(gi.indirect[i].scale(alpha))
-                    blended.volume[i] = pgi.volume[qi].scale(1.0 - alpha).add(gi.volume[i].scale(alpha))
-                    let m1 = (1.0 - alpha) * history.moment1[qi] + alpha * clum
-                    let m2 = (1.0 - alpha) * history.moment2[qi] + alpha * (clum * clum)
+                    blended.emission[i] = prev_emis_raw.scale(1.0 - alpha).add(gi.emission[i].scale(alpha))
+                    blended.indirect[i] = prev_ind_raw.scale(1.0 - alpha).add(gi.indirect[i].scale(alpha))
+                    blended.volume[i] = prev_vol_raw.scale(1.0 - alpha).add(gi.volume[i].scale(alpha))
+                    let m1 = (1.0 - alpha) * prev_m1 + alpha * clum
+                    let m2 = (1.0 - alpha) * prev_m2 + alpha * (clum * clum)
                     let t_var = (m2 - m1 * m1).max(0.0)
                     blended.variance[i] = if hlen < 4 { t_var.max(gi.variance[i] * alpha) } else { t_var }
                     next_hlen.push(hlen)
@@ -1006,5 +1140,9 @@ pub fn GiImage.denoise_temporal_svgf(gi: GiImage, curr_camera: RenderCamera, mut
     history.moment1 = next_m1
     history.moment2 = next_m2
     .Some(res)
+}
+
+pub fn GiImage.denoise_temporal_svgf(gi: GiImage, curr_camera: RenderCamera, mut history: GiTemporalHistory, settings: DenoiseSettings) -> Option<DenoisedImage> {
+    gi.denoise_temporal_svgf_flow(curr_camera, .None, mut history, settings)
 }
 

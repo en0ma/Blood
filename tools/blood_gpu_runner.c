@@ -168,7 +168,7 @@ int main(int argc, char** argv) {
     uint8_t* req = read_file_all(req_path, &req_len);
     if (!ssbo || !cl_src || !req || ssbo_len < 16 || req_len < 64 ||
         rd_u32(ssbo) != 0x42475055u ||
-        memcmp(req, "BGRQ", 4) != 0) {
+        (memcmp(req, "BGRQ", 4) != 0 && memcmp(req, "BGR2", 4) != 0)) {
         free(ssbo); free(cl_src); free(req); dlclose(lib);
         return 1;
     }
@@ -192,31 +192,68 @@ int main(int argc, char** argv) {
     float cam_up[4] = { rd_f32(req + 48), rd_f32(req + 52), rd_f32(req + 56), 0.0f };
     float inv_fx = rd_f32(req + 60);
 
+    int is_v2 = (memcmp(req, "BGR2", 4) == 0 && req_len >= 88);
+    uint32_t samples = is_v2 ? rd_u32(req + 64) : 1u;
+    if (samples == 0u) samples = 1u;
+    uint32_t env_enabled = is_v2 ? rd_u32(req + 68) : 0u;
+    float bg_col[4] = {
+        is_v2 ? rd_f32(req + 72) : 0.05f,
+        is_v2 ? rd_f32(req + 76) : 0.06f,
+        is_v2 ? rd_f32(req + 80) : 0.08f,
+        1.0f
+    };
+    uint32_t n_lights = is_v2 ? rd_u32(req + 84) : 0u;
+    if (is_v2 && 88u + (size_t)n_lights * 64u > req_len) {
+        free(ssbo); free(cl_src); free(req); dlclose(lib);
+        return 1;
+    }
+    const uint8_t* lights_ptr = (is_v2 && n_lights > 0u) ? (req + 88) : NULL;
+    uint8_t dummy_light[64];
+    memset(dummy_light, 0, sizeof(dummy_light));
+    size_t light_bytes = (n_lights > 0u) ? ((size_t)n_lights * 64u) : sizeof(dummy_light);
+
     cl_int err = 0;
     cl_context ctx = pCtx(NULL, 1, &gpu, NULL, NULL, &err);
     cl_command_queue q = pQueue(ctx, gpu, 0, &err);
     cl_mem b_nodes = pBuf(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, n_nodes ? (size_t)n_nodes * 40u : 40u, ssbo + nodes_off, &err);
     cl_mem b_tris = pBuf(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, n_tris ? (size_t)n_tris * 60u : 60u, ssbo + tris_off, &err);
     cl_mem b_mats = pBuf(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, n_mats ? (size_t)n_mats * 40u : 40u, ssbo + mats_off, &err);
+    cl_mem b_lights = pBuf(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, light_bytes, lights_ptr ? (void*)lights_ptr : (void*)dummy_light, &err);
     size_t fb_bytes = (size_t)width * (size_t)height * 16u;
     cl_mem b_out = pBuf(ctx, CL_MEM_WRITE_ONLY, fb_bytes, NULL, &err);
 
     const char* src_ptr = (const char*)cl_src;
     cl_program prog = pProg(ctx, 1, &src_ptr, &cl_len, &err);
     err = pBuild(prog, 1, &gpu, "", NULL, NULL);
-    cl_kernel kern = pKern(prog, "blood_trace_bvh", &err);
+    cl_kernel kern = pKern(prog, is_v2 ? "blood_trace_bvh_lit" : "blood_trace_bvh", &err);
     pArg(kern, 0, sizeof(cl_mem), &b_nodes);
     pArg(kern, 1, sizeof(cl_uint), &n_nodes);
     pArg(kern, 2, sizeof(cl_mem), &b_tris);
     pArg(kern, 3, sizeof(cl_mem), &b_mats);
-    pArg(kern, 4, sizeof(cl_mem), &b_out);
-    pArg(kern, 5, sizeof(cl_uint), &width);
-    pArg(kern, 6, sizeof(cl_uint), &height);
-    pArg(kern, 7, 16, cam_eye);
-    pArg(kern, 8, 16, cam_fwd);
-    pArg(kern, 9, 16, cam_right);
-    pArg(kern, 10, 16, cam_up);
-    pArg(kern, 11, sizeof(float), &inv_fx);
+    if (is_v2) {
+        pArg(kern, 4, sizeof(cl_mem), &b_lights);
+        pArg(kern, 5, sizeof(cl_uint), &n_lights);
+        pArg(kern, 6, sizeof(cl_mem), &b_out);
+        pArg(kern, 7, sizeof(cl_uint), &width);
+        pArg(kern, 8, sizeof(cl_uint), &height);
+        pArg(kern, 9, 16, cam_eye);
+        pArg(kern, 10, 16, cam_fwd);
+        pArg(kern, 11, 16, cam_right);
+        pArg(kern, 12, 16, cam_up);
+        pArg(kern, 13, sizeof(float), &inv_fx);
+        pArg(kern, 14, sizeof(cl_uint), &samples);
+        pArg(kern, 15, sizeof(cl_uint), &env_enabled);
+        pArg(kern, 16, 16, bg_col);
+    } else {
+        pArg(kern, 4, sizeof(cl_mem), &b_out);
+        pArg(kern, 5, sizeof(cl_uint), &width);
+        pArg(kern, 6, sizeof(cl_uint), &height);
+        pArg(kern, 7, 16, cam_eye);
+        pArg(kern, 8, 16, cam_fwd);
+        pArg(kern, 9, 16, cam_right);
+        pArg(kern, 10, 16, cam_up);
+        pArg(kern, 11, sizeof(float), &inv_fx);
+    }
 
     size_t gsz[2] = { (size_t)width, (size_t)height };
     pRun(q, kern, 2, NULL, gsz, NULL, 0, NULL, NULL);
@@ -235,7 +272,7 @@ int main(int argc, char** argv) {
     }
 
     free(host_fb);
-    if (pRelMem) { pRelMem(b_nodes); pRelMem(b_tris); pRelMem(b_mats); pRelMem(b_out); }
+    if (pRelMem) { pRelMem(b_nodes); pRelMem(b_tris); pRelMem(b_mats); pRelMem(b_lights); pRelMem(b_out); }
     if (pRelKern) pRelKern(kern);
     if (pRelProg) pRelProg(prog);
     if (pRelQ) pRelQ(q);
