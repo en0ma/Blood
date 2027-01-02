@@ -1,0 +1,174 @@
+namespace spatial
+
+fn sequence_images(move manifest:Json, move images:Vec<str>,report:Option<Json>) -> Json {
+    if images.len() == 0 && report.is_none() { return manifest }
+    let values:Vec<Json> = []
+    for image in move images { values.push(Json.Text(image)) }
+    match move manifest {
+        .Object(fields) => {
+            let out = fields
+            if values.len() > 0 { out.push(jf("png_frames",Json.Array(move values))) }
+            if report is .Some(qa) { out.push(jf("review",qa.clone())) }
+            Json.Object(move out)
+        }
+        _ => Json.Object([])
+    }
+}
+
+// Reuse single-channel validation and conflict checks on a private scene.
+fn bind_tracks(mut s:Scene,params:Json) -> (Option<Json>,Option<ProtocolError>) {
+    if check_known_fields(params,["expected_revision","animation","tracks"]) is .Some(e) { return (.None,.Some(e)) }
+    if revision_guard(s,params,true) is .Some(e) { return (.None,.Some(e)) }
+    let id = required_animation(s,params) ?? return cage_invalid("need animation")
+    let rows = intent_field(params,"tracks").as_array() ?? return cage_invalid("need tracks array")
+    if rows.len() == 0 || rows.len() > 128 { return cage_invalid("need 1..128 tracks") }
+    let staged = s.clone()
+    let first = s.animation_binding_count(id) ?? return cage_invalid("missing animation")
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if check_known_fields(row,["channel","target","joint","mode","base","layers"]) is .Some(e) { return (.None,.Some(e)) }
+        let fields:Vec<JsonField> = [jf("animation",ju(id)),jf("expected_revision",ju(staged.revision()))]
+        for key in row.clone().keys() { fields.push(jf(key,intent_field(row,key))) }
+        let outcome = bind_single_track(mut staged,Json.Object(move fields))
+        if outcome.1 is .Some(e) { return cage_invalid("track ${i}: ${e.message}") }
+    }
+    s = move staged
+    return (.Some(result_with_revision(s,[jf("animation",ju(id)),jf("first_binding",ju(first)),jf("bindings",ju(first+rows.len()))])),.None)
+}
+
+// A zero radius leaves an axis out of the Gaussian. A signed ramp
+// fades displacement in from a boundary, independently on each axis.
+fn stroke_axis(x:f64,c:f64,r:f64) -> f64 {
+    if r == 0.0 { return 0.0 }
+    let d = (x-c)/r
+    d*d
+}
+
+fn stroke_fade(x:f64,a:f64,b:f64,power:f64) -> f64 {
+    if a == b { return 1.0 }
+    let w = ((x-a)/(b-a)).max(0.0).min(1.0)
+    if power == 1.0 { return w }
+    w*w
+}
+
+fn sculpt_strokes(mut s:Scene,params:Json,commit:bool) -> (Option<Json>,Option<ProtocolError>) {
+    if check_known_fields(params,["expected_revision","rig","strokes","mask","lock_masks","lock_components","protect","max_edge_ratio","contacts"]) is .Some(e) { return (.None,.Some(e)) }
+    if revision_guard(s,params,commit) is .Some(e) { return (.None,.Some(e)) }
+    let id = rig_id_field(s,params,"rig") ?? return cage_invalid("need live rig")
+    let cap = finite_number(intent_field(params,"max_edge_ratio")) ?? return cage_invalid("need edge limit")
+    if cap < 1.0 || cap > 2.0 { return cage_invalid("edge limit must be 1..2") }
+    let strokes = intent_field(params,"strokes").as_array() ?? return cage_invalid("need strokes")
+    if strokes.len() == 0 || strokes.len() > 32 { return cage_invalid("need 1..32 strokes") }
+    let a = s.rigs[id].clone()
+    let n = a.bind_vertices.len()
+    if n > 100000 || a.shapes.len() >= character_max_shapes() || !wf_binding_current(s,id,a.source) { return cage_invalid("invalid binding or mesh/shape budget") }
+    let locked:Vec<bool> = []
+    let deltas:Vec<Vec3> = []
+    for _ in 0..n {
+        locked.push(false)
+        deltas.push(char_zero())
+    }
+    let attrs = s.object_attributes(a.source) ?? return cage_invalid("missing source")
+    if params.has_field("mask") {
+        let name = intent_field(params,"mask").as_text() ?? return cage_invalid("need mask name")
+        let tag = attrs.scalar(name) ?? return cage_invalid("unknown vertex mask")
+        if tag.domain != 0 || tag.values.len() != n { return cage_invalid("need vertex mask") }
+        for i in 0..n { locked[i] = tag.values[i].is_none() }
+    }
+    let names:Vec<Json> = []
+    if params.has_field("lock_masks") {
+        names = intent_field(params,"lock_masks").as_array() ?? return cage_invalid("need lock mask names")
+        if names.len() > 32 { return cage_invalid("too many masks") }
+    }
+    if attrs.scalar("aperture_rim").is_some() { names.push(Json.Text("aperture_rim")) }
+    for item in names {
+        let name = item.clone().as_text() ?? return cage_invalid("need mask name")
+        let tag = attrs.scalar(name) ?? return cage_invalid("unknown lock mask")
+        if tag.domain != 0 || tag.values.len() != n { return cage_invalid("need vertex mask") }
+        for i in 0..n { if tag.values[i].is_some() { locked[i] = true } }
+    }
+    // Flood only from explicitly tagged seeds. Other pins do not spread.
+    if params.has_field("lock_components") {
+        let name = intent_field(params,"lock_components").as_text() ?? return cage_invalid("need component seed mask")
+        let seeds = attrs.scalar(name) ?? return cage_invalid("unknown seed mask")
+        if seeds.domain != 0 || seeds.values.len() != n { return cage_invalid("need vertex seeds") }
+        let adjacency = s.objects[a.source].mesh.connectivity()
+        let queue:Vec<u64> = []
+        let seen:Vec<bool> = []
+        for i in 0..n {
+            seen.push(seeds.values[i].is_some())
+            if seen[i] { queue.push(i) }
+        }
+        if queue.len() == 0 { return cage_invalid("empty component mask") }
+        let head:u64 = 0
+        while head < queue.len() {
+            let v = queue[head]
+            head += 1
+            locked[v] = true
+            for u in adjacency.neighbors(v) {
+                if !seen[u] {
+                    seen[u] = true
+                    queue.push(u)
+                }
+            }
+        }
+    }
+    if params.has_field("protect") {
+        let pins = intent_field(params,"protect").as_array() ?? return cage_invalid("need pins")
+        if pins.len() > n { return cage_invalid("too many pins") }
+        for pin in pins {
+            let v = pin.clone().as_u64() ?? return cage_invalid("need vertex ID")
+            if v >= n { return cage_invalid("pin outside mesh") }
+            locked[v] = true
+        }
+    }
+    for row in strokes {
+        if check_known_fields(row,["center","radii","delta","fade_from","fade_to","fade_power"]) is .Some(e) { return (.None,.Some(e)) }
+        let c = decode_vec3(intent_field(row,"center")) ?? return cage_invalid("need center")
+        let r = decode_vec3(intent_field(row,"radii")) ?? return cage_invalid("need radii")
+        let delta = decode_vec3(intent_field(row,"delta")) ?? return cage_invalid("need delta")
+        if r.x < 0.0 || r.y < 0.0 || r.z < 0.0 || r.dot(r) == 0.0 { return cage_invalid("need nonnegative radii with one positive axis") }
+        if row.has_field("fade_from") != row.has_field("fade_to") { return cage_invalid("need both ramp endpoints") }
+        let lo = opt_vec3(row,"fade_from",char_zero()) ?? return cage_invalid("invalid fade_from")
+        let hi = opt_vec3(row,"fade_to",char_zero()) ?? return cage_invalid("invalid fade_to")
+        let power = opt_vec3(row,"fade_power",Vec3 { x:2.0,y:2.0,z:2.0 }) ?? return cage_invalid("invalid ramp powers")
+        for exponent in [power.x,power.y,power.z] {
+            if exponent != 1.0 && exponent != 2.0 { return cage_invalid("fade powers must be 1 or 2") }
+        }
+        for i in 0..n {
+            if locked[i] { continue }
+            let p = a.bind_vertices[i]
+            let distance = stroke_axis(p.x,c.x,r.x)+stroke_axis(p.y,c.y,r.y)+stroke_axis(p.z,c.z,r.z)
+            let ramp = stroke_fade(p.x,lo.x,hi.x,power.x)*stroke_fade(p.y,lo.y,hi.y,power.y)*stroke_fade(p.z,lo.z,hi.z,power.z)
+            deltas[i] = deltas[i].add(delta.scale(ramp*(-distance).exp()))
+        }
+    }
+    let affected:u64 = 0
+    let protected_count:u64 = 0
+    let peak:f64 = 0.0
+    let mask:Vec<f64> = []
+    for i in 0..n {
+        if locked[i] { protected_count += 1 }
+        let length = char_length(deltas[i])
+        if !length.is_finite() { return cage_invalid("nonfinite stroke") }
+        if length > 0.0 { affected += 1 }
+        peak = peak.max(length)
+        mask.push(length)
+    }
+    if affected == 0 { return cage_invalid("strokes have no effect") }
+    let trial = a.clone()
+    trial.shapes.push(BlendShape { deltas:move deltas,driver_joint:.None,driver_angle:1.0 })
+    trial.shape_weights.push(1.0)
+    let staged = s.clone()
+    if !char_commit_asset(mut staged,s.revision(),id,trial) { return cage_invalid("invalid stroke geometry") }
+    let ratio = sculpt_distortion(s.objects[a.output].mesh,staged.objects[a.output].mesh,mask) ?? return cage_invalid("flipped face or moved pin")
+    let fields:Vec<JsonField> = [jf("shape",ju(a.shapes.len())),jf("committed",Json.Bool(commit)),jf("affected",ju(affected)),jf("protected",ju(protected_count)),jf("peak_m",jn(peak)),jf("edge_ratio",jn(ratio)),jf("within_limit",Json.Bool(ratio <= cap))]
+    if commit && ratio > cap { return cage_invalid("edge limit exceeded, inspect preview") }
+    if params.has_field("contacts") {
+        let check = surface_contacts(staged,a.output,intent_field(params,"contacts")) ?? return cage_invalid("invalid contact probes")
+        if commit && !check.1 { return cage_invalid("contact limits failed") }
+        fields.push(jf("contacts",check.0))
+    }
+    if commit { s = move staged }
+    (.Some(result_with_revision(s,move fields)),.None)
+}

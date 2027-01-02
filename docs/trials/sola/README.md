@@ -205,3 +205,82 @@ Run `python3 tools/sola_reveal.py` after building to audit all three
 takes. Add `--frames /tmp/sola` to render the revised move as individual
 stills and check for repeated frames. Use `blood test -k 'timed still'`
 for the box camera and animated cloner regressions.
+
+## GI background and render cost
+
+[Replay the isolated glass and liquid](glass.jsonl) with
+`./app serve < docs/trials/sola/glass.jsonl`. Decode the final result's
+`image_base64`. Both images use the same pale blue camera background,
+no environment, 96 × 120 pixels, 16 paths, eight bounces and seed 19.
+
+| Main after #660 | Camera background through glass |
+| --- | --- |
+| ![Opaque black silhouette](glass-before.png) | ![Clear wall above amber liquid](glass-after.png) |
+
+Previously, only an unoccluded camera ray could see this background.
+Now a path through dielectric interfaces can also see it. A diffuse
+bounce still receives no light from the background. The isolated slab
+test uses IOR 1 to compare transmission with direct rendering. The
+curved vessel still has dark residuals at the rim and base. A finite
+bounce budget and the single active medium model limit this test.
+
+### Fixed-quality timing
+
+Use a black background for performance comparisons to isolate work
+reuse from the visible correction above. The benchmark includes process
+startup, scene construction, rendering and JSON transfer. Run from the
+repository root with both binaries built using the same compiler settings.
+
+```sh
+PYTHONPATH=tools python - ./app-660 ./app <<'PY'
+import base64, hashlib, statistics, sys, time
+from sola_trial import serve, studio_requests
+
+requests = studio_requests()
+requests[-1]["params"].update(width=54, height=72, gi_samples=12,
+                              gi_bounces=8, seed=19, background=[0, 0, 0])
+times = [[], []]
+digests = set()
+for i in [0, 1, 1, 0, 0, 1]:
+    start = time.perf_counter()
+    result = serve(sys.argv[i + 1], requests)[-1]
+    times[i].append(time.perf_counter() - start)
+    digests.add(hashlib.sha256(base64.b64decode(result["image_base64"])).hexdigest())
+assert len(digests) == 1
+print(times, list(map(statistics.median, times)), digests)
+PY
+```
+
+Two local runs reduced median elapsed time from 3.99 to 2.47 seconds
+and from 4.32 to 3.12 seconds under concurrent test load. All six
+images within each run matched byte for byte. The first run used the
+GI changes alone. The second included native region statistics in the
+binary with reporting disabled. This tiny preview measures repeated
+camera intersections and shading work at one sample budget. Scenes
+dominated by secondary rays may see a smaller gain.
+
+## What a larger frame fixes
+
+| Steering preview | Higher-resolution check |
+| --- | --- |
+| ![144 by 180 at one sample](amber.png) | ![432 by 540 at four samples](proof.png) |
+
+Both use the amber studio scene and direct optical renderer. The [larger
+request](proof.jsonl) uses production bounds, 432 × 540, four camera
+samples and seed 19. To reproduce it, send all but the last line of
+[studio.jsonl](studio.jsonl), then [amber.jsonl](amber.jsonl), then
+[proof.jsonl](proof.jsonl) to one `./app serve` process. The local run
+took 537 seconds under concurrent load. This is a visual check, not a
+controlled speed comparison. Resolution, sampling and seed differ.
+
+The label edges and cap silhouette read more clearly. The cap highlight
+is still granular. The shoulders and base show broken dark bands, the
+vertical reflections have visible steps and the liquid line looks almost
+black. The environment is off. Production mode raises budget limits
+without enabling GI or selecting shading quality.
+
+For the next test, hold the camera and seed fixed and vary one factor at
+a time. Compare light sampling on the cap, lathe tessellation and normals
+on the shoulder, then the glass and liquid interfaces against a single
+medium. Judge each against the concept sheet at output size. Use timing,
+highlight crops and temporal stability alongside the reference comparison.

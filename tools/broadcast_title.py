@@ -36,10 +36,14 @@ import collections
 import hashlib
 import json
 import statistics
-import struct
 import subprocess
 import sys
 import time
+
+if __package__:
+    from .gate_b_title import encode_test_font
+else:
+    from gate_b_title import encode_test_font
 
 WIDTH, HEIGHT, SAMPLES, SEED = 128, 72, 1, 17
 FRAMES, FPS = 48, 24
@@ -124,103 +128,6 @@ _GLYPHS = {
 _GLYPH_ORDER = [".notdef", " "] + sorted(
     name for name in _GLYPHS if len(name) == 1 and name != " ")
 _KERN = {("V", "O"): -40, ("A", "R"): -20, ("L", "I"): -20}
-
-
-def _u16(v):
-    return struct.pack(">H", v & 0xFFFF)
-
-
-def _i16(v):
-    return struct.pack(">h", v)
-
-
-def _u32(v):
-    return struct.pack(">I", v & 0xFFFFFFFF)
-
-
-def synthetic_font_base64():
-    """Minimal TrueType (glyf, cmap format 4, kern format 0)."""
-    glyphs = [_GLYPHS[name] for name in _GLYPH_ORDER]
-    glyf = b""
-    loca = []
-    for contours, _advance in glyphs:
-        loca.append(len(glyf))
-        if not contours:
-            continue
-        points = [pt for contour in contours for pt in contour]
-        xs = [pt[0] for pt in points]
-        ys = [pt[1] for pt in points]
-        ends = []
-        total = 0
-        for contour in contours:
-            total += len(contour)
-            ends.append(total - 1)
-        blob = _i16(len(contours)) + _i16(min(xs)) + _i16(min(ys))
-        blob += _i16(max(xs)) + _i16(max(ys))
-        for end in ends:
-            blob += _u16(end)
-        blob += _u16(0)  # instructions
-        blob += bytes([0x01] * len(points))  # on-curve, int16 deltas
-        prev = 0
-        for x in xs:
-            blob += _i16(x - prev)
-            prev = x
-        prev = 0
-        for y in ys:
-            blob += _i16(y - prev)
-            prev = y
-        if len(blob) % 2:
-            blob += b"\0"
-        glyf += blob
-    loca.append(len(glyf))
-    loca_blob = b"".join(_u32(off) for off in loca)
-    mapped = sorted((ord(name), i) for i, name in enumerate(_GLYPH_ORDER)
-                    if len(name) == 1)
-    segs = [(cp, cp, gid - cp) for cp, gid in mapped]
-    segs.append((0xFFFF, 0xFFFF, 1))
-    seg_count = len(segs)
-    cmap4 = _u16(4) + _u16(16 + 8 * seg_count) + _u16(0)
-    cmap4 += _u16(seg_count * 2) + _u16(0) + _u16(0) + _u16(0)
-    cmap4 += b"".join(_u16(end) for _s, end, _d in segs)
-    cmap4 += _u16(0)
-    cmap4 += b"".join(_u16(start) for start, _e, _d in segs)
-    cmap4 += b"".join(_i16(delta) for _s, _e, delta in segs)
-    cmap4 += b"".join(_u16(0) for _ in segs)
-    cmap = _u16(0) + _u16(1) + _u16(3) + _u16(1) + _u32(12) + cmap4
-    head = bytearray(54)
-    struct.pack_into(">I", head, 12, 0x5F0F3CF5)
-    struct.pack_into(">H", head, 18, 1000)  # unitsPerEm
-    struct.pack_into(">h", head, 50, 1)  # loca long format
-    hhea = bytearray(36)
-    struct.pack_into(">h", hhea, 4, 800)
-    struct.pack_into(">h", hhea, 6, -200)
-    struct.pack_into(">H", hhea, 34, len(glyphs))
-    hmtx = b"".join(_u16(adv) + _i16(0) for _c, adv in glyphs)
-    maxp = _u32(0x00010000) + _u16(len(glyphs)) + bytes(26)
-    kern_pairs = sorted(
-        (_GLYPH_ORDER.index(a), _GLYPH_ORDER.index(b), v)
-        for (a, b), v in _KERN.items())
-    kern_sub = _u16(0) + _u16(14 + 6 * len(kern_pairs)) + _u16(0x0001)
-    kern_sub += _u16(len(kern_pairs)) + _u16(0) + _u16(0) + _u16(0)
-    for left, right, value in kern_pairs:
-        kern_sub += _u16(left) + _u16(right) + _i16(value)
-    kern = _u16(0) + _u16(1) + kern_sub
-    tables = [(b"cmap", cmap), (b"glyf", glyf), (b"head", bytes(head)),
-              (b"hhea", bytes(hhea)), (b"hmtx", hmtx),
-              (b"kern", kern), (b"loca", loca_blob), (b"maxp", maxp)]
-    offset = 12 + 16 * len(tables)
-    directory = b""
-    body = b""
-    for tag, blob in tables:
-        if offset % 4:
-            pad = 4 - offset % 4
-            body += b"\0" * pad
-            offset += pad
-        directory += tag + _u32(0) + _u32(offset) + _u32(len(blob))
-        body += blob
-        offset += len(blob)
-    header = _u32(0x00010000) + _u16(len(tables)) + _u16(0) * 3
-    return base64.b64encode(header + directory + body).decode()
 
 
 class FixtureFailure(Exception):
@@ -405,7 +312,7 @@ class Fixture:
                    "package box IDs")
 
         imported = engine.call("font.import", guard=True,
-                               data_base64=synthetic_font_base64())
+                               data_base64=encode_test_font(_GLYPHS, _GLYPH_ORDER, _KERN))
         self.check(imported["font"] == 0
                    and imported["glyphs"] == len(_GLYPH_ORDER)
                    and imported["mapped"] == len(_GLYPH_ORDER) - 1

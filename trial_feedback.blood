@@ -1,0 +1,116 @@
+namespace spatial
+
+fn review_policy(input:Json) -> Option<SequenceReviewSpec> {
+    if input is .Object(_) {} else { return .None }
+    if check_known_fields(input,["min_coverage","max_luma_jump","max_coverage_drop","max_presence_drop","max_mean_luma"]).is_some() { return .None }
+    let spec = SequenceReviewSpec.default()
+    spec.min_coverage = opt_number(input,"min_coverage",spec.min_coverage) ?? return .None
+    spec.max_luma_jump = opt_number(input,"max_luma_jump",spec.max_luma_jump) ?? return .None
+    spec.max_coverage_drop = opt_number(input,"max_coverage_drop",spec.max_coverage_drop) ?? return .None
+    spec.max_mean_luma = opt_number(input,"max_mean_luma",spec.max_mean_luma) ?? return .None
+    if input.has_field("max_presence_drop") {
+        spec.max_presence_drop = intent_field(input,"max_presence_drop").as_u64() ?? return .None
+    }
+    if !spec.valid() { return .None }
+    .Some(spec)
+}
+
+fn review_json(frames:Vec<FrameManifest>,policy:SequenceReviewSpec) -> Option<Json> {
+    let qa = sequence_review(frames,policy) ?? return .None
+    let rows:Vec<Json> = []
+    let names = ["blank","flicker","coverage_drop","presence_drop","clipped","nonfinite"]
+    let bits = [sequence_review_flag_blank(),sequence_review_flag_flicker(),sequence_review_flag_coverage_drop(),
+        sequence_review_flag_presence_drop(),sequence_review_flag_clipped(),sequence_review_flag_nonfinite()]
+    for item in qa.frames {
+        if item.flags == 0 { continue }
+        let flags:Vec<Json> = []
+        for i in 0..bits.len() {
+            if (item.flags/bits[i])%2 == 1 { flags.push(Json.Text(names[i].clone())) }
+        }
+        rows.push(Json.Object([jf("frame",ju(item.frame)),jf("flags",Json.Array(move flags)),
+            jf("luma",jn(item.luma)),jf("coverage",jn(item.coverage)),jf("objects_present",ju(item.objects_present))]))
+    }
+    let counts = Json.Object([jf("blank",ju(qa.blank_frames)),jf("flicker",ju(qa.flicker_frames)),
+        jf("coverage_drop",ju(qa.coverage_drop_frames)),jf("presence_drop",ju(qa.presence_drop_frames)),jf("clipped",ju(qa.clipped_frames))])
+    .Some(Json.Object([jf("schema",Json.Text(sequence_review_version())),jf("frames_reviewed",ju(frames.len())),
+        jf("clean",Json.Bool(qa.clean)),jf("flagged",Json.Array(move rows)),jf("counts",counts),
+        jf("worst_luma_jump",jn(qa.worst_luma_jump)),jf("worst_flicker_frame",ju(qa.worst_flicker_frame)),
+        jf("min_coverage",jn(qa.min_coverage)),jf("max_coverage",jn(qa.max_coverage))]))
+}
+
+// Inspect both topology and attached details on the same pose. The live
+// scene, animation time and undo stack are never advanced by this query.
+fn aperture_sweep(s:Scene,rig:u64,input:Json) -> (Option<Json>,Option<ProtocolError>) {
+    if check_known_fields(input,["animation","start_frame","frame_count","fps_num","fps_den","max_stretch","closed_frames","closure_tolerance","contacts"]) is .Some(e) { return (.None,.Some(e)) }
+    let animation = required_animation(s,input) ?? return cage_invalid("need existing animation")
+    let start = intent_field(input,"start_frame").as_u64() ?? return cage_invalid("need start_frame")
+    let count = intent_field(input,"frame_count").as_u64() ?? return cage_invalid("need frame_count")
+    let num = intent_field(input,"fps_num").as_u64() ?? return cage_invalid("need fps_num")
+    let den = intent_field(input,"fps_den").as_u64() ?? return cage_invalid("need fps_den")
+    let spec = SequenceSpec.new(start,count,num,den)
+    let cap = finite_number(intent_field(input,"max_stretch")) ?? return cage_invalid("need max_stretch")
+    let tolerance = opt_number(input,"closure_tolerance",1.0e-8) ?? return cage_invalid("invalid closure tolerance")
+    if count > 240 || !spec.valid() || cap <= 1.0 || tolerance < 0.0 { return cage_invalid("invalid timing or limits") }
+    let closed:Vec<bool> = []
+    for _ in 0..count { closed.push(false) }
+    if input.has_field("closed_frames") {
+        let marks = intent_field(input,"closed_frames").as_array() ?? return cage_invalid("need closed_frames array")
+        for mark in marks {
+            let frame = mark.clone().as_u64() ?? return cage_invalid("need frame number")
+            if frame < start || frame >= start+count || closed[frame-start] { return cage_invalid("invalid or duplicate closed frame") }
+            closed[frame-start] = true
+        }
+    }
+    let staged = s.clone()
+    let host = s.rig_output(rig) ?? return cage_invalid("invalid rig")
+    let failures:Vec<Json> = []
+    let stretch:f64 = 0.0
+    let clearance = std.f64.MAX
+    let exposure = std.f64.MAX
+    let patches:u64 = 0
+    let fitted:u64 = 0
+    for i in 0..count {
+        let frame = start+i
+        let time = spec.frame_time(i) ?? return cage_invalid("invalid time")
+        if !staged.evaluate_animation(staged.revision(),animation,time) { return cage_invalid("cannot evaluate frame ${frame}") }
+        let report = ap_report(staged,rig) ?? return cage_invalid("invalid aperture at frame ${frame}")
+        let peak = finite_number(intent_field(report,"max_edge_stretch")) ?? return cage_invalid("missing stretch")
+        stretch = stretch.max(peak)
+        let reversed = intent_field(report,"opposed_or_degenerate").as_u64() ?? return cage_invalid("missing face report")
+        let crossed:u64 = 0
+        let gap:f64 = 0.0
+        let closest = std.f64.MAX
+        let rows = intent_arr(report,"patches")
+        patches = rows.len()
+        fitted = 0
+        for patch in rows {
+            crossed += intent_field(patch,"crossed_pairs").as_u64() ?? return cage_invalid("missing pair count")
+            if finite_number(intent_field(patch,"globe_clearance")) is .Some(distance) {
+                fitted += 1
+                closest = closest.min(distance)
+                let width = finite_number(intent_field(patch,"max_gap")) ?? return cage_invalid("missing gap")
+                gap = gap.max(width)
+            }
+        }
+        if closed[i] && fitted == 0 { return cage_invalid("closure requires fitted rims") }
+        clearance = clearance.min(closest)
+        let contacts_ok = true
+        let details = Json.Null
+        if input.has_field("contacts") {
+            let check = surface_contacts(staged,host,intent_field(input,"contacts")) ?? return cage_invalid("invalid surface contacts")
+            contacts_ok = check.1
+            for row in intent_arr(check.0,"rows") {
+                if finite_number(intent_field(row,"exposure")) is .Some(x) { exposure = exposure.min(x) }
+            }
+            if !contacts_ok { details = check.0 }
+        }
+        if peak >= cap || reversed > 0 || crossed > 0 || closest <= 0.0 || (closed[i] && gap > tolerance) || !contacts_ok {
+            failures.push(Json.Object([jf("frame",ju(frame)),jf("stretch",jn(peak)),jf("opposed_or_degenerate",ju(reversed)),
+                jf("crossed_pairs",ju(crossed)),jf("closure_required",Json.Bool(closed[i])),jf("max_gap",jn(gap)),
+                jf("clearance",if fitted == 0 { Json.Null } else { jn(closest) }),jf("contacts",details)]))
+        }
+    }
+    (.Some(result_with_revision(s,[jf("frames",ju(count)),jf("patches",ju(patches)),jf("fitted",ju(fitted)),
+        jf("peak_stretch",jn(stretch)),jf("min_clearance",if clearance == std.f64.MAX { Json.Null } else { jn(clearance) }),
+        jf("min_exposure",if exposure == std.f64.MAX { Json.Null } else { jn(exposure) }),jf("failures",Json.Array(move failures))])),.None)
+}

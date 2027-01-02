@@ -106,9 +106,9 @@ def _u32(v):
     return struct.pack(">I", v & 0xFFFFFFFF)
 
 
-def synthetic_font_base64():
+def encode_test_font(outlines, order, kerning):
     """Minimal TrueType (glyf, cmap format 4, kern format 0)."""
-    glyphs = [_GLYPHS[name] for name in _GLYPH_ORDER]
+    glyphs = [outlines[name] for name in order]
     # glyf + loca (long format)
     glyf = b""
     loca = []
@@ -144,7 +144,7 @@ def synthetic_font_base64():
     loca.append(len(glyf))
     loca_blob = b"".join(_u32(off) for off in loca)
     # cmap format 4: one segment per mapped char + terminator
-    mapped = sorted((ord(name), i) for i, name in enumerate(_GLYPH_ORDER)
+    mapped = sorted((ord(name), i) for i, name in enumerate(order)
                     if len(name) == 1)
     segs = [(cp, cp, gid - cp) for cp, gid in mapped]
     segs.append((0xFFFF, 0xFFFF, 1))
@@ -168,8 +168,8 @@ def synthetic_font_base64():
     hmtx = b"".join(_u16(adv) + _i16(0) for _c, adv in glyphs)
     maxp = _u32(0x00010000) + _u16(len(glyphs)) + bytes(26)
     kern_pairs = sorted(
-        (_GLYPH_ORDER.index(a), _GLYPH_ORDER.index(b), v)
-        for (a, b), v in _KERN.items())
+        (order.index(a), order.index(b), v)
+        for (a, b), v in kerning.items())
     kern_sub = _u16(0) + _u16(14 + 6 * len(kern_pairs)) + _u16(0x0001)
     kern_sub += _u16(len(kern_pairs)) + _u16(0) + _u16(0) + _u16(0)
     for left, right, value in kern_pairs:
@@ -277,9 +277,9 @@ class Fixture:
         }
         return result
 
-    def sequence(self, engine, start, count):
+    def sequence(self, engine, start, count, **options):
         result = engine.call("render.sequence", start_frame=start,
-                             frame_count=count, **SEQ)
+                             frame_count=count, **SEQ, **options)
         self.check(result["schema"] == "blood-sequence-manifest/1",
                    "manifest schema")
         self.check(result["frame_count"] == count
@@ -316,7 +316,7 @@ class Fixture:
         ground = engine.call("object.create_box", guard=True,
                              size=[14, 0.2, 8], origin=[0, -0.1, 2])
         imported = engine.call("font.import", guard=True,
-                               data_base64=synthetic_font_base64())
+                               data_base64=encode_test_font(_GLYPHS, _GLYPH_ORDER, _KERN))
         self.check(imported["font"] == 0 and imported["glyphs"] == 8
                    and imported["mapped"] == 7
                    and imported["kern_pairs"] == 3,

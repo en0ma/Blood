@@ -5,7 +5,7 @@ The gate_b_title fixture proves the sequence pipeline; this tool
 produces the reviewable deliverable Gate B asks for: the full
 120-frame / 24 fps title manifest reviewed frame by frame
 (blank, flicker, coverage-collapse, presence-drop and clipping
-QA mirroring native blood-sequence-review/1 thresholds),
+QA using native blood-sequence-review/1 thresholds),
 rendered review frames tiled into a contact sheet, a final
 frame, and an unseen-brief repeat (reworded title, same generic
 ops) reviewed the same way. Human visual review remains the
@@ -27,101 +27,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gate_b_title as gb
 
 REVIEW_FRAMES = [0, 12, 24, 36, 48, 60, 72, 84, 96, 108, 114, 119]
-# Native SequenceReviewSpec.default() thresholds.
-MIN_COVERAGE = 0.05
-MAX_LUMA_JUMP = 0.18
-MAX_COVERAGE_DROP = 0.25
-# Declared for this title: cloner accents occlude each other
-# (presence 13<->14); a drop of 2+ would be a glyph vanishing.
-MAX_PRESENCE_DROP = 1
-MAX_MEAN_LUMA = 1.0
-
-
-def review(frames):
-    """Mirror of native sequence_review() over manifest dicts."""
-    flagged = []
-    worst_jump, worst_frame = 0.0, frames[0]["frame"]
-    prev = None
-    counts = {"blank": 0, "flicker": 0, "coverage_drop": 0,
-              "presence_drop": 0, "clipped": 0}
-    for entry in frames:
-        r, g, b = entry["mean_rgb"]
-        luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        flags = []
-        if entry["coverage"] < MIN_COVERAGE:
-            flags.append("blank")
-            counts["blank"] += 1
-        if luma > MAX_MEAN_LUMA:
-            flags.append("clipped")
-            counts["clipped"] += 1
-        if prev is not None:
-            jump = abs(luma - prev[0])
-            if jump > worst_jump:
-                worst_jump, worst_frame = jump, entry["frame"]
-            if jump > MAX_LUMA_JUMP:
-                flags.append("flicker")
-                counts["flicker"] += 1
-            if prev[1] - entry["coverage"] > MAX_COVERAGE_DROP:
-                flags.append("coverage_drop")
-                counts["coverage_drop"] += 1
-            if prev[2] - entry["objects_present"] > MAX_PRESENCE_DROP:
-                flags.append("presence_drop")
-                counts["presence_drop"] += 1
-        if flags:
-            flagged.append({"frame": entry["frame"], "flags": flags,
-                            "luma": round(luma, 6),
-                            "coverage": entry["coverage"],
-                            "objects_present":
-                                entry["objects_present"]})
-        prev = (luma, entry["coverage"], entry["objects_present"])
-    return {
-        "schema": "blood-sequence-review/1",
-        "frames_reviewed": len(frames),
-        "clean": not flagged,
-        "flagged": flagged,
-        "counts": counts,
-        "worst_luma_jump": round(worst_jump, 6),
-        "worst_flicker_frame": worst_frame,
-        "min_coverage": min(f["coverage"] for f in frames),
-        "max_coverage": max(f["coverage"] for f in frames),
-    }
-
-
-def parse_ppm(data):
-    # Scan header tokens; exactly one whitespace byte follows
-    # maxval, and pixel data may itself start with whitespace.
-    tokens, pos = [], 0
-    while len(tokens) < 4:
-        while pos < len(data) and chr(data[pos]).isspace():
-            pos += 1
-        start = pos
-        while pos < len(data) and not chr(data[pos]).isspace():
-            pos += 1
-        tokens.append(data[start:pos])
-    pos += 1
-    assert tokens[0] == b"P6", "PPM magic"
-    width, height, maxval = (int(tokens[1]), int(tokens[2]),
-                             int(tokens[3]))
-    assert maxval == 255
-    pixels = data[pos:]
-    assert len(pixels) >= width * height * 3
-    return width, height, pixels[:width * height * 3]
-
-
-def contact_sheet(tiles, cols=4):
-    width, height, _ = tiles[0]
-    rows = (len(tiles) + cols - 1) // cols
-    sheet_w, sheet_h = width * cols, height * rows
-    sheet = bytearray(sheet_w * sheet_h * 3)
-    for index, (w, h, pixels) in enumerate(tiles):
-        assert (w, h) == (width, height)
-        ox, oy = (index % cols) * width, (index // cols) * height
-        for y in range(height):
-            src = y * width * 3
-            dst = ((oy + y) * sheet_w + ox) * 3
-            sheet[dst:dst + width * 3] = pixels[src:src + width * 3]
-    header = f"P6\n{sheet_w} {sheet_h}\n255\n".encode()
-    return header + bytes(sheet)
+# One accent can occlude another. A larger drop warrants inspection.
+REVIEW = {"max_presence_drop": 1}
 
 
 def run(engine_path, out_dir):
@@ -130,36 +37,31 @@ def run(engine_path, out_dir):
     engine = gb.Engine(engine_path, fixture.transcript)
     try:
         fixture.build(engine)
-        manifest = fixture.sequence(engine, 0, gb.FRAMES)
-        qa = review(manifest["frames"])
+        manifest = fixture.sequence(engine, 0, gb.FRAMES, review=REVIEW)
+        qa = manifest["review"]
         fixture.check(qa["frames_reviewed"] == 120,
                       "all 120 frames reviewed")
         fixture.check(qa["counts"]["blank"] == 0,
                       f"no blank frames {qa['flagged'][:3]}")
         fixture.check(qa["counts"]["presence_drop"] == 0,
                       "no glyph/accent vanishes mid-title")
-        tiles = []
-        for frame in REVIEW_FRAMES:
-            t = frame / gb.FPS_NUM
-            engine.call("animate.evaluate", guard=True,
-                        animation=0, time=t)
-            engine.call("mograph.evaluate", guard=True,
-                        cloner=0, time=t)
-            result = engine.call(
-                "render.image", width=192, height=108, samples=2,
-                seed=gb.SEED, camera=gb.CAMERA, lights=gb.LIGHTS,
-                format="ppm", curve="aces", exposure=6.0)
-            data = base64.b64decode(result["image_base64"])
-            tiles.append(parse_ppm(data))
+        review = engine.call(
+            "observe.review", times=[frame / gb.FPS_NUM for frame in REVIEW_FRAMES],
+            cols=4, animation=0, cloners=[0], include_cells=True,
+            width=192, height=108, samples=2, seed=gb.SEED,
+            camera=gb.CAMERA, lights=gb.LIGHTS, format="ppm",
+            curve="aces", exposure=6.0)
+        fixture.check(len(review["cell_images"]) == len(REVIEW_FRAMES),
+                      "all selected frames delivered")
+        for frame, encoded in zip(REVIEW_FRAMES, review["cell_images"]):
             with open(os.path.join(
                     out_dir, f"frame-{frame:03d}.ppm"), "wb") as fh:
-                fh.write(data)
-        sheet = contact_sheet(tiles)
-        with open(os.path.join(out_dir, "contact-sheet.ppm"),
-                  "wb") as fh:
-            fh.write(sheet)
+                fh.write(base64.b64decode(encoded))
+        with open(os.path.join(out_dir, "contact-sheet.ppm"), "wb") as fh:
+            fh.write(base64.b64decode(review["image_base64"]))
         final = engine.call(
-            "render.image", width=256, height=144, samples=4,
+            "render.image", animation=0, cloners=[0], time=REVIEW_FRAMES[-1] / gb.FPS_NUM,
+            width=256, height=144, samples=4,
             seed=gb.SEED, camera=gb.CAMERA, lights=gb.LIGHTS,
             format="png", curve="aces", exposure=6.0)
         png = base64.b64decode(final["image_base64"])
@@ -176,8 +78,8 @@ def run(engine_path, out_dir):
         engine.call("object.set_visible", guard=True,
                     object=fixture.evidence["glyph_ids"][4],
                     visible=False)
-        variant = fixture.sequence(engine, 0, gb.FRAMES)
-        variant_qa = review(variant["frames"])
+        variant = fixture.sequence(engine, 0, gb.FRAMES, review=REVIEW)
+        variant_qa = variant["review"]
         fixture.check(
             variant["manifest_digest"]
             != manifest["manifest_digest"],

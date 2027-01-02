@@ -5,10 +5,9 @@ Builds a rigged character purely through generic protocol operations
 (OBJ body import with explicit skin weights, 17-joint skeleton,
 corrective + facial blend shapes, garment cape cloth with a torso
 mesh collider, groomed hair, layered/driver/clip camera animation)
-and drives a 48-frame / 24 fps walk cycle frame by frame -- joint
-poses are not animation channels, so the external agent poses the
-rig, steps cloth/hair, evaluates the camera animation and renders
-each frame, assembling its own manifest from render evidence.
+and binds the walk and smile as editable tracks in a second animation.
+The agent evaluates the walk, steps cloth/hair, evaluates the camera
+and renders each frame, assembling its manifest from render evidence.
 
 Proves:
   * walk cycle: alternating hip swing, knee bend, counter-swinging
@@ -430,7 +429,7 @@ class Fixture:
         self.evidence["defect_objects"] = sorted(defect_objects)
         self.evidence["build_revision"] = engine.revision
 
-    def pose_walk(self, engine, frame):
+    def walk_keys(self, frame):
         t = frame / FPS
         theta = 2 * math.pi * t  # one stride cycle per second
         swing = math.sin(theta)
@@ -457,18 +456,35 @@ class Fixture:
                   - 0.75 * max(0.0, math.cos(theta)), 0, 0], None),
         ]
         for joint, rotation, translation in poses:
-            params = {"rig": 0, "joint": joint, "rotation": rotation}
+            for axis, value in zip("xyz", rotation):
+                yield joint, "rig.rotation." + axis, value
             if translation is not None:
-                params["translation"] = translation
-            engine.call("rig.pose", guard=True, **params)
-        if frame >= 24:  # smile ramp over the second second
-            engine.call("rig.blend_weight", guard=True, rig=0, shape=0,
-                        weight=min(1.0, (frame - 23) / 12.0))
+                yield joint, "rig.translation.y", translation[1]
+        yield None, "rig.shape.0", max(0, min(1, (frame - 23) / 12))
+
+    def bind_walk(self, engine):
+        engine.call("animate.create", guard=True)
+        curves = {}
+        for frame in range(FRAMES):
+            for joint, channel, value in self.walk_keys(frame):
+                curves.setdefault((joint, channel), []).append(
+                    dict(time=frame / FPS, value=value, interp="linear"))
+        tracks = []
+        for (joint, channel), keys in curves.items():
+            if not any(k["value"] for k in keys):
+                continue  # untouched rest axes
+            track = dict(target=0, channel=channel,
+                         layers=[dict(mode="override", weight=1, keys=keys)])
+            if joint is not None:
+                track["joint"] = joint
+            tracks.append(track)
+        result = engine.call("animate.bind", guard=True, animation=1, tracks=tracks)
+        self.check(result["bindings"] == len(tracks), "walk tracks installed")
 
     def walk_frames(self, engine, start, count):
         for frame in range(start, start + count):
             started = time.perf_counter()
-            self.pose_walk(engine, frame)
+            engine.call("animate.evaluate", guard=True, animation=1, time=frame / FPS)
             engine.call("garment.step", guard=True, garment=0, steps=1)
             engine.call("hair.step", guard=True, hair=0, steps=1)
             engine.call("animate.evaluate", guard=True, animation=0,
@@ -519,6 +535,7 @@ class Fixture:
                     for name in ("character", "garment", "hair")}
 
     def first_half_and_save(self, engine):
+        self.bind_walk(engine)
         self.walk_frames(engine, 0, 24)
         digests = [m["digest"] for m in self.manifest]
         self.check(len(set(digests)) == 24,
@@ -660,7 +677,15 @@ class Fixture:
             "render.sequence", start_frame=0, frame_count=24,
             fps_num=FPS, fps_den=1, animation=0, width=WIDTH,
             height=HEIGHT, samples=1, seed=SEED, camera_id=0,
-            lights=LIGHTS)
+            lights=LIGHTS, png_frames=True)
+        self.check(len(sequence["png_frames"]) == 24, "camera PNG delivery")
+        # Reopen a bounded window on the same pose and camera timeline.
+        window = engine.call(
+            "render.sequence", start_frame=22, frame_count=2, fps_num=FPS,
+            fps_den=1, animation=0, width=WIDTH, height=HEIGHT, samples=1,
+            seed=SEED, camera_id=0, lights=LIGHTS, png_frames=True)
+        self.check(window["png_frames"] == sequence["png_frames"][22:],
+                   "resumed camera PNGs match full sequence")
         seq_digests = [f["digest"] for f in sequence["frames"]]
         self.check(len(set(seq_digests)) >= 20,
                    "camera sequence digests change")
