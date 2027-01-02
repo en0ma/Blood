@@ -284,3 +284,62 @@ a time. Compare light sampling on the cap, lathe tessellation and normals
 on the shoulder, then the glass and liquid interfaces against a single
 medium. Judge each against the concept sheet at output size. Use timing,
 highlight crops and temporal stability alongside the reference comparison.
+
+## Independent light sampling
+
+Replay [cap.jsonl](cap.jsonl) through `./app serve`. Change only the last
+request as listed below. All frames are native 192 × 192 PNGs with seed
+19. The rightmost frame adds camera samples using the same fine light
+grid. It is an internal convergence target, not a physical reference.
+
+| Automatic, 4 samples | area_grid 4, 4 samples | area_grid 4, 64 samples, production enabled |
+| --- | --- | --- |
+| ![Automatic](cap-auto.png) | ![Fine](cap-fine.png) | ![Reference](cap-reference.png) |
+| 0.66 s | 1.10 s | 14.77 s |
+
+The root mean square difference over RGB byte values against the last
+frame fell from 11.65 to 5.51 in the highlight (x 62–83, y 52–133,
+inclusive, origin top left). Whole-frame error fell from 3.09 to 1.86.
+Timings here are single runs. The finer grid increases lamp evaluations
+per shading point from four to sixteen. It leaves camera coverage alone.
+
+Agents can omit `area_grid` for automatic selection or pass an integer
+from 1 to 4 to `render.image`, `render.compare` or `render.sequence`.
+The value counts cells per axis for analytic area lights. Direct and GI
+renders can use the override. Increasing it does not enable GI.
+
+### Matched performance check
+
+Build main at 96586e6 and this branch with the same compiler. Replay
+`studio_requests()` from [the trial client](../../../tools/sola_trial.py)
+with the final width 54, height 72, samples 4 and seed 19. Leave the
+light grid automatic. Time a fresh serve process including scene setup
+and response transfer for each run, alternating main/branch, branch/main,
+main/branch.
+
+| Build | Wall seconds | Median |
+| --- | --- | --- |
+| Main | 9.550, 8.290, 7.423 | 8.290 s |
+| Reused optical hierarchy | 2.238, 1.750, 1.621 | 1.750 s |
+
+All six decoded PNG files had SHA-256
+`cea16ac77e98d6f1522768c784132b2d54ef4cc9f93f950fb4f6a5622e25083a`.
+The paired runs shared a host with native tests. This measures a small glass-heavy direct render. It gives
+no GI, full-resolution or general performance guarantee.
+
+For a GI smoke test, set width and height to 32, samples to 1,
+gi_samples and gi_bounces to 2 in the last cap request. Grid 1 traced
+1,574 rays. Grid 4 traced 8,996 rays and yielded identical PNG bytes on
+two runs. This verifies deterministic budget control, not GI convergence.
+
+### Full bottle check
+
+| Automatic | Grid 4 |
+| --- | --- |
+| ![Automatic light sampling](proof.png) | ![Fine light sampling](grid4.png) |
+
+Substitute [grid4.jsonl](grid4.jsonl) for proof.jsonl in the larger
+replay above. The requests differ only by area_grid. The cap stripe is
+less grainy. The shoulder breaks, vertical steps and dark liquid edge
+persist. Use
+the paired preview timings above for the controlled speed comparison.
