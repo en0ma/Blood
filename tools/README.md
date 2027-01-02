@@ -115,3 +115,51 @@ units, and Rec. 709 weighted display luma mean and population standard
 deviation in unit range. `grad_p50` and `grad_p90` select zero-based ranks
 floor(0.5 N) and floor(0.9 N) of the N absolute horizontal luma differences.
 No pair spans a row. Compare with exposure, sampling and camera fixed.
+
+## Engine-first ownership audit
+
+Every Python entry point in this directory is accounted for below. The
+unit of removal is the implementation. Keep a runnable trial when it
+still supplies evidence from a real external agent. A new concept sheet
+should result in authored data, a replay and a record of what Blood
+could not express. Once a native operation passes the trial and a second
+fixture, delete the client implementation and its fallback in the same PR.
+
+| Decision | Files | Reason |
+| --- | --- | --- |
+| Keep at the process boundary | `blood_agent.py`, `blood_http.py`, `blood_mcp.py`, `blood_check.py`, `test_agent_alpha.py`, `agent_workflow_fixture.py` | Transport, build setup, interoperability and end-to-end tests need an outside caller. |
+| Keep independent measurement | `delta_benchmark.py`, `render_speed_measure.py`, `gate_c_scale.py`, `agent_benchmark_repeat.py` | Measure elapsed time, wire bytes and file readability independently. The HDR/EXR readers here check exported files. Never use them to generate engine results. |
+| Keep scenarios, remove copied scoring next | `agent_benchmark.py`, `agent_benchmark_compare.py`, `agent_matched_benchmark.py`, `agent_unfamiliar_brief.py` | These mirror native task specs, baseline data or verdicts. Expose those through the protocol, preserve CLI report compatibility and compare historical verdicts before removing the mirrors. |
+| Keep as reference clients | `kite_portrait.py`, `kite_surface.py`, `sola_trial.py`, `sola_reveal.py` | The [brush](../docs/trials/kite/portrait/brush.json) and [tracks](../docs/trials/kite/portrait/tracks.json) are editable inputs. Blood owns evaluation, offsets, masks, contact checks and rendering. Kite's temporary rebuild still compiles an authored Blood scene. Replace that harness once the same construction can be replayed through public operations. |
+| Keep briefs and acceptance values | `architecture_feedback_loop.py`, `cyclist_sky_frames.py`, `pbr_detail_feedback.py`, `cyclist_feedback_loop.py`, `garment_feedback_loop.py`, `vegetation_feedback_loop.py` | Blood measures images. Scene-specific acceptance bands remain in the brief. The street and rider exposure loops still duplicate EV search. Move that search behind a bounded native exposure probe and test both bands. |
+| Keep delivery fixtures, retire redundant assembly | `cyclist_production_frame.py`, `cyclist_stage2_frames.py`, `gate_a_turntable.py`, `gate_b_deliverable.py`, `gate_b_title.py`, `broadcast_title.py` | The title sheet and QA now run inside Blood. One synthetic font writer creates independent import inputs. Remove the cyclist PIL montage once native sheets span separate assembly states and custom cameras. |
+| Keep independent scene and persistence tests | `archviz_fixture.py`, `integrated_demo.py`, `motion_graphics.py`, `product_viz.py`, `production_fixture.py`, `production_typeface.py`, `simulation_shot.py` | Exercise public operations on different briefs. Consolidate repeated RPC plumbing only where error handling, transcript and revision semantics agree. |
+| Split fixture from modeling | `character_short.py` | Retain the OBJ import and explicit weights as a regression. Move reusable body construction and weight generation into general mesh and rig operations when demonstrated on another body. The client already authors the performance through native tracks. |
+
+### Replacements available to any agent
+
+* `retopo.gaps` with `sweep` evaluates a private animation once for both
+  fitted rims and optional surface contacts. Pass absolute `closed_frames`
+  to require closure of all fitted rims. Inspect `failures` by frame,
+  `peak_stretch`, `min_clearance` and `min_exposure`. Distances are metres.
+  No per-frame client mutation or duplicated gap and contact passes remain.
+* `render.image.region_stats` reports `dark_fraction` below normalized
+  display luma 0.05. The two PNG decoders and their brightness loops
+  were removed. A frame-wide reading uses x and y zero and the output dimensions.
+* Synchronous `render.sequence` with `review: {}` runs Blood's existing
+  sequence review. A title may permit a one-object presence drop without
+  redefining flicker, coverage or clipping logic. These metrics use manifest
+  values, distinct from display-space crop measurements.
+* `observe.review` accepts 1–12 selected `times` in seconds in place of
+  turntable views. Use a plain camera, optional animation and cloners,
+  `cols`, `format` (PNG or PPM) and `include_cells` for individual images.
+  Each time starts from the same authored scene. The native contact sheet
+  adds a two-pixel gutter. Python no longer parses or stitches title pixels.
+
+### Render evidence
+
+Report dimensions, camera, lighting, sampling, display transform and
+render path with every comparison. Use quick previews to steer a scene.
+Judge a delivery frame at its intended output size, examine edges and
+materials at 100%, then check multiple views and motion. A clean sequence
+report or a matching digest alone cannot establish visual quality.

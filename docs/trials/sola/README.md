@@ -258,3 +258,29 @@ GI changes alone. The second included native region statistics in the
 binary with reporting disabled. This tiny preview measures repeated
 camera intersections and shading work at one sample budget. Scenes
 dominated by secondary rays may see a smaller gain.
+
+## What a larger frame fixes
+
+| Steering preview | Higher-resolution check |
+| --- | --- |
+| ![144 by 180 at one sample](amber.png) | ![432 by 540 at four samples](proof.png) |
+
+Both use the amber studio scene and direct optical renderer. The [larger
+request](proof.jsonl) uses production bounds, 432 × 540, four camera
+samples and seed 19. To reproduce it, send all but the last line of
+[studio.jsonl](studio.jsonl), then [amber.jsonl](amber.jsonl), then
+[proof.jsonl](proof.jsonl) to one `./app serve` process. The local run
+took 537 seconds under concurrent load. This is a visual check, not a
+controlled speed comparison. Resolution, sampling and seed differ.
+
+The label edges and cap silhouette read more clearly. The cap highlight
+is still granular. The shoulders and base show broken dark bands, the
+vertical reflections have visible steps and the liquid line looks almost
+black. The environment is off. Production mode raises budget limits
+without enabling GI or selecting shading quality.
+
+For the next test, hold the camera and seed fixed and vary one factor at
+a time. Compare light sampling on the cap, lathe tessellation and normals
+on the shoulder, then the glass and liquid interfaces against a single
+medium. Judge each against the concept sheet at output size. Use timing,
+highlight crops and temporal stability alongside the reference comparison.

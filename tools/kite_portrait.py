@@ -36,25 +36,6 @@ def open_project(path):
     return "project.open_file", dict(path=str(path), expected_revision=0)
 
 
-def animation():
-    for line in (DATA / "reaction.jsonl").read_text().splitlines():
-        request = json.loads(line)
-        params = request["params"]
-        channel = params.get("channel")
-        for layer in params.get("layers", []):
-            for key in layer["keys"]:
-                if channel == "rig.rotation.y":
-                    # Bring the gaze inward while retaining the horizontal glance.
-                    bias = -0.155 if params["joint"] == 2 else 0.155
-                    key["value"] = key["value"] * 0.59 + bias
-                elif channel == "rig.shape.4" and key["time"] in (0, 2):
-                    key["value"] = 0.75
-                elif channel == "rig.shape.5":
-                    # Reduce the lip seal to leave room for the raised corners.
-                    key["value"] *= 0.35
-        yield request["method"], params
-
-
 def rebuild(folder):
     for source in ROOT.glob("*.blood"):
         shutil.copyfile(source, folder / source.name)
@@ -77,34 +58,29 @@ def rebuild(folder):
                                              nodes=[dict(kind="procedural", procedural=gradient)],
                                              outputs=dict(base=0))))
     revision += 1
-    for method, params in animation():
-        steps.append((method, dict(params, expected_revision=revision)))
-        revision += 1
+    tracks = json.loads((STUDY / "tracks.json").read_text())
+    steps.append(("animate.create", dict(expected_revision=revision)))
+    steps.append(("animate.bind", dict(tracks, expected_revision=revision + 1)))
+    revision += 1 + len(tracks["tracks"])
     steps.append(("animate.evaluate", dict(animation=0, time=0, expected_revision=revision)))
     steps.append(("project.save_file", dict(path=str(output))))
     serve(steps)
     return output
 
 
-def verify(project):
-    revision = json.loads(project.read_text())["payload"]["source_revision"] + 1
-    steps = [open_project(project)]
-    for frame in range(49):
-        steps.append(("animate.evaluate", dict(animation=0, time=frame / 24,
-                                               expected_revision=revision + frame)))
-        steps.append(("retopo.gaps", dict(rig=0)))
-    reports = serve(steps)[2::2]
-    for frame, report in enumerate(reports):
-        patches = report["patches"]
-        if (len(patches) != 3 or report["opposed_or_degenerate"] or
-                report["max_edge_stretch"] >= 2 or any(p["crossed_pairs"] for p in patches) or
-                any(p["globe_clearance"] <= 0 for p in patches[:2])):
-            raise ValueError(f"Rig failure at frame {frame}")
-        if frame in (19, 20) and any(p["max_gap"] > 1e-8 for p in patches[:2]):
-            raise ValueError(f"Incomplete blink at frame {frame}")
-    return dict(frames=len(reports), peak_stretch=max(r["max_edge_stretch"] for r in reports),
-                min_clearance_mm=1000 * min(p["globe_clearance"] for r in reports
-                                            for p in r["patches"][:2]))
+def verify(project, contacts=None):
+    sweep = dict(animation=0, start_frame=0, frame_count=49, fps_num=24, fps_den=1,
+                 max_stretch=2, closed_frames=[19, 20], closure_tolerance=1e-8)
+    if contacts is not None:
+        sweep["contacts"] = contacts
+    report = serve([open_project(project), ("retopo.gaps", dict(rig=0, sweep=sweep))])[-1]
+    if report["patches"] != 3 or report["fitted"] != 2 or report["failures"]:
+        raise ValueError(f"Portrait rig failed: {report}")
+    result = dict(frames=report["frames"], peak_stretch=report["peak_stretch"],
+                  min_clearance_mm=1000 * report["min_clearance"])
+    if contacts is not None:
+        result["min_exposure_mm"] = 1000 * report["min_exposure"]
+    return result
 
 
 def main():
