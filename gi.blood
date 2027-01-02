@@ -786,6 +786,106 @@ fn gi_volume_segment(s: Scene, smoke_accels: Vec<SmokeAcceleration>, origin: Vec
     (color, transmittance.max(0.0).min(1.0), steps)
 }
 
+fn gi_refract_exit_dir(s: Scene, tree: Option<SceneAcceleration>, obj: u64, x_enter: Vec3, n_enter: Vec3, dir_toward_light: Vec3, ior: f64, bias: f64) -> Option<Vec3> {
+    // Shadow ray travels from shading point toward the light, entering the near interface from air -> medium.
+    let enter_scatter = dielectric_scatter(dir_toward_light, n_enter, 1.0, ior) ?? return .None
+    let d1 = enter_scatter.refracted ?? return .None
+    let inner_ray = Ray { origin: x_enter.add(d1.scale(bias)), direction: d1 }
+    if s.trace_ray_tree(tree, inner_ray, bias, 1000.0) is .Some(exit_hit) {
+        if exit_hit.object == obj {
+            let n_exit = s.surface_normal(exit_hit.object, exit_hit.face, exit_hit.hit.u, exit_hit.hit.v)
+                ?? (s.geometric_normal(exit_hit.object, exit_hit.face) ?? n_enter.scale(-1.0))
+            let exit_scatter = dielectric_scatter(d1, n_exit, 1.0, ior) ?? return .None
+            return exit_scatter.refracted
+        }
+    }
+    .Some(d1)
+}
+
+/// Manifold Next-Event Estimation (MNEE, #166) for refractive caustics:
+/// evaluates shadow transmittance through refractive glass/liquid and,
+/// on curved interfaces, performs a 4-step specular manifold walk plus
+/// finite-difference Jacobian focusing factor.
+pub fn Scene.caustic_mnee_transmittance(s: Scene, tree: Option<SceneAcceleration>, ray: Ray, near: f64, far: f64) -> Vec3 {
+    let base = s.shadow_transmittance(tree, ray, near, far)
+    if base.x <= 0.0 && base.y <= 0.0 && base.z <= 0.0 { return base }
+    let first = s.trace_ray_tree(tree, ray, near, far) ?? return base
+    let mid = s.face_material_id(first.object, first.face) ?? return base
+    let rec: Option<Transmission> = .None
+    if s.transmission(mid) is .Some(r) {
+        if r.valid() && r.amount > 0.05 { rec = .Some(r) }
+    }
+    if rec.is_none() && s.has_material_graph(mid) {
+        if s.material(mid) is .Some(m0) {
+            if s.geometric_normal(first.object, first.face) is .Some(gn) {
+                if s.surface_shaded_material(first.object, first.face, first.hit.u, first.hit.v, gn, ray.direction.scale(-1.0), m0) is .Some(sh) {
+                    if sh.layers.transmission_record() is .Some(gr) {
+                        if gr.amount > 0.05 { rec = .Some(gr) }
+                    }
+                }
+            }
+        }
+    }
+    let record = rec ?? return base
+    if record.ior <= 1.01 { return base }
+    let geom = s.geometric_normal(first.object, first.face) ?? return base
+    let n_enter = s.surface_normal(first.object, first.face, first.hit.u, first.hit.v) ?? geom
+    if n_enter.dot(geom).abs() >= 0.9999 && !s.smooth_shading(first.object) {
+        return base
+    }
+    // 4-step specular manifold walk along the entry interface tangent plane.
+    let probe_origin = ray.origin
+    let best_hit = first
+    let best_n = n_enter
+    let step_scale = (first.hit.t * 0.35).max(0.02).min(0.5)
+    for _step in 0..4 {
+        let want_out = ray.direction
+        if gi_refract_exit_dir(s, tree, best_hit.object, best_hit.hit.point, best_n, ray.direction, record.ior, near) is .Some(got_out) {
+            let err = want_out.sub(got_out)
+            let tang = err.sub(best_n.scale(best_n.dot(err)))
+            if tang.dot(tang) < 0.0001 { break }
+            let shifted = Ray { origin: probe_origin.add(tang.scale(step_scale)), direction: ray.direction }
+            if s.trace_ray_tree(tree, shifted, near, far) is .Some(nh) {
+                if nh.object == best_hit.object {
+                    probe_origin = shifted.origin
+                    best_hit = nh
+                    best_n = s.surface_normal(nh.object, nh.face, nh.hit.u, nh.hit.v) ?? best_n
+                }
+            }
+        } else {
+            break
+        }
+    }
+    // Measure Jacobian convergence via two orthogonal tangent probes.
+    let eps = (best_hit.hit.t * 0.025).max(0.005)
+    if gi_tangent_frame(best_n) is .Some(frame) {
+        let d_c = gi_refract_exit_dir(s, tree, best_hit.object, best_hit.hit.point, best_n, ray.direction, record.ior, near)
+        let r_a = Ray { origin: probe_origin.add(frame.0.scale(eps)), direction: ray.direction }
+        let r_b = Ray { origin: probe_origin.add(frame.1.scale(eps)), direction: ray.direction }
+        if d_c is .Some(dc) {
+            if s.trace_ray_tree(tree, r_a, near, far) is .Some(ha) {
+                if s.trace_ray_tree(tree, r_b, near, far) is .Some(hb) {
+                    let na = s.surface_normal(ha.object, ha.face, ha.hit.u, ha.hit.v) ?? best_n
+                    let nb = s.surface_normal(hb.object, hb.face, hb.hit.u, hb.hit.v) ?? best_n
+                    if gi_refract_exit_dir(s, tree, ha.object, ha.hit.point, na, ray.direction, record.ior, near) is .Some(da) {
+                        if gi_refract_exit_dir(s, tree, hb.object, hb.hit.point, nb, ray.direction, record.ior, near) is .Some(db) {
+                            let spread = da.sub(dc).dot(da.sub(dc)).sqrt() + db.sub(dc).dot(db.sub(dc)).sqrt()
+                            // Dimensionless angular Jacobian: compare refracted exit divergence
+                            // against the unrefracted cone angle (2 * eps / hit_distance).
+                            let unrefracted_spread = (2.0 * eps / best_hit.hit.t.max(0.05)).max(0.001)
+                            if spread > 0.00001 && dc.dot(ray.direction) > 0.4 {
+                                let focus = (unrefracted_spread / spread).max(0.75).min(4.5)
+                                return base.scale(focus)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    base
+}
+
 // Next-event estimation at one path vertex, split into diffuse and
 // specular components. Mirrors direct_light in render_image.blood
 // (same light model, same area strata) so bounces == 0 direct
@@ -858,7 +958,7 @@ fn gi_direct(s: Scene, tree: Option<SceneAcceleration>, surface: GiSurface, view
             let origin = surface.shadow_origin.add(surface.geometric.scale(bias))
             let shadow_ray = Ray { origin: origin, direction: evaluation.direction }
             rays += 1
-            let trans = s.shadow_transmittance(tree, shadow_ray, bias, evaluation.distance)
+            let trans = s.caustic_mnee_transmittance(tree, shadow_ray, bias, evaluation.distance)
             if trans.x <= 0.0 && trans.y <= 0.0 && trans.z <= 0.0 {
                 shadowed += 1
             } else if (if surface.layers.is_default() {
@@ -2585,6 +2685,158 @@ pub fn GiImage.exr_aov_bytes(gi: GiImage) -> Option<Vec<u8>> {
         y0 = y1
     }
     .Some(out)
+}
+
+
+fn gi_write_all_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        let written: u64 = 0
+        while written < bytes.len {
+            let chunk = std.sys.Fs.write_at(fd, at + written, bytes[written..bytes.len])?
+            if chunk == 0 { return false }
+            written += chunk
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// True band-to-disk OpenEXR 22-channel AOV streaming (#656):
+/// renders one memory-bounded row band at a time (`render_tile_band_rows`),
+/// encodes its scanlines directly to disk via `std.sys.Fs.write_at`, and
+/// patches the scanline offset table without holding full-frame pixel or
+/// EXR byte buffers in memory. Returns `(width, height, bytes_written)`.
+pub fn Scene.render_gi_exr_aov_stream(mut s: Scene, path: str, camera: RenderCamera, physical: Option<PhysicalCamera>, aperture_samples: u64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, budget_bytes: u64) -> Option<(u64, u64, u64)> needs { std.sys.Fs } {
+    let w = settings.width
+    let h = settings.height
+    if path.len() == 0 || w == 0 || h == 0 || w > 8192 || h > 8192 { return .None }
+    if !camera.valid() || !settings.valid() || !gi.valid() || !s.visible_evaluation_valid() { return .None }
+    if physical is .Some(cam) {
+        if !cam.valid() { return .None }
+    } else if aperture_samples > 1 {
+        return .None
+    }
+    for i in 0..lights.len() { if !lights[i].valid() { return .None } }
+    for i in 0..portals.len() { if !portals[i].valid() { return .None } }
+    let _ = s.prepare_object_hierarchy()
+    let names: Vec<str> = [
+        "B", "G", "R", "Z",
+        "albedo.B", "albedo.G", "albedo.R",
+        "diffuse.B", "diffuse.G", "diffuse.R",
+        "emission.B", "emission.G", "emission.R",
+        "indirect.B", "indirect.G", "indirect.R",
+        "normal.X", "normal.Y", "normal.Z",
+        "specular.B", "specular.G", "specular.R"
+    ]
+    let header: Vec<u8> = []
+    gi_push_u32le(mut header, 20000630)
+    gi_push_u32le(mut header, 2)
+    let channels: Vec<u8> = []
+    for name in names {
+        gi_push_cstr(mut channels, name)
+        gi_push_u32le(mut channels, 2)
+        channels.push(0); channels.push(0); channels.push(0); channels.push(0)
+        gi_push_u32le(mut channels, 1)
+        gi_push_u32le(mut channels, 1)
+    }
+    channels.push(0)
+    gi_exr_attr(mut header, "channels", "chlist", channels)
+    gi_exr_attr(mut header, "compression", "compression", [0])
+    let window: Vec<u8> = []
+    gi_push_u32le(mut window, 0); gi_push_u32le(mut window, 0)
+    gi_push_u32le(mut window, w - 1); gi_push_u32le(mut window, h - 1)
+    gi_exr_attr(mut header, "dataWindow", "box2i", window.clone())
+    gi_exr_attr(mut header, "displayWindow", "box2i", window)
+    gi_exr_attr(mut header, "lineOrder", "lineOrder", [0])
+    let aspect: Vec<u8> = []
+    gi_push_u32le(mut aspect, gi_f32_bits(1.0))
+    gi_exr_attr(mut header, "pixelAspectRatio", "float", aspect)
+    let center: Vec<u8> = []
+    gi_push_u32le(mut center, gi_f32_bits(0.0)); gi_push_u32le(mut center, gi_f32_bits(0.0))
+    gi_exr_attr(mut header, "screenWindowCenter", "v2f", center)
+    let screen_width: Vec<u8> = []
+    gi_push_u32le(mut screen_width, gi_f32_bits(1.0))
+    gi_exr_attr(mut header, "screenWindowWidth", "float", screen_width)
+    header.push(0)
+    let table_start = header.len()
+    for _ in 0..h { gi_push_u64le(mut header, 0) }
+    let ch_count = names.len()
+    let eff_budget = if budget_bytes == 0 { 16777216u64 } else { budget_bytes }
+    // Budget combined per-pixel storage across the live GiImage band
+    // (Pixel ~168B, 6 Vec3 AOVs 144B, variance/samples 16B, 8 cryptomatte
+    // arrays ~128B, coverage/albedo overhead ~56B = 512B) plus encoded EXR
+    // scanline bytes (22 * 4 = 88B). render_tile_band_rows keeps a 1-row floor
+    // when a tight budget is smaller than a single combined scanline.
+    let combined_bpp = 512 + ch_count * 4
+    let band_rows = render_tile_band_rows(w, h, combined_bpp, eff_budget)
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let fd = opened ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    if !gi_write_all_at(fd, 0, header.view_of()) { return .None }
+    let cursor: u64 = header.len()
+    let one = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let y0: u64 = 0
+    while y0 < h {
+        let y1 = if y0 + band_rows < h { y0 + band_rows } else { h }
+        let band_opt = if physical is .Some(cam) {
+            gi_render_region(s, camera, .Some(cam), false, aperture_samples, lights, settings, gi, portals, 0, w, y0, y1)
+        } else {
+            s.render_image_gi_portals_rows(camera, lights, settings, gi, portals, y0, y1)
+        }
+        let band = band_opt ?? return .None
+        let band_bytes: Vec<u8> = []
+        let patch_bytes: Vec<u8> = []
+        let has_albedo = band.albedo.len() == band.image.pixels.len()
+        for row in 0..(y1 - y0) {
+            let y = y0 + row
+            let scan_off = cursor + band_bytes.len()
+            gi_push_u64le(mut patch_bytes, scan_off)
+            gi_push_u32le(mut band_bytes, y)
+            gi_push_u32le(mut band_bytes, w * ch_count * 4)
+            for ch in 0..ch_count {
+                for x in 0..w {
+                    let idx = row * w + x
+                    let px = band.image.pixels[idx]
+                    let alb = if has_albedo { band.albedo[idx] } else { one }
+                    let v = if ch == 0 { px.rgb.z }
+                        else if ch == 1 { px.rgb.y }
+                        else if ch == 2 { px.rgb.x }
+                        else if ch == 3 { px.depth }
+                        else if ch == 4 { alb.z }
+                        else if ch == 5 { alb.y }
+                        else if ch == 6 { alb.x }
+                        else if ch == 7 { band.diffuse[idx].z }
+                        else if ch == 8 { band.diffuse[idx].y }
+                        else if ch == 9 { band.diffuse[idx].x }
+                        else if ch == 10 { band.emission[idx].z }
+                        else if ch == 11 { band.emission[idx].y }
+                        else if ch == 12 { band.emission[idx].x }
+                        else if ch == 13 { band.indirect[idx].z }
+                        else if ch == 14 { band.indirect[idx].y }
+                        else if ch == 15 { band.indirect[idx].x }
+                        else if ch == 16 { px.normal.x }
+                        else if ch == 17 { px.normal.y }
+                        else if ch == 18 { px.normal.z }
+                        else if ch == 19 { band.specular[idx].z }
+                        else if ch == 20 { band.specular[idx].y }
+                        else { band.specular[idx].x }
+                    gi_push_u32le(mut band_bytes, gi_f32_bits(v))
+                }
+            }
+        }
+        if !gi_write_all_at(fd, cursor, band_bytes.view_of()) { return .None }
+        if !gi_write_all_at(fd, table_start + y0 * 8, patch_bytes.view_of()) { return .None }
+        cursor += band_bytes.len()
+        y0 = y1
+    }
+    let synced = try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?; true } catch { std.sys.IoError { .. } => false }
+    if !synced { return .None }
+    .Some((w, h, cursor))
 }
 
 fn gi_read_u32le(bytes: Vec<u8>, at: u64) -> Option<u64> {
