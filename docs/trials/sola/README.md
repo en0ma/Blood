@@ -9,6 +9,34 @@ used as geometry, textures or backgrounds. The bottle, contents, cap,
 collar and gold disc are five editable spline lathes. The liquid is a
 separate static mesh. This is a development exercise for #158 and #172.
 
+## Tint distance in global illumination
+
+| Main 83c0d31 | Updated GI and shadow rays |
+| --- | --- |
+| ![Nearly clear fill](gi-before.png) | ![Amber fill](gi-after.png) |
+
+Both images use the same 40 mm reference distance, geometry, lights,
+camera, seed 19, eight bounces and 64 GI paths per pixel at 108 × 144.
+Denoising is enabled. To reproduce, send all except the last line of
+[studio.jsonl](studio.jsonl), then [amber.jsonl](amber.jsonl), then
+[gi.jsonl](gi.jsonl) in one fresh engine session.
+
+The old GI path treated the reference distance as one metre. At 96 × 120
+and four paths per pixel without denoising, changing just that setting
+from 1 m to 40 mm returned identical PNGs on main. The updated path
+changes the fill. In the 64-path comparison, the region just below
+the meniscus (x 42–65, y 77–79 inclusive) went from mean display RGB
+(199,170,131) to (201,125,45). Clear glass (x 45–62, y 59–64) stayed
+at (202,176,143). Both measurements are rounded.
+
+Run `blood test -k 'glass reference distance'` for the independent slab
+test. At normal incidence, a green transmittance of 0.5 at 300 mm
+becomes 0.25 at twice the reference thickness. The test checks direct,
+GI and shadow rays, including an angled shadow segment and a blocker.
+Shadow rays remain straight and approximate interface losses at normal
+incidence. The two renders took 190 s and 199 s respectively under
+concurrent workloads. These are indicative times only.
+
 ## Production transmission and tint distance
 
 | Main 883e2e5 | Same requests with continued transmission | Liquid tint at 40 mm |
@@ -51,11 +79,11 @@ opening corner and the five-pixel margin audit passes. Run
 Set `attenuation_distance` on `material.set_graph` alongside the graph
 that drives `transmission_tint`. Use a positive distance in metres.
 The default is 1. Read it back with `material.inspect`. Project files
-omit the default for compatibility. The production direct renderer
-uses segment length for closed objects and one tint for a sheet without
+omit the default for compatibility. Direct, GI and shadow rays
+use segment length for closed objects and one tint for a sheet without
 a matching exit. Secondary paths stop after 12 hits and assume separated
 media. Intersecting volumes, secondary reflection branches beyond total
-internal reflection, GI parity and caustics remain open. This shot uses
+internal reflection and caustics remain open. This shot uses
 static liquid geometry. The original comparisons below are historical.
 
 ## Original trial before and after #653
