@@ -3519,9 +3519,96 @@ pub fn Scene.smoke_velocity_at(s: Scene, id: u64, p: Vec3) -> Option<Vec3> {
     .Some(s.smoke_grids[id].grid.sample_velocity(p))
 }
 
+/// Direct two-way liquid particle <-> `PhysicsWorld` rigid body impulse transfer (#166).
+fn fl_couple_liquid_rigid_world(mut s: Scene, li: u64, wi: u64) -> bool {
+    if li >= s.liquid_sims.len() || wi >= s.physics_world_count() { return false }
+    let count = s.physics_body_count(wi) ?? return false
+    let n_parts = s.liquid_sims[li].sim.particles.len()
+    if count == 0 || n_parts == 0 { return true }
+    let strength = s.liquid_sims[li].sim.coupling_strength
+    if strength <= 0.0 { return true }
+    let cell = s.liquid_sims[li].sim.cell
+    let pmass = cell * cell * cell * s.liquid_sims[li].sim.liquid_density
+    let pad = s.liquid_sims[li].sim.particle_radius
+    let moved_any = false
+    for bi in 0..count {
+        if s.physics_body(wi, bi) is .Some(body) {
+            if !body.dynamic || body.mass <= 0.0 { continue }
+            let impulse = fl_zero()
+            let r_eff = if body.collider.kind == 0 {
+                body.collider.radius + pad
+            } else {
+                0.0
+            }
+            for pi in 0..n_parts {
+                let p = s.liquid_sims[li].sim.particles[pi]
+                if body.collider.kind == 0 || body.collider.kind == 2 {
+                    let eff_r = if body.collider.kind == 0 { r_eff } else { body.collider.radius + body.collider.half_height + pad }
+                    let delta = p.position.sub(body.position)
+                    let dist = ss_len(delta)
+                    if dist < eff_r {
+                        let normal = if dist > 1.0e-8 { delta.scale(1.0 / dist) } else { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+                        let rel = p.velocity.sub(body.velocity)
+                        let vn = rel.dot(normal)
+                        if vn < 0.0 {
+                            let j = -vn * pmass * strength
+                            impulse = impulse.add(normal.scale(-j))
+                            s.liquid_sims[li].sim.particles[pi].velocity = p.velocity.sub(normal.scale(vn * 1.25))
+                        } else {
+                            impulse = impulse.add(rel.scale(pmass * strength * 0.25))
+                        }
+                        s.liquid_sims[li].sim.particles[pi].position = body.position.add(normal.scale(eff_r))
+                        moved_any = true
+                    }
+                } else if body.collider.kind == 1 {
+                    let hx = body.collider.half.x + pad
+                    let hy = body.collider.half.y + pad
+                    let hz = body.collider.half.z + pad
+                    let d = p.position.sub(body.position)
+                    if d.x.abs() < hx && d.y.abs() < hy && d.z.abs() < hz {
+                        let ox = hx - d.x.abs()
+                        let oy = hy - d.y.abs()
+                        let oz = hz - d.z.abs()
+                        let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+                        let pen = oy
+                        if ox <= oy && ox <= oz {
+                            pen = ox
+                            normal = Vec3 { x: if d.x >= 0.0 { 1.0 } else { -1.0 }, y: 0.0, z: 0.0 }
+                        } else if oz <= ox && oz <= oy {
+                            pen = oz
+                            normal = Vec3 { x: 0.0, y: 0.0, z: if d.z >= 0.0 { 1.0 } else { -1.0 } }
+                        } else {
+                            normal = Vec3 { x: 0.0, y: if d.y >= 0.0 { 1.0 } else { -1.0 }, z: 0.0 }
+                        }
+                        let rel = p.velocity.sub(body.velocity)
+                        let vn = rel.dot(normal)
+                        if vn < 0.0 {
+                            let j = -vn * pmass * strength
+                            impulse = impulse.add(normal.scale(-j))
+                            s.liquid_sims[li].sim.particles[pi].velocity = p.velocity.sub(normal.scale(vn * 1.25))
+                        } else {
+                            impulse = impulse.add(rel.scale(pmass * strength * 0.25))
+                        }
+                        s.liquid_sims[li].sim.particles[pi].position = p.position.add(normal.scale(pen))
+                        moved_any = true
+                    }
+                }
+            }
+            if ss_len(impulse) > 1.0e-12 {
+                if !s.physics_apply_impulse(s.revision(), wi, bi, impulse) { return false }
+            }
+        }
+    }
+    if moved_any {
+        if !fl_sync_liquid_surface(mut s, li) { return false }
+    }
+    true
+}
+
 /// Advance active smoke, liquid, rigid physics, particles, cloths, and
 /// garments together in lockstep, transferring smoke advection velocity
-/// fields onto particle/cloth/garment wind forces each tick.
+/// fields onto particle/cloth/garment wind forces and exchanging
+/// two-way liquid-to-PhysicsWorld impulses each tick.
 pub fn Scene.step_coupled_systems(mut s: Scene, expected: u64, steps: u64, couple_smoke_particles: bool, couple_smoke_cloth: bool, couple_rigid: bool) -> bool {
     if expected != s.revision || steps == 0 || steps > 100000 { return false }
     let staged = s.clone()
@@ -3536,6 +3623,11 @@ pub fn Scene.step_coupled_systems(mut s: Scene, expected: u64, steps: u64, coupl
         }
         for li in 0..staged.liquid_count() {
             if !staged.liquid_step(staged.revision(), li, 1) { return false }
+            if couple_rigid {
+                for wi in 0..staged.physics_world_count() {
+                    if !fl_couple_liquid_rigid_world(mut staged, li, wi) { return false }
+                }
+            }
         }
         for pi in 0..staged.particle_system_count() {
             if couple_smoke_particles && staged.smoke_count() > 0 {
@@ -3574,5 +3666,102 @@ pub fn Scene.step_coupled_systems(mut s: Scene, expected: u64, steps: u64, coupl
     staged.revision = expected + 1
     s = move staged
     true
+}
+
+/// Equiangular point-light importance sampling (Kulla & Fajardo) layered with
+/// accelerated sparse macro-grid transmittance/emission (#656).
+pub fn SmokeGrid.render_ray_equiangular(g: SmokeGrid, accel: SmokeAcceleration, ray_origin: Vec3, ray_direction: Vec3, max_distance: f64, settings: VolumeRenderSettings, light_pos: Vec3, light_color: Vec3, light_intensity: f64, seed: u64) -> Option<VolumeSample> {
+    let base = g.render_ray_accelerated(accel, ray_origin, ray_direction, max_distance, settings, 0.5) ?? return .None
+    if !(light_intensity > 0.0 && light_intensity.is_finite()) || !fl_finite(light_pos) || !fl_finite(light_color) {
+        return .Some(base)
+    }
+    let dir = ray_direction.unit() ?? return .Some(base)
+    let bounds_max = g.bounds_max()
+    let t_enter: f64 = 0.0
+    let t_exit = max_distance
+    let axes_o = [ray_origin.x, ray_origin.y, ray_origin.z]
+    let axes_d = [dir.x, dir.y, dir.z]
+    let axes_min = [g.origin.x, g.origin.y, g.origin.z]
+    let axes_max = [bounds_max.x, bounds_max.y, bounds_max.z]
+    for axis in 0..3 {
+        if axes_d[axis].abs() < 1.0e-9 {
+            if axes_o[axis] < axes_min[axis] || axes_o[axis] > axes_max[axis] { return .Some(base) }
+        } else {
+            let t0 = (axes_min[axis] - axes_o[axis]) / axes_d[axis]
+            let t1 = (axes_max[axis] - axes_o[axis]) / axes_d[axis]
+            if t0.min(t1) > t_enter { t_enter = t0.min(t1) }
+            if t0.max(t1) < t_exit { t_exit = t0.max(t1) }
+        }
+    }
+    if t_exit <= t_enter { return .Some(base) }
+    let delta = light_pos.sub(ray_origin).dot(dir)
+    let closest = ray_origin.add(dir.scale(delta))
+    let d_perp = ss_len(light_pos.sub(closest)).max(1.0e-4)
+    let theta_a = ((t_enter - delta) / d_perp).atan()
+    let theta_b = ((t_exit - delta) / d_perp).atan()
+    let span = theta_b - theta_a
+    if span.abs() <= 1.0e-8 { return .Some(base) }
+    let k_samples: u64 = 8
+    let eq_sum = fl_zero()
+    for k in 0..k_samples {
+        let u = (k.to_f64() + ((seed * 2654435761u64 + k * 7919) % 1024).to_f64() / 1024.0) / k_samples.to_f64()
+        let theta = theta_a + u * span
+        let t = delta + d_perp * theta.tan()
+        if t < t_enter || t > t_exit { continue }
+        let p = ray_origin.add(dir.scale(t))
+        let rho = g.sample_density(p)
+        if rho <= 1.0e-6 { continue }
+        let to_l = light_pos.sub(p)
+        let r2 = to_l.dot(to_l).max(1.0e-4)
+        let pdf = d_perp / (span * (d_perp * d_perp + (t - delta) * (t - delta)))
+        if pdf <= 1.0e-12 { continue }
+        let seg_t = (-settings.absorption * rho * (t - t_enter).min(g.cell * 4.0)).exp()
+        let contrib = light_color.scale(light_intensity * settings.scatter * rho * seg_t / (r2 * pdf * 4.0 * 3.141592653589793))
+        eq_sum = eq_sum.add(contrib)
+    }
+    let eq_avg = eq_sum.scale(1.0 / k_samples.to_f64())
+    .Some(VolumeSample {
+        color: base.color.add(eq_avg.scale(base.transmittance.max(0.25)))
+        transmittance: base.transmittance
+        optical_depth: base.optical_depth
+        steps: base.steps + k_samples
+    })
+}
+
+/// Composite scene volumes using equiangular point-light sampling when a point
+/// or spot light is active, falling back to `render_image_volumes` otherwise (#656).
+pub fn Scene.render_image_volumes_lit(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings) -> Option<RenderImage> {
+    if s.smoke_grids.len() == 0 { return s.render_image(camera, lights, settings) }
+    let pt_light: Option<RenderLight> = .None
+    for i in 0..lights.len() {
+        if lights[i].kind == 1 || lights[i].kind == 2 {
+            pt_light = .Some(lights[i])
+            break
+        }
+    }
+    let l = pt_light ?? return s.render_image_volumes(camera, lights, settings)
+    let image = s.render_image(camera, lights, settings) ?? return .None
+    let accels: Vec<SmokeAcceleration> = []
+    for g in 0..s.smoke_grids.len() {
+        accels.push(s.smoke_grids[g].grid.build_acceleration())
+    }
+    for y in 0..settings.height {
+        for x in 0..settings.width {
+            let index = y * settings.width + x
+            if camera.ray(settings.width, settings.height, x.to_f64() + 0.5, y.to_f64() + 0.5) is .Some(ray) {
+                let limit = if image.pixels[index].valid { image.pixels[index].depth } else { camera.far }
+                let color = fl_zero()
+                let transmittance: f64 = 1.0
+                for g in 0..s.smoke_grids.len() {
+                    if s.smoke_grids[g].grid.render_ray_equiangular(accels[g], ray.origin, ray.direction, limit, s.smoke_grids[g].volume, l.position, l.color, l.intensity, settings.seed + index) is .Some(sample) {
+                        color = color.add(sample.color.scale(transmittance))
+                        transmittance *= sample.transmittance
+                    }
+                }
+                image.pixels[index].rgb = color.add(image.pixels[index].rgb.scale(transmittance))
+            }
+        }
+    }
+    .Some(image)
 }
 
