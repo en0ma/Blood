@@ -477,6 +477,7 @@ pub fn GiTileCheckpoint.assemble(checkpoint: GiTileCheckpoint) -> Option<GiImage
     let specular: Vec<Vec3> = []
     let emission: Vec<Vec3> = []
     let volume: Vec<Vec3> = []
+    let albedo: Vec<Vec3> = []
     let indirect: Vec<Vec3> = []
     let variance: Vec<f64> = []
     let sample_counts: Vec<u64> = []
@@ -487,6 +488,7 @@ pub fn GiTileCheckpoint.assemble(checkpoint: GiTileCheckpoint) -> Option<GiImage
         specular.push(zero)
         emission.push(zero)
         volume.push(zero)
+        albedo.push(Vec3 { x: 1.0, y: 1.0, z: 1.0 })
         indirect.push(zero)
         variance.push(0.0)
         sample_counts.push(0)
@@ -530,6 +532,7 @@ pub fn GiTileCheckpoint.assemble(checkpoint: GiTileCheckpoint) -> Option<GiImage
                 specular[at] = image.specular[local]
                 emission[at] = image.emission[local]
                 volume[at] = image.volume[local]
+                if local < image.albedo.len() { albedo[at] = image.albedo[local] }
                 indirect[at] = image.indirect[local]
                 variance[at] = image.variance[local]
                 sample_counts[at] = image.sample_counts[local]
@@ -567,7 +570,7 @@ pub fn GiTileCheckpoint.assemble(checkpoint: GiTileCheckpoint) -> Option<GiImage
         specular: specular
         emission: emission
         volume: volume
-        albedo: []
+        albedo: albedo
         indirect: indirect
         variance: variance
         bounces: first.bounces
@@ -596,6 +599,10 @@ pub fn GiTileCheckpoint.assemble(checkpoint: GiTileCheckpoint) -> Option<GiImage
 /// recorded tiles are never re-rendered, which is the resume
 /// contract. Settings dimensions must match the checkpoint.
 pub fn Scene.render_tiled_gi(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, mut checkpoint: GiTileCheckpoint, max_tiles: u64) -> Option<u64> {
+    s.render_tiled_gi_physical(camera, .None, 1, lights, settings, gi, portals, mut checkpoint, max_tiles)
+}
+
+pub fn Scene.render_tiled_gi_physical(s: Scene, camera: RenderCamera, physical: Option<PhysicalCamera>, aperture_samples: u64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, mut checkpoint: GiTileCheckpoint, max_tiles: u64) -> Option<u64> {
     if settings.width != checkpoint.width || settings.height != checkpoint.height {
         return .None
     }
@@ -603,9 +610,143 @@ pub fn Scene.render_tiled_gi(s: Scene, camera: RenderCamera, lights: Vec<RenderL
     while rendered < max_tiles {
         let next = checkpoint.next_tile() ?? break
         let tile = checkpoint.tiles[next]
-        let image = s.render_image_gi_region(camera, lights, settings, gi, portals, tile.x0, tile.x1, tile.y0, tile.y1) ?? return .None
+        let image = gi_render_region(s, camera, physical, false, aperture_samples, lights, settings, gi, portals, tile.x0, tile.x1, tile.y0, tile.y1) ?? return .None
         if !checkpoint.record(next, image) { return .None }
         rendered += 1
+    }
+    .Some(rendered)
+}
+
+struct ParallelGiTileTask {
+    priv scene: std.sync.Shared<Scene>
+    priv camera: RenderCamera
+    priv physical: Option<PhysicalCamera>
+    priv aperture_samples: u64
+    priv lights: Vec<RenderLight>
+    priv settings: RenderSettings
+    priv gi: GiSettings
+    priv portals: Vec<GiPortal>
+    priv tiles: Vec<GiTile>
+    priv tile_indices: Vec<u64>
+}
+
+struct ParallelGiTileResult {
+    priv tile_indices: Vec<u64>
+    priv images: Vec<GiImage>
+}
+
+fn parallel_gi_tile_worker(move task: ParallelGiTileTask) -> Option<ParallelGiTileResult> {
+    let images: Vec<GiImage> = []
+    let failed = false
+    std.sync.Shared.with(task.scene, |s| {
+        for i in 0..task.tiles.len() {
+            let tile = task.tiles[i]
+            if gi_render_region(s, task.camera, task.physical, false, task.aperture_samples, task.lights, task.settings, task.gi, task.portals, tile.x0, tile.x1, tile.y0, tile.y1) is .Some(img) {
+                images.push(move img)
+            } else {
+                failed = true
+                break
+            }
+        }
+    })
+    std.sync.Shared.release(move task.scene)
+    if failed { return .None }
+    .Some(ParallelGiTileResult { tile_indices: task.tile_indices, images: images })
+}
+
+/// Multi-threaded CPU tiled GI executor sharing a prebuilt TLAS across workers
+/// via `std.sync.Shared<Scene>` (zero per-worker scene clones) and scheduling
+/// pending tiles round-robin so complex hero geometry balances evenly across threads.
+pub fn Scene.render_tiled_gi_parallel(s: Scene, camera: RenderCamera, physical: Option<PhysicalCamera>, aperture_samples: u64, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, mut checkpoint: GiTileCheckpoint, max_tiles: u64, workers: u64) -> Option<u64> needs { std.sys.Threads } {
+    if settings.width != checkpoint.width || settings.height != checkpoint.height {
+        return .None
+    }
+    let pending_indices: Vec<u64> = []
+    for i in 0..checkpoint.tiles.len() {
+        if pending_indices.len() >= max_tiles { break }
+        if !checkpoint.done[i] {
+            pending_indices.push(i)
+        }
+    }
+    if pending_indices.len() == 0 {
+        return .Some(0)
+    }
+    let n_workers = if workers == 0 { default_cpu_worker_threads() } else { workers }
+    if n_workers > 16 { n_workers = 16 }
+    if n_workers > pending_indices.len() { n_workers = pending_indices.len() }
+    if n_workers <= 1 {
+        return s.render_tiled_gi_physical(camera, physical, aperture_samples, lights, settings, gi, portals, mut checkpoint, max_tiles)
+    }
+    let staged = s.clone()
+    let _ = staged.prepare_object_hierarchy()
+    let worker_tiles: Vec<Vec<GiTile>> = []
+    let worker_indices: Vec<Vec<u64>> = []
+    for _w in 0..n_workers {
+        worker_tiles.push([])
+        worker_indices.push([])
+    }
+    for i in 0..pending_indices.len() {
+        let w = i % n_workers
+        let idx = pending_indices[i]
+        worker_tiles[w].push(checkpoint.tiles[idx])
+        worker_indices[w].push(idx)
+    }
+    let shared = std.sync.Shared.new(move staged)
+    let handles: Vec<std.sys.Thread<Option<ParallelGiTileResult>>> = Vec.with_capacity(n_workers)
+    let handle_workers: Vec<u64> = []
+    let worker_results: Vec<Option<ParallelGiTileResult>> = []
+    for _w in 0..n_workers { worker_results.push(.None) }
+    for w in 1..n_workers {
+        let task = ParallelGiTileTask {
+            scene: std.sync.Shared.share(shared)
+            camera: camera
+            physical: physical
+            aperture_samples: aperture_samples
+            lights: lights.clone()
+            settings: settings
+            gi: gi
+            portals: portals.clone()
+            tiles: worker_tiles[w].clone()
+            tile_indices: worker_indices[w].clone()
+        }
+        match std.sys.Thread.spawn(move task, std.sys.Thread.Options {}, parallel_gi_tile_worker) {
+            .Ok(handle) => {
+                handles.push_linear(move handle)
+                handle_workers.push(w)
+            }
+            .Err(err) => {
+                worker_results[w] = parallel_gi_tile_worker(move err.arg)
+            }
+        }
+    }
+    let main_task = ParallelGiTileTask {
+        scene: std.sync.Shared.share(shared)
+        camera: camera
+        physical: physical
+        aperture_samples: aperture_samples
+        lights: lights.clone()
+        settings: settings
+        gi: gi
+        portals: portals.clone()
+        tiles: worker_tiles[0].clone()
+        tile_indices: worker_indices[0].clone()
+    }
+    worker_results[0] = parallel_gi_tile_worker(move main_task)
+    let join_at: u64 = 0
+    for h in move handles {
+        let target_w = handle_workers[join_at]
+        worker_results[target_w] = std.sys.Thread.join(move h)
+        join_at += 1
+    }
+    std.sync.Shared.release(move shared)
+    let rendered: u64 = 0
+    for w in 0..worker_results.len() {
+        let res = worker_results[w].clone() ?? return .None
+        if res.tile_indices.len() != res.images.len() { return .None }
+        for k in 0..res.tile_indices.len() {
+            if !checkpoint.record(res.tile_indices[k], res.images[k].clone()) { return .None }
+            rendered += 1
+        }
     }
     .Some(rendered)
 }

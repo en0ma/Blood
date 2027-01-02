@@ -1,0 +1,631 @@
+namespace spatial
+
+// Native surface-conforming curved labels, decals & wrapped typography (#680).
+// Projects an arc-length-parameterized UV grid onto any target object's
+// world-space TriangleIndex, marches tangentially around curved surfaces
+// without grazing blow-up or backface clipping, optionally extrudes paper/
+// metal thickness, rasterizes anti-aliased vector typography + emblem art
+// into a bound ImageTexture, and reports geometric conformance metrics.
+
+pub struct LabelWrapReport {
+    pub object: u64
+    pub vertices: u64
+    pub faces: u64
+    pub max_gap_m: f64
+    pub max_penetration_m: f64
+    pub uv_stretch_max: f64
+    pub backface_clipped: bool
+    pub texture_id: Option<u64>
+    pub material_id: Option<u64>
+}
+
+fn lw_finite_vec(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn lw_tri_normal(t: Triangle) -> Option<Vec3> {
+    t.b.sub(t.a).cross(t.c.sub(t.a)).unit()
+}
+
+fn lw_oriented_normal(index: TriangleIndex, hit: ClosestHit, hint: Vec3) -> Vec3 {
+    if index.triangle(hit.face) is .Some(tri) {
+        if lw_tri_normal(tri) is .Some(n) {
+            return if n.dot(hint) < 0.0 { n.scale(-1.0) } else { n }
+        }
+    }
+    hint.unit() ?? Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+}
+
+fn lw_project_perp(v: Vec3, n: Vec3) -> Option<Vec3> {
+    v.sub(n.scale(v.dot(n))).unit()
+}
+
+fn lw_march_surface(index: TriangleIndex, start_p: Vec3, start_n: Vec3, step_dir_hint: Vec3, step_len: f64, steps: u64, forward: bool, sign: f64) -> (Vec<Vec3>, Vec<Vec3>, bool) {
+    let pts: Vec<Vec3> = []
+    let norms: Vec<Vec3> = []
+    let flipped = false
+    let cur_p = start_p
+    let cur_n = start_n
+    let dir_hint = step_dir_hint
+    for _ in 0..steps {
+        let tan = if forward {
+            // u step: orthogonal to up (dir_hint) and current normal
+            let right = lw_project_perp(dir_hint.cross(cur_n), cur_n) ?? lw_project_perp(Vec3 { x: 1.0, y: 0.0, z: 0.0 }, cur_n) ?? Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+            right.scale(sign)
+        } else {
+            // v step along up_hint projected to local tangent plane
+            let up_t = lw_project_perp(dir_hint, cur_n) ?? dir_hint
+            up_t.scale(sign)
+        }
+        let guess = cur_p.add(tan.scale(step_len))
+        if index.closest(guess) is .Some(hit) {
+            let next_n = lw_oriented_normal(index, hit, cur_n)
+            if next_n.dot(cur_n) <= 0.0 {
+                flipped = true
+            }
+            cur_p = hit.point
+            cur_n = next_n
+        } else {
+            cur_p = guess
+        }
+        pts.push(cur_p)
+        norms.push(cur_n)
+    }
+    (pts, norms, flipped)
+}
+
+fn lw_dist2_seg(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let vx = bx - ax
+    let vy = by - ay
+    let wx = px - ax
+    let wy = py - ay
+    let len2 = vx * vx + vy * vy
+    let t = if len2 > 0.000000000001 {
+        ((wx * vx + wy * vy) / len2).max(0.0).min(1.0)
+    } else { 0.0 }
+    let dx = px - (ax + vx * t)
+    let dy = py - (ay + vy * t)
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn lw_blend_pixel(mut texels: Vec<Vec3>, w: u64, h: u64, ix: u64, iy: u64, ink: Vec3, alpha: f64) {
+    if ix >= w || iy >= h || alpha <= 0.0 { return }
+    let a = alpha.min(1.0)
+    let idx = iy * w + ix
+    let bg = texels[idx]
+    texels[idx] = Vec3 {
+        x: (bg.x * (1.0 - a) + ink.x * a).max(0.0).min(1.0)
+        y: (bg.y * (1.0 - a) + ink.y * a).max(0.0).min(1.0)
+        z: (bg.z * (1.0 - a) + ink.z * a).max(0.0).min(1.0)
+    }
+}
+
+fn lw_draw_segment(mut texels: Vec<Vec3>, w: u64, h: u64, ax: f64, ay: f64, bx: f64, by: f64, radius: f64, ink: Vec3, opacity: f64) {
+    let pad = radius + 1.5
+    let min_x = (ax.min(bx) - pad).max(0.0).to_u64()
+    let max_x = ((ax.max(bx) + pad).ceil()).min((w - 1).to_f64()).to_u64()
+    let min_y = (ay.min(by) - pad).max(0.0).to_u64()
+    let max_y = ((ay.max(by) + pad).ceil()).min((h - 1).to_f64()).to_u64()
+    for iy in min_y..max_y + 1 {
+        let py = iy.to_f64() + 0.5
+        for ix in min_x..max_x + 1 {
+            let px = ix.to_f64() + 0.5
+            let d = lw_dist2_seg(px, py, ax, ay, bx, by)
+            if d < radius + 1.0 {
+                let cov = (radius + 0.5 - d).max(0.0).min(1.0) * opacity
+                lw_blend_pixel(mut texels, w, h, ix, iy, ink, cov)
+            }
+        }
+    }
+}
+
+fn lw_draw_circle_ring(mut texels: Vec<Vec3>, w: u64, h: u64, cx: f64, cy: f64, rad: f64, half_stroke: f64, ink: Vec3, opacity: f64) {
+    let outer = rad + half_stroke + 1.5
+    let min_x = (cx - outer).max(0.0).to_u64()
+    let max_x = ((cx + outer).ceil()).min((w - 1).to_f64()).to_u64()
+    let min_y = (cy - outer).max(0.0).to_u64()
+    let max_y = ((cy + outer).ceil()).min((h - 1).to_f64()).to_u64()
+    for iy in min_y..max_y + 1 {
+        let py = iy.to_f64() + 0.5
+        for ix in min_x..max_x + 1 {
+            let px = ix.to_f64() + 0.5
+            let r = ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
+            let d = (r - rad).abs()
+            if d < half_stroke + 1.0 {
+                let cov = (half_stroke + 0.5 - d).max(0.0).min(1.0) * opacity
+                lw_blend_pixel(mut texels, w, h, ix, iy, ink, cov)
+            }
+        }
+    }
+}
+
+fn lw_rasterize_label(text: str, emblem: str, aspect: f64, text_color: Vec3, bg_color: Vec3) -> (u64, u64, Vec<Vec3>) {
+    let tex_w: u64 = 512
+    let raw_h = (tex_w.to_f64() / aspect.max(0.25)).round().to_u64()
+    let tex_h: u64 = if raw_h < 128 { 128 } else if raw_h > 512 { 512 } else { raw_h }
+    let texels: Vec<Vec3> = []
+    let clamp_bg = Vec3 { x: bg_color.x.max(0.0).min(1.0), y: bg_color.y.max(0.0).min(1.0), z: bg_color.z.max(0.0).min(1.0) }
+    let clamp_ink = Vec3 { x: text_color.x.max(0.0).min(1.0), y: text_color.y.max(0.0).min(1.0), z: text_color.z.max(0.0).min(1.0) }
+    let fw = tex_w.to_f64()
+    let fh = tex_h.to_f64()
+
+    // Warm subtle paper vignette/grain modulation across canvas for natural tactile stock.
+    for iy in 0..tex_h {
+        let v = iy.to_f64() / fh
+        for ix in 0..tex_w {
+            let u = ix.to_f64() / fw
+            let edge = ((u - 0.5).abs() * 0.04 + (v - 0.5).abs() * 0.03)
+            let grain = ((((ix * 73856093u64) ^ (iy * 19349663u64)) % 97).to_f64() / 97.0 - 0.5) * 0.015
+            let mod_f = (1.0 - edge + grain).max(0.85).min(1.05)
+            texels.push(Vec3 {
+                x: (clamp_bg.x * mod_f).min(1.0)
+                y: (clamp_bg.y * mod_f).min(1.0)
+                z: (clamp_bg.z * mod_f).min(1.0)
+            })
+        }
+    }
+
+    // Fine inset rule border (4% margin) when text is authored.
+    if text.len() > 0 {
+        let mx = fw * 0.045
+        let my = fh * 0.06
+        let rule_r = (fw.min(fh) * 0.0045).max(0.9)
+        lw_draw_segment(mut texels, tex_w, tex_h, mx, my, fw - mx, my, rule_r, clamp_ink, 0.35)
+        lw_draw_segment(mut texels, tex_w, tex_h, mx, fh - my, fw - mx, fh - my, rule_r, clamp_ink, 0.35)
+        lw_draw_segment(mut texels, tex_w, tex_h, mx, my, mx, fh - my, rule_r, clamp_ink, 0.35)
+        lw_draw_segment(mut texels, tex_w, tex_h, fw - mx, my, fw - mx, fh - my, rule_r, clamp_ink, 0.35)
+    }
+
+    // Iconic "sola" emblem: warm brushed-gold sun disc + 3 dark upward wedge rays.
+    if emblem == "sola" {
+        let cx = fw * 0.5
+        let cy = if text.len() == 0 { fh * 0.35 } else { fh * 0.63 }
+        let rad = (fh.min(fw) * if text.len() == 0 { 0.145 } else { 0.105 })
+        // Brushed-gold filled sun disc with diagonal sheen gradient.
+        let r_outer = rad + 1.5
+        let min_x = (cx - r_outer).max(0.0).to_u64()
+        let max_x = ((cx + r_outer).ceil()).min((tex_w - 1).to_f64()).to_u64()
+        let min_y = (cy - r_outer).max(0.0).to_u64()
+        let max_y = ((cy + r_outer).ceil()).min((tex_h - 1).to_f64()).to_u64()
+        for iy in min_y..max_y + 1 {
+            let py = iy.to_f64() + 0.5
+            for ix in min_x..max_x + 1 {
+                let px = ix.to_f64() + 0.5
+                let dx = px - cx
+                let dy = py - cy
+                let dist = (dx * dx + dy * dy).sqrt()
+                if dist < rad + 1.0 {
+                    let cov = (rad + 0.5 - dist).max(0.0).min(1.0)
+                    let sheen = 0.5 + 0.5 * ((-dx + dy) / (rad * 1.414)).max(-1.0).min(1.0)
+                    let gold = Vec3 {
+                        x: 0.56 + 0.28 * sheen
+                        y: 0.36 + 0.24 * sheen
+                        z: 0.10 + 0.11 * sheen
+                    }
+                    lw_blend_pixel(mut texels, tex_w, tex_h, ix, iy, gold, cov)
+                }
+            }
+        }
+        // Three tapered dark rays pointing upward (-42 deg, 0 deg, +42 deg).
+        let angles: Vec<f64> = [-0.733038, 0.0, 0.733038]
+        for ai in 0..3 {
+            let ang = angles[ai]
+            let ux = ang.sin()
+            let uy = ang.cos()
+            let px_n = uy
+            let py_n = -ux
+            let tip_r = rad * 1.24
+            let outer_r = rad * (if ai == 1 { 2.75 } else { 2.45 })
+            let base_half_w = rad * (if ai == 1 { 0.155 } else { 0.140 })
+            let tip_x = cx + ux * tip_r
+            let tip_y = cy + uy * tip_r
+            let ox = cx + ux * outer_r
+            let oy = cy + uy * outer_r
+            let steps: u64 = 64
+            for si in 1..steps + 1 {
+                let t = si.to_f64() / steps.to_f64()
+                let rx0 = tip_x + (ox - tip_x) * ((si - 1).to_f64() / steps.to_f64())
+                let ry0 = tip_y + (oy - tip_y) * ((si - 1).to_f64() / steps.to_f64())
+                let rx1 = tip_x + (ox - tip_x) * t
+                let ry1 = tip_y + (oy - tip_y) * t
+                let w_seg = base_half_w * t
+                lw_draw_segment(mut texels, tex_w, tex_h,
+                    rx0 - px_n * w_seg * 0.65, ry0 - py_n * w_seg * 0.65,
+                    rx1 - px_n * w_seg, ry1 - py_n * w_seg, 1.3, clamp_ink, 0.96)
+                lw_draw_segment(mut texels, tex_w, tex_h,
+                    rx0 + px_n * w_seg * 0.65, ry0 + py_n * w_seg * 0.65,
+                    rx1 + px_n * w_seg, ry1 + py_n * w_seg, 1.3, clamp_ink, 0.96)
+                lw_draw_segment(mut texels, tex_w, tex_h,
+                    rx0, ry0, rx1, ry1, (w_seg * 0.72).max(1.0), clamp_ink, 0.98)
+            }
+        }
+    }
+
+    // Crisp vector wordmark using native typography.blood stroke glyphs.
+    if text.len() > 0 {
+        let font_px = if emblem == "none" { fh * 0.34 } else { fh * 0.24 }
+        let tracking = font_px * 0.16
+        let total_adv = 0.0
+        let valid_chars: Vec<u64> = []
+        for i in 0..text.len() {
+            let b = text.byte(i).to_u64()
+            if glyph_advance(b, font_px) is .Some(adv) {
+                if valid_chars.len() > 0 {
+                    total_adv += glyph_kern(valid_chars[valid_chars.len() - 1], b, font_px) + tracking
+                }
+                total_adv += adv
+                valid_chars.push(b)
+            }
+        }
+        let max_text_w = fw * 0.80
+        let scale = if total_adv > max_text_w && total_adv > 0.0 { max_text_w / total_adv } else { 1.0 }
+        let scaled_font = font_px * scale
+        let scaled_track = tracking * scale
+        let draw_w = total_adv * scale
+        let cursor_x = (fw - draw_w) * 0.5
+        let base_y = if emblem == "none" {
+            fh * 0.5 - scaled_font * 0.35
+        } else {
+            fh * 0.24
+        }
+        let stroke_w = (scaled_font * 0.075).max(1.4)
+        for idx in 0..valid_chars.len() {
+            let b = valid_chars[idx]
+            if idx > 0 {
+                cursor_x += glyph_kern(valid_chars[idx - 1], b, scaled_font) + scaled_track
+            }
+            if glyph_strokes(b, scaled_font) is .Some(gs) {
+                if b == 65 {
+                    let aw = 4.0 * scaled_font / 8.0
+                    lw_draw_segment(mut texels, tex_w, tex_h, cursor_x, base_y, cursor_x + aw * 0.5, base_y + scaled_font, stroke_w, clamp_ink, 0.95)
+                    lw_draw_segment(mut texels, tex_w, tex_h, cursor_x + aw * 0.5, base_y + scaled_font, cursor_x + aw, base_y, stroke_w, clamp_ink, 0.95)
+                    lw_draw_segment(mut texels, tex_w, tex_h, cursor_x + aw * 0.16, base_y + scaled_font * 0.42, cursor_x + aw * 0.84, base_y + scaled_font * 0.42, stroke_w, clamp_ink, 0.95)
+                } else {
+                    for si in 0..gs.strokes.len() {
+                        let poly = gs.strokes[si].clone()
+                        for pi in 1..poly.len() {
+                            let a = poly[pi - 1]
+                            let pt_b = poly[pi]
+                            lw_draw_segment(mut texels, tex_w, tex_h,
+                                cursor_x + a.x, base_y + a.y,
+                                cursor_x + pt_b.x, base_y + pt_b.y,
+                                stroke_w, clamp_ink, 0.95)
+                        }
+                    }
+                }
+                cursor_x += gs.advance
+            }
+        }
+    }
+    (tex_w, tex_h, texels)
+}
+
+pub fn Scene.create_curved_label(
+    mut s: Scene,
+    expected: u64,
+    target: u64,
+    anchor: Vec3,
+    normal_opt: Option<Vec3>,
+    up_hint: Vec3,
+    width: f64,
+    height: f64,
+    offset: f64,
+    thickness: f64,
+    u_segments: u64,
+    v_segments: u64,
+    projection: str,
+    text: str,
+    emblem: str,
+    text_color: Vec3,
+    bg_color: Vec3,
+    roughness: f64,
+    metallic: f64
+) -> Option<LabelWrapReport> {
+    if expected != s.revision() || target >= s.object_count() || s.objects[target].deleted { return .None }
+    if !lw_finite_vec(anchor) || !lw_finite_vec(up_hint) { return .None }
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 { return .None }
+    if !offset.is_finite() || offset < 0.0 || !thickness.is_finite() || thickness < 0.0 { return .None }
+    if !roughness.is_finite() || roughness < 0.0 || roughness > 1.0 { return .None }
+    if !metallic.is_finite() || metallic < 0.0 || metallic > 1.0 { return .None }
+    if u_segments < 4 || u_segments > 64 || v_segments < 4 || v_segments > 64 { return .None }
+    if projection != "cylindrical" && projection != "tangent_ray" && projection != "closest" { return .None }
+    if emblem != "none" && emblem != "sola" { return .None }
+
+    let face_count = s.evaluated_face_count(target)
+    if face_count == 0 { return .None }
+    let tris: Vec<Triangle> = []
+    let centroid_sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for f in 0..face_count {
+        if s.world_triangle(target, f) is .Some(tri) {
+            centroid_sum = centroid_sum.add(tri.a.add(tri.b).add(tri.c).scale(1.0 / 3.0))
+            tris.push(tri)
+        } else {
+            return .None
+        }
+    }
+    let centroid = centroid_sum.scale(1.0 / face_count.to_f64())
+    let index = TriangleIndex.build(move tris) ?? return .None
+    let center_hit = index.closest(anchor) ?? return .None
+    let out_hint = if normal_opt is .Some(n_raw) {
+        n_raw.unit() ?? Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    } else {
+        center_hit.point.sub(centroid).unit() ?? Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    }
+    let center_n = lw_oriented_normal(index, center_hit, out_hint)
+    let up_axis = up_hint.unit() ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    if up_axis.dot(center_n).abs() > 0.995 {
+        up_axis = if center_n.y.abs() < 0.9 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+    }
+
+    let u_mid = u_segments / 2
+    let v_mid = v_segments / 2
+    let du = width / u_segments.to_f64()
+    let dv = height / v_segments.to_f64()
+
+    // Grid arrays in row-major order (iv in 0..=v_segments, iu in 0..=u_segments).
+    let rows = v_segments + 1
+    let cols = u_segments + 1
+    let grid_p: Vec<Vec3> = []
+    let grid_n: Vec<Vec3> = []
+    for _ in 0..(rows * cols) {
+        grid_p.push(center_hit.point)
+        grid_n.push(center_n)
+    }
+    let backface_clipped = false
+
+    // Build center column spine (iu == u_mid).
+    let spine_up = lw_march_surface(index, center_hit.point, center_n, up_axis, dv, v_segments - v_mid, false, 1.0)
+    let spine_dn = lw_march_surface(index, center_hit.point, center_n, up_axis, dv, v_mid, false, -1.0)
+    if spine_up.2 || spine_dn.2 { backface_clipped = true }
+
+    for iv in 0..rows {
+        let sp_p = center_hit.point
+        let sp_n = center_n
+        if iv > v_mid {
+            let k = iv - v_mid - 1
+            sp_p = spine_up.0[k]
+            sp_n = spine_up.1[k]
+        } else if iv < v_mid {
+            let k = v_mid - iv - 1
+            sp_p = spine_dn.0[k]
+            sp_n = spine_dn.1[k]
+        }
+        grid_p[iv * cols + u_mid] = sp_p
+        grid_n[iv * cols + u_mid] = sp_n
+
+        if projection == "closest" || projection == "tangent_ray" {
+            let right_local = lw_project_perp(up_axis.cross(sp_n), sp_n) ?? Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+            for iu in 0..cols {
+                if iu == u_mid { continue }
+                let offset_u = (iu.to_f64() - u_mid.to_f64()) * du
+                let guess = sp_p.add(right_local.scale(offset_u))
+                if index.closest(guess) is .Some(h) {
+                    let hn = lw_oriented_normal(index, h, sp_n)
+                    if hn.dot(sp_n) <= 0.0 { backface_clipped = true }
+                    grid_p[iv * cols + iu] = h.point
+                    grid_n[iv * cols + iu] = hn
+                } else {
+                    grid_p[iv * cols + iu] = guess
+                    grid_n[iv * cols + iu] = sp_n
+                }
+            }
+        } else {
+            // Geodesic/cylindrical arc marching outward left & right along row iv.
+            let right_m = lw_march_surface(index, sp_p, sp_n, up_axis, du, u_segments - u_mid, true, 1.0)
+            let left_m = lw_march_surface(index, sp_p, sp_n, up_axis, du, u_mid, true, -1.0)
+            if right_m.2 || left_m.2 { backface_clipped = true }
+            for iu in (u_mid + 1)..cols {
+                let k = iu - u_mid - 1
+                grid_p[iv * cols + iu] = right_m.0[k]
+                grid_n[iv * cols + iu] = right_m.1[k]
+            }
+            for iu in 0..u_mid {
+                let k = u_mid - iu - 1
+                grid_p[iv * cols + iu] = left_m.0[k]
+                grid_n[iv * cols + iu] = left_m.1[k]
+            }
+        }
+    }
+
+    // Build offset front layer (and back layer if thickness > 0.0) + conformance check.
+    let front_off = offset + thickness
+    let mesh = Mesh.new()
+    let front_pts: Vec<Vec3> = []
+    let back_pts: Vec<Vec3> = []
+    for k in 0..(rows * cols) {
+        let bp = grid_p[k].add(grid_n[k].scale(offset))
+        let fp = grid_p[k].add(grid_n[k].scale(front_off))
+        back_pts.push(bp)
+        front_pts.push(fp)
+    }
+
+    // Measure surface conformance on the underside shell (vertices + quad midpoints).
+    let max_gap_m = 0.0
+    let max_penetration_m = 0.0
+    let max_stretch = 1.0
+    for iv in 0..rows {
+        for iu in 0..cols {
+            let bp = back_pts[iv * cols + iu]
+            let bn = grid_n[iv * cols + iu]
+            if index.closest(bp) is .Some(h) {
+                let d = h.dist2.sqrt()
+                let gap = (d - offset).abs()
+                if gap > max_gap_m { max_gap_m = gap }
+                let signed_d = bp.sub(h.point).dot(bn)
+                if signed_d < 0.0 {
+                    let pen = -signed_d
+                    if pen > max_penetration_m { max_penetration_m = pen }
+                }
+            }
+            if iu + 1 < cols {
+                let p0 = back_pts[iv * cols + iu]
+                let p1 = back_pts[iv * cols + iu + 1]
+                let mid = p0.add(p1).scale(0.5)
+                if index.closest(mid) is .Some(hm) {
+                    let dm = hm.dist2.sqrt()
+                    let gm = (dm - offset).abs()
+                    if gm > max_gap_m { max_gap_m = gm }
+                    let signed_dm = mid.sub(hm.point).dot(bn)
+                    if signed_dm < 0.0 {
+                        let pm = -signed_dm
+                        if pm > max_penetration_m { max_penetration_m = pm }
+                    }
+                }
+                let elen = p1.sub(p0).dot(p1.sub(p0)).sqrt()
+                if du > 0.0000001 && elen > 0.0000001 {
+                    let ratio = if elen > du { elen / du } else { du / elen }
+                    if ratio > max_stretch { max_stretch = ratio }
+                }
+            }
+            if iv + 1 < rows {
+                let p0 = back_pts[iv * cols + iu]
+                let p1 = back_pts[(iv + 1) * cols + iu]
+                let elen = p1.sub(p0).dot(p1.sub(p0)).sqrt()
+                if dv > 0.0000001 && elen > 0.0000001 {
+                    let ratio = if elen > dv { elen / dv } else { dv / elen }
+                    if ratio > max_stretch { max_stretch = ratio }
+                }
+            }
+        }
+    }
+
+    // Add front vertices 0..(rows*cols - 1), and optional back vertices at +rows*cols.
+    for k in 0..(rows * cols) {
+        let _ = mesh.add_vertex(front_pts[k])
+    }
+    if thickness > 0.0 {
+        for k in 0..(rows * cols) {
+            let _ = mesh.add_vertex(back_pts[k])
+        }
+    }
+
+    let uvs: Vec<FaceUv> = []
+    for iv in 0..v_segments {
+        let v0 = iv.to_f64() / v_segments.to_f64()
+        let v1 = (iv + 1).to_f64() / v_segments.to_f64()
+        for iu in 0..u_segments {
+            let u0 = iu.to_f64() / u_segments.to_f64()
+            let u1 = (iu + 1).to_f64() / u_segments.to_f64()
+            let i00 = iv * cols + iu
+            let i10 = i00 + 1
+            let i01 = (iv + 1) * cols + iu
+            let i11 = i01 + 1
+            // Front face: (p10 - p00) = right, (p01 - p00) = up -> right x up = outward normal!
+            let _ = mesh.add_face(Face { a: i00, b: i10, c: i11 })
+            uvs.push(FaceUv { a: Uv { u: u0, v: v0 }, b: Uv { u: u1, v: v0 }, c: Uv { u: u1, v: v1 }, assigned: true })
+            let _ = mesh.add_face(Face { a: i00, b: i11, c: i01 })
+            uvs.push(FaceUv { a: Uv { u: u0, v: v0 }, b: Uv { u: u1, v: v1 }, c: Uv { u: u0, v: v1 }, assigned: true })
+        }
+    }
+
+    if thickness > 0.0 {
+        let back_off = rows * cols
+        for iv in 0..v_segments {
+            let v0 = iv.to_f64() / v_segments.to_f64()
+            let v1 = (iv + 1).to_f64() / v_segments.to_f64()
+            for iu in 0..u_segments {
+                let u0 = iu.to_f64() / u_segments.to_f64()
+                let u1 = (iu + 1).to_f64() / u_segments.to_f64()
+                let i00 = back_off + iv * cols + iu
+                let i10 = i00 + 1
+                let i01 = back_off + (iv + 1) * cols + iu
+                let i11 = i01 + 1
+                let _ = mesh.add_face(Face { a: i00, b: i11, c: i10 })
+                uvs.push(FaceUv { a: Uv { u: u0, v: v0 }, b: Uv { u: u1, v: v1 }, c: Uv { u: u1, v: v0 }, assigned: true })
+                let _ = mesh.add_face(Face { a: i00, b: i01, c: i11 })
+                uvs.push(FaceUv { a: Uv { u: u0, v: v0 }, b: Uv { u: u0, v: v1 }, c: Uv { u: u1, v: v1 }, assigned: true })
+            }
+        }
+        // Stitch perimeter walls cleanly.
+        let edge_uv = FaceUv { a: Uv { u: 0.02, v: 0.02 }, b: Uv { u: 0.04, v: 0.02 }, c: Uv { u: 0.04, v: 0.04 }, assigned: true }
+        for iu in 0..u_segments {
+            // Bottom edge (iv == 0): front (iu..iu+1) to back (iu..iu+1)
+            let f0 = iu
+            let f1 = iu + 1
+            let b0 = back_off + iu
+            let b1 = back_off + iu + 1
+            let _ = mesh.add_face(Face { a: f0, b: b1, c: f1 })
+            uvs.push(edge_uv)
+            let _ = mesh.add_face(Face { a: f0, b: b0, c: b1 })
+            uvs.push(edge_uv)
+            // Top edge (iv == v_segments)
+            let tf0 = v_segments * cols + iu
+            let tf1 = tf0 + 1
+            let tb0 = back_off + v_segments * cols + iu
+            let tb1 = tb0 + 1
+            let _ = mesh.add_face(Face { a: tf0, b: tf1, c: tb1 })
+            uvs.push(edge_uv)
+            let _ = mesh.add_face(Face { a: tf0, b: tb1, c: tb0 })
+            uvs.push(edge_uv)
+        }
+        for iv in 0..v_segments {
+            // Left edge (iu == 0)
+            let f0 = iv * cols
+            let f1 = (iv + 1) * cols
+            let b0 = back_off + f0
+            let b1 = back_off + f1
+            let _ = mesh.add_face(Face { a: f0, b: f1, c: b1 })
+            uvs.push(edge_uv)
+            let _ = mesh.add_face(Face { a: f0, b: b1, c: b0 })
+            uvs.push(edge_uv)
+            // Right edge (iu == u_segments)
+            let rf0 = iv * cols + u_segments
+            let rf1 = (iv + 1) * cols + u_segments
+            let rb0 = back_off + rf0
+            let rb1 = back_off + rf1
+            let _ = mesh.add_face(Face { a: rf0, b: rb1, c: rf1 })
+            uvs.push(edge_uv)
+            let _ = mesh.add_face(Face { a: rf0, b: rb0, c: rb1 })
+            uvs.push(edge_uv)
+        }
+    }
+
+    let obj_id = s.add(move mesh, identity_transform(Vec3 { x: 0.0, y: 0.0, z: 0.0 }), .None) ?? return .None
+    if !s.set_uvs(s.revision(), obj_id, uvs) { return .None }
+    let _ = s.set_smooth_shading(s.revision(), obj_id, true)
+    let _ = s.set_smoothing_angle(s.revision(), obj_id, std.f64.PI * 0.45)
+
+    let tex_id: Option<u64> = .None
+    let mat_id: Option<u64> = .None
+    if text.len() > 0 || emblem != "none" {
+        let tex = lw_rasterize_label(text, emblem, width / height, text_color, bg_color)
+        if s.add_image(s.revision(), tex.0, tex.1, tex.2) is .Some(tid) {
+            tex_id = .Some(tid)
+            let mat = Material {
+                base: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+                roughness: roughness
+                metallic: metallic
+                emission: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            }
+            if s.add_material(mat) is .Some(mid) {
+                let _ = s.set_texture(s.revision(), mid, .Some(TextureBinding { image: tid, wrap_u: 0, wrap_v: 0, linear: true }))
+                let _ = s.assign_material(obj_id, mid)
+                mat_id = .Some(mid)
+            }
+        }
+    } else {
+        let clamp_bg = Vec3 { x: bg_color.x.max(0.0).min(1.0), y: bg_color.y.max(0.0).min(1.0), z: bg_color.z.max(0.0).min(1.0) }
+        let mat = Material {
+            base: clamp_bg
+            roughness: roughness
+            metallic: metallic
+            emission: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        }
+        if s.add_material(mat) is .Some(mid) {
+            let _ = s.assign_material(obj_id, mid)
+            mat_id = .Some(mid)
+        }
+    }
+
+    .Some(LabelWrapReport {
+        object: obj_id
+        vertices: s.evaluated_vertex_count(obj_id)
+        faces: s.evaluated_face_count(obj_id)
+        max_gap_m: max_gap_m
+        max_penetration_m: max_penetration_m
+        uv_stretch_max: max_stretch
+        backface_clipped: backface_clipped
+        texture_id: tex_id
+        material_id: mat_id
+    })
+}
