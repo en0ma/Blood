@@ -3,36 +3,26 @@ import argparse
 import base64
 import gzip
 import json
-from math import exp
 from pathlib import Path
 import tempfile
 
 from kite_portrait import DATA, STUDY, open_project, serve, verify
 
 
-def cheek_deltas(scene):
-    """Lift the cream marking, round the jaw and add volume below each eye."""
-    rig = scene["rigs"][0]
-    verts = rig["bind_vertices"]
-    attrs = scene["objects"][rig["source"]]["attributes"]
-    masks = {attr["name"]: attr["mask"] for attr in attrs}
-    edits = []
-    # Kite's rigid globes follow the skin. Preserve both globes and all
-    # aperture rims, including the lip vertices used by the smile and seal.
-    for i in range(masks["gaze_pole"].index(True)):
-        if masks["aperture_rim"][i]:
-            continue
-        x, y, z = [1000 * t for t in verts[3*i:3*i+3]]
-        a = abs(x)
-        if a <= 31 or y >= 0 or z <= -22:
-            continue
-        # Millimetres in bind space. Fade toward the nose, temples and back.
-        q = min(1, (a-31)/24)**2 * min(1, -y/19)**2 * min(1, (z+22)/40)
-        bulge = q * exp(-((a-68)/30)**2 - ((y+34)/18)**2)
-        lift = q * exp(-((a-68)/26)**2 - ((y+26)/19)**2)
-        lower = q * exp(-((a-77)/31)**2 - ((y+44)/12)**2)
-        edits.append([i, (1 if x > 0 else -1)*0.004*lower, 0.005*lift, 0.009*bulge])
-    return edits
+def cheek_brush():
+    """Author six strokes in metres, keeping the separate eyeballs pinned."""
+    strokes = []
+    for side in (-1, 1):
+        for x, y, rx, ry, delta in [
+                (.068, -.034, .030, .018, [0, 0, .009]),
+                (.068, -.026, .026, .019, [0, .005, 0]),
+                (.077, -.044, .031, .012, [side * .004, 0, 0])]:
+            strokes.append(dict(center=[side*x, y, 0], radii=[rx, ry, 0],
+                                delta=delta, fade_from=[side*.031, 0, -.022],
+                                fade_to=[side*.055, -.019, .018],
+                                fade_power=[2, 2, 1]))
+    return dict(rig=0, strokes=strokes, max_edge_ratio=2,
+                lock_components="gaze_pole")
 
 
 def build(source, output):
@@ -40,7 +30,6 @@ def build(source, output):
     scene = payload["scene"]
     rig = scene["rigs"][0]
     head = rig["output"]
-    shape = len(rig["shapes"])
     revision = payload["source_revision"] + 1
     steps = [open_project(source)]
     # Bind against the refined rest surface before applying the shape.
@@ -51,13 +40,13 @@ def build(source, output):
         steps.append(("deform.add", dict(expected_revision=revision, object=obj,
                                          kind="surface", target=head, rate=1)))
         revision += 1
-    edits = cheek_deltas(scene)
-    steps.append(("rig.blend_shape", dict(expected_revision=revision, rig=0, deltas=edits)))
-    steps.append(("rig.blend_weight", dict(expected_revision=revision+1, rig=0,
-                                           shape=shape, weight=1)))
-    steps.append(("project.save_file", dict(path=str(output))))
-    serve(steps)
-    return len(edits)
+    brush = cheek_brush()
+    brush["expected_revision"] = revision
+    steps.extend([("rig.sculpt_preview", brush), ("rig.sculpt_commit", brush),
+                  ("project.save_file", dict(path=str(output)))])
+    preview, commit, _ = serve(steps)[-3:]
+    assert preview["within_limit"] and preview["affected"] == commit["affected"]
+    return commit["affected"]
 
 
 def check_surface(path):

@@ -24,10 +24,9 @@ the trial. When several projects need the same geometric operation,
 simulation, material behavior or diagnostic, expose it through Blood's
 native registry with validation and an unrelated regression scene.
 
-For example, Kite's cheek offsets are calculated in Python from the bind
-vertices. That calculation is specific to the portrait. A general
-falloff brush that accepts a region, preserves boundaries and reports
-the displacement would belong in Blood.
+Kite supplies six brush strokes and the name of a mask marking each
+eye. Blood finds the connected eye surfaces, protects the aperture rims,
+calculates offsets and checks the posed mesh before installing a shape.
 
 SOLA supplies a tint and reference thickness in a [material request](../docs/trials/sola/amber.jsonl).
 The engine measures the ray's path through the material, computes attenuation
@@ -41,9 +40,62 @@ See [agent setup](../docs/agent-alpha.md) and the
 | Trial and operation | What Blood provides today | Next proof or missing operation |
 | --- | --- | --- |
 | [Rider material detail](pbr_detail_feedback.py), measuring a close-up | `render.image.region_stats` replaces the client PPM parser, luma loop and gradient sort. The client chooses the crop and acceptance thresholds. | Compare identical crops before and after changing detail. Repeat on a product label. A gradient alone cannot distinguish texture from noise. |
-| [Kite cheek edits](kite_surface.py), applying several masked falloffs | `head.cheek_edit` targets one topology. `rig.sculpt_preview` supports a protected brush or silhouette fit. | Extend preview and commit to accept a list of anisotropic brush strokes on named masks. Report moved and protected vertex counts, maximum displacement and edge stretch. Prove the same strokes can shape a padded prop while preserving its seam. Keep the cheek design in the trial. |
-| [Walk and smile](character_short.py), issuing joint poses per frame | `animate.bind` already supports rig channels and shape weights. | Bake the authored gait into tracks and compare joint positions, smile and garment contacts at fixed frames on two rigs. Measure authoring cost before adding a batch track operation. Keep timing and acting choices in the client. |
-| [Product reveal](sola_reveal.py), rebuilding a scene per output frame | `render.sequence` evaluates a pinned scene and returns manifests. A client can also reuse one serve session for multiple image requests. | Test session reuse first. For long shots, expose bounded frame retrieval from a pinned sequence with frame index and digest. Match individual PNGs on a turntable and a character shot, including cancellation and resume. |
+| [Kite cheek edits](kite_surface.py) | Preview and commit several strokes together. The agent selects the silhouette and falloff. | A separate rigged box test protects a seam and exercises rejection and undo. |
+| [Walk and smile](character_short.py) | Bind the joint and expression tracks together. Evaluate one walk animation before each simulation step. | Compare saved and reopened frame digests, ankle positions and cloth diagnostics. The two-joint regression checks batch rollback. |
+| [Product reveal](sola_reveal.py) | Bind three camera tracks, then receive PNGs from one pinned sequence. | Compare with independent stills using the same shutter. The character trial also compares a restarted window to the full shot. |
+
+### Sculpting several strokes
+
+Pass these parameters to `rig.sculpt_preview`, inspect the response and
+send the same parameters to `rig.sculpt_commit` at the same revision.
+Use a rig with current bind topology. Commit adds one blend shape at
+weight one. It rejects flipped faces, moved pins, excessive edge stretch
+or failed optional contact probes.
+
+```json
+{"expected_revision":5,"rig":0,"max_edge_ratio":1.3,"lock_masks":["seam"],
+ "strokes":[{"center":[0,1,0],"radii":[0.2,0.1,0],"delta":[0,0,0.01]}]}
+```
+
+Each of 1–32 strokes adds a bind-space displacement in metres multiplied
+by exp(−Σ((position − center)/radii)²). A zero radius ignores that axis.
+Optional `fade_from` and `fade_to` vectors define clamped ramps on each
+axis. Equal endpoints disable that ramp. Each `fade_power` component
+is 1 or 2 (default 2). The three ramps multiply.
+
+A scalar vertex attribute marks membership wherever it has an authored
+value, including zero. Use `mask` to restrict the edit, `lock_masks` to
+exclude tagged vertices, `lock_components` to exclude whole connected
+components reached from a tag and `protect` to pin individual IDs.
+Inspect `affected`, `protected`, `peak_m`, `edge_ratio` and `within_limit`.
+Edge measurements use the posed cage before subdivision.
+
+### Binding multiple channels
+
+Use `animate.bind` with `expected_revision`, `animation` and a `tracks`
+array of 1–128 ordinary bindings. Each needs `channel`, `target` and
+`layers`. Joint channels also need `joint`. The batch advances one
+revision per track and returns the first binding index and total binding
+count. Read the returned revision before the next edit. A failed track
+leaves the whole batch unapplied.
+
+### Retrieving sequence frames
+
+```json
+{"start_frame":8,"frame_count":3,"fps_num":8,"fps_den":1,"width":96,"height":120,"png_frames":true}
+```
+
+Synchronous `render.sequence` returns `png_frames[i]` as base64 alongside
+`frames[i]` with its frame number and manifest digest. This works on
+direct, temporal and GI paths. Omit the flag for the original manifest
+response. The limit per request is 1,048,576 output pixels across all
+frames. The engine holds the encoded window until the response is ready.
+
+For camera-only shots, pin `expected_revision` across windows and resume
+at the next absolute frame. Stop between windows to cancel. A fresh
+window does not restore simulation or temporal denoiser history. Use
+the existing job API for interruptible manifest work. PNGs are not
+included in jobs or streams.
 
 ### Measuring a crop
 
