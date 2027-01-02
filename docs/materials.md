@@ -118,7 +118,19 @@ subsurface_color/π · factor;
 anisotropy stretches GGX alpha along the (rotated) tangent with
 isotropic Smith G. Transmission is not a BRDF term: it derives the
 authored `Transmission` record, so still rendering composites it and
-GI path-traces refraction/Fresnel exactly as authored records.
+GI samples reflection and refraction. A positive graph transmission
+takes precedence over a material record in all three paths.
+
+Set `attenuation_distance` in metres on `material.set_graph`. The
+default is 1. For a closed slab, a channel with tint 0.5 at 40 mm
+transmits 0.25 over an 80 mm segment before interface losses. Direct,
+GI and straight shadow rays use the distance between actual hits,
+excluding numerical origin offsets. GI retains the entry tint and
+reference distance through internal reflections. A sheet without a
+matching exit uses one tint. Straight shadows approximate Fresnel loss
+at normal incidence per crossing and stop tracing after eight hits.
+Use separated shells. Overlapping media, bent shadow rays and caustic
+focusing remain outside this model. See the [SOLA comparison](trials/sola/README.md).
 
 Displacement is a signed height in world units with a declared
 `displacement_bound` (default 1). Evaluation beyond the bound rejects
