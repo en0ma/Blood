@@ -15,8 +15,11 @@ ease and reports each iteration -- the repair list is evidence,
 not eyeballing. Prints JSON. Usage: garment_feedback_loop.py ENGINE
 """
 import json
-import subprocess
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from blood_client import BloodClient  # noqa: E402
 
 ENGINE = sys.argv[1]
 CAM = {"projection": "perspective", "eye": [0.55, 1.05, 4.2],
@@ -30,36 +33,9 @@ def check(name, ok, detail):
     checks.append({"name": name, "ok": bool(ok), "detail": detail})
 
 
-class Engine:
+class Engine(BloodClient):
     def __init__(self):
-        self.p = subprocess.Popen([ENGINE, "serve"],
-                                  stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, text=True)
-        self.i = 0
-        self.rev = 0
-
-    def call(self, method, guard=False, **params):
-        self.i += 1
-        if guard:
-            params["expected_revision"] = self.rev
-        self.p.stdin.write(json.dumps(
-            {"jsonrpc": "2.0", "id": self.i, "method": method,
-             "params": params}) + "\n")
-        self.p.stdin.flush()
-        r = json.loads(self.p.stdout.readline())
-        if "error" in r:
-            raise RuntimeError(f"{method}: {r['error']}")
-        res = r["result"]
-        if isinstance(res, dict) and "revision" in res:
-            self.rev = res["revision"]
-        return res
-
-    def close(self):
-        try:
-            self.call("server.shutdown")
-        except Exception:
-            pass
-        self.p.wait(timeout=10)
+        super().__init__(ENGINE)
 
 
 e = Engine()
