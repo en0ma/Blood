@@ -319,12 +319,12 @@ main/branch.
 
 | Build | Wall seconds | Median |
 | --- | --- | --- |
-| Main | 10.152, 9.984, 11.184 | 10.152 s |
-| Reused optical hierarchy | 1.837, 1.343, 1.397 | 1.397 s |
+| Main | 9.550, 8.290, 7.423 | 8.290 s |
+| Reused optical hierarchy | 2.238, 1.750, 1.621 | 1.750 s |
 
 All six decoded PNG files had SHA-256
 `cea16ac77e98d6f1522768c784132b2d54ef4cc9f93f950fb4f6a5622e25083a`.
-This measures a small glass-heavy direct render on one host. It gives
+The paired runs shared a host with native tests. This measures a small glass-heavy direct render. It gives
 no GI, full-resolution or general performance guarantee.
 
 For a GI smoke test, set width and height to 32, samples to 1,
@@ -341,5 +341,5 @@ two runs. This verifies deterministic budget control, not GI convergence.
 Substitute [grid4.jsonl](grid4.jsonl) for proof.jsonl in the larger
 replay above. The requests differ only by area_grid. The cap stripe is
 less grainy. The shoulder breaks, vertical steps and dark liquid edge
-persist. The new frame took 226 seconds during concurrent tests. Use
+persist. Use
 the paired preview timings above for the controlled speed comparison.
