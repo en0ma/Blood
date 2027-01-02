@@ -230,6 +230,498 @@ pub fn avi_encode_rgb24_pcm16(frames_rgb: Vec<Vec<u8>>, width: u64, height: u64,
     .Some(avi)
 }
 
+fn jpg_zigzag() -> [u64; 64] {
+    [
+        0, 1, 8, 16, 9, 2, 3, 10,
+        17, 24, 32, 25, 18, 11, 4, 5,
+        12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13, 6, 7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36,
+        29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46,
+        53, 60, 61, 54, 47, 55, 62, 63
+    ]
+}
+
+fn jpg_std_qtable(chroma: bool, quality: u64) -> [u64; 64] {
+    let base_y: [u64; 64] = [
+        16, 11, 10, 16, 24, 40, 51, 61,
+        12, 12, 14, 19, 26, 58, 60, 55,
+        14, 13, 16, 24, 40, 57, 69, 56,
+        14, 17, 22, 29, 51, 87, 80, 62,
+        18, 22, 37, 56, 68, 109, 103, 77,
+        24, 35, 55, 64, 81, 104, 113, 92,
+        49, 64, 78, 87, 103, 121, 120, 101,
+        72, 92, 95, 98, 112, 100, 103, 99
+    ]
+    let base_c: [u64; 64] = [
+        17, 18, 24, 47, 99, 99, 99, 99,
+        18, 21, 26, 66, 99, 99, 99, 99,
+        24, 26, 56, 99, 99, 99, 99, 99,
+        47, 66, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99
+    ]
+    let q = if quality < 1 { 1 } else if quality > 100 { 100 } else { quality }
+    let scale = if q < 50 { 5000.0 / q.to_f64() } else { 200.0 - 2.0 * q.to_f64() }
+    let out: [u64; 64] = [1; 64]
+    for i in 0..64 {
+        let b = if chroma { base_c[i] } else { base_y[i] }
+        let s = ((b.to_f64() * scale + 50.0) / 100.0).floor()
+        let v = if s < 1.0 { 1 } else if s > 255.0 { 255 } else { s.to_u64() }
+        out[i] = v
+    }
+    out
+}
+
+struct JpgHuff {
+    pub codes: Vec<u64>
+    pub lens: Vec<u64>
+}
+
+fn jpg_build_huff(bits: Vec<u64>, vals: Vec<u64>) -> JpgHuff {
+    let codes: Vec<u64> = []
+    let lens: Vec<u64> = []
+    for _ in 0..256 { codes.push(0); lens.push(0) }
+    let code: u64 = 0
+    let k: u64 = 0
+    for len in 1..17 {
+        let cnt = bits[len - 1]
+        for _ in 0..cnt {
+            let sym = vals[k]
+            codes[sym] = code
+            lens[sym] = len
+            code += 1
+            k += 1
+        }
+        code *= 2
+    }
+    JpgHuff { codes: codes, lens: lens }
+}
+
+fn jpg_push_marker(mut out: Vec<u8>, m: u8) {
+    out.push(255)
+    out.push(m)
+}
+
+fn jpg_push_u16be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+fn jpg_put_bits(mut out: Vec<u8>, mut bit_buf: u64, mut bit_cnt: u64, bits: u64, n: u64) {
+    if n == 0 { return }
+    let sh_val = bits & ((1u64 << n) - 1u64)
+    bit_buf = (bit_buf << n) | sh_val
+    bit_cnt += n
+    while bit_cnt >= 8 {
+        bit_cnt -= 8
+        let byte = ((bit_buf >> bit_cnt) & 255u64).to_u8()
+        out.push(byte)
+        if byte == 255u8 { out.push(0u8) }
+    }
+    bit_buf = bit_buf & ((1u64 << bit_cnt) - 1u64)
+}
+
+fn jpg_nbits(v: i64) -> u64 {
+    let a = if v < 0 { 0i64 - v } else { v }
+    let n: u64 = 0
+    let x = a.to_u64()
+    while x > 0 {
+        n += 1
+        x = x >> 1
+    }
+    n
+}
+
+fn jpg_encode_val_bits(v: i64, nb: u64) -> u64 {
+    if nb == 0 { return 0 }
+    if v >= 0 {
+        v.to_u64()
+    } else {
+        let off = (1i64 << nb.to_i64()) - 1i64 + v
+        off.to_u64()
+    }
+}
+
+fn jpg_encode_block(
+    block: [f64; 64],
+    qtable: [u64; 64],
+    cos_t: [f64; 64],
+    zigzag: [u64; 64],
+    dc_h: JpgHuff,
+    ac_h: JpgHuff,
+    mut prev_dc: i64,
+    mut out: Vec<u8>,
+    mut bit_buf: u64,
+    mut bit_cnt: u64
+) -> i64 {
+    // Separable 2D FDCT
+    let tmp: [f64; 64] = [0.0; 64]
+    for y in 0..8 {
+        for u in 0..8 {
+            let cu = if u == 0 { 0.7071067811865475 } else { 1.0 }
+            let sum = 0.0
+            for x in 0..8 {
+                sum += block[y * 8 + x] * cos_t[u * 8 + x]
+            }
+            tmp[y * 8 + u] = 0.5 * cu * sum
+        }
+    }
+    let qcoef: [i64; 64] = [0i64; 64]
+    for v in 0..8 {
+        let cv = if v == 0 { 0.7071067811865475 } else { 1.0 }
+        for u in 0..8 {
+            let sum = 0.0
+            for y in 0..8 {
+                sum += tmp[y * 8 + u] * cos_t[v * 8 + y]
+            }
+            let val = 0.5 * cv * sum / qtable[v * 8 + u].to_f64()
+            let r = if val >= 0.0 { (val + 0.5).floor().to_i64() } else { 0i64 - (0.5 - val).floor().to_i64() }
+            qcoef[v * 8 + u] = r
+        }
+    }
+    let dc = qcoef[0]
+    let diff = dc - prev_dc
+    let db = jpg_nbits(diff)
+    jpg_put_bits(mut out, mut bit_buf, mut bit_cnt, dc_h.codes[db], dc_h.lens[db])
+    jpg_put_bits(mut out, mut bit_buf, mut bit_cnt, jpg_encode_val_bits(diff, db), db)
+
+    let last_nz: u64 = 0
+    for k in 1..64 {
+        if qcoef[zigzag[k]] != 0i64 { last_nz = k }
+    }
+    let r_zero: u64 = 0
+    for k in 1..(last_nz + 1) {
+        let c = qcoef[zigzag[k]]
+        if c == 0i64 {
+            r_zero += 1
+        } else {
+            while r_zero >= 16 {
+                jpg_put_bits(mut out, mut bit_buf, mut bit_cnt, ac_h.codes[240], ac_h.lens[240])
+                r_zero -= 16
+            }
+            let nb = jpg_nbits(c)
+            let sym = (r_zero << 4) | nb
+            jpg_put_bits(mut out, mut bit_buf, mut bit_cnt, ac_h.codes[sym], ac_h.lens[sym])
+            jpg_put_bits(mut out, mut bit_buf, mut bit_cnt, jpg_encode_val_bits(c, nb), nb)
+            r_zero = 0
+        }
+    }
+    if last_nz < 63 {
+        jpg_put_bits(mut out, mut bit_buf, mut bit_cnt, ac_h.codes[0], ac_h.lens[0])
+    }
+    dc
+}
+
+fn jpg_emit_dht(mut dst: Vec<u8>, tc_th: u8, bits: Vec<u64>, vals: Vec<u64>) {
+    jpg_push_marker(mut dst, 196)
+    jpg_push_u16be(mut dst, 2 + 1 + 16 + vals.len())
+    dst.push(tc_th)
+    for i in 0..16 { dst.push(bits[i].to_u8()) }
+    for i in 0..vals.len() { dst.push(vals[i].to_u8()) }
+}
+
+/// Encode an RGB24 pixel buffer (`width * height * 3` bytes) as a standard
+/// Baseline JFIF/JPEG frame (4:4:4 YCbCr, quality 1..100) in Pure Blood (#277).
+pub fn jpeg_encode_rgb24(rgb: Vec<u8>, width: u64, height: u64, quality: u64) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || rgb.len() != width * height * 3 {
+        return .None
+    }
+    let zigzag = jpg_zigzag()
+    let qt_y = jpg_std_qtable(false, quality)
+    let qt_c = jpg_std_qtable(true, quality)
+    let dc_y_bits: Vec<u64> = [0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0]
+    let dc_y_vals: Vec<u64> = [0,1,2,3,4,5,6,7,8,9,10,11]
+    let dc_c_bits: Vec<u64> = [0,3,1,1,1,1,1,1,1,1,1,0,0,0,0,0]
+    let dc_c_vals: Vec<u64> = [0,1,2,3,4,5,6,7,8,9,10,11]
+    let ac_y_bits: Vec<u64> = [0,2,1,3,3,2,4,3,5,5,4,4,0,0,1,125]
+    let ac_y_vals: Vec<u64> = [
+        0x01,0x02,0x03,0x00,0x04,0x11,0x05,0x12,0x21,0x31,0x41,0x06,0x13,0x51,0x61,0x07,
+        0x22,0x71,0x14,0x32,0x81,0x91,0xa1,0x08,0x23,0x42,0xb1,0xc1,0x15,0x52,0xd1,0xf0,
+        0x24,0x33,0x62,0x72,0x82,0x09,0x0a,0x16,0x17,0x18,0x19,0x1a,0x25,0x26,0x27,0x28,
+        0x29,0x2a,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,
+        0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,
+        0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x83,0x84,0x85,0x86,0x87,0x88,0x89,
+        0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,
+        0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,
+        0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xe1,0xe2,
+        0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+        0xf9,0xfa
+    ]
+    let ac_c_bits: Vec<u64> = [0,2,1,2,4,4,3,4,7,5,4,4,0,1,2,119]
+    let ac_c_vals: Vec<u64> = [
+        0x00,0x01,0x02,0x03,0x11,0x04,0x05,0x21,0x31,0x06,0x12,0x41,0x51,0x07,0x61,0x71,
+        0x13,0x22,0x32,0x81,0x08,0x14,0x42,0x91,0xa1,0xb1,0xc1,0x09,0x23,0x33,0x52,0xf0,
+        0x15,0x62,0x72,0xd1,0x0a,0x16,0x24,0x34,0xe1,0x25,0xf1,0x17,0x18,0x19,0x1a,0x26,
+        0x27,0x28,0x29,0x2a,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,
+        0x49,0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,
+        0x69,0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x82,0x83,0x84,0x85,0x86,0x87,
+        0x88,0x89,0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,
+        0xa6,0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,
+        0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,
+        0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+        0xf9,0xfa
+    ]
+    let dc_y = jpg_build_huff(dc_y_bits.clone(), dc_y_vals.clone())
+    let dc_c = jpg_build_huff(dc_c_bits.clone(), dc_c_vals.clone())
+    let ac_y = jpg_build_huff(ac_y_bits.clone(), ac_y_vals.clone())
+    let ac_c = jpg_build_huff(ac_c_bits.clone(), ac_c_vals.clone())
+
+    let out: Vec<u8> = []
+    jpg_push_marker(mut out, 216) // SOI
+    jpg_push_marker(mut out, 224) // APP0
+    jpg_push_u16be(mut out, 16)
+    out.push(74); out.push(70); out.push(73); out.push(70); out.push(0) // "JFIF\0"
+    out.push(1); out.push(1); out.push(0)
+    jpg_push_u16be(mut out, 1); jpg_push_u16be(mut out, 1)
+    out.push(0); out.push(0)
+
+    // DQT 0 (Y) & 1 (C)
+    jpg_push_marker(mut out, 219)
+    jpg_push_u16be(mut out, 2 + 65 + 65)
+    out.push(0)
+    for k in 0..64 { out.push(qt_y[zigzag[k]].to_u8()) }
+    out.push(1)
+    for k in 0..64 { out.push(qt_c[zigzag[k]].to_u8()) }
+
+    // SOF0
+    jpg_push_marker(mut out, 192)
+    jpg_push_u16be(mut out, 17)
+    out.push(8)
+    jpg_push_u16be(mut out, height)
+    jpg_push_u16be(mut out, width)
+    out.push(3)
+    out.push(1); out.push(0x11); out.push(0)
+    out.push(2); out.push(0x11); out.push(1)
+    out.push(3); out.push(0x11); out.push(1)
+
+    jpg_emit_dht(mut out, 0x00, dc_y_bits, dc_y_vals)
+    jpg_emit_dht(mut out, 0x10, ac_y_bits, ac_y_vals)
+    jpg_emit_dht(mut out, 0x01, dc_c_bits, dc_c_vals)
+    jpg_emit_dht(mut out, 0x11, ac_c_bits, ac_c_vals)
+
+    // SOS
+    jpg_push_marker(mut out, 218)
+    jpg_push_u16be(mut out, 12)
+    out.push(3)
+    out.push(1); out.push(0x00)
+    out.push(2); out.push(0x11)
+    out.push(3); out.push(0x11)
+    out.push(0); out.push(63); out.push(0)
+
+    let cos_t: [f64; 64] = [0.0; 64]
+    for u in 0..8 {
+        for x in 0..8 {
+            cos_t[u * 8 + x] = ((2.0 * x.to_f64() + 1.0) * u.to_f64() * 3.141592653589793 / 16.0).cos()
+        }
+    }
+
+    let bit_buf: u64 = 0
+    let bit_cnt: u64 = 0
+    let dc0: i64 = 0i64
+    let dc1: i64 = 0i64
+    let dc2: i64 = 0i64
+    let bx_max = (width + 7) / 8
+    let by_max = (height + 7) / 8
+    for by in 0..by_max {
+        for bx in 0..bx_max {
+            let blk_y: [f64; 64] = [0.0; 64]
+            let blk_cb: [f64; 64] = [0.0; 64]
+            let blk_cr: [f64; 64] = [0.0; 64]
+            for py in 0..8 {
+                let sy = by * 8 + py
+                if sy >= height { sy = height - 1 }
+                for px in 0..8 {
+                    let sx = bx * 8 + px
+                    if sx >= width { sx = width - 1 }
+                    let idx = (sy * width + sx) * 3
+                    let r = rgb[idx].to_f64()
+                    let g = rgb[idx + 1].to_f64()
+                    let b = rgb[idx + 2].to_f64()
+                    let k = py * 8 + px
+                    blk_y[k] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0
+                    blk_cb[k] = -0.168736 * r - 0.331264 * g + 0.5 * b
+                    blk_cr[k] = 0.5 * r - 0.418688 * g - 0.081312 * b
+                }
+            }
+            dc0 = jpg_encode_block(blk_y, qt_y, cos_t, zigzag, dc_y, ac_y, mut dc0, mut out, mut bit_buf, mut bit_cnt)
+            dc1 = jpg_encode_block(blk_cb, qt_c, cos_t, zigzag, dc_c, ac_c, mut dc1, mut out, mut bit_buf, mut bit_cnt)
+            dc2 = jpg_encode_block(blk_cr, qt_c, cos_t, zigzag, dc_c, ac_c, mut dc2, mut out, mut bit_buf, mut bit_cnt)
+        }
+    }
+    if bit_cnt > 0 {
+        let pad = 8 - bit_cnt
+        jpg_put_bits(mut out, mut bit_buf, mut bit_cnt, (1u64 << pad) - 1u64, pad)
+    }
+    jpg_push_marker(mut out, 217) // EOI
+    .Some(out)
+}
+
+/// Encode Baseline JPEG frames (`'MJPG'`) + optional stereo 16-bit PCM audio
+/// into a compressed RIFF `'AVI '` video container (#277).
+pub fn avi_encode_mjpeg_pcm16(frames_rgb: Vec<Vec<u8>>, width: u64, height: u64, fps_num: u64, fps_den: u64, quality: u64, audio: Option<AudioMixResult>) -> Option<Vec<u8>> {
+    let frame_count = frames_rgb.len()
+    if frame_count == 0 || width == 0 || height == 0 || width > 4096 || height > 4096 || fps_num == 0 || fps_den == 0 {
+        return .None
+    }
+    let jpegs: Vec<Vec<u8>> = []
+    let max_frame_sz: u64 = 0
+    for f in 0..frame_count {
+        let j = jpeg_encode_rgb24(frames_rgb[f], width, height, quality) ?? return .None
+        if j.len() > max_frame_sz { max_frame_sz = j.len() }
+        jpegs.push(move j)
+    }
+    let has_audio = false
+    let sr: u64 = 48000
+    let pcm: Vec<u8> = []
+    if audio is .Some(au) {
+        if au.pcm_s16le.len() >= 4 && au.sample_rate > 0 {
+            has_audio = true
+            sr = au.sample_rate
+            pcm = au.pcm_s16le.clone()
+        }
+    }
+    let us_per_frame = (1000000.0 * fps_den.to_f64() / fps_num.to_f64()).max(1.0).round().to_u64()
+    let streams: u64 = if has_audio { 2 } else { 1 }
+    let vid_strh: Vec<u8> = []
+    sx_push_fourcc(mut vid_strh, 118, 105, 100, 115) // 'vids'
+    sx_push_fourcc(mut vid_strh, 77, 74, 80, 71)   // 'MJPG'
+    sx_push_u32le(mut vid_strh, 0); sx_push_u32le(mut vid_strh, 0); sx_push_u32le(mut vid_strh, 0)
+    sx_push_u32le(mut vid_strh, fps_den)
+    sx_push_u32le(mut vid_strh, fps_num)
+    sx_push_u32le(mut vid_strh, 0)
+    sx_push_u32le(mut vid_strh, frame_count)
+    sx_push_u32le(mut vid_strh, max_frame_sz)
+    sx_push_u32le(mut vid_strh, 0); sx_push_u32le(mut vid_strh, 0)
+    sx_push_u16le(mut vid_strh, 0); sx_push_u16le(mut vid_strh, 0)
+    sx_push_u16le(mut vid_strh, width); sx_push_u16le(mut vid_strh, height)
+
+    let vid_strf: Vec<u8> = []
+    sx_push_u32le(mut vid_strf, 40)
+    sx_push_u32le(mut vid_strf, width)
+    sx_push_u32le(mut vid_strf, height)
+    sx_push_u16le(mut vid_strf, 1)
+    sx_push_u16le(mut vid_strf, 24)
+    sx_push_fourcc(mut vid_strf, 77, 74, 80, 71) // 'MJPG'
+    sx_push_u32le(mut vid_strf, max_frame_sz)
+    sx_push_u32le(mut vid_strf, 0); sx_push_u32le(mut vid_strf, 0)
+    sx_push_u32le(mut vid_strf, 0); sx_push_u32le(mut vid_strf, 0)
+
+    let vid_strl: Vec<u8> = []
+    sx_push_fourcc(mut vid_strl, 115, 116, 114, 108)
+    sx_push_fourcc(mut vid_strl, 115, 116, 114, 104); sx_push_u32le(mut vid_strl, vid_strh.len())
+    for i in 0..vid_strh.len() { vid_strl.push(vid_strh[i]) }
+    sx_push_fourcc(mut vid_strl, 115, 116, 114, 102); sx_push_u32le(mut vid_strl, vid_strf.len())
+    for i in 0..vid_strf.len() { vid_strl.push(vid_strf[i]) }
+
+    let aud_strl: Vec<u8> = []
+    if has_audio {
+        let total_samples = pcm.len() / 4
+        let aud_strh: Vec<u8> = []
+        sx_push_fourcc(mut aud_strh, 97, 117, 100, 115)
+        sx_push_u32le(mut aud_strh, 0)
+        sx_push_u32le(mut aud_strh, 0); sx_push_u32le(mut aud_strh, 0); sx_push_u32le(mut aud_strh, 0)
+        sx_push_u32le(mut aud_strh, 4)
+        sx_push_u32le(mut aud_strh, sr * 4)
+        sx_push_u32le(mut aud_strh, 0)
+        sx_push_u32le(mut aud_strh, total_samples)
+        sx_push_u32le(mut aud_strh, sr * 4)
+        sx_push_u32le(mut aud_strh, 0); sx_push_u32le(mut aud_strh, 4)
+        sx_push_u16le(mut aud_strh, 0); sx_push_u16le(mut aud_strh, 0)
+        sx_push_u16le(mut aud_strh, 0); sx_push_u16le(mut aud_strh, 0)
+
+        let aud_strf: Vec<u8> = []
+        sx_push_u16le(mut aud_strf, 1)
+        sx_push_u16le(mut aud_strf, 2)
+        sx_push_u32le(mut aud_strf, sr)
+        sx_push_u32le(mut aud_strf, sr * 4)
+        sx_push_u16le(mut aud_strf, 4)
+        sx_push_u16le(mut aud_strf, 16)
+        sx_push_u16le(mut aud_strf, 0)
+
+        sx_push_fourcc(mut aud_strl, 115, 116, 114, 108)
+        sx_push_fourcc(mut aud_strl, 115, 116, 114, 104); sx_push_u32le(mut aud_strl, aud_strh.len())
+        for i in 0..aud_strh.len() { aud_strl.push(aud_strh[i]) }
+        sx_push_fourcc(mut aud_strl, 115, 116, 114, 102); sx_push_u32le(mut aud_strl, aud_strf.len())
+        for i in 0..aud_strf.len() { aud_strl.push(aud_strf[i]) }
+    }
+
+    let avih: Vec<u8> = []
+    sx_push_u32le(mut avih, us_per_frame)
+    sx_push_u32le(mut avih, max_frame_sz * fps_num / fps_den + (if has_audio { sr * 4 } else { 0 }))
+    sx_push_u32le(mut avih, 0)
+    sx_push_u32le(mut avih, 16)
+    sx_push_u32le(mut avih, frame_count)
+    sx_push_u32le(mut avih, 0)
+    sx_push_u32le(mut avih, streams)
+    sx_push_u32le(mut avih, max_frame_sz)
+    sx_push_u32le(mut avih, width)
+    sx_push_u32le(mut avih, height)
+    sx_push_u32le(mut avih, 0); sx_push_u32le(mut avih, 0); sx_push_u32le(mut avih, 0); sx_push_u32le(mut avih, 0)
+
+    let hdrl: Vec<u8> = []
+    sx_push_fourcc(mut hdrl, 104, 100, 114, 108)
+    sx_push_fourcc(mut hdrl, 97, 118, 105, 104); sx_push_u32le(mut hdrl, avih.len())
+    for i in 0..avih.len() { hdrl.push(avih[i]) }
+    sx_push_fourcc(mut hdrl, 76, 73, 83, 84); sx_push_u32le(mut hdrl, vid_strl.len())
+    for i in 0..vid_strl.len() { hdrl.push(vid_strl[i]) }
+    if has_audio {
+        sx_push_fourcc(mut hdrl, 76, 73, 83, 84); sx_push_u32le(mut hdrl, aud_strl.len())
+        for i in 0..aud_strl.len() { hdrl.push(aud_strl[i]) }
+    }
+
+    let movi: Vec<u8> = []
+    sx_push_fourcc(mut movi, 109, 111, 118, 105)
+    let idx1: Vec<u8> = []
+    let aud_cursor: u64 = 0
+    let total_aud_samples = pcm.len() / 4
+    for f in 0..frame_count {
+        let off = movi.len()
+        sx_push_fourcc(mut movi, 48, 48, 100, 99)
+        sx_push_u32le(mut movi, jpegs[f].len())
+        for k in 0..jpegs[f].len() { movi.push(jpegs[f][k]) }
+        sx_pad4_zero(mut movi)
+        sx_push_fourcc(mut idx1, 48, 48, 100, 99)
+        sx_push_u32le(mut idx1, 16)
+        sx_push_u32le(mut idx1, off)
+        sx_push_u32le(mut idx1, jpegs[f].len())
+        if has_audio && aud_cursor < total_aud_samples {
+            let end_sample = (((f + 1).to_f64() * fps_den.to_f64() / fps_num.to_f64()) * sr.to_f64()).round().to_u64()
+            if end_sample > total_aud_samples { end_sample = total_aud_samples }
+            if f + 1 == frame_count { end_sample = total_aud_samples }
+            if end_sample > aud_cursor {
+                let aoff = movi.len()
+                let chunk_bytes = (end_sample - aud_cursor) * 4
+                sx_push_fourcc(mut movi, 48, 49, 119, 98)
+                sx_push_u32le(mut movi, chunk_bytes)
+                for k in (aud_cursor * 4)..(end_sample * 4) { movi.push(pcm[k]) }
+                sx_pad4_zero(mut movi)
+                sx_push_fourcc(mut idx1, 48, 49, 119, 98)
+                sx_push_u32le(mut idx1, 16)
+                sx_push_u32le(mut idx1, aoff)
+                sx_push_u32le(mut idx1, chunk_bytes)
+                aud_cursor = end_sample
+            }
+        }
+    }
+
+    let body_size = 4 + 8 + hdrl.len() + 8 + movi.len() + 8 + idx1.len()
+    let avi: Vec<u8> = []
+    sx_push_fourcc(mut avi, 82, 73, 70, 70)
+    sx_push_u32le(mut avi, body_size)
+    sx_push_fourcc(mut avi, 65, 86, 73, 32)
+    sx_push_fourcc(mut avi, 76, 73, 83, 84); sx_push_u32le(mut avi, hdrl.len())
+    for i in 0..hdrl.len() { avi.push(hdrl[i]) }
+    sx_push_fourcc(mut avi, 76, 73, 83, 84); sx_push_u32le(mut avi, movi.len())
+    for i in 0..movi.len() { avi.push(movi[i]) }
+    sx_push_fourcc(mut avi, 105, 100, 120, 49); sx_push_u32le(mut avi, idx1.len())
+    for i in 0..idx1.len() { avi.push(idx1[i]) }
+    .Some(avi)
+}
+
 /// File-system sequence media exporter (`render.sequence_export`):
 /// steps animation/cloners/particles/smoke/liquid/coupled solvers across
 /// `frame_count`, renders deterministic frames, optionally applies
@@ -244,6 +736,10 @@ pub fn Scene.export_sequence_media_request(mut s: Scene, path: str, params: Json
     let write_png = true
     let write_avi = true
     let coupled = false
+    let codec = "raw"
+    let quality: u64 = 85
+    let key_alpha = false
+    let temporal_denoise = false
     let frame_dir = ""
     let wav_path = ""
     let audio_json: Option<Json> = .None
@@ -259,6 +755,26 @@ pub fn Scene.export_sequence_media_request(mut s: Scene, path: str, params: Json
                 }
                 if f.key == "wav_path" {
                     if f.value.clone().as_text() is .Some(w) { wav_path = w } else { return (.None, .Some(invalid_params("wav_path must be a string"))) }
+                    continue
+                }
+                if f.key == "codec" {
+                    if f.value.clone().as_text() is .Some(c) {
+                        if c == "raw" || c == "mjpeg" { codec = c } else { return (.None, .Some(invalid_params("codec must be raw|mjpeg"))) }
+                    } else { return (.None, .Some(invalid_params("codec must be a string"))) }
+                    continue
+                }
+                if f.key == "quality" {
+                    if f.value.clone().as_u64() is .Some(q) {
+                        if q >= 1 && q <= 100 { quality = q } else { return (.None, .Some(invalid_params("quality must be 1..100"))) }
+                    } else { return (.None, .Some(invalid_params("quality must be an integer 1..100"))) }
+                    continue
+                }
+                if f.key == "key_alpha" {
+                    if f.value.clone().as_bool() is .Some(b) { key_alpha = b } else { return (.None, .Some(invalid_params("key_alpha must be a boolean"))) }
+                    continue
+                }
+                if f.key == "temporal_denoise" {
+                    if f.value.clone().as_bool() is .Some(b) { temporal_denoise = b } else { return (.None, .Some(invalid_params("temporal_denoise must be a boolean"))) }
                     continue
                 }
                 if f.key == "exr_aov" {
@@ -336,6 +852,7 @@ pub fn Scene.export_sequence_media_request(mut s: Scene, path: str, params: Json
         if audio_res.is_none() { return (.None, .Some(invalid_params("audio mix parameters invalid or wav write failed"))) }
     }
     let gi_opt = resolve_gi(request.clone())
+    let temp_hist = GiTemporalHistory.new()
     let frames_rgb: Vec<Vec<u8>> = []
     let png_files: u64 = 0
     let exr_files: u64 = 0
@@ -379,8 +896,17 @@ pub fn Scene.export_sequence_media_request(mut s: Scene, path: str, params: Json
         frame_settings.seed = f_req.settings.seed + f_idx * 97u64
         if gi_opt is .Some(gi) {
             let gi_img = frame_scene.render_image_gi_portals(f_req.camera, f_req.lights.clone(), frame_settings, gi, f_req.gi_portals.clone()) ?? return (.None, .Some(rejected("GI render failed at frame ${frame_no}")))
-            let denoised = apply_gi_denoise(f_req.clone(), move gi_img)
-            let final_gi = denoised.0
+            let final_gi = gi_img.clone()
+            if temporal_denoise {
+                let dset = DenoiseSettings.new(if f_req.denoise_radius > 0 { f_req.denoise_radius } else { 2 }, if f_req.denoise_strength > 0.0 { f_req.denoise_strength } else { 0.85 })
+                if gi_img.denoise_temporal_svgf(f_req.camera, mut temp_hist, dset) is .Some(tden) {
+                    final_gi = tden.gi
+                } else {
+                    final_gi = apply_gi_denoise(f_req.clone(), move gi_img).0
+                }
+            } else {
+                final_gi = apply_gi_denoise(f_req.clone(), move gi_img).0
+            }
             let disp_img = final_gi.image.clone()
             if f_req.particles.len() > 0 {
                 if frame_scene.composite_particles(move disp_img.clone(), f_req.camera, f_req.particles.clone(), 1.0) is .Some(comp) {
@@ -388,7 +914,8 @@ pub fn Scene.export_sequence_media_request(mut s: Scene, path: str, params: Json
                 }
             }
             if frame_dir != "" && write_png {
-                if disp_img.png_bytes() is .Some(pb) {
+                let png_opt = if key_alpha { disp_img.png_rgba_bytes() } else { disp_img.png_bytes() }
+                if png_opt is .Some(pb) {
                     let ppath = sx_frame_name("${frame_dir}/frame_", frame_no, "png")
                     if !sx_write_file(ppath, pb) { return (.None, .Some(rejected("failed writing PNG frame"))) }
                     png_files += 1
@@ -406,14 +933,15 @@ pub fn Scene.export_sequence_media_request(mut s: Scene, path: str, params: Json
                 frames_rgb.push(move rgb)
             }
         } else {
-            let img = frame_scene.render_image(f_req.camera, f_req.lights.clone(), frame_settings) ?? return (.None, .Some(rejected("render failed at frame ${frame_no}")))
+            let img = frame_scene.render_image_volumes_lit(f_req.camera, f_req.lights.clone(), frame_settings) ?? return (.None, .Some(rejected("render failed at frame ${frame_no}")))
             if f_req.particles.len() > 0 {
                 if frame_scene.composite_particles(move img.clone(), f_req.camera, f_req.particles.clone(), 1.0) is .Some(comp) {
                     img = comp
                 }
             }
             if frame_dir != "" && write_png {
-                if img.png_bytes() is .Some(pb) {
+                let png_opt = if key_alpha { img.png_rgba_bytes() } else { img.png_bytes() }
+                if png_opt is .Some(pb) {
                     let ppath = sx_frame_name("${frame_dir}/frame_", frame_no, "png")
                     if !sx_write_file(ppath, pb) { return (.None, .Some(rejected("failed writing PNG frame"))) }
                     png_files += 1
@@ -428,7 +956,12 @@ pub fn Scene.export_sequence_media_request(mut s: Scene, path: str, params: Json
     }
     let avi_bytes: u64 = 0
     if write_avi && path != "" {
-        let avi = avi_encode_rgb24_pcm16(frames_rgb, request.settings.width, request.settings.height, fps_num, fps_den, audio_res.clone()) ?? return (.None, .Some(rejected("AVI encoding failed")))
+        let avi_opt = if codec == "mjpeg" {
+            avi_encode_mjpeg_pcm16(frames_rgb, request.settings.width, request.settings.height, fps_num, fps_den, quality, audio_res.clone())
+        } else {
+            avi_encode_rgb24_pcm16(frames_rgb, request.settings.width, request.settings.height, fps_num, fps_den, audio_res.clone())
+        }
+        let avi = avi_opt ?? return (.None, .Some(rejected("AVI encoding failed")))
         avi_bytes = avi.len()
         if !sx_write_file(path.clone(), avi) { return (.None, .Some(rejected("failed writing AVI output file"))) }
     }
@@ -437,6 +970,10 @@ pub fn Scene.export_sequence_media_request(mut s: Scene, path: str, params: Json
         JsonField { key: "path", value: Json.Text(path.clone()) }
         JsonField { key: "frame_dir", value: Json.Text(frame_dir) }
         JsonField { key: "wav_path", value: Json.Text(wav_path) }
+        JsonField { key: "codec", value: Json.Text(codec) }
+        JsonField { key: "quality", value: json_number(quality) }
+        JsonField { key: "key_alpha", value: Json.Bool(key_alpha) }
+        JsonField { key: "temporal_denoise", value: Json.Bool(temporal_denoise) }
         JsonField { key: "frame_count", value: json_number(frame_count) }
         JsonField { key: "fps_num", value: json_number(fps_num) }
         JsonField { key: "fps_den", value: json_number(fps_den) }

@@ -1100,3 +1100,162 @@ test "A34: Cross-solver coupling, GarmentCloth.seek, and 96^3 production fluids"
     assert !sess.handle_line(r#"{"jsonrpc":"2.0","id":5,"method":"fluid.step","params":{"expected_revision":6,"kind":"smoke","id":0,"steps":1,"coupled":true}}"#).contains("\"error\"")
 }
 
+test "A35: Compiled OpenCL GPU runner --probe and BGRQ/BGRP packet round-trip (#416)" {
+    let s = Scene.new()
+    let mesh = Mesh.box(1.0, 1.0, 1.0) ?? assert false
+    assert s.add(move mesh, rf_id(), .None).is_some()
+    let cam = RenderCamera.perspective(rf_vec(0.0, 0.5, 4.0), rf_vec(0.0, 0.0, 0.0), rf_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 100.0)
+    let settings = RenderSettings.default(2, 2)
+    settings.samples = 1
+    settings.environment = false
+
+    let bgrq = encode_gpu_render_request(cam, 2, 2) ?? assert false
+    assert bgrq.len() == 64 && bgrq[0] == 66 && bgrq[1] == 71 && bgrq[2] == 82 && bgrq[3] == 81
+
+    let tpl = s.render_image(cam, [], settings) ?? assert false
+    let bgrp: Vec<u8> = [66, 71, 82, 80, 2, 0, 0, 0, 2, 0, 0, 0]
+    for _ in 0..4 {
+        // 0.5f32 = 0x3f000000, 0.25f32 = 0x3e800000, 1.0f32 = 0x3f800000
+        bgrp.push(0); bgrp.push(0); bgrp.push(0); bgrp.push(63)
+        bgrp.push(0); bgrp.push(0); bgrp.push(128); bgrp.push(62)
+        bgrp.push(0); bgrp.push(0); bgrp.push(128); bgrp.push(63)
+        bgrp.push(0); bgrp.push(0); bgrp.push(128); bgrp.push(63)
+    }
+    let decoded = decode_gpu_framebuffer_packet(bgrp, 2, 2, tpl) ?? assert false
+    assert decoded.pixels.len() == 4
+    assert (decoded.pixels[0].rgb.x - 0.5).abs() < 0.001 && (decoded.pixels[0].rgb.y - 0.25).abs() < 0.001 && (decoded.pixels[0].rgb.z - 1.0).abs() < 0.001
+
+    provide { std.sys.Host } {
+      provide { std.sys.Threads.Live } {
+        let cc_cmd = std.sys.command("cc")
+        std.sys.arg(mut cc_cmd, "-O2")
+        std.sys.arg(mut cc_cmd, "tools/blood_gpu_runner.c")
+        std.sys.arg(mut cc_cmd, "-ldl")
+        std.sys.arg(mut cc_cmd, "-o")
+        std.sys.arg(mut cc_cmd, "/tmp/blood_a35_gpu_runner")
+        let cc_out: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cc_cmd)?) } catch { std.sys.IoError { .. } => .None }
+        let cc_res = cc_out ?? assert false
+        let cc_code: i32 = -1i32
+        match cc_res.status {
+            std.sys.Exit.Code { code } => { cc_code = code.to_i32() }
+            _ => {}
+        }
+        assert cc_code == 0i32
+        let req_gpu = BackendRequest.default(2, 2)
+        req_gpu.require_gpu = true
+        let disp = s.dispatch_gpu_hardware_compute(cam, [], settings, req_gpu, "/tmp/blood_a35_gpu_runner") ?? assert false
+        try { std.sys.Fs.remove("/tmp/blood_a35_gpu_runner")? } catch { std.sys.IoError { .. } => () }
+        assert disp.runner_invoked && disp.runner_exit_code == 2i32 && !disp.hardware_executed && !disp.negotiation.gpu_available
+      }
+    }
+}
+
+test "A35: Temporal SVGF GI reprojection and variance accumulation (#656, #159)" {
+    let s = Scene.new()
+    let floor = rf_quad_mesh(rf_vec(-2.0, 0.0, -2.0), rf_vec(2.0, 0.0, -2.0), rf_vec(2.0, 0.0, 2.0), rf_vec(-2.0, 0.0, 2.0))
+    assert s.add(move floor, rf_id(), .None).is_some()
+    let box_m = Mesh.box(0.8, 0.8, 0.8) ?? assert false
+    assert s.add(move box_m, Transform.translation(rf_vec(0.0, 0.4, 0.0)), .None).is_some()
+    let light = RenderLight.point(rf_vec(1.2, 2.0, 1.5), rf_vec(1.0, 0.95, 0.9), 18.0)
+    let settings = RenderSettings.default(12, 10)
+    settings.samples = 1
+    settings.environment = false
+    let cam0 = RenderCamera.perspective(rf_vec(0.0, 1.2, 3.5), rf_vec(0.0, 0.3, 0.0), rf_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 100.0)
+    let cam1 = RenderCamera.perspective(rf_vec(0.04, 1.2, 3.5), rf_vec(0.0, 0.3, 0.0), rf_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 100.0)
+    let gi0 = s.render_image_gi(cam0, [light], settings, GiSettings.new(2, 2)) ?? assert false
+    settings.seed = 9
+    let gi1 = s.render_image_gi(cam1, [light], settings, GiSettings.new(2, 2)) ?? assert false
+    let hist = GiTemporalHistory.new()
+    let ds = DenoiseSettings.new(2, 1.0)
+    let d0 = gi0.denoise_temporal_svgf(cam0, mut hist, ds) ?? assert false
+    let d1 = gi1.denoise_temporal_svgf(cam1, mut hist, ds) ?? assert false
+    assert d0.gi.image.pixels.len() == 120 && d1.gi.image.pixels.len() == 120
+    assert hist.history_len.len() == 120 && hist.moment1.len() == 120 && hist.moment2.len() == 120
+    let reprojected_hits: u64 = 0
+    for i in 0..120 {
+        if d1.gi.image.pixels[i].valid && hist.history_len[i] >= 2 {
+            reprojected_hits += 1
+        }
+    }
+    assert reprojected_hits >= 10
+}
+
+test "A35: Equiangular volume sampling and Scene.render_image_volumes_lit (#656)" {
+    let s = Scene.new()
+    let sg = SmokeGrid.new(10, 10, 10, rf_vec(-0.5, 0.0, -0.5), 0.1, 0.04) ?? assert false
+    assert sg.add_source(FluidSource.new(rf_vec(0.0, 0.5, 0.0), 0.4, 8.0, 0.0, 0.0, rf_vec(0.0, 0.5, 0.0))).is_some()
+    assert sg.step() && sg.step()
+    let accel = sg.build_acceleration()
+    let vs = VolumeRenderSettings.default()
+    let pt = rf_vec(0.15, 0.5, 0.25)
+    let eq = sg.render_ray_equiangular(accel, rf_vec(0.0, 0.5, 2.5), rf_vec(0.0, 0.0, -1.0), 6.0, vs, pt, rf_vec(1.0, 0.85, 0.6), 14.0, 7) ?? assert false
+    assert eq.steps > 0 && eq.transmittance < 0.99 && eq.color.x > 0.001
+
+    assert s.add_smoke(s.revision(), move sg).is_some()
+    let cam = RenderCamera.perspective(rf_vec(0.0, 0.5, 2.6), rf_vec(0.0, 0.5, 0.0), rf_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 100.0)
+    let settings = RenderSettings.default(10, 10)
+    settings.samples = 1
+    settings.environment = false
+    let light = RenderLight.point(rf_vec(0.2, 0.6, 0.35), rf_vec(1.0, 0.8, 0.5), 25.0)
+    let unlit = s.render_image_volumes(cam, [], settings) ?? assert false
+    let lit = s.render_image_volumes_lit(cam, [light], settings) ?? assert false
+    let mid = 5 * 10 + 5
+    let unlit_lum = unlit.pixels[mid].rgb.x + unlit.pixels[mid].rgb.y + unlit.pixels[mid].rgb.z
+    let lit_lum = lit.pixels[mid].rgb.x + lit.pixels[mid].rgb.y + lit.pixels[mid].rgb.z
+    assert lit_lum > unlit_lum + 0.01
+}
+
+test "A35: Keyed RGBA PNG, Baseline MJPEG AVI, and sequence_export options (#277)" {
+    let s = Scene.new()
+    let box_m = Mesh.box(0.5, 0.5, 0.5) ?? assert false
+    assert s.add(move box_m, rf_id(), .None).is_some()
+    let cam = RenderCamera.perspective(rf_vec(0.0, 0.2, 3.0), rf_vec(0.0, 0.0, 0.0), rf_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 100.0)
+    let settings = RenderSettings.default(16, 12)
+    settings.samples = 1
+    settings.environment = false
+    let img = s.render_image(cam, [], settings) ?? assert false
+    let rgba_png = img.png_rgba_bytes() ?? assert false
+    // PNG magic + IHDR color_type == 6 (RGBA) at byte 25
+    assert rgba_png.len() > 40 && rgba_png[0] == 137 && rgba_png[1] == 80 && rgba_png[25] == 6
+
+    let rgb_grad: Vec<u8> = []
+    for y in 0..32 {
+        for x in 0..32 {
+            rgb_grad.push(((x * 7 + y) % 255).to_u8())
+            rgb_grad.push(((y * 7) % 255).to_u8())
+            rgb_grad.push((((x + y) * 3) % 255).to_u8())
+        }
+    }
+    let jpg = jpeg_encode_rgb24(rgb_grad.clone(), 32, 32, 80) ?? assert false
+    assert jpg.len() > 128 && jpg[0] == 255 && jpg[1] == 216 && jpg[jpg.len() - 2] == 255 && jpg[jpg.len() - 1] == 217
+    let raw_avi = avi_encode_rgb24_pcm16([rgb_grad.clone(), rgb_grad.clone()], 32, 32, 24, 1, .None) ?? assert false
+    let mjpg_avi = avi_encode_mjpeg_pcm16([rgb_grad.clone(), rgb_grad.clone()], 32, 32, 24, 1, 80, .None) ?? assert false
+    assert mjpg_avi.len() < raw_avi.len()
+
+    provide { std.sys.MemFs } {
+        let made = try { std.sys.Fs.make_dir_all("/work/a35_frames")?; true } catch { std.sys.IoError { .. } => false }
+        assert made
+        let sess = AgentSession.new()
+        assert !sess.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[0.8,0.8,0.8],"origin":[0,0.4,0]}}"#).contains("\"error\"")
+        let r = sess.handle_line_fs(r#"{"jsonrpc":"2.0","id":2,"method":"render.sequence_export","params":{"path":"/work/a35.avi","frame_dir":"/work/a35_frames","width":12,"height":8,"samples":1,"gi_bounces":1,"gi_samples":2,"frame_count":2,"fps_num":24,"fps_den":1,"write_png":true,"key_alpha":true,"temporal_denoise":true,"write_avi":true,"codec":"mjpeg","quality":75}}"#)
+        assert !r.contains("\"error\"") && r.contains("\"codec\":\"mjpeg\"") && r.contains("\"key_alpha\":true") && r.contains("\"temporal_denoise\":true")
+        let p0 = try { std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded("/work/a35_frames/frame_000000.png", 10000000)?) } catch { std.sys.IoError { .. } => [] }
+        assert p0.len() > 40 && p0[25] == 6
+    }
+}
+
+test "A35: Two-way liquid-to-PhysicsWorld impulse coupling (#166)" {
+    let s = Scene.new()
+    let wi = s.add_physics_world(s.revision(), 0.02, rf_vec(0.0, 0.0, 0.0), 4) ?? assert false
+    let body = DynBody.dynamic(Collider.sphere(0.45), rf_vec(0.0, 0.3, 0.0), 2.0)
+    let bi = s.physics_add_free_body(s.revision(), wi, body) ?? assert false
+    let liq = LiquidSim.new(10, 12, 10, rf_vec(-1.0, 0.0, -1.0), 0.2, 0.02) ?? assert false
+    assert liq.set_coupling(1.0, 1000.0)
+    assert liq.fill_box(rf_vec(-0.35, 0.2, -0.35), rf_vec(0.35, 0.9, 0.35), 0.14, rf_vec(0.0, -4.0, -1.5)).is_some()
+    assert s.add_liquid(s.revision(), move liq).is_some()
+    assert s.step_coupled_systems(s.revision(), 4, false, false, true)
+    let after = s.physics_body(wi, bi) ?? assert false
+    assert after.velocity.y < -0.01 && after.position.y < 0.3
+}
+
+
