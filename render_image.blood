@@ -233,26 +233,6 @@ pub fn RenderCamera.ray(c: RenderCamera, width: u64, height: u64, u: f64, v: f64
     .None
 }
 
-/// Project a 3D world point to pixel coordinates `(u, v)` matching `RenderCamera.ray`.
-pub fn RenderCamera.project(c: RenderCamera, point: Vec3, width: u64, height: u64) -> Option<(f64, f64)> {
-    if !c.valid() || width == 0 || height == 0 || !render_finite_vec(point) { return .None }
-    let pose = Transform.look_at(c.eye, c.target, c.up) ?? return .None
-    let inv = pose.inverse() ?? return .None
-    let local = inv.point(point)
-    let aspect = width.to_f64() / height.to_f64()
-    if c.projection == 0 {
-        if !(local.z < -0.000001) { return .None }
-        let fx = c.focal_mm / c.sensor_width_mm * width.to_f64()
-        let u = local.x / (-local.z) * fx + width.to_f64() / 2.0
-        let v = height.to_f64() / 2.0 - local.y / (-local.z) * fx
-        return .Some((u, v))
-    }
-    let ortho_height = c.ortho_width / aspect
-    let u = (local.x / c.ortho_width + 0.5) * width.to_f64()
-    let v = (0.5 - local.y / ortho_height) * height.to_f64()
-    .Some((u, v))
-}
-
 @derive(Copy)
 pub struct RenderSettings {
     pub width: u64
@@ -278,13 +258,16 @@ pub struct RenderSettings {
     /// 1|2|4|8|16|32 (default 32). Draft renders use 2: same sky,
     /// coarser occlusion, 16x fewer environment rays than default.
     pub env_samples: u64
+    /// Per-axis analytic area-light quadrature. Zero keeps the automatic
+    /// camera/path budget, 1..4 overrides it without changing coverage.
+    pub area_grid: u64
 }
 
 /// Default display is ACES fitted at calibrated exposure 1:
 /// with a calibrated sun (SunSky, irradiance ~7) mid-tone
 /// materials land mid-display instead of near-black.
 pub fn RenderSettings.default(width: u64, height: u64) -> RenderSettings {
-    RenderSettings { width: width, height: height, samples: 1, seed: 0, exposure: 1.0, curve: 3, srgb: true, background: Vec3 { x: 0.10, y: 0.16, z: 0.28 }, environment: true, reflections: true, sky: .None, env_samples: 32 }
+    RenderSettings { width: width, height: height, samples: 1, seed: 0, exposure: 1.0, curve: 3, srgb: true, background: Vec3 { x: 0.10, y: 0.16, z: 0.28 }, environment: true, reflections: true, sky: .None, env_samples: 32, area_grid: 0 }
 }
 
 /// Production frame bounds (PQ8): native callers may render up to
@@ -311,6 +294,7 @@ pub fn RenderSettings.valid(s: RenderSettings) -> bool {
     if s.sky is .Some(sky) {
         if !sky.valid() { return false }
     }
+    if s.area_grid > 4 { return false }
     if s.env_samples != 1 && s.env_samples != 2 && s.env_samples != 4 && s.env_samples != 8 && s.env_samples != 16 && s.env_samples != 32 { return false }
     s.exposure.is_finite() && s.exposure >= 0.0 && s.curve <= 5 && render_nonnegative(s.background)
 }
@@ -854,7 +838,8 @@ fn shade_background(s: Scene, ray: Ray, settings: RenderSettings) -> Vec3 {
     settings.background
 }
 
-fn shade_hit(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, legacy: Vec<Light>, settings: RenderSettings, strata: u64, primary: Option<SceneHit>, visit: LightVisit) -> (Vec3, bool, u64, u64) {
+fn shade_hit(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, ray: Ray, camera: RenderCamera, lights: Vec<RenderLight>, legacy: Vec<Light>, settings: RenderSettings, automatic: u64, primary: Option<SceneHit>, visit: LightVisit) -> (Vec3, bool, u64, u64) {
+    let strata = if settings.area_grid == 0 { automatic } else { settings.area_grid }
     let pixel = visit.pixel
     if primary is .Some(hit) {
         if frame_normal(s, tables, hit) is .Some(unit) {
@@ -968,17 +953,19 @@ fn shade_hit(s: Scene, tables: Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, 
                     optical_record = scene_record
                 }
                 if optical_record is .Some(record) {
-                    // Reference path (no tree) builds the hierarchy
-                    // for optical transport so accelerated and
-                    // reference renders agree exactly on glass.
-                    let optical_tree = tree.clone()
-                    if optical_tree.is_none() {
-                        let staged = s.clone()
-                        optical_tree = staged.render_hierarchy()
-                    }
-                    if optical_tree is .Some(accel) {
-                        rgb = s.optical_radiance_at_distance(accel, hit.object, material, record, layers.attenuation_distance, hit.hit.point, geometric, normal, ray.direction, rgb, lights, strata, settings.sky, settings.environment, settings.env_samples, settings.background)
+                    // Keep the acceleration structure borrowed across the entire
+                    // glass path, including shadow rays on secondary surfaces.
+                    if tree.is_some() {
+                        rgb = s.optical_radiance_at_distance(tree, hit.object, material, record, layers.attenuation_distance, hit.hit.point, geometric, normal, ray.direction, rgb, lights, strata, settings.sky, settings.environment, settings.env_samples, settings.background)
                         transmitted = true
+                    } else {
+                        // Reference primary traversal still uses accelerated optics.
+                        let staged = s.clone()
+                        let fallback = staged.render_hierarchy()
+                        if fallback.is_some() {
+                            rgb = s.optical_radiance_at_distance(fallback, hit.object, material, record, layers.attenuation_distance, hit.hit.point, geometric, normal, ray.direction, rgb, lights, strata, settings.sky, settings.environment, settings.env_samples, settings.background)
+                            transmitted = true
+                        }
                     }
                 }
                 if settings.reflections && !transmitted {
@@ -1187,41 +1174,6 @@ fn push_chunk(mut out: Vec<u8>, kind: str, data: Vec<u8>) {
     push_u32(mut out, crc)
 }
 
-fn png_encode_scanlines(raw: Vec<u8>, width: u64, height: u64, color_type: u8) -> Vec<u8> {
-    let idat: Vec<u8> = [120, 1]
-    let offset: u64 = 0
-    loop {
-        let remaining = raw.len() - offset
-        let block = if remaining > 65535 { 65535 } else { remaining }
-        let last: u64 = if offset + block >= raw.len() { 1 } else { 0 }
-        idat.push(last.to_u8())
-        idat.push((block % 256).to_u8())
-        idat.push((block / 256 % 256).to_u8())
-        let inverse = 65535 - block
-        idat.push((inverse % 256).to_u8())
-        idat.push((inverse / 256 % 256).to_u8())
-        for i in 0..block {
-            idat.push(raw[offset + i])
-        }
-        offset += block
-        if last == 1 { break }
-    }
-    push_u32(mut idat, adler32(raw))
-    let ihdr: Vec<u8> = []
-    push_u32(mut ihdr, width)
-    push_u32(mut ihdr, height)
-    ihdr.push(8)
-    ihdr.push(color_type)
-    ihdr.push(0)
-    ihdr.push(0)
-    ihdr.push(0)
-    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
-    push_chunk(mut out, "IHDR", ihdr)
-    push_chunk(mut out, "IDAT", idat)
-    push_chunk(mut out, "IEND", [])
-    out
-}
-
 /// PNG display image (8-bit RGB, stored zlib blocks; no filtering
 /// beyond the mandatory per-row filter byte 0).
 pub fn RenderImage.png_bytes(image: RenderImage) -> Option<Vec<u8>> {
@@ -1236,36 +1188,38 @@ pub fn RenderImage.png_bytes(image: RenderImage) -> Option<Vec<u8>> {
                 raw.push(rgb[base + 2])
             }
         }
-        return .Some(png_encode_scanlines(raw, image.width, image.height, 2))
-    }
-    .None
-}
-
-/// Keyed 8-bit RGBA PNG display image (`color_type = 6`) encoding pixel coverage
-/// into the alpha channel for compositing over external live-action plates (#277).
-pub fn RenderImage.png_rgba_bytes(image: RenderImage) -> Option<Vec<u8>> {
-    if display_bytes(image) is .Some(rgb) {
-        let raw: Vec<u8> = []
-        for y in 0..image.height {
-            raw.push(0)
-            for x in 0..image.width {
-                let p_idx = y * image.width + x
-                let base = p_idx * 3
-                let cov = if p_idx < image.coverage.len() {
-                    image.coverage[p_idx].max(0.0).min(1.0)
-                } else if p_idx < image.pixels.len() && image.pixels[p_idx].valid {
-                    1.0
-                } else {
-                    0.0
-                }
-                let a = (cov * 255.0 + 0.5).max(0.0).min(255.0).to_u64().to_u8()
-                raw.push(rgb[base])
-                raw.push(rgb[base + 1])
-                raw.push(rgb[base + 2])
-                raw.push(a)
+        let idat: Vec<u8> = [120, 1]
+        let offset: u64 = 0
+        loop {
+            let remaining = raw.len() - offset
+            let block = if remaining > 65535 { 65535 } else { remaining }
+            let last: u64 = if offset + block >= raw.len() { 1 } else { 0 }
+            idat.push(last.to_u8())
+            idat.push((block % 256).to_u8())
+            idat.push((block / 256 % 256).to_u8())
+            let inverse = 65535 - block
+            idat.push((inverse % 256).to_u8())
+            idat.push((inverse / 256 % 256).to_u8())
+            for i in 0..block {
+                idat.push(raw[offset + i])
             }
+            offset += block
+            if last == 1 { break }
         }
-        return .Some(png_encode_scanlines(raw, image.width, image.height, 6))
+        push_u32(mut idat, adler32(raw))
+        let ihdr: Vec<u8> = []
+        push_u32(mut ihdr, image.width)
+        push_u32(mut ihdr, image.height)
+        ihdr.push(8)
+        ihdr.push(2)
+        ihdr.push(0)
+        ihdr.push(0)
+        ihdr.push(0)
+        let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        push_chunk(mut out, "IHDR", ihdr)
+        push_chunk(mut out, "IDAT", idat)
+        push_chunk(mut out, "IEND", [])
+        return .Some(out)
     }
     .None
 }
