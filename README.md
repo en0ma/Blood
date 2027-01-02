@@ -46,6 +46,9 @@ Agents connect over MCP (`blood-mcp`, tools generated from the registry)
 or raw line-delimited JSON-RPC (`blood-engine serve`). See
 `docs/agent-alpha.md` for the on-ramp and honest alpha limits.
 
+See the [tools guide](tools/README.md) for the Python clients, tests,
+benchmarks and creative trials, and how to call the native engine directly.
+
 ## Building
 
 Requires Blood v0.0.30 and Clang 16+.
