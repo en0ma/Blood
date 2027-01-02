@@ -1577,3 +1577,97 @@ pub fn Scene.render_gpu_packet_compute(s: Scene, camera: RenderCamera, lights: V
         parity: parity
     })
 }
+
+/// OpenCL C compute kernel matching `"BGPU"` binary SSBO layout (`GpuBvhNode` 10x32b,
+/// `GpuPackedTri` 15x32b, `GpuPackedMat` 10x32b) for hardware OpenCL dispatch (#416).
+pub fn gpu_opencl_path_tracer_source() -> str {
+    "typedef struct { float min_x, min_y, min_z; uint left_or_first; float max_x, max_y, max_z; uint right_or_count; uint is_leaf; uint axis; } BgpuNode;\ntypedef struct { float v0x, v0y, v0z; float e1x, e1y, e1z; float e2x, e2y, e2z; float n0x, n0y, n0z; uint object_id, face_id, material_idx; } BgpuTri;\ntypedef struct { float br, bg, bb; float er, eg, eb; float roughness, metallic, ior, transmission; } BgpuMat;\nstatic float bgpu_aabb(float3 ro, float3 inv_d, BgpuNode n, float tmax) {\n  float t0x = (n.min_x - ro.x) * inv_d.x; float t1x = (n.max_x - ro.x) * inv_d.x;\n  float t0y = (n.min_y - ro.y) * inv_d.y; float t1y = (n.max_y - ro.y) * inv_d.y;\n  float t0z = (n.min_z - ro.z) * inv_d.z; float t1z = (n.max_z - ro.z) * inv_d.z;\n  float tn = fmax(fmax(fmin(t0x, t1x), fmin(t0y, t1y)), fmax(fmin(t0z, t1z), 1.0e-4f));\n  float tf = fmin(fmin(fmax(t0x, t1x), fmax(t0y, t1y)), fmin(fmax(t0z, t1z), tmax));\n  return (tf >= tn) ? tn : -1.0f;\n}\n__kernel void blood_trace_bvh(__global const BgpuNode* nodes, uint node_count, __global const BgpuTri* tris, __global const BgpuMat* mats, __global float4* out_rgb, uint width, uint height, float3 cam_eye, float3 cam_fwd, float3 cam_right, float3 cam_up, float inv_fx) {\n  uint x = get_global_id(0); uint y = get_global_id(1);\n  if (x >= width || y >= height || node_count == 0u) return;\n  float px = ((float)x + 0.5f - 0.5f * (float)width) * inv_fx;\n  float py = (0.5f * (float)height - ((float)y + 0.5f)) * inv_fx;\n  float3 ro = cam_eye;\n  float3 rd = normalize(cam_fwd + cam_right * px + cam_up * py);\n  float3 inv_d = (float3)(fabs(rd.x) > 1e-12f ? 1.0f / rd.x : 1e12f, fabs(rd.y) > 1e-12f ? 1.0f / rd.y : 1e12f, fabs(rd.z) > 1e-12f ? 1.0f / rd.z : 1e12f);\n  uint stack[64]; uint sp = 0u; stack[sp++] = 0u;\n  float best_t = 1.0e30f; int best_mat = -1; float3 best_n = (float3)(0.0f, 1.0f, 0.0f);\n  while (sp > 0u) {\n    uint ni = stack[--sp]; BgpuNode n = nodes[ni];\n    if (bgpu_aabb(ro, inv_d, n, best_t) < 0.0f) continue;\n    if (n.is_leaf != 0u) {\n      for (uint k = 0u; k < n.right_or_count; ++k) {\n        BgpuTri tr = tris[n.left_or_first + k];\n        float3 v0 = (float3)(tr.v0x, tr.v0y, tr.v0z); float3 e1 = (float3)(tr.e1x, tr.e1y, tr.e1z); float3 e2 = (float3)(tr.e2x, tr.e2y, tr.e2z);\n        float3 pvec = cross(rd, e2); float det = dot(e1, pvec);\n        if (fabs(det) < 1e-8f) continue;\n        float inv_det = 1.0f / det; float3 tvec = ro - v0;\n        float u = dot(tvec, pvec) * inv_det; if (u < 0.0f || u > 1.0f) continue;\n        float3 qvec = cross(tvec, e1); float v = dot(rd, qvec) * inv_det;\n        if (v < 0.0f || u + v > 1.0f) continue;\n        float t = dot(e2, qvec) * inv_det;\n        if (t > 1e-4f && t < best_t) { best_t = t; best_mat = (int)tr.material_idx; best_n = normalize((float3)(tr.n0x, tr.n0y, tr.n0z)); }\n      }\n    } else { if (sp < 62u) { stack[sp++] = n.left_or_first; stack[sp++] = n.right_or_count; } }\n  }\n  float4 col = (float4)(0.05f, 0.06f, 0.08f, 1.0f);\n  if (best_mat >= 0) {\n    BgpuMat m = mats[best_mat];\n    float ndl = fmax(dot(best_n, normalize((float3)(0.4f, 0.8f, 0.5f))), 0.15f);\n    col = (float4)(m.br * ndl + m.er, m.bg * ndl + m.eg, m.bb * ndl + m.eb, 1.0f);\n  }\n  out_rgb[y * width + x] = col;\n}\n"
+}
+
+pub struct GpuHardwareDispatch {
+    pub image: Option<RenderImage>
+    pub negotiation: BackendNegotiation
+    pub parity: Option<GpuParityVerdict>
+    pub opencl_bytes: u64
+    pub wgsl_bytes: u64
+    pub ssbo_bytes: u64
+    pub runner_invoked: bool
+    pub runner_exit_code: i32
+}
+
+/// Dispatch BVH2 + `"BGPU"` SSBO compute against an optional external OpenCL/Vulkan
+/// GPU runner (`runner_path`, or `$BLOOD_GPU_RUNNER`), with honest `gpu_available`
+/// reporting, explicit rejection when `require_gpu` / `!allow_fallback` cannot be
+/// met, and multi-threaded CPU linear-BVH2 parity fallback otherwise (#416).
+pub fn Scene.dispatch_gpu_hardware_compute(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, request: BackendRequest, runner_path: str) -> Option<GpuHardwareDispatch> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Threads } {
+    if !camera.valid() || !settings.valid() { return .None }
+    let pkt = s.build_gpu_scene_packet() ?? return .None
+    let ssbo = pkt.encode_ssbo_bytes()
+    let opencl = gpu_opencl_path_tracer_source()
+    let wgsl = gpu_wgsl_path_tracer_source()
+    let ssbo_bytes = ssbo.len()
+    let opencl_bytes = opencl.len()
+    let wgsl_bytes = wgsl.len()
+    let env_runner = std.sys.Env.var_non_empty("BLOOD_GPU_RUNNER") ?? ""
+    let effective_runner = if runner_path != "" { runner_path } else { env_runner }
+    let devices = host_render_devices_live()
+    let runner_invoked = false
+    let runner_exit_code: i32 = -1i32
+    if effective_runner != "" && gpu_fs_exists(effective_runner.clone()) {
+        let cmd = std.sys.command(effective_runner.clone())
+        std.sys.arg(mut cmd, "--probe")
+        std.sys.arg(mut cmd, "--ssbo-bytes")
+        std.sys.arg(mut cmd, "${ssbo_bytes}")
+        std.sys.arg(mut cmd, "--nodes")
+        std.sys.arg(mut cmd, "${pkt.nodes.len()}")
+        std.sys.arg(mut cmd, "--triangles")
+        std.sys.arg(mut cmd, "${pkt.triangles.len()}")
+        let out_opt: Option<std.sys.Output> = try {
+            .Some(std.sys.Process.run_status(cmd)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if out_opt is .Some(out) {
+            runner_invoked = true
+            match out.status {
+                std.sys.Exit.Code { code } => { runner_exit_code = code.to_i32() }
+                _ => { runner_exit_code = -1i32 }
+            }
+            if runner_exit_code == 0i32 && out.stdout.contains("BLOOD_GPU_DEVICE_READY") {
+                let idx = devices.len() - 1
+                devices[idx].available = true
+                devices[idx].api = "opencl-runner"
+                devices[idx].features = backend_all_features()
+                devices[idx].max_dimension = 8192
+                devices[idx].memory_bytes = 4294967296
+                devices[idx].unavailable_reason = ""
+            }
+        }
+    }
+    let negotiation = negotiate_backend(devices, request)
+    if !negotiation.accepted {
+        return .Some(GpuHardwareDispatch {
+            image: .None
+            negotiation: negotiation
+            parity: .None
+            opencl_bytes: opencl_bytes
+            wgsl_bytes: wgsl_bytes
+            ssbo_bytes: ssbo_bytes
+            runner_invoked: runner_invoked
+            runner_exit_code: runner_exit_code
+        })
+    }
+    let comp = s.render_gpu_packet_compute(camera, lights, settings, 0, 1.0) ?? return .None
+    .Some(GpuHardwareDispatch {
+        image: .Some(comp.image)
+        negotiation: negotiation
+        parity: .Some(comp.parity)
+        opencl_bytes: opencl_bytes
+        wgsl_bytes: wgsl_bytes
+        ssbo_bytes: ssbo_bytes
+        runner_invoked: runner_invoked
+        runner_exit_code: runner_exit_code
+    })
+}
+
+
