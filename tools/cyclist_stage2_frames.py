@@ -16,10 +16,11 @@ rider rendered near-black (shirt pixel ~9,46,64) and was misread
 as inverted normals. Sun 11 + camera fill + rim reads correctly.
 """
 import base64
-import json
 import os
-import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from blood_client import BloodClient  # noqa: E402
 
 ENGINE = sys.argv[1]
 OUT = sys.argv[2]
@@ -41,39 +42,8 @@ VIEWS = {
 }
 
 
-class Engine:
-    def __init__(self):
-        self.p = subprocess.Popen([ENGINE, "serve"], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, text=True)
-        self.i = 0
-        self.rev = 0
-
-    def call(self, method, guard=False, **params):
-        self.i += 1
-        if guard:
-            params["expected_revision"] = self.rev
-        self.p.stdin.write(json.dumps(
-            {"jsonrpc": "2.0", "id": self.i, "method": method,
-             "params": params}) + "\n")
-        self.p.stdin.flush()
-        r = json.loads(self.p.stdout.readline())
-        if "error" in r:
-            raise RuntimeError(f"{method}: {r['error']}")
-        res = r["result"]
-        if isinstance(res, dict) and "revision" in res:
-            self.rev = res["revision"]
-        return res
-
-    def close(self):
-        try:
-            self.call("server.shutdown")
-        except Exception:
-            pass
-        self.p.wait(timeout=10)
-
-
 def render_frame(frame):
-    e = Engine()
+    e = BloodClient(ENGINE)
     try:
         posed = e.call("interaction.posed", frame=frame)
         assembled = e.call("interaction.assemble", guard=True, frame=frame)
@@ -88,7 +58,7 @@ def render_frame(frame):
               f"{assembled['bounds_max'][1]:.2f}] "
               f"digest={assembled['digest']}")
         assert posed["rider_faces"] > 800
-        paths = {}
+        b64s = {}
         for view, (eye, target, focal) in VIEWS.items():
             if view != "side" and frame != FRAMES[len(FRAMES) // 2]:
                 continue
@@ -107,24 +77,22 @@ def render_frame(frame):
                 fh.write(png)
             print(f"  {view}: {len(png)} bytes "
                   f"coverage={r.get('coverage')}")
-            paths[view] = path
-        return paths
+            b64s[view] = r["image_base64"]
+        return b64s
     finally:
         e.close()
 
 
-all_paths = {}
-for fr in FRAMES:
-    all_paths[fr] = render_frame(fr)
-
+side_images = [render_frame(fr)["side"] for fr in FRAMES]
+e = BloodClient(ENGINE)
 try:
-    from PIL import Image
-    sides = [Image.open(all_paths[fr]["side"]) for fr in FRAMES]
-    sheet = Image.new("RGB", (sides[0].width * len(sides), sides[0].height))
-    for i, img in enumerate(sides):
-        sheet.paste(img, (i * img.width, 0))
+    sheet = e.call("observe.review", stitch_images=side_images,
+                   cols=min(len(side_images), 8), include_image=True)
     sheet_path = os.path.join(OUT, "cyclist-stage2-contact-sheet.png")
-    sheet.save(sheet_path)
-    print("contact sheet:", sheet_path)
-except ImportError:
-    print("PIL unavailable; contact sheet skipped")
+    with open(sheet_path, "wb") as fh:
+        fh.write(base64.b64decode(sheet["image_base64"]))
+    print("contact sheet:", sheet_path,
+          f"({sheet['sheet_width']}x{sheet['sheet_height']})")
+finally:
+    e.close()
+

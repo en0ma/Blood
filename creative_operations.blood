@@ -172,3 +172,352 @@ fn sculpt_strokes(mut s:Scene,params:Json,commit:bool) -> (Option<Json>,Option<P
     if commit { s = move staged }
     (.Some(result_with_revision(s,move fields)),.None)
 }
+
+// --- Native creative operations migrated from Python trial scripts ---
+
+struct ExposureTarget {
+    min_luma: f64
+    max_luma: f64
+    step: f64
+    initial_ev: f64
+    has_initial_ev: bool
+    max_steps: u64
+    probe_width: u64
+    probe_height: u64
+    probe_samples: u64
+}
+
+fn parse_exposure_target(params: Json, default_w: u64, default_h: u64) -> (Option<ExposureTarget>, Option<ProtocolError>) {
+    if !params.has_field("exposure_target") { return (.None, .None) }
+    let raw = intent_field(params, "exposure_target")
+    match raw.clone() {
+        .Object(_) => {}
+        _ => { return (.None, .Some(invalid_params("exposure_target must be an object {min, max, step?, initial_ev?, max_steps?, probe_width?, probe_height?, probe_samples?}"))) }
+    }
+    if check_known_fields(raw.clone(), ["min", "max", "step", "initial_ev", "max_steps", "probe_width", "probe_height", "probe_samples"]) is .Some(e) {
+        return (.None, .Some(e))
+    }
+    let min_luma = finite_number(intent_field(raw, "min")) ?? return (.None, .Some(invalid_params("exposure_target.min must be a finite number")))
+    let max_luma = finite_number(intent_field(raw, "max")) ?? return (.None, .Some(invalid_params("exposure_target.max must be a finite number")))
+    if min_luma < 0.0 || max_luma > 1.0 || min_luma >= max_luma {
+        return (.None, .Some(invalid_params("exposure_target requires 0 <= min < max <= 1")))
+    }
+    let step = 0.5
+    if raw.has_field("step") {
+        step = finite_number(intent_field(raw, "step")) ?? return (.None, .Some(invalid_params("exposure_target.step must be a finite number")))
+        if step <= 0.0 || step > 4.0 { return (.None, .Some(invalid_params("exposure_target.step must be in (0, 4]"))) }
+    }
+    let initial_ev = 0.0
+    let has_initial = false
+    if raw.has_field("initial_ev") {
+        initial_ev = finite_number(intent_field(raw, "initial_ev")) ?? return (.None, .Some(invalid_params("exposure_target.initial_ev must be a finite number")))
+        if initial_ev < -4.0 || initial_ev > 4.0 { return (.None, .Some(invalid_params("exposure_target.initial_ev must be in [-4, 4]"))) }
+        has_initial = true
+    }
+    let max_steps: u64 = 4
+    if raw.has_field("max_steps") {
+        max_steps = intent_field(raw, "max_steps").as_u64() ?? return (.None, .Some(invalid_params("exposure_target.max_steps must be an integer")))
+        if max_steps == 0 || max_steps > 8 { return (.None, .Some(invalid_params("exposure_target.max_steps must be 1..8"))) }
+    }
+    let pw = if default_w < 16 { 16 } else if default_w < 64 { default_w } else { 64 }
+    let ph = if default_h < 16 { 16 } else if default_h < 48 { default_h } else { 48 }
+    if raw.has_field("probe_width") {
+        pw = intent_field(raw, "probe_width").as_u64() ?? return (.None, .Some(invalid_params("exposure_target.probe_width must be an integer")))
+        if pw < 16 || pw > 256 { return (.None, .Some(invalid_params("exposure_target.probe_width must be 16..256"))) }
+    }
+    if raw.has_field("probe_height") {
+        ph = intent_field(raw, "probe_height").as_u64() ?? return (.None, .Some(invalid_params("exposure_target.probe_height must be an integer")))
+        if ph < 16 || ph > 256 { return (.None, .Some(invalid_params("exposure_target.probe_height must be 16..256"))) }
+    }
+    let ps: u64 = 1
+    if raw.has_field("probe_samples") {
+        ps = intent_field(raw, "probe_samples").as_u64() ?? return (.None, .Some(invalid_params("exposure_target.probe_samples must be an integer")))
+        if ps == 0 || ps > 4 { return (.None, .Some(invalid_params("exposure_target.probe_samples must be 1..4"))) }
+    }
+    (.Some(ExposureTarget {
+        min_luma: min_luma, max_luma: max_luma, step: step,
+        initial_ev: initial_ev, has_initial_ev: has_initial,
+        max_steps: max_steps, probe_width: pw, probe_height: ph, probe_samples: ps
+    }), .None)
+}
+
+fn display_luma_summary(bytes: Vec<u8>, width: u64, height: u64) -> (f64, f64) {
+    let total = width * height
+    if total == 0 || bytes.len() < total * 3 { return (0.0, 0.0) }
+    let sum_luma = 0.0
+    let dark: u64 = 0
+    for i in 0..total {
+        let a = bytes[3 * i].to_u64()
+        let b = bytes[3 * i + 1].to_u64()
+        let c = bytes[3 * i + 2].to_u64()
+        let luma_i = 2126 * a + 7152 * b + 722 * c
+        if luma_i < 127500 { dark += 1 }
+        sum_luma += luma_i.to_f64() / 2550000.0
+    }
+    let n = total.to_f64()
+    (sum_luma / n, dark.to_f64() / n)
+}
+
+fn run_exposure_probe(staged: Scene, base_req: RenderRequest, target: ExposureTarget) -> (Option<(f64, Json)>, Option<ProtocolError>) {
+    let probe_req = base_req.clone()
+    probe_req.settings.width = target.probe_width
+    probe_req.settings.height = target.probe_height
+    probe_req.settings.samples = target.probe_samples
+    let ev = if target.has_initial_ev {
+        target.initial_ev
+    } else if probe_req.settings.sky is .Some(sk) {
+        sk.exposure_ev
+    } else {
+        0.0
+    }
+    let steps_json: Vec<Json> = []
+    let converged = false
+    let last_mean = 0.0
+    let last_dark = 0.0
+    let calibrated_ev = ev
+    for _ in 0..target.max_steps {
+        probe_req.settings.exposure = (2.0f64).pow(ev)
+        if probe_req.settings.sky is .Some(sk) {
+            let updated_sky = sk
+            updated_sky.exposure_ev = ev
+            probe_req.settings.sky = .Some(updated_sky)
+        }
+        let img = if probe_req.physical is .Some(phys) {
+            staged.render_physical_camera(phys, probe_req.lights.clone(), probe_req.settings)
+        } else {
+            staged.render_image(probe_req.camera, probe_req.lights.clone(), probe_req.settings)
+        } ?? return (.None, .Some(rejected("exposure probe render failed")))
+        let bytes = display_bytes(img) ?? return (.None, .Some(rejected("exposure probe display encode failed")))
+        let summary = display_luma_summary(bytes, probe_req.settings.width, probe_req.settings.height)
+        last_mean = summary.0
+        last_dark = summary.1
+        calibrated_ev = ev
+        steps_json.push(Json.Object([
+            jf("ev", jn(ev))
+            jf("mean_luma", jn(last_mean))
+            jf("dark_fraction", jn(last_dark))
+        ]))
+        if last_mean >= target.min_luma && last_mean <= target.max_luma {
+            converged = true
+            break
+        }
+        let next_ev = if last_mean < target.min_luma { ev + target.step } else { ev - target.step }
+        if next_ev < -4.0 { next_ev = -4.0 }
+        if next_ev > 4.0 { next_ev = 4.0 }
+        ev = next_ev
+    }
+    let report = Json.Object([
+        jf("calibrated_ev", jn(calibrated_ev))
+        jf("mean_luma", jn(last_mean))
+        jf("dark_fraction", jn(last_dark))
+        jf("converged", Json.Bool(converged))
+        jf("probe_count", ju(steps_json.len()))
+        jf("steps", Json.Array(move steps_json))
+    ])
+    (.Some((calibrated_ev, report)), .None)
+}
+
+fn decode_review_images(raw_items: Vec<Json>) -> (Vec<RenderImage>, Option<ProtocolError>) {
+    if raw_items.len() == 0 || raw_items.len() > 12 {
+        return ([], .Some(invalid_params("stitch_images must contain 1..12 base64 PNG/PPM strings")))
+    }
+    let out: Vec<RenderImage> = []
+    let cw: u64 = 0
+    let ch: u64 = 0
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let z_up = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let passthrough = DisplayTransform { exposure: 1.0, curve: 0, srgb: false }
+    for idx in 0..raw_items.len() {
+        let b64 = raw_items[idx].clone().as_text() ?? return ([], .Some(invalid_params("stitch_images[${idx}] must be a base64 string")))
+        let raw_bytes = base64_decode(b64) ?? return ([], .Some(invalid_params("stitch_images[${idx}] is invalid base64")))
+        let tex_opt = parse_png(raw_bytes.clone(), false)
+        if tex_opt.is_none() {
+            tex_opt = parse_ppm(raw_bytes, false)
+        }
+        let tex = tex_opt ?? return ([], .Some(invalid_params("stitch_images[${idx}] must be valid PNG or PPM bytes")))
+        if tex.width == 0 || tex.height == 0 || tex.width > 512 || tex.height > 512 {
+            return ([], .Some(invalid_params("stitch_images[${idx}] dimensions must be 1..512")))
+        }
+        if idx == 0 {
+            cw = tex.width
+            ch = tex.height
+        } else if tex.width != cw || tex.height != ch {
+            return ([], .Some(invalid_params("stitch_images[${idx}] dimensions do not match image 0 (${cw}x${ch})")))
+        }
+        let pixels: Vec<Pixel> = []
+        let cov: Vec<f64> = []
+        let count = cw * ch
+        for p in 0..count {
+            let c = tex.texel(p) ?? zero
+            pixels.push(Pixel {
+                valid: true, object: 0, face: 0, depth: 1.0,
+                normal: z_up, geometric_normal: z_up,
+                rgb: c, material: .None, direct: c, shadowed: 0, lit: 1
+            })
+            cov.push(1.0)
+        }
+        out.push(RenderImage {
+            revision: 0, width: cw, height: ch, samples: 1, seed: 0,
+            pixels: move pixels, coverage: move cov, display: passthrough,
+            particle_system_ids: [], particle_ids: [],
+            particle_coverage: [], particle_identity_alpha: []
+        })
+    }
+    (out, .None)
+}
+
+fn seg_axis_other(axis: u64) -> (u64, u64) {
+    if axis == 0 { return (1, 2) }
+    if axis == 1 { return (0, 2) }
+    (0, 1)
+}
+
+fn seg_coord(v: Vec3, axis: u64) -> f64 {
+    if axis == 0 { return v.x }
+    if axis == 1 { return v.y }
+    v.z
+}
+
+fn seg_set(v: Vec3, axis: u64, val: f64) -> Vec3 {
+    if axis == 0 { return Vec3 { x: val, y: v.y, z: v.z } }
+    if axis == 1 { return Vec3 { x: v.x, y: val, z: v.z } }
+    Vec3 { x: v.x, y: v.y, z: val }
+}
+
+fn seg_emit_quad(mut mesh: Mesh, a: u64, b: u64, c: u64, d: u64, reverse: bool) -> bool {
+    if reverse { return mesh.add_quad(d, c, b, a) }
+    mesh.add_quad(a, b, c, d)
+}
+
+fn build_segmented_rig(mut s: Scene, skeleton: Skeleton, seg_items: Vec<Json>, max_influences: u64) -> (Option<(u64, SkinWeights, Json)>, Option<ProtocolError>) {
+    if seg_items.len() == 0 || seg_items.len() > 64 {
+        return (.None, .Some(invalid_params("segments must contain 1..=64 entries")))
+    }
+    let jc = skeleton.joint_count()
+    let mesh = Mesh.new()
+    let raw_weights: Vec<Vec<SkinInfluence>> = []
+    let tag_names: Vec<str> = []
+    let tag_verts: Vec<Vec<u64>> = []
+    for si in 0..seg_items.len() {
+        let seg = seg_items[si].clone()
+        if check_known_fields(seg, ["center", "size", "axis", "rings", "joint", "blend_joint", "blend_axis", "blend_min", "blend_max", "tag"]) is .Some(e) {
+            return (.None, .Some(e))
+        }
+        let center = decode_vec3(intent_field(seg, "center")) ?? return (.None, .Some(invalid_params("segments[${si}].center must be a vec3")))
+        let size = decode_vec3(intent_field(seg, "size")) ?? return (.None, .Some(invalid_params("segments[${si}].size must be a vec3")))
+        if size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 {
+            return (.None, .Some(invalid_params("segments[${si}].size must be positive")))
+        }
+        let axis: u64 = 1
+        if seg.has_field("axis") {
+            axis = intent_field(seg, "axis").as_u64() ?? return (.None, .Some(invalid_params("segments[${si}].axis must be 0|1|2")))
+            if axis > 2 { return (.None, .Some(invalid_params("segments[${si}].axis must be 0|1|2"))) }
+        }
+        let rings: u64 = 1
+        if seg.has_field("rings") {
+            rings = intent_field(seg, "rings").as_u64() ?? return (.None, .Some(invalid_params("segments[${si}].rings must be 1..32")))
+            if rings == 0 || rings > 32 { return (.None, .Some(invalid_params("segments[${si}].rings must be 1..32"))) }
+        }
+        let joint = intent_field(seg, "joint").as_u64() ?? return (.None, .Some(invalid_params("segments[${si}].joint must be a joint index")))
+        if joint >= jc { return (.None, .Some(invalid_params("segments[${si}].joint out of bounds"))) }
+        let has_blend = seg.has_field("blend_joint")
+        let blend_joint: u64 = 0
+        let blend_axis = axis
+        let blend_min = 0.0
+        let blend_max = 1.0
+        if has_blend {
+            blend_joint = intent_field(seg, "blend_joint").as_u64() ?? return (.None, .Some(invalid_params("segments[${si}].blend_joint must be a joint index")))
+            if blend_joint >= jc { return (.None, .Some(invalid_params("segments[${si}].blend_joint out of bounds"))) }
+            if seg.has_field("blend_axis") {
+                blend_axis = intent_field(seg, "blend_axis").as_u64() ?? return (.None, .Some(invalid_params("segments[${si}].blend_axis must be 0|1|2")))
+                if blend_axis > 2 { return (.None, .Some(invalid_params("segments[${si}].blend_axis must be 0|1|2"))) }
+            }
+            blend_min = finite_number(intent_field(seg, "blend_min")) ?? return (.None, .Some(invalid_params("segments[${si}].blend_min required with blend_joint")))
+            blend_max = finite_number(intent_field(seg, "blend_max")) ?? return (.None, .Some(invalid_params("segments[${si}].blend_max required with blend_joint")))
+            if blend_max <= blend_min { return (.None, .Some(invalid_params("segments[${si}] blend_max must exceed blend_min"))) }
+        }
+        let tag_slot: Option<u64> = .None
+        if seg.has_field("tag") {
+            let tname = intent_field(seg, "tag").as_text() ?? return (.None, .Some(invalid_params("segments[${si}].tag must be a string")))
+            if tname.len() == 0 { return (.None, .Some(invalid_params("segments[${si}].tag must be non-empty"))) }
+            let found: Option<u64> = .None
+            for ti in 0..tag_names.len() {
+                if tag_names[ti] == tname { found = .Some(ti) }
+            }
+            if found is .Some(idx) {
+                tag_slot = .Some(idx)
+            } else {
+                tag_slot = .Some(tag_names.len())
+                tag_names.push(tname)
+                tag_verts.push([])
+            }
+        }
+        let base = mesh.vertex_count()
+        let others = seg_axis_other(axis)
+        let signs: Vec<(f64, f64)> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        for r in 0..(rings + 1) {
+            let f = r.to_f64() / rings.to_f64() - 0.5
+            let rc = seg_set(center, axis, seg_coord(center, axis) + f * seg_coord(size, axis))
+            for k in 0..4 {
+                let s1 = signs[k].0
+                let s2 = signs[k].1
+                let p = seg_set(rc, others.0, seg_coord(rc, others.0) + s1 * seg_coord(size, others.0) * 0.5)
+                p = seg_set(p, others.1, seg_coord(p, others.1) + s2 * seg_coord(size, others.1) * 0.5)
+                let vi = mesh.add_vertex(p)
+                if tag_slot is .Some(ts) {
+                    tag_verts[ts].push(vi)
+                }
+                let infs: Vec<SkinInfluence> = if has_blend {
+                    let coord = seg_coord(p, blend_axis)
+                    let t = ((coord - blend_min) / (blend_max - blend_min)).max(0.0).min(1.0)
+                    if t <= 0.0 {
+                        [SkinInfluence { joint: joint, weight: 1.0 }]
+                    } else if t >= 1.0 {
+                        [SkinInfluence { joint: blend_joint, weight: 1.0 }]
+                    } else {
+                        [SkinInfluence { joint: joint, weight: 1.0 - t }, SkinInfluence { joint: blend_joint, weight: t }]
+                    }
+                } else {
+                    [SkinInfluence { joint: joint, weight: 1.0 }]
+                }
+                let norm = skin_normalize_influences(infs, jc, max_influences) ?? return (.None, .Some(invalid_params("failed normalizing segment weights")))
+                raw_weights.push(move norm)
+            }
+        }
+        let rev = axis == 1
+        for r in 0..rings {
+            let a = base + r * 4
+            let b = a + 4
+            for side in 0..4 {
+                let nxt = (side + 1) % 4
+                if !seg_emit_quad(mut mesh, a + side, a + nxt, b + nxt, b + side, rev) {
+                    return (.None, .Some(rejected("segment quad failed")))
+                }
+            }
+        }
+        if !seg_emit_quad(mut mesh, base + 3, base + 2, base + 1, base, rev) {
+            return (.None, .Some(rejected("segment bottom cap failed")))
+        }
+        let top = base + rings * 4
+        if !seg_emit_quad(mut mesh, top, top + 1, top + 2, top + 3, rev) {
+            return (.None, .Some(rejected("segment top cap failed")))
+        }
+    }
+    let vcount = mesh.vertex_count()
+    let obj_id = s.add(move mesh, Transform.translation(Vec3 { x: 0.0, y: 0.0, z: 0.0 }), .None) ?? return (.None, .Some(rejected("failed adding segmented rig source mesh")))
+    let tag_fields: Vec<JsonField> = []
+    for ti in 0..tag_names.len() {
+        let mask_vals: Vec<Option<f64>> = []
+        for _ in 0..vcount { mask_vals.push(.None) }
+        let json_ids: Vec<Json> = []
+        for vi in 0..tag_verts[ti].len() {
+            let vid = tag_verts[ti][vi]
+            mask_vals[vid] = .Some(1.0)
+            json_ids.push(ju(vid))
+        }
+        let _ = s.set_scalar_attribute(s.revision(), obj_id, tag_names[ti].clone(), 0, mask_vals)
+        tag_fields.push(jf(tag_names[ti].clone(), Json.Array(move json_ids)))
+    }
+    (.Some((obj_id, SkinWeights.new(move raw_weights), Json.Object(move tag_fields))), .None)
+}
+

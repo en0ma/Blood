@@ -37,10 +37,13 @@ import collections
 import hashlib
 import json
 import math
+import os
 import statistics
-import subprocess
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from blood_client import BloodClient, RpcError  # noqa: E402
 
 WIDTH, HEIGHT, SEED = 96, 54, 11
 FRAMES, FPS = 48, 24
@@ -52,7 +55,7 @@ LIGHTS = [
 ]
 REQUIRED_OPS = {
     "protocol.discover", "object.create_box", "object.set_visible",
-    "io.import", "material.create", "material.assign",
+    "material.create", "material.assign",
     "rig.create", "rig.pose", "rig.inspect", "rig.blend_shape",
     "rig.blend_weight", "rig.constraint", "rig.ik_fk",
     "garment.create", "garment.add_mesh_collider", "garment.step",
@@ -87,137 +90,33 @@ JOINTS = [
     (15, [0, -0.45, 0]),        # 16 ankle R
 ]
 
+# Segment brief passed to Blood's native `rig.create` segment builder.
+BODY_SEGMENTS = [
+    {"center": [0, 1.0, 0], "size": [0.34, 0.24, 0.22], "axis": 1, "rings": 2, "joint": 0},
+    {"center": [0, 1.32, 0], "size": [0.4, 0.46, 0.24], "axis": 1, "rings": 4,
+     "joint": 1, "blend_joint": 2, "blend_axis": 1, "blend_min": 1.15, "blend_max": 1.50},
+    {"center": [0, 1.62, 0], "size": [0.14, 0.16, 0.14], "axis": 1, "rings": 1, "joint": 3},
+    {"center": [0, 1.82, 0], "size": [0.26, 0.3, 0.26], "axis": 1, "rings": 2, "joint": 4, "tag": "head"},
+    {"center": [-0.36, 1.65, 0], "size": [0.3, 0.13, 0.13], "axis": 0, "rings": 2, "joint": 5},
+    {"center": [-0.63, 1.65, 0], "size": [0.26, 0.11, 0.11], "axis": 0, "rings": 2, "joint": 6, "tag": "forearm_l"},
+    {"center": [0.36, 1.65, 0], "size": [0.3, 0.13, 0.13], "axis": 0, "rings": 2, "joint": 8},
+    {"center": [0.63, 1.65, 0], "size": [0.26, 0.11, 0.11], "axis": 0, "rings": 2, "joint": 9},
+    {"center": [-0.11, 0.72, 0], "size": [0.16, 0.46, 0.18], "axis": 1, "rings": 3, "joint": 11},
+    {"center": [-0.11, 0.29, 0], "size": [0.13, 0.42, 0.15], "axis": 1, "rings": 3, "joint": 12},
+    {"center": [-0.11, 0.045, 0.06], "size": [0.13, 0.09, 0.3], "axis": 2, "rings": 1, "joint": 13},
+    {"center": [0.11, 0.72, 0], "size": [0.16, 0.46, 0.18], "axis": 1, "rings": 3, "joint": 14},
+    {"center": [0.11, 0.29, 0], "size": [0.13, 0.42, 0.15], "axis": 1, "rings": 3, "joint": 15},
+    {"center": [0.11, 0.045, 0.06], "size": [0.13, 0.09, 0.3], "axis": 2, "rings": 1, "joint": 16},
+]
 
-def body_obj():
-    """Segmented-box humanoid OBJ + explicit per-vertex weights.
-
-    Returns (obj_text, weights, head_vertices, forearm_l_vertices).
-    Each segment is a box subdivided along its long axis; vertices
-    are rigidly weighted to the segment joint (torso rings blend
-    spine/chest by height).
-    """
-    verts, faces, weights = [], [], []
-    head_verts, forearm_l_verts = [], []
-
-    def segment(center, size, axis, rings, weight_fn, tag=None):
-        base = len(verts)
-        for ring in range(rings + 1):
-            f = ring / rings - 0.5
-            c = list(center)
-            c[axis] += f * size[axis]
-            others = [a for a in range(3) if a != axis]
-            for s1, s2 in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
-                v = list(c)
-                v[others[0]] += s1 * size[others[0]] / 2
-                v[others[1]] += s2 * size[others[1]] / 2
-                verts.append(v)
-                weights.append(weight_fn(v))
-                if tag == "head":
-                    head_verts.append(len(verts) - 1)
-                if tag == "forearm_l":
-                    forearm_l_verts.append(len(verts) - 1)
-        # Ring basis (others[0], others[1]) is left-handed about
-        # the Y axis, so Y segments need reversed winding for
-        # outward normals.
-        def quad(face):
-            faces.append(face[::-1] if axis == 1 else face)
-
-        for ring in range(rings):
-            a = base + ring * 4
-            b = a + 4
-            for side in range(4):
-                nxt = (side + 1) % 4
-                quad([a + side, a + nxt, b + nxt, b + side])
-        quad([base + 3, base + 2, base + 1, base])
-        top = base + rings * 4
-        quad([top, top + 1, top + 2, top + 3])
-
-    def rigid(joint):
-        return lambda v: [[joint, 1.0]]
-
-    def torso(v):
-        t = min(1.0, max(0.0, (v[1] - 1.15) / 0.35))
-        return [[1, 1.0 - t], [2, t]]
-
-    segment([0, 1.0, 0], [0.34, 0.24, 0.22], 1, 2, rigid(0))
-    segment([0, 1.32, 0], [0.4, 0.46, 0.24], 1, 4, torso)
-    segment([0, 1.62, 0], [0.14, 0.16, 0.14], 1, 1, rigid(3))
-    segment([0, 1.82, 0], [0.26, 0.3, 0.26], 1, 2, rigid(4), "head")
-    for side, sh, el in ((-1, 5, 6), (1, 8, 9)):
-        segment([side * 0.36, 1.65, 0], [0.3, 0.13, 0.13], 0, 2,
-                rigid(sh))
-        segment([side * 0.63, 1.65, 0], [0.26, 0.11, 0.11], 0, 2,
-                rigid(el), "forearm_l" if side < 0 else None)
-    for side, hip, knee, ankle in ((-1, 11, 12, 13), (1, 14, 15, 16)):
-        segment([side * 0.11, 0.72, 0], [0.16, 0.46, 0.18], 1, 3,
-                rigid(hip))
-        segment([side * 0.11, 0.29, 0], [0.13, 0.42, 0.15], 1, 3,
-                rigid(knee))
-        segment([side * 0.11, 0.045, 0.06], [0.13, 0.09, 0.3], 2, 1,
-                rigid(ankle))
-    lines = ["# character-short body (generated in-tool)"]
-    lines += [f"v {v[0]:.6f} {v[1]:.6f} {v[2]:.6f}" for v in verts]
-    lines += ["f " + " ".join(str(i + 1) for i in f) for f in faces]
-    return "\n".join(lines) + "\n", weights, head_verts, forearm_l_verts
+FixtureFailure = RpcError
 
 
-class FixtureFailure(Exception):
-    pass
-
-
-class Engine:
-    """One engine process speaking line-delimited JSON-RPC (serve)."""
+class Engine(BloodClient):
+    """Engine process speaking line-delimited JSON-RPC without server.shutdown."""
 
     def __init__(self, path, transcript):
-        self.proc = subprocess.Popen(
-            [path, "serve"], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.next_id = 0
-        self.revision = 0
-        self.transcript = transcript
-
-    def call(self, _method, guard=False, expect_error=None, **params):
-        self.next_id += 1
-        if guard:
-            params["expected_revision"] = self.revision
-        request = {"jsonrpc": "2.0", "id": self.next_id,
-                   "method": _method, "params": params}
-        started = time.perf_counter()
-        self.proc.stdin.write(json.dumps(request) + "\n")
-        self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        ms = (time.perf_counter() - started) * 1000.0
-        if not line:
-            raise FixtureFailure(
-                f"{_method}: engine closed stdout; stderr: "
-                f"{self.proc.stderr.read()[:400]}")
-        response = json.loads(line)
-        self.transcript.append({"method": _method, "ms": round(ms, 3)})
-        if response.get("id") != self.next_id:
-            raise FixtureFailure(f"{_method}: id mismatch {response}")
-        if "error" in response:
-            code = response["error"]["code"]
-            if expect_error is not None and code == expect_error:
-                return response["error"]
-            raise FixtureFailure(
-                f"{_method}: error {code} {response['error']}")
-        if expect_error is not None:
-            raise FixtureFailure(
-                f"{_method}: expected error {expect_error}, got success")
-        result = response["result"]
-        if isinstance(result, dict) and "revision" in result:
-            self.revision = result["revision"]
-        return result
-
-    def close(self):
-        try:
-            self.proc.stdin.close()
-            code = self.proc.wait(timeout=30)
-        except Exception:
-            self.proc.kill()
-            code = self.proc.wait()
-        if code != 0:
-            raise FixtureFailure(f"engine exit code {code}")
+        super().__init__(path, transcript=transcript, shutdown_on_close=False)
 
 
 class Fixture:
@@ -267,27 +166,22 @@ class Fixture:
                              size=[10, 0.2, 10], origin=[0, -0.1, 0])
         backdrop = engine.call("object.create_box", guard=True,
                                size=[10, 5, 0.2], origin=[0, 2.5, -2.2])
-        obj, weights, head_verts, forearm_verts = body_obj()
-        imported = engine.call("io.import", guard=True, format="obj",
-                               data=obj)
-        body = imported["first_object"]
-        self.check(imported["objects"] == 1
-                   and imported["vertices"] == len(weights),
-                   f"body import {imported}")
+        rig = engine.call(
+            "rig.create", guard=True,
+            joints=[{"parent": p, "origin": o} for p, o in JOINTS],
+            segments=BODY_SEGMENTS, skin_mode="dual_quaternion")
+        body = rig["source"]
+        head_verts = rig["tags"]["head"]
+        forearm_verts = rig["tags"]["forearm_l"]
+        self.check(rig["rig"] == 0 and rig["joints"] == 17,
+                   f"rig {rig}")
         self.check((ground["object"], backdrop["object"], body)
-                   == (0, 1, 2), f"authored IDs {imported}")
+                   == (0, 1, 2), f"authored IDs {rig}")
         described = engine.call("scene.describe")
         body_record = [o for o in described["objects"]
                        if o["object"] == body][0]
-        self.check(body_record["vertices"] == len(weights),
-                   f"body vertices {body_record} vs {len(weights)}")
-
-        rig = engine.call(
-            "rig.create", guard=True, object=body,
-            joints=[{"parent": p, "origin": o} for p, o in JOINTS],
-            weights=weights, skin_mode="dual_quaternion")
-        self.check(rig["rig"] == 0 and rig["joints"] == 17,
-                   f"rig {rig}")
+        self.check(body_record["vertices"] == rig["vertices"],
+                   f"body vertices {body_record} vs {rig['vertices']}")
         output = rig["output"]
         # Source bind mesh hides; skinned output is the character.
         engine.call("object.set_visible", guard=True, object=body,
@@ -425,7 +319,7 @@ class Fixture:
         self.evidence["defect_count"] = len(defects["defects"])
         self.evidence["object_ids"] = ids
         self.evidence["ids"] = self.ids
-        self.evidence["body_vertices"] = len(weights)
+        self.evidence["body_vertices"] = rig["vertices"]
         self.evidence["defect_objects"] = sorted(defect_objects)
         self.evidence["build_revision"] = engine.revision
 

@@ -127,14 +127,13 @@ fixture, delete the client implementation and its fallback in the same PR.
 
 | Decision | Files | Reason |
 | --- | --- | --- |
-| Keep at the process boundary | `blood_agent.py`, `blood_http.py`, `blood_mcp.py`, `blood_check.py`, `test_agent_alpha.py`, `agent_workflow_fixture.py` | Transport, build setup, interoperability and end-to-end tests need an outside caller. |
+| Keep at the process boundary | `blood_agent.py`, `blood_client.py`, `blood_http.py`, `blood_mcp.py`, `blood_check.py`, `test_agent_alpha.py`, `agent_workflow_fixture.py` | Transport, build setup, interoperability and end-to-end tests need an outside caller. `blood_client.py` consolidates the shared JSON-RPC subprocess client across feedback scripts. |
 | Keep independent measurement | `delta_benchmark.py`, `render_speed_measure.py`, `gate_c_scale.py`, `agent_benchmark_repeat.py` | Measure elapsed time, wire bytes and file readability independently. The HDR/EXR readers here check exported files. Never use them to generate engine results. |
-| Keep scenarios, remove copied scoring next | `agent_benchmark.py`, `agent_benchmark_compare.py`, `agent_matched_benchmark.py`, `agent_unfamiliar_brief.py` | These mirror native task specs, baseline data or verdicts. Expose those through the protocol, preserve CLI report compatibility and compare historical verdicts before removing the mirrors. |
-| Keep as reference clients | `kite_portrait.py`, `kite_surface.py`, `sola_trial.py`, `sola_reveal.py` | The [brush](../docs/trials/kite/portrait/brush.json) and [tracks](../docs/trials/kite/portrait/tracks.json) are editable inputs. Blood owns evaluation, offsets, masks, contact checks and rendering. Kite's temporary rebuild still compiles an authored Blood scene. Replace that harness once the same construction can be replayed through public operations. |
-| Keep briefs and acceptance values | `architecture_feedback_loop.py`, `cyclist_sky_frames.py`, `pbr_detail_feedback.py`, `cyclist_feedback_loop.py`, `garment_feedback_loop.py`, `vegetation_feedback_loop.py` | Blood measures images. Scene-specific acceptance bands remain in the brief. The street and rider exposure loops still duplicate EV search. Move that search behind a bounded native exposure probe and test both bands. |
-| Keep delivery fixtures, retire redundant assembly | `cyclist_production_frame.py`, `cyclist_stage2_frames.py`, `gate_a_turntable.py`, `gate_b_deliverable.py`, `gate_b_title.py`, `broadcast_title.py` | The title sheet and QA now run inside Blood. One synthetic font writer creates independent import inputs. Remove the cyclist PIL montage once native sheets span separate assembly states and custom cameras. |
-| Keep independent scene and persistence tests | `archviz_fixture.py`, `integrated_demo.py`, `motion_graphics.py`, `product_viz.py`, `production_fixture.py`, `production_typeface.py`, `simulation_shot.py` | Exercise public operations on different briefs. Consolidate repeated RPC plumbing only where error handling, transcript and revision semantics agree. |
-| Split fixture from modeling | `character_short.py` | Retain the OBJ import and explicit weights as a regression. Move reusable body construction and weight generation into general mesh and rig operations when demonstrated on another body. The client already authors the performance through native tracks. |
+| Keep scenarios, remove copied scoring mirrors next | `agent_benchmark.py`, `agent_benchmark_compare.py`, `agent_matched_benchmark.py`, `agent_unfamiliar_brief.py` | These mirror native task specs, baseline data or verdicts (`agent_benchmark.blood`). Keep CLI report compatibility while removing remaining static spec mirrors. |
+| Keep as reference clients | `kite_portrait.py`, `kite_surface.py`, `sola_trial.py`, `sola_reveal.py` | The [brush](../docs/trials/kite/portrait/brush.json) and [tracks](../docs/trials/kite/portrait/tracks.json) are editable inputs. Blood owns evaluation, offsets, masks, contact checks and rendering. Kite's temporary rebuild still compiles an authored Blood scene. |
+| Keep briefs and acceptance values (EV search migrated) | `architecture_feedback_loop.py`, `cyclist_sky_frames.py`, `pbr_detail_feedback.py`, `cyclist_feedback_loop.py`, `garment_feedback_loop.py`, `vegetation_feedback_loop.py` | Briefs and acceptance bands stay in Python; street and rider EV search now run inside Blood via `render.image.exposure_target`. |
+| Keep delivery fixtures (PIL montage retired) | `cyclist_production_frame.py`, `cyclist_stage2_frames.py`, `gate_a_turntable.py`, `gate_b_deliverable.py`, `gate_b_title.py`, `broadcast_title.py` | Title sheets, QA, and multi-state contact sheets (`observe.review.stitch_images` / `cameras`) now run natively in Blood with zero `PIL` usage. |
+| Keep independent scene and persistence tests (body builder migrated) | `character_short.py`, `archviz_fixture.py`, `integrated_demo.py`, `motion_graphics.py`, `product_viz.py`, `production_fixture.py`, `production_typeface.py`, `simulation_shot.py` | `character_short.py` now generates articulated body geometry, blend weights, and vertex tags natively through `rig.create.segments`. |
 
 ### Replacements available to any agent
 
@@ -146,15 +145,22 @@ fixture, delete the client implementation and its fallback in the same PR.
 * `render.image.region_stats` reports `dark_fraction` below normalized
   display luma 0.05. The two PNG decoders and their brightness loops
   were removed. A frame-wide reading uses x and y zero and the output dimensions.
+* `render.image.exposure_target` runs bounded preview probes (`min`, `max`,
+  `step`, `max_steps`, `probe_width`, `probe_height`, `probe_samples`) to
+  calibrate scene `exposure` / `sky.exposure_ev` before rendering, eliminating
+  client-side EV search loops.
 * Synchronous `render.sequence` with `review: {}` runs Blood's existing
   sequence review. A title may permit a one-object presence drop without
   redefining flicker, coverage or clipping logic. These metrics use manifest
   values, distinct from display-space crop measurements.
-* `observe.review` accepts 1–12 selected `times` in seconds in place of
-  turntable views. Use a plain camera, optional animation and cloners,
-  `cols`, `format` (PNG or PPM) and `include_cells` for individual images.
-  Each time starts from the same authored scene. The native contact sheet
-  adds a two-pixel gutter. Python no longer parses or stitches title pixels.
+* `observe.review` accepts 1–12 selected `times` in seconds, `cameras`
+  (explicit custom viewpoints), or `stitch_images` (base64 PNG/PPM frames
+  from separate scene states) alongside `cols`, `greyscale`, `format`, and
+  `include_cells`. The native contact sheet adds a two-pixel gutter. Python
+  no longer parses or stitches title or montage pixels.
+* `rig.create.segments` builds arbitrary subdivided articulated meshes with
+  linearly blended normalized skin weights and vertex tag attributes directly
+  from a joint list and segment brief.
 
 ### Render evidence
 
@@ -163,3 +169,4 @@ render path with every comparison. Use quick previews to steer a scene.
 Judge a delivery frame at its intended output size, examine edges and
 materials at 100%, then check multiple views and motion. A clean sequence
 report or a matching digest alone cannot establish visual quality.
+
