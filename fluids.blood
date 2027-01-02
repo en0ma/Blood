@@ -3204,3 +3204,292 @@ pub fn Scene.render_image_volumes(s: Scene, camera: RenderCamera, lights: Vec<Re
     }
     .Some(image)
 }
+
+pub fn fluid_secondary_foam() -> u64 { 0 }
+pub fn fluid_secondary_bubble() -> u64 { 1 }
+pub fn fluid_secondary_spray() -> u64 { 2 }
+
+@derive(Copy)
+pub struct LiquidSecondaryParticle {
+    pub position: Vec3
+    pub velocity: Vec3
+    pub radius: f64
+    pub lifetime: f64
+    pub kind: u64
+}
+
+@derive(Copy)
+pub struct LiquidSecondaryReport {
+    pub liquid_id: u64
+    pub particle_system_id: u64
+    pub instanced: bool
+    pub foam_count: u64
+    pub bubble_count: u64
+    pub spray_count: u64
+    pub total_count: u64
+    pub digest: u64
+}
+
+@derive(Copy)
+pub struct LiquidRestartProfile {
+    pub liquid_id: u64
+    pub baseline_ticks: u64
+    pub restart_tick: u64
+    pub steps_after_restart: u64
+    pub baseline_volume: f64
+    pub restarted_volume: f64
+    pub volume_drift: f64
+    pub max_abs_volume_drift: f64
+    pub restart_volume_delta: f64
+    pub restart_exact: bool
+    pub baseline_digest: u64
+    pub restarted_digest: u64
+    pub perturbed_volume_delta: f64
+    pub perturbed_kinetic_delta: f64
+    pub perturbed_divergence: f64
+    pub work_units: u64
+}
+
+fn fl_sec_mix(acc: u64, value: u64) -> u64 {
+    (acc ^ value).wrapping_mul(1099511628211u64)
+}
+
+fn fl_sec_quantize(v: f64) -> u64 {
+    let scaled = (v * 1000000.0).round()
+    let iv = scaled.to_i64()
+    if iv < 0 { (-iv).to_u64() ^ 0x8000000000000000u64 } else { iv.to_u64() }
+}
+
+fn fl_secondary_hash(seed: u64, index: u64) -> f64 {
+    let z = fl_sec_mix(seed ^ (index * 2654435761u64), index + 17u64)
+    (z % 65536).to_f64() / 65536.0
+}
+
+/// Generate deterministic secondary diffuse particles (foam, bubbles, spray)
+/// from the liquid level set and particle kinematics (#166).
+pub fn LiquidSim.emit_secondary_particles(s: LiquidSim, seed: u64, max_particles: u64) -> Vec<LiquidSecondaryParticle> {
+    let out: Vec<LiquidSecondaryParticle> = []
+    if s.particles.len() == 0 || max_particles == 0 { return out }
+    let nx = s.nx + 1
+    let ny = s.ny + 1
+    let nz = s.nz + 1
+    let phi = if s.phi.len() == nx * ny * nz {
+        s.phi.clone()
+    } else {
+        s.derived_level_set_field()
+    }
+    let zero_off = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let total_speed = 0.0
+    for i in 0..s.particles.len() {
+        total_speed += ss_len(s.particles[i].velocity)
+    }
+    let mean_speed = total_speed / s.particles.len().to_f64()
+    let thresh = mean_speed.max(s.cell * 0.5)
+    for i in 0..s.particles.len() {
+        if out.len() >= max_particles { break }
+        let p = s.particles[i]
+        let speed = ss_len(p.velocity)
+        let local_vel = s.sample_velocity(p.position)
+        let shear = ss_len(p.velocity.sub(local_vel))
+        let signed_phi = fl_sample(phi, nx, ny, nz, s.origin, s.cell, zero_off, p.position)
+        let jitter = (fl_secondary_hash(seed, i) - 0.5) * s.cell * 0.2
+        let pos = Vec3 {
+            x: p.position.x + jitter
+            y: p.position.y + (fl_secondary_hash(seed + 31, i) - 0.5) * s.cell * 0.2
+            z: p.position.z + (fl_secondary_hash(seed + 73, i) - 0.5) * s.cell * 0.2
+        }
+        if signed_phi > 0.35 * s.cell && speed >= 0.35 * thresh {
+            out.push(LiquidSecondaryParticle {
+                position: pos
+                velocity: p.velocity
+                radius: s.cell * (0.10 + 0.08 * fl_secondary_hash(seed + 97, i))
+                lifetime: 0.8 + 0.6 * fl_secondary_hash(seed + 131, i)
+                kind: fluid_secondary_spray()
+            })
+        } else if signed_phi.abs() <= 1.25 * s.cell && (speed >= 0.45 * thresh || shear >= 0.25 * thresh) {
+            out.push(LiquidSecondaryParticle {
+                position: pos
+                velocity: p.velocity
+                radius: s.cell * (0.18 + 0.12 * fl_secondary_hash(seed + 157, i))
+                lifetime: 1.4 + 0.8 * fl_secondary_hash(seed + 193, i)
+                kind: fluid_secondary_foam()
+            })
+        } else if signed_phi < -0.35 * s.cell && (speed >= 0.35 * thresh || p.velocity.y.abs() >= 0.2 * thresh) {
+            out.push(LiquidSecondaryParticle {
+                position: pos
+                velocity: p.velocity.add(Vec3 { x: 0.0, y: 0.15 * thresh, z: 0.0 })
+                radius: s.cell * (0.13 + 0.09 * fl_secondary_hash(seed + 229, i))
+                lifetime: 1.1 + 0.7 * fl_secondary_hash(seed + 251, i)
+                kind: fluid_secondary_bubble()
+            })
+        }
+    }
+    out
+}
+
+/// Bind generated foam/bubble/spray secondary particles onto a Scene as either
+/// instanced sphere geometry (`instanced == true`) or soft-disc sprites
+/// (`instanced == false`) compositable via `render_image` / `composite_particles`.
+pub fn Scene.sync_liquid_secondary_particles(mut s: Scene, expected: u64, liquid_id: u64, seed: u64, max_particles: u64, instanced: bool) -> Option<LiquidSecondaryReport> {
+    if expected != s.revision || liquid_id >= s.liquid_sims.len() || max_particles == 0 { return .None }
+    let generated = s.liquid_sims[liquid_id].sim.emit_secondary_particles(seed, max_particles)
+    let foam_count: u64 = 0
+    let bubble_count: u64 = 0
+    let spray_count: u64 = 0
+    let digest = 14695981039346656037u64
+    let emitted: Vec<EmittedParticle> = []
+    for i in 0..generated.len() {
+        let gp = generated[i]
+        let color = if gp.kind == fluid_secondary_foam() {
+            foam_count += 1
+            Vec3 { x: 0.96, y: 0.98, z: 1.0 }
+        } else if gp.kind == fluid_secondary_bubble() {
+            bubble_count += 1
+            Vec3 { x: 0.76, y: 0.92, z: 0.98 }
+        } else {
+            spray_count += 1
+            Vec3 { x: 0.90, y: 0.95, z: 1.0 }
+        }
+        digest = fl_sec_mix(digest, gp.kind + 1)
+        digest = fl_sec_mix(digest, fl_sec_quantize(gp.position.x))
+        digest = fl_sec_mix(digest, fl_sec_quantize(gp.position.y))
+        digest = fl_sec_mix(digest, fl_sec_quantize(gp.position.z))
+        emitted.push(EmittedParticle {
+            id: i
+            birth_tick: s.liquid_sims[liquid_id].sim.tick
+            position: gp.position
+            velocity: gp.velocity
+            age: 0.0
+            lifetime: gp.lifetime
+            radius: gp.radius
+            color: color
+            rotation: 0.0
+            angular_velocity: 0.0
+            source: liquid_id
+        })
+    }
+    let sim = s.liquid_sims[liquid_id].sim
+    let origin = sim.origin.add(Vec3 { x: 0.5 * sim.nx.to_f64() * sim.cell, y: 0.5 * sim.ny.to_f64() * sim.cell, z: 0.5 * sim.nz.to_f64() * sim.cell })
+    let psys = ParticleSystem.new(origin, Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 0.0, 0.0, 0.0, 1.0, 2.0, sim.dt.max(0.001), sim.gravity, seed) ?? return .None
+    let _ = psys.set_cap(if max_particles > 1 { max_particles } else { 1 })
+    psys.set_particles_snapshot(move emitted)
+    if instanced {
+        let _ = psys.set_render_mode(0, 1.0, 0.85, 0.4, 0.02, 0.7, 0.5)
+    } else {
+        let _ = psys.set_render_mode(1, 1.0, 0.85, 0.4, 0.02, 0.7, 0.5)
+    }
+    let staged = s.clone()
+    let pid = staged.add_particle_system(staged.revision(), move psys) ?? return .None
+    if instanced {
+        let unit_sphere = Mesh.sphere(1.0, 6, 4) ?? return .None
+        let proto = staged.add(move unit_sphere, ss_identity(), .None) ?? return .None
+        if !staged.set_visible(staged.revision(), proto, false) { return .None }
+        if !staged.particle_materialize(staged.revision(), pid, proto) { return .None }
+    }
+    s = move staged
+    .Some(LiquidSecondaryReport {
+        liquid_id: liquid_id
+        particle_system_id: pid
+        instanced: instanced
+        foam_count: foam_count
+        bubble_count: bubble_count
+        spray_count: spray_count
+        total_count: foam_count + bubble_count + spray_count
+        digest: digest
+    })
+}
+
+/// Profile liquid splash mass drift across `steps` and compare a cached restart
+/// at `restart_tick` (plus an optional emitter/velocity perturbation) against
+/// the uninterrupted baseline (#166).
+pub fn LiquidSim.profile_restart(s: LiquidSim, steps: u64, restart_tick: u64, perturb_velocity: Option<Vec3>) -> Option<LiquidRestartProfile> {
+    if steps == 0 || steps > 256 || restart_tick >= steps || s.particles.len() == 0 || !s.valid() {
+        return .None
+    }
+    let base = s.clone()
+    let max_abs_drift = 0.0
+    let work_units: u64 = 0
+    let baked_tick = s.tick + restart_tick
+    for t in 0..steps {
+        if !base.step() { return .None }
+        work_units += base.particles.len() + base.nx * base.ny * base.nz
+        let d = base.diagnostics().volume_drift.abs()
+        if d > max_abs_drift { max_abs_drift = d }
+        if t + 1 == restart_tick {
+            baked_tick = base.tick
+            if !base.cache_bake() { return .None }
+        }
+    }
+    let base_diag = base.diagnostics()
+    let base_digest = base.digest()
+    let replay = base.clone()
+    if !replay.cache_restore(baked_tick) { return .None }
+    let steps_after = steps - restart_tick
+    for _ in 0..steps_after {
+        if !replay.step() { return .None }
+        work_units += replay.particles.len()
+    }
+    let replay_diag = replay.diagnostics()
+    let replay_digest = replay.digest()
+    let perturbed_vol_delta = 0.0
+    let perturbed_kin_delta = 0.0
+    let perturbed_div = replay_diag.divergence
+    if perturb_velocity is .Some(dv) {
+        let pert = base.clone()
+        if !pert.cache_restore(baked_tick) { return .None }
+        for i in 0..pert.particles.len() {
+            pert.particles[i].velocity = pert.particles[i].velocity.add(dv)
+        }
+        for _ in 0..steps_after {
+            if !pert.step() { return .None }
+            work_units += pert.particles.len()
+        }
+        let pert_diag = pert.diagnostics()
+        perturbed_vol_delta = pert_diag.volume - base_diag.volume
+        perturbed_kin_delta = pert_diag.kinetic_energy - base_diag.kinetic_energy
+        perturbed_div = pert_diag.divergence
+    }
+    .Some(LiquidRestartProfile {
+        liquid_id: 0
+        baseline_ticks: steps
+        restart_tick: restart_tick
+        steps_after_restart: steps_after
+        baseline_volume: base_diag.volume
+        restarted_volume: replay_diag.volume
+        volume_drift: base_diag.volume_drift
+        max_abs_volume_drift: max_abs_drift
+        restart_volume_delta: (replay_diag.volume - base_diag.volume).abs()
+        restart_exact: replay_digest == base_digest && (replay_diag.volume - base_diag.volume).abs() <= 1.0e-12
+        baseline_digest: base_digest
+        restarted_digest: replay_digest
+        perturbed_volume_delta: perturbed_vol_delta
+        perturbed_kinetic_delta: perturbed_kin_delta
+        perturbed_divergence: perturbed_div
+        work_units: work_units
+    })
+}
+
+pub fn Scene.liquid_profile_restart(s: Scene, id: u64, steps: u64, restart_tick: u64, perturb_velocity: Option<Vec3>) -> Option<LiquidRestartProfile> {
+    if id >= s.liquid_sims.len() { return .None }
+    if s.liquid_sims[id].sim.profile_restart(steps, restart_tick, perturb_velocity) is .Some(p) {
+        return .Some(LiquidRestartProfile {
+            liquid_id: id
+            baseline_ticks: p.baseline_ticks
+            restart_tick: p.restart_tick
+            steps_after_restart: p.steps_after_restart
+            baseline_volume: p.baseline_volume
+            restarted_volume: p.restarted_volume
+            volume_drift: p.volume_drift
+            max_abs_volume_drift: p.max_abs_volume_drift
+            restart_volume_delta: p.restart_volume_delta
+            restart_exact: p.restart_exact
+            baseline_digest: p.baseline_digest
+            restarted_digest: p.restarted_digest
+            perturbed_volume_delta: p.perturbed_volume_delta
+            perturbed_kinetic_delta: p.perturbed_kinetic_delta
+            perturbed_divergence: p.perturbed_divergence
+            work_units: p.work_units
+        })
+    }
+    .None
+}

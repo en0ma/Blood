@@ -843,3 +843,94 @@ test "A32: Band-to-disk EXR AOV streaming writes valid 22-channel EXR via small 
     assert !r2.contains("\"error\"") && r2.contains("\"bytes_written\"")
   }
 }
+
+test "A33: Live GPU probe stays honest; linear BVH2 + SSBO + WGSL compute execution matches reference" {
+  provide { std.sys.MemFs } {
+    provide { std.sys.Threads.Live } {
+        let probed = host_render_devices_live()
+        assert probed.len() == 3
+        assert probed[2].kind == backend_kind_gpu() && !probed[2].available
+        let s = Scene.new()
+        let box = Mesh.box(1.0, 1.0, 1.0) ?? assert false
+        let bid = s.add(move box, Transform.translation(rf_vec(0.0, 0.5, 0.0)), .None) ?? assert false
+        let mat = Material { base: rf_vec(0.7, 0.35, 0.2), roughness: 0.4, metallic: 0.0, emission: rf_vec(0.0, 0.0, 0.0) }
+        let mid = s.add_material(mat) ?? assert false
+        assert s.assign_material(bid, mid)
+        let pkt = s.build_gpu_scene_packet() ?? assert false
+        assert pkt.nodes.len() > 0 && pkt.triangles.len() == 12 && pkt.materials.len() >= 2
+        let ssbo = pkt.encode_ssbo_bytes()
+        assert ssbo.len() > 64 && ssbo[0] == 85 && ssbo[1] == 80 && ssbo[2] == 71 && ssbo[3] == 66
+        let wgsl = gpu_wgsl_path_tracer_source()
+        assert wgsl.contains("@compute @workgroup_size(8, 8, 1)") && wgsl.contains("intersect_aabb")
+        let cam = RenderCamera.perspective(rf_vec(0.0, 0.8, 3.2), rf_vec(0.0, 0.5, 0.0), rf_vec(0.0, 1.0, 0.0), 35.0, 36.0, 0.1, 100.0)
+        let settings = RenderSettings.default(16, 12)
+        settings.environment = false
+        let comp = s.render_gpu_packet_compute(cam, [], settings, 4, 1.0) ?? assert false
+        assert comp.bvh_nodes == pkt.nodes.len()
+        assert comp.packed_triangles == 12
+        assert comp.ssbo_bytes == ssbo.len()
+        assert comp.workgroups == 4
+        assert comp.parity.object_mismatches == 0 && comp.parity.pass
+    }
+  }
+}
+
+test "A33: Liquid foam/bubble/spray instancing and splash mass-drift/restart profiling (#166)" {
+    let sim = LiquidSim.new(10, 10, 10, rf_vec(-1.0, 0.0, -1.0), 0.2, 0.02) ?? assert false
+    assert sim.fill_box(rf_vec(-0.4, 0.2, -0.4), rf_vec(0.4, 0.8, 0.4), 0.11, rf_vec(1.8, 1.2, 0.0)).is_some()
+    sim.set_advected_level_set(true)
+    let prof = sim.profile_restart(6, 3, .Some(rf_vec(0.5, 0.0, 0.0))) ?? assert false
+    assert prof.baseline_ticks == 6 && prof.restart_tick == 3 && prof.steps_after_restart == 3
+    assert prof.restart_exact && prof.restart_volume_delta <= 1.0e-12
+    assert prof.max_abs_volume_drift >= 0.0 && prof.work_units > 0
+    assert prof.perturbed_kinetic_delta.abs() > 0.0001
+    let s = Scene.new()
+    let lid = s.add_liquid(s.revision(), move sim) ?? assert false
+    assert s.liquid_step(s.revision(), lid, 2)
+    let rep = s.sync_liquid_secondary_particles(s.revision(), lid, 7, 128, true) ?? assert false
+    assert rep.total_count > 0 && rep.instanced
+    assert (s.particle_instance_count(rep.particle_system_id) ?? 0) == rep.total_count
+    let sess = AgentSession.new()
+    let r1 = sess.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"fluid.create_liquid","params":{"expected_revision":0,"nx":8,"ny":8,"nz":8,"origin":[-0.8,0,-0.8],"cell":0.2,"dt":0.02,"fill_min":[-0.3,0.2,-0.3],"fill_max":[0.3,0.6,0.3],"spacing":0.12,"velocity":[1.5,0.8,0]}}"#)
+    assert !r1.contains("\"error\"")
+    let r2 = sess.handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"fluid.step","params":{"expected_revision":2,"kind":"liquid","id":0,"steps":2,"sync_secondary_particles":true,"instanced":true,"max_secondary":64}}"#)
+    assert !r2.contains("\"error\"") && r2.contains("\"secondary_particles\"")
+    let r3 = sess.handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"fluid.inspect","params":{"kind":"liquid","id":0,"secondary_particles":true,"profile_restart":true,"restart_steps":4,"restart_tick":2}}"#)
+    assert !r3.contains("\"error\"") && r3.contains("\"restart_profile\"") && r3.contains("\"restart_exact\":true")
+}
+
+test "A33: Chunked job.poll parity without whole-Scene cloning and EXR stream timeline evaluation" {
+  provide { std.sys.MemFs } {
+    let made = try { std.sys.Fs.make_dir_all("/work")?; true } catch { std.sys.IoError { .. } => false }
+    assert made
+    let sess = AgentSession.new()
+    assert !sess.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"object.create_box","params":{"expected_revision":0,"size":[1,1,1],"origin":[0,0.5,0]}}"#).contains("\"error\"")
+    assert !sess.handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"animate.create","params":{"expected_revision":1}}"#).contains("\"error\"")
+    assert !sess.handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"animate.bind","params":{"expected_revision":2,"animation":0,"channel":"position.x","target":0,"layers":[{"weight":1,"mode":"override","keys":[{"time":0,"value":0},{"time":1,"value":2}]}]}}"#).contains("\"error\"")
+    let stream_a = "/work/exr_pose_0.exr"
+    let stream_b = "/work/exr_pose_1.exr"
+    let ra = sess.handle_line_fs("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"render.exr_stream\",\"params\":{\"path\":\"${stream_a}\",\"width\":8,\"height\":6,\"samples\":1,\"gi_bounces\":1,\"gi_samples\":2,\"animation\":0,\"time\":0}}")
+    let rb = sess.handle_line_fs("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"render.exr_stream\",\"params\":{\"path\":\"${stream_b}\",\"width\":8,\"height\":6,\"samples\":1,\"gi_bounces\":1,\"gi_samples\":2,\"animation\":0,\"time\":1}}")
+    assert !ra.contains("\"error\"") && !rb.contains("\"error\"")
+    let ba = try { std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(stream_a.clone(), 10000000)?) } catch { std.sys.IoError { .. } => [] }
+    let bb = try { std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(stream_b.clone(), 10000000)?) } catch { std.sys.IoError { .. } => [] }
+    assert ba.len() == bb.len() && ba.len() > 1000
+    let diff = false
+    for i in 0..ba.len() {
+        if ba[i] != bb[i] { diff = true; break }
+    }
+    assert diff
+    let j1 = sess.handle_line(r#"{"jsonrpc":"2.0","id":6,"method":"job.submit","params":{"method":"render.image","params":{"width":12,"height":10,"samples":1,"gi_bounces":1,"gi_samples":2,"animation":0,"time":1},"chunk_size":5}}"#)
+    assert !j1.contains("\"error\"")
+    let j2 = sess.handle_line(r#"{"jsonrpc":"2.0","id":7,"method":"job.poll","params":{"job":1,"chunks":1}}"#)
+    assert j2.contains("\"state\":\"running\"")
+    let j3 = sess.handle_line(r#"{"jsonrpc":"2.0","id":8,"method":"job.poll","params":{"job":1,"chunks":4}}"#)
+    assert j3.contains("\"state\":\"completed\"") && j3.contains("\"image_base64\"")
+    let p1 = sess.handle_line(r#"{"jsonrpc":"2.0","id":9,"method":"sim.create_particles","params":{"expected_revision":3}}"#)
+    assert !p1.contains("\"error\"")
+    let s1 = sess.handle_line(r#"{"jsonrpc":"2.0","id":10,"method":"job.submit","params":{"method":"sim.step","params":{"kind":"particles","id":0,"steps":4},"chunk_size":2}}"#)
+    assert !s1.contains("\"error\"")
+    let s2 = sess.handle_line(r#"{"jsonrpc":"2.0","id":11,"method":"job.poll","params":{"job":2,"chunks":4}}"#)
+    assert s2.contains("\"state\":\"completed\"") && s2.contains("\"revision\":5")
+  }
+}
