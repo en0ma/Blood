@@ -189,6 +189,206 @@ pub fn render_tile_plan(settings: RenderSettings, lights: u64, tiles: u64) -> Ve
 
 /// Render by tiles and assemble. Identical pixels/coverage to
 /// render_image on the same scene state (pinned in tests).
+struct ParallelBandTask {
+    priv scene: std.sync.Shared<Scene>
+    priv camera: RenderCamera
+    priv lights: Vec<RenderLight>
+    priv settings: RenderSettings
+    priv y0: u64
+    priv y1: u64
+}
+
+fn parallel_band_worker(move task: ParallelBandTask) -> Option<RenderImage> {
+    let out = std.sync.Shared.with(task.scene, |s| {
+        s.render_image_rows(task.camera, task.lights.clone(), task.settings, task.y0, task.y1)
+    })
+    std.sync.Shared.release(move task.scene)
+    out
+}
+
+pub fn default_cpu_worker_threads() -> u64 { 4 }
+
+/// Multi-threaded CPU row-band renderer using a single shared `Scene`
+/// and prebuilt TLAS (`std.sync.Shared<Scene>`, zero scene copies per
+/// worker thread). Joins bands in deterministic row order so the output
+/// is bit-identical to `Scene.render_image`.
+pub fn Scene.render_image_parallel(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, workers: u64) -> Option<RenderImage> needs { std.sys.Threads } {
+    if !camera.valid() || !settings.valid() || !s.visible_evaluation_valid() { return .None }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    let staged = s.clone()
+    let _ = staged.prepare_object_hierarchy()
+    let n_workers = if workers == 0 { default_cpu_worker_threads() } else { workers }
+    if n_workers > 16 { n_workers = 16 }
+    if n_workers > settings.height { n_workers = settings.height }
+    if n_workers <= 1 || settings.height < 8 {
+        return staged.render_image_prepared(camera, lights, settings)
+    }
+    let plan = render_tile_plan(settings, render_active_lights(staged.clone(), lights.clone()).len(), n_workers)
+    if plan.len() == 0 { return .None }
+    let shared = std.sync.Shared.new(move staged)
+    let handles: Vec<std.sys.Thread<Option<RenderImage>>> = Vec.with_capacity(plan.len())
+    let handle_indices: Vec<u64> = []
+    let fallback: Vec<Option<RenderImage>> = []
+    for _ in 0..plan.len() { fallback.push(.None) }
+    for i in 1..plan.len() {
+        let task = ParallelBandTask {
+            scene: std.sync.Shared.share(shared)
+            camera: camera
+            lights: lights.clone()
+            settings: settings
+            y0: plan[i].y0
+            y1: plan[i].y1
+        }
+        match std.sys.Thread.spawn(move task, std.sys.Thread.Options {}, parallel_band_worker) {
+            .Ok(handle) => {
+                handles.push_linear(move handle)
+                handle_indices.push(i)
+            }
+            .Err(err) => {
+                fallback[i] = parallel_band_worker(move err.arg)
+            }
+        }
+    }
+    fallback[0] = std.sync.Shared.with(shared, |sc| {
+        sc.render_image_rows(camera, lights.clone(), settings, plan[0].y0, plan[0].y1)
+    })
+    let join_at: u64 = 0
+    for h in move handles {
+        let target_i = handle_indices[join_at]
+        fallback[target_i] = std.sys.Thread.join(move h)
+        join_at += 1
+    }
+    std.sync.Shared.release(move shared)
+    let assembled: Option<RenderImage> = .None
+    for i in 0..fallback.len() {
+        let band = fallback[i].clone() ?? return .None
+        if assembled is .Some(found) {
+            let image = found
+            for p in 0..band.pixels.len() {
+                image.pixels.push(band.pixels[p])
+                image.coverage.push(band.coverage[p])
+            }
+            image.height += band.height
+            assembled = .Some(move image)
+        } else {
+            assembled = .Some(move band)
+        }
+    }
+    assembled
+}
+
+struct ParallelGiBandTask {
+    priv scene: std.sync.Shared<Scene>
+    priv camera: RenderCamera
+    priv lights: Vec<RenderLight>
+    priv settings: RenderSettings
+    priv gi: GiSettings
+    priv portals: Vec<GiPortal>
+    priv y0: u64
+    priv y1: u64
+}
+
+fn parallel_gi_band_worker(move task: ParallelGiBandTask) -> Option<GiImage> {
+    let out = std.sync.Shared.with(task.scene, |s| {
+        s.render_image_gi_portals_rows(task.camera, task.lights.clone(), task.settings, task.gi, task.portals.clone(), task.y0, task.y1)
+    })
+    std.sync.Shared.release(move task.scene)
+    out
+}
+
+/// Multi-threaded CPU GI row-band renderer using `std.sync.Shared<Scene>`
+/// (zero per-worker scene clones, prebuilt TLAS reused in place) joined in
+/// deterministic row order. Falls back to single-threaded execution if a
+/// thread cannot be spawned.
+pub fn Scene.render_image_gi_parallel(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, gi: GiSettings, portals: Vec<GiPortal>, workers: u64) -> Option<GiImage> needs { std.sys.Threads } {
+    if !camera.valid() || !settings.valid() || !gi.valid() || !s.visible_evaluation_valid() { return .None }
+    for i in 0..lights.len() {
+        if !lights[i].valid() { return .None }
+    }
+    for i in 0..portals.len() {
+        if !portals[i].valid() { return .None }
+    }
+    let staged = s.clone()
+    let _ = staged.prepare_object_hierarchy()
+    let n_workers = if workers == 0 { default_cpu_worker_threads() } else { workers }
+    if n_workers > 16 { n_workers = 16 }
+    if n_workers > settings.height { n_workers = settings.height }
+    if n_workers <= 1 || settings.height < 8 {
+        return staged.render_image_gi_portals(camera, lights, settings, gi, portals)
+    }
+    let plan = render_tile_plan(settings, render_active_lights(staged.clone(), lights.clone()).len(), n_workers)
+    if plan.len() == 0 { return .None }
+    let shared = std.sync.Shared.new(move staged)
+    let handles: Vec<std.sys.Thread<Option<GiImage>>> = Vec.with_capacity(plan.len())
+    let handle_indices: Vec<u64> = []
+    let bands: Vec<Option<GiImage>> = []
+    for _ in 0..plan.len() { bands.push(.None) }
+    for i in 1..plan.len() {
+        let task = ParallelGiBandTask {
+            scene: std.sync.Shared.share(shared)
+            camera: camera
+            lights: lights.clone()
+            settings: settings
+            gi: gi
+            portals: portals.clone()
+            y0: plan[i].y0
+            y1: plan[i].y1
+        }
+        match std.sys.Thread.spawn(move task, std.sys.Thread.Options {}, parallel_gi_band_worker) {
+            .Ok(handle) => {
+                handles.push_linear(move handle)
+                handle_indices.push(i)
+            }
+            .Err(err) => {
+                bands[i] = parallel_gi_band_worker(move err.arg)
+            }
+        }
+    }
+    bands[0] = std.sync.Shared.with(shared, |sc| {
+        sc.render_image_gi_portals_rows(camera, lights.clone(), settings, gi, portals.clone(), plan[0].y0, plan[0].y1)
+    })
+    let join_at: u64 = 0
+    for h in move handles {
+        let target_i = handle_indices[join_at]
+        bands[target_i] = std.sys.Thread.join(move h)
+        join_at += 1
+    }
+    std.sync.Shared.release(move shared)
+    let assembled = bands[0].clone() ?? return .None
+    for i in 1..bands.len() {
+        let band = bands[i].clone() ?? return .None
+        for p in 0..band.image.pixels.len() {
+            assembled.image.pixels.push(band.image.pixels[p])
+            assembled.image.coverage.push(band.image.coverage[p])
+            assembled.diffuse.push(band.diffuse[p])
+            assembled.specular.push(band.specular[p])
+            assembled.emission.push(band.emission[p])
+            assembled.indirect.push(band.indirect[p])
+            assembled.volume.push(band.volume[p])
+            assembled.variance.push(band.variance[p])
+            assembled.sample_counts.push(band.sample_counts[p])
+            if p < band.albedo.len() { assembled.albedo.push(band.albedo[p]) }
+        }
+        for c in 0..band.crypto_object_ids.len() {
+            assembled.crypto_object_ids.push(band.crypto_object_ids[c])
+            assembled.crypto_object_coverage.push(band.crypto_object_coverage[c])
+            assembled.crypto_material_ids.push(band.crypto_material_ids[c])
+            assembled.crypto_material_coverage.push(band.crypto_material_coverage[c])
+            assembled.crypto_secondary_object_ids.push(band.crypto_secondary_object_ids[c])
+            assembled.crypto_secondary_object_coverage.push(band.crypto_secondary_object_coverage[c])
+            assembled.crypto_secondary_material_ids.push(band.crypto_secondary_material_ids[c])
+            assembled.crypto_secondary_material_coverage.push(band.crypto_secondary_material_coverage[c])
+        }
+        assembled.image.height += band.image.height
+        assembled.rays_traced += band.rays_traced
+        assembled.volume_steps += band.volume_steps
+        assembled.guided_bounces += band.guided_bounces
+    }
+    .Some(assembled)
+}
+
 pub fn Scene.render_tiled(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, tiles: u64) -> Option<RenderImage> {
     let plan = render_tile_plan(settings, render_active_lights(s, lights).len(), tiles)
     if plan.len() == 0 { return .None }
