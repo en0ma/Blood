@@ -91,12 +91,28 @@ For the retry set quality_profile to final and gi_samples to 16.
 Both retries lower peak error while more pixels report misses.
 A longer pilot can reveal previously unseen variance. The glass still
 shows speckling. Use studio for clean direct-light reviews and inspect
-GI against a separate high-sample reference before delivery. The next
-test should isolate early stopping from glass transport by comparing
-adaptive and fixed budgets across several seeds.
+GI against a separate high-sample reference before delivery.
 
 Reusing cached corner normals for the GI caustic solver preserved both
 8-path PNGs byte for byte. Single local wall times for full scene replay
 fell from 78.69 to 17.54 seconds for SOLA and 16.87 to 6.65 seconds for
 TIDE. These small frames ran under variable concurrent load. Repeat on
 isolated hardware before projecting production performance.
+
+## Cross-seed stability
+
+Repeat final at 32 × 40 (SOLA) or 32 × 32 (TIDE), gi_denoise false,
+seeds 11, 19 and 31. Compare gi_adaptive true and false at the same cap
+of 16 total paths per pixel. Compute the root mean square difference
+over all three seed pairs, pixels and display RGB channels (0–255).
+
+| Scene | Adaptive RMS | Fixed RMS | Adaptive pixels over target | Fixed pixels over target |
+| --- | ---: | ---: | ---: | ---: |
+| SOLA | 26.47 | 23.20 | 447–457 | 533–558 |
+| TIDE | 24.01 | 20.35 | 358–364 | 466–478 |
+
+Fixed sampling used 16 paths against roughly 8.8 adaptive paths on
+average. It reduced visible variation across seeds while flagging more
+pixels. This is a cap-matched comparison. It cannot establish efficiency
+at equal cost or accuracy against a reference. Prioritize checking early
+stops against independent high-sample references in glass regions.
