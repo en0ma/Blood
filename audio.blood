@@ -1,0 +1,474 @@
+namespace spatial
+
+// Native multi-track PCM audio synthesis, frame-synced mixing, bus ducking,
+// soft-knee limiting, and RIFF WAV I/O (100% Pure Blood).
+
+pub fn audio_version() -> str { "blood-audio/1" }
+
+pub fn audio_max_sample_rate() -> u64 { 96000 }
+pub fn audio_max_duration_sec() -> f64 { 120.0 }
+pub fn audio_max_clips() -> u64 { 64 }
+
+pub struct AudioClip {
+    pub name: str
+    pub kind: str
+    pub start_sec: f64
+    pub duration_sec: f64
+    pub freq_hz: f64
+    pub freq_end_hz: f64
+    pub gain: f64
+    pub pan: f64
+    pub attack_sec: f64
+    pub release_sec: f64
+    pub seed: u64
+    pub bus: str
+    pub pcm_mono: Vec<f64>
+    pub pcm_sample_rate: u64
+}
+
+pub fn AudioClip.default(name: str, kind: str, start_sec: f64, duration_sec: f64) -> AudioClip {
+    AudioClip {
+        name: name.clone()
+        kind: kind.clone()
+        start_sec: start_sec
+        duration_sec: duration_sec
+        freq_hz: 440.0
+        freq_end_hz: 440.0
+        gain: 0.4
+        pan: 0.0
+        attack_sec: 0.02
+        release_sec: 0.05
+        seed: 1
+        bus: "bed"
+        pcm_mono: []
+        pcm_sample_rate: 48000
+    }
+}
+
+pub fn AudioClip.valid(c: AudioClip) -> bool {
+    if !c.start_sec.is_finite() || c.start_sec < 0.0 { return false }
+    if !c.duration_sec.is_finite() || c.duration_sec <= 0.0 || c.duration_sec > audio_max_duration_sec() { return false }
+    if !c.freq_hz.is_finite() || c.freq_hz <= 0.0 || !c.freq_end_hz.is_finite() || c.freq_end_hz <= 0.0 { return false }
+    if !c.gain.is_finite() || c.gain < 0.0 || c.gain > 4.0 { return false }
+    if !c.pan.is_finite() || c.pan < -1.0 || c.pan > 1.0 { return false }
+    if !c.attack_sec.is_finite() || c.attack_sec < 0.0 || !c.release_sec.is_finite() || c.release_sec < 0.0 { return false }
+    if c.kind != "sine" && c.kind != "chord" && c.kind != "noise_lpf" && c.kind != "crackle" && c.kind != "chime" && c.kind != "sweep" && c.kind != "pcm" {
+        return false
+    }
+    true
+}
+
+@derive(Copy)
+pub struct AudioMixSpec {
+    pub sample_rate: u64
+    pub duration_sec: f64
+    pub fps_num: u64
+    pub fps_den: u64
+    pub duck_amount: f64
+    pub limiter_ceiling: f64
+    pub fade_in_sec: f64
+    pub fade_out_sec: f64
+}
+
+pub fn AudioMixSpec.default(duration_sec: f64) -> AudioMixSpec {
+    AudioMixSpec {
+        sample_rate: 48000
+        duration_sec: duration_sec
+        fps_num: 24
+        fps_den: 1
+        duck_amount: 0.45
+        limiter_ceiling: 0.92
+        fade_in_sec: 0.05
+        fade_out_sec: 0.15
+    }
+}
+
+pub fn AudioMixSpec.valid(spec: AudioMixSpec) -> bool {
+    if spec.sample_rate < 8000 || spec.sample_rate > audio_max_sample_rate() { return false }
+    if !spec.duration_sec.is_finite() || spec.duration_sec <= 0.0 || spec.duration_sec > audio_max_duration_sec() { return false }
+    if spec.fps_num == 0 || spec.fps_den == 0 { return false }
+    if !spec.duck_amount.is_finite() || spec.duck_amount < 0.0 || spec.duck_amount > 0.95 { return false }
+    if !spec.limiter_ceiling.is_finite() || spec.limiter_ceiling < 0.1 || spec.limiter_ceiling > 0.999 { return false }
+    if !spec.fade_in_sec.is_finite() || spec.fade_in_sec < 0.0 || !spec.fade_out_sec.is_finite() || spec.fade_out_sec < 0.0 { return false }
+    true
+}
+
+pub struct AudioMixResult {
+    pub sample_rate: u64
+    pub channels: u64
+    pub frame_count: u64
+    pub duration_sec: f64
+    pub peak_abs: f64
+    pub rms: f64
+    pub dbfs_peak: f64
+    pub dbfs_rms: f64
+    pub pcm_s16le: Vec<u8>
+    pub wav_bytes: Vec<u8>
+    pub digest: u64
+}
+
+pub fn audio_frame_to_sec(frame: u64, fps_num: u64, fps_den: u64) -> f64 {
+    if fps_num == 0 || fps_den == 0 { return 0.0 }
+    frame.to_f64() * fps_den.to_f64() / fps_num.to_f64()
+}
+
+fn au_mix(acc: u64, value: u64) -> u64 {
+    (acc ^ value).wrapping_mul(1099511628211u64)
+}
+
+fn au_hash_unit(seed: u64, idx: u64) -> f64 {
+    let z = seed.wrapping_add(idx.wrapping_mul(11400714819323198485u64))
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931u64)
+    z = z ^ (z >> 31)
+    ((z >> 11).to_f64() / 9007199254740992.0) * 2.0 - 1.0
+}
+
+fn au_push_u16le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+fn au_push_u32le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+fn au_push_i16le(mut out: Vec<u8>, sample: f64) {
+    let clamped = sample.max(-1.0).min(1.0)
+    let scaled = (clamped * 32767.0).round().to_i64()
+    let raw = if scaled < 0 { 65536i64 + scaled } else { scaled }
+    let u = raw.to_u64() & 65535
+    out.push((u & 255).to_u8())
+    out.push(((u >> 8) & 255).to_u8())
+}
+
+fn au_read_u16le(bytes: Vec<u8>, at: u64) -> u64 {
+    if at + 1 >= bytes.len() { return 0 }
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256
+}
+
+fn au_read_u32le(bytes: Vec<u8>, at: u64) -> u64 {
+    if at + 3 >= bytes.len() { return 0 }
+    bytes[at].to_u64()
+        + bytes[at + 1].to_u64() * 256
+        + bytes[at + 2].to_u64() * 65536
+        + bytes[at + 3].to_u64() * 16777216
+}
+
+/// Encode stereo interleaved 16-bit PCM bytes into a complete RIFF/WAVE file.
+pub fn audio_encode_wav_bytes(pcm_s16le: Vec<u8>, sample_rate: u64, channels: u64) -> Vec<u8> {
+    let data_bytes = pcm_s16le.len()
+    let riff_size = 36 + data_bytes
+    let out: Vec<u8> = []
+    // "RIFF"
+    out.push(82); out.push(73); out.push(70); out.push(70)
+    au_push_u32le(mut out, riff_size)
+    // "WAVEfmt "
+    out.push(87); out.push(65); out.push(86); out.push(69)
+    out.push(102); out.push(109); out.push(116); out.push(32)
+    au_push_u32le(mut out, 16) // fmt chunk size
+    au_push_u16le(mut out, 1)  // PCM
+    au_push_u16le(mut out, channels)
+    au_push_u32le(mut out, sample_rate)
+    let block_align = channels * 2
+    au_push_u32le(mut out, sample_rate * block_align)
+    au_push_u16le(mut out, block_align)
+    au_push_u16le(mut out, 16)
+    // "data"
+    out.push(100); out.push(97); out.push(116); out.push(97)
+    au_push_u32le(mut out, data_bytes)
+    for i in 0..data_bytes { out.push(pcm_s16le[i]) }
+    out
+}
+
+/// Decode a standard 16-bit PCM RIFF/WAVE buffer into `(sample_rate, mono_samples)`.
+pub fn audio_decode_wav_mono(bytes: Vec<u8>) -> Option<(u64, Vec<f64>)> {
+    if bytes.len() < 44 { return .None }
+    if bytes[0] != 82 || bytes[1] != 73 || bytes[2] != 70 || bytes[3] != 70 { return .None }
+    if bytes[8] != 87 || bytes[9] != 65 || bytes[10] != 86 || bytes[11] != 69 { return .None }
+    let pos: u64 = 12
+    let sr: u64 = 0
+    let ch: u64 = 0
+    let bps: u64 = 0
+    let mono: Vec<f64> = []
+    let got_fmt = false
+    let got_data = false
+    while pos + 8 <= bytes.len() {
+        let id0 = bytes[pos]; let id1 = bytes[pos + 1]; let id2 = bytes[pos + 2]; let id3 = bytes[pos + 3]
+        let sz = au_read_u32le(bytes, pos + 4)
+        let body = pos + 8
+        if body + sz > bytes.len() { break }
+        if id0 == 102 && id1 == 109 && id2 == 116 && id3 == 32 && sz >= 16 {
+            let fmt_tag = au_read_u16le(bytes, body)
+            ch = au_read_u16le(bytes, body + 2)
+            sr = au_read_u32le(bytes, body + 4)
+            bps = au_read_u16le(bytes, body + 14)
+            if fmt_tag != 1 || ch == 0 || ch > 8 || bps != 16 || sr == 0 { return .None }
+            got_fmt = true
+        } else if id0 == 100 && id1 == 97 && id2 == 116 && id3 == 97 {
+            if !got_fmt { return .None }
+            let stride = ch * 2
+            let n_frames = sz / stride
+            for f in 0..n_frames {
+                let sum = 0.0
+                for c in 0..ch {
+                    let u = au_read_u16le(bytes, body + f * stride + c * 2)
+                    let signed = if u >= 32768 { u.to_i64() - 65536i64 } else { u.to_i64() }
+                    sum += signed.to_f64() / 32768.0
+                }
+                mono.push(sum / ch.to_f64())
+            }
+            got_data = true
+            break
+        }
+        pos = body + sz + (sz % 2)
+    }
+    if got_fmt && got_data { .Some((sr, mono)) } else { .None }
+}
+
+fn au_clip_sample(c: AudioClip, local_t: f64, sr: u64, lp_state: f64) -> (f64, f64) {
+    let twopi = 2.0 * std.f64.PI
+    if c.kind == "sine" {
+        return ((twopi * c.freq_hz * local_t).sin(), lp_state)
+    }
+    if c.kind == "sweep" {
+        let frac = (local_t / c.duration_sec).max(0.0).min(1.0)
+        let f_avg = c.freq_hz + 0.5 * (c.freq_end_hz - c.freq_hz) * frac
+        return ((twopi * f_avg * local_t).sin(), lp_state)
+    }
+    if c.kind == "chord" {
+        let f1 = c.freq_hz
+        let f2 = f1 * 1.25992104989 // warm major third
+        let f3 = f1 * 1.49830707688 // fifth
+        let f4 = f1 * 0.5           // warm sub octave
+        let v = 0.35 * (twopi * f1 * local_t).sin()
+            + 0.25 * (twopi * f2 * local_t).sin()
+            + 0.25 * (twopi * f3 * local_t).sin()
+            + 0.20 * (twopi * f4 * local_t).sin()
+        return (v, lp_state)
+    }
+    if c.kind == "chime" {
+        let decay = (-4.5 * local_t / c.duration_sec.max(0.1)).exp()
+        let f = c.freq_hz
+        let v = (0.65 * (twopi * f * local_t).sin()
+            + 0.25 * (twopi * (f * 2.0) * local_t).sin()
+            + 0.15 * (twopi * (f * 3.0) * local_t).sin()) * decay
+        return (v, lp_state)
+    }
+    if c.kind == "noise_lpf" {
+        let idx = (local_t * sr.to_f64()).to_u64()
+        let white = au_hash_unit(c.seed, idx)
+        let cutoff = (twopi * c.freq_hz / sr.to_f64()).max(0.01).min(0.85)
+        let next_lp = lp_state + cutoff * (white - lp_state)
+        return (next_lp, next_lp)
+    }
+    if c.kind == "crackle" {
+        let idx = (local_t * sr.to_f64()).to_u64()
+        let rnd = au_hash_unit(c.seed, idx)
+        let gate = au_hash_unit(c.seed + 7919, idx / 64)
+        let burst = if gate > 0.72 { rnd * (1.0 - (idx % 64).to_f64() / 64.0) } else { rnd * 0.04 }
+        return (burst, lp_state)
+    }
+    if c.kind == "pcm" && c.pcm_mono.len() > 0 {
+        let eff_sr = if c.pcm_sample_rate > 0 { c.pcm_sample_rate } else { sr }
+        let pos = local_t * eff_sr.to_f64()
+        let i0 = pos.floor().to_u64()
+        if i0 >= c.pcm_mono.len() { return (0.0, lp_state) }
+        let i1 = if i0 + 1 < c.pcm_mono.len() { i0 + 1 } else { i0 }
+        let f = pos - i0.to_f64()
+        return (c.pcm_mono[i0] * (1.0 - f) + c.pcm_mono[i1] * f, lp_state)
+    }
+    (0.0, lp_state)
+}
+
+fn au_envelope(local_t: f64, dur: f64, attack: f64, release: f64) -> f64 {
+    if local_t < 0.0 || local_t > dur { return 0.0 }
+    let env = 1.0
+    if attack > 0.0 && local_t < attack {
+        env = env * (local_t / attack).max(0.0).min(1.0)
+    }
+    if release > 0.0 && local_t > dur - release {
+        env = env * ((dur - local_t) / release).max(0.0).min(1.0)
+    }
+    env
+}
+
+/// Render and mix multi-track audio clips into stereo 16-bit PCM + WAV bytes
+/// with hero/VO bus ducking, master fades, and soft-knee peak limiting.
+pub fn audio_render_mix(spec: AudioMixSpec, clips: Vec<AudioClip>) -> Option<AudioMixResult> {
+    if !spec.valid() || clips.len() > audio_max_clips() { return .None }
+    for i in 0..clips.len() {
+        if !clips[i].valid() { return .None }
+    }
+    let total_frames = (spec.duration_sec * spec.sample_rate.to_f64()).max(1.0).round().to_u64()
+    let bed_l: Vec<f64> = []
+    let bed_r: Vec<f64> = []
+    let hero_l: Vec<f64> = []
+    let hero_r: Vec<f64> = []
+    let hero_env: Vec<f64> = []
+    for _ in 0..total_frames {
+        bed_l.push(0.0); bed_r.push(0.0)
+        hero_l.push(0.0); hero_r.push(0.0)
+        hero_env.push(0.0)
+    }
+    let dt = 1.0 / spec.sample_rate.to_f64()
+    for ci in 0..clips.len() {
+        let clip = clips[ci]
+        let s0 = (clip.start_sec * spec.sample_rate.to_f64()).floor().to_u64()
+        let s1 = ((clip.start_sec + clip.duration_sec) * spec.sample_rate.to_f64()).ceil().to_u64()
+        if s0 >= total_frames { continue }
+        if s1 > total_frames { s1 = total_frames }
+        let angle = (clip.pan + 1.0) * 0.25 * std.f64.PI
+        let pan_l = angle.cos()
+        let pan_r = angle.sin()
+        let is_hero = clip.bus == "hero" || clip.bus == "vo"
+        let lp_state = 0.0
+        for s in s0..s1 {
+            let local_t = s.to_f64() * dt - clip.start_sec
+            let env = au_envelope(local_t, clip.duration_sec, clip.attack_sec, clip.release_sec)
+            let gen = au_clip_sample(clip, local_t, spec.sample_rate, lp_state)
+            lp_state = gen.1
+            let val = gen.0 * env * clip.gain
+            if is_hero {
+                hero_l[s] += val * pan_l
+                hero_r[s] += val * pan_r
+                let a = val.abs()
+                if a > hero_env[s] { hero_env[s] = a }
+            } else {
+                bed_l[s] += val * pan_l
+                bed_r[s] += val * pan_r
+            }
+        }
+    }
+    let pcm: Vec<u8> = []
+    let peak = 0.0
+    let sum_sq = 0.0
+    let smooth_duck: f64 = 0.0
+    let digest: u64 = 14695981039346656037u64
+    for s in 0..total_frames {
+        let target_duck = if hero_env[s] > 0.05 { spec.duck_amount * (hero_env[s] * 3.0).min(1.0) } else { 0.0 }
+        smooth_duck = smooth_duck * 0.995 + target_duck * 0.005
+        let bed_gain = (1.0 - smooth_duck).max(0.05)
+        let l = bed_l[s] * bed_gain + hero_l[s]
+        let r = bed_r[s] * bed_gain + hero_r[s]
+        let t = s.to_f64() * dt
+        let master = au_envelope(t, spec.duration_sec, spec.fade_in_sec, spec.fade_out_sec)
+        l = l * master
+        r = r * master
+        // Soft-knee limiter preserving transients without hard clipping.
+        let ceil = spec.limiter_ceiling
+        if l.abs() > ceil {
+            let sign = if l < 0.0 { -1.0 } else { 1.0 }
+            let over = l.abs() - ceil
+            l = sign * (ceil + over / (1.0 + over * 4.0)).min(0.999)
+        }
+        if r.abs() > ceil {
+            let sign = if r < 0.0 { -1.0 } else { 1.0 }
+            let over = r.abs() - ceil
+            r = sign * (ceil + over / (1.0 + over * 4.0)).min(0.999)
+        }
+        if l.abs() > peak { peak = l.abs() }
+        if r.abs() > peak { peak = r.abs() }
+        sum_sq += 0.5 * (l * l + r * r)
+        au_push_i16le(mut pcm, l)
+        au_push_i16le(mut pcm, r)
+        if s % 256 == 0 {
+            digest = au_mix(digest, ((l + 1.0) * 32767.0).round().to_u64())
+        }
+    }
+    let rms = (sum_sq / total_frames.to_f64()).sqrt()
+    let dbfs_peak = if peak > 1.0e-7 { 20.0 * peak.log10() } else { -120.0 }
+    let dbfs_rms = if rms > 1.0e-7 { 20.0 * rms.log10() } else { -120.0 }
+    let wav = audio_encode_wav_bytes(pcm.clone(), spec.sample_rate, 2)
+    .Some(AudioMixResult {
+        sample_rate: spec.sample_rate
+        channels: 2
+        frame_count: total_frames
+        duration_sec: spec.duration_sec
+        peak_abs: peak
+        rms: rms
+        dbfs_peak: dbfs_peak
+        dbfs_rms: dbfs_rms
+        pcm_s16le: pcm
+        wav_bytes: wav
+        digest: digest
+    })
+}
+
+/// Decode JSON `{sample_rate?, duration_sec?, fps_num?, fps_den?, duck_amount?, clips: [...]}`
+/// (clips accept either `start_sec`/`duration_sec` or `start_frame`/`duration_frames`)
+/// and write the mixed WAV directly to disk.
+pub fn audio_render_file(path: str, params: Json) -> Option<AudioMixResult> needs { std.sys.Fs } {
+    let fps_num: u64 = 24
+    let fps_den: u64 = 1
+    let sr: u64 = 48000
+    let dur = 1.0
+    let duck = 0.45
+    if params.clone().field("fps_num") is .Some(v) { if v.as_u64() is .Some(n) { fps_num = n } else { return .None } }
+    if params.clone().field("fps_den") is .Some(v) { if v.as_u64() is .Some(n) { fps_den = n } else { return .None } }
+    if params.clone().field("sample_rate") is .Some(v) { if v.as_u64() is .Some(n) { sr = n } else { return .None } }
+    if params.clone().field("duration_sec") is .Some(v) {
+        if v.as_f64() is .Some(x) { dur = x } else { return .None }
+    } else if params.clone().field("frame_count") is .Some(v) {
+        if v.as_u64() is .Some(fc) { dur = audio_frame_to_sec(fc, fps_num, fps_den) } else { return .None }
+    }
+    if params.clone().field("duck_amount") is .Some(v) { if v.as_f64() is .Some(x) { duck = x } else { return .None } }
+    let spec = AudioMixSpec.default(dur)
+    spec.sample_rate = sr
+    spec.fps_num = fps_num
+    spec.fps_den = fps_den
+    spec.duck_amount = duck
+    let clips: Vec<AudioClip> = []
+    if params.clone().field("clips") is .Some(cv) {
+        if cv.as_array() is .Some(arr) {
+            for i in 0..arr.len() {
+                let item = arr[i].clone()
+                let name = "clip_${i}"
+                let kind = "sine"
+                let bus = "bed"
+                let st = 0.0
+                let cd = dur
+                if item.clone().field("name") is .Some(nv) { if nv.as_text() is .Some(t) { name = t } }
+                if item.clone().field("kind") is .Some(kv) { if kv.as_text() is .Some(t) { kind = t } }
+                if item.clone().field("bus") is .Some(bv) { if bv.as_text() is .Some(t) { bus = t } }
+                if item.clone().field("start_sec") is .Some(sv) {
+                    if sv.as_f64() is .Some(x) { st = x } else { return .None }
+                } else if item.clone().field("start_frame") is .Some(sf) {
+                    if sf.as_u64() is .Some(f) { st = audio_frame_to_sec(f, fps_num, fps_den) } else { return .None }
+                }
+                if item.clone().field("duration_sec") is .Some(dv) {
+                    if dv.as_f64() is .Some(x) { cd = x } else { return .None }
+                } else if item.clone().field("duration_frames") is .Some(df) {
+                    if df.as_u64() is .Some(f) { cd = audio_frame_to_sec(f, fps_num, fps_den) } else { return .None }
+                }
+                let clip = AudioClip.default(name, kind, st, cd)
+                clip.bus = bus
+                if item.clone().field("freq_hz") is .Some(fv) { if fv.as_f64() is .Some(x) { clip.freq_hz = x; clip.freq_end_hz = x } }
+                if item.clone().field("freq_end_hz") is .Some(ev) { if ev.as_f64() is .Some(x) { clip.freq_end_hz = x } }
+                if item.clone().field("gain") is .Some(gv) { if gv.as_f64() is .Some(x) { clip.gain = x } }
+                if item.clone().field("pan") is .Some(pv) { if pv.as_f64() is .Some(x) { clip.pan = x } }
+                if item.clone().field("attack_sec") is .Some(av) { if av.as_f64() is .Some(x) { clip.attack_sec = x } }
+                if item.clone().field("release_sec") is .Some(rv) { if rv.as_f64() is .Some(x) { clip.release_sec = x } }
+                if item.clone().field("seed") is .Some(sv2) { if sv2.as_u64() is .Some(s) { clip.seed = s } }
+                clips.push(move clip)
+            }
+        } else { return .None }
+    }
+    let mixed = audio_render_mix(spec, clips) ?? return .None
+    if path != "" {
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Truncate)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let fd = fd_opt ?? return .None
+        defer std.sys.Fs.close_quiet(move fd)
+        if !gi_write_all_at(fd, 0, mixed.wav_bytes.view_of()) { return .None }
+        let synced = try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?; true } catch { std.sys.IoError { .. } => false }
+        if !synced { return .None }
+    }
+    .Some(mixed)
+}

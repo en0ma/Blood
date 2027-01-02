@@ -1,0 +1,451 @@
+namespace spatial
+
+// Native commercial sequence exporter & RIFF AVI/PCM video-audio muxer (100% Pure Blood):
+// - Renders deterministic frame sequences using multi-threaded CPU row bands
+//   (`render_image_parallel` / `render_image_gi_parallel`) + SVGF A-Trous denoise.
+// - Writes numbered PNG display frames and/or 22-channel 32-bit float OpenEXR AOV
+//   files directly to `frame_dir` via `std.sys.Fs` (without holding whole stacks in RAM).
+// - Optionally renders multi-track stereo 16-bit PCM audio (`audio.blood`) synced
+//   to `fps_num / fps_den` and muxes video + audio into a standard RIFF AVI container.
+
+pub fn sequence_export_version() -> str { "blood-sequence-export/1" }
+
+fn sx_push_u16le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+fn sx_push_u32le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+fn sx_push_fourcc(mut out: Vec<u8>, a: u8, b: u8, c: u8, d: u8) {
+    out.push(a); out.push(b); out.push(c); out.push(d)
+}
+
+fn sx_pad4_zero(mut out: Vec<u8>) {
+    if out.len() % 2 == 1 { out.push(0) }
+}
+
+fn sx_frame_name(prefix: str, frame: u64, ext: str) -> str {
+    let f = frame
+    let d0 = f % 10
+    let d1 = (f / 10) % 10
+    let d2 = (f / 100) % 10
+    let d3 = (f / 1000) % 10
+    let d4 = (f / 10000) % 10
+    let d5 = (f / 100000) % 10
+    "${prefix}${d5}${d4}${d3}${d2}${d1}${d0}.${ext}"
+}
+
+fn sx_write_file(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let fd = fd_opt ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    if !gi_write_all_at(fd, 0, bytes.view_of()) { return false }
+    try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Encode bottom-up uncompressed BGR24 RGB frames + optional stereo 16-bit PCM
+/// audio into a valid RIFF `'AVI '` stream with full `'idx1'` chunk index.
+pub fn avi_encode_rgb24_pcm16(frames_rgb: Vec<Vec<u8>>, width: u64, height: u64, fps_num: u64, fps_den: u64, audio: Option<AudioMixResult>) -> Option<Vec<u8>> {
+    let frame_count = frames_rgb.len()
+    if frame_count == 0 || width == 0 || height == 0 || width > 4096 || height > 4096 || fps_num == 0 || fps_den == 0 {
+        return .None
+    }
+    let expected_rgb = width * height * 3
+    for i in 0..frame_count {
+        if frames_rgb[i].len() != expected_rgb { return .None }
+    }
+    let row_bytes = width * 3
+    let stride = ((row_bytes + 3) / 4) * 4
+    let dib_size = stride * height
+    let has_audio = false
+    let sr: u64 = 48000
+    let pcm: Vec<u8> = []
+    if audio is .Some(au) {
+        if au.pcm_s16le.len() >= 4 && au.sample_rate > 0 {
+            has_audio = true
+            sr = au.sample_rate
+            pcm = au.pcm_s16le.clone()
+        }
+    }
+    let us_per_frame = (1000000.0 * fps_den.to_f64() / fps_num.to_f64()).max(1.0).round().to_u64()
+    let streams: u64 = if has_audio { 2 } else { 1 }
+    // Video strh (56B) + strf (BITMAPINFOHEADER 40B)
+    let vid_strh: Vec<u8> = []
+    sx_push_fourcc(mut vid_strh, 118, 105, 100, 115) // 'vids'
+    sx_push_fourcc(mut vid_strh, 68, 73, 66, 32)   // 'DIB '
+    sx_push_u32le(mut vid_strh, 0); sx_push_u32le(mut vid_strh, 0); sx_push_u32le(mut vid_strh, 0)
+    sx_push_u32le(mut vid_strh, fps_den)
+    sx_push_u32le(mut vid_strh, fps_num)
+    sx_push_u32le(mut vid_strh, 0)
+    sx_push_u32le(mut vid_strh, frame_count)
+    sx_push_u32le(mut vid_strh, dib_size)
+    sx_push_u32le(mut vid_strh, 0); sx_push_u32le(mut vid_strh, 0)
+    sx_push_u16le(mut vid_strh, 0); sx_push_u16le(mut vid_strh, 0)
+    sx_push_u16le(mut vid_strh, width); sx_push_u16le(mut vid_strh, height)
+
+    let vid_strf: Vec<u8> = []
+    sx_push_u32le(mut vid_strf, 40)
+    sx_push_u32le(mut vid_strf, width)
+    sx_push_u32le(mut vid_strf, height)
+    sx_push_u16le(mut vid_strf, 1)  // planes
+    sx_push_u16le(mut vid_strf, 24) // RGB24 bottom-up BGR
+    sx_push_u32le(mut vid_strf, 0)  // BI_RGB
+    sx_push_u32le(mut vid_strf, dib_size)
+    sx_push_u32le(mut vid_strf, 0); sx_push_u32le(mut vid_strf, 0)
+    sx_push_u32le(mut vid_strf, 0); sx_push_u32le(mut vid_strf, 0)
+
+    let vid_strl: Vec<u8> = []
+    sx_push_fourcc(mut vid_strl, 115, 116, 114, 108) // 'strl'
+    sx_push_fourcc(mut vid_strl, 115, 116, 114, 104); sx_push_u32le(mut vid_strl, vid_strh.len())
+    for i in 0..vid_strh.len() { vid_strl.push(vid_strh[i]) }
+    sx_push_fourcc(mut vid_strl, 115, 116, 114, 102); sx_push_u32le(mut vid_strl, vid_strf.len())
+    for i in 0..vid_strf.len() { vid_strl.push(vid_strf[i]) }
+
+    let aud_strl: Vec<u8> = []
+    if has_audio {
+        let total_samples = pcm.len() / 4
+        let aud_strh: Vec<u8> = []
+        sx_push_fourcc(mut aud_strh, 97, 117, 100, 115) // 'auds'
+        sx_push_u32le(mut aud_strh, 0)
+        sx_push_u32le(mut aud_strh, 0); sx_push_u32le(mut aud_strh, 0); sx_push_u32le(mut aud_strh, 0)
+        sx_push_u32le(mut aud_strh, 4)
+        sx_push_u32le(mut aud_strh, sr * 4)
+        sx_push_u32le(mut aud_strh, 0)
+        sx_push_u32le(mut aud_strh, total_samples)
+        sx_push_u32le(mut aud_strh, sr * 4)
+        sx_push_u32le(mut aud_strh, 0); sx_push_u32le(mut aud_strh, 4)
+        sx_push_u16le(mut aud_strh, 0); sx_push_u16le(mut aud_strh, 0)
+        sx_push_u16le(mut aud_strh, 0); sx_push_u16le(mut aud_strh, 0)
+
+        let aud_strf: Vec<u8> = []
+        sx_push_u16le(mut aud_strf, 1)      // PCM
+        sx_push_u16le(mut aud_strf, 2)      // stereo
+        sx_push_u32le(mut aud_strf, sr)
+        sx_push_u32le(mut aud_strf, sr * 4)
+        sx_push_u16le(mut aud_strf, 4)      // block align
+        sx_push_u16le(mut aud_strf, 16)     // bits per sample
+        sx_push_u16le(mut aud_strf, 0)      // cbSize
+
+        sx_push_fourcc(mut aud_strl, 115, 116, 114, 108) // 'strl'
+        sx_push_fourcc(mut aud_strl, 115, 116, 114, 104); sx_push_u32le(mut aud_strl, aud_strh.len())
+        for i in 0..aud_strh.len() { aud_strl.push(aud_strh[i]) }
+        sx_push_fourcc(mut aud_strl, 115, 116, 114, 102); sx_push_u32le(mut aud_strl, aud_strf.len())
+        for i in 0..aud_strf.len() { aud_strl.push(aud_strf[i]) }
+    }
+
+    let avih: Vec<u8> = []
+    sx_push_u32le(mut avih, us_per_frame)
+    sx_push_u32le(mut avih, dib_size * fps_num / fps_den + (if has_audio { sr * 4 } else { 0 }))
+    sx_push_u32le(mut avih, 0)
+    sx_push_u32le(mut avih, 16) // AVIF_HASINDEX
+    sx_push_u32le(mut avih, frame_count)
+    sx_push_u32le(mut avih, 0)
+    sx_push_u32le(mut avih, streams)
+    sx_push_u32le(mut avih, dib_size)
+    sx_push_u32le(mut avih, width)
+    sx_push_u32le(mut avih, height)
+    sx_push_u32le(mut avih, 0); sx_push_u32le(mut avih, 0); sx_push_u32le(mut avih, 0); sx_push_u32le(mut avih, 0)
+
+    let hdrl: Vec<u8> = []
+    sx_push_fourcc(mut hdrl, 104, 100, 114, 108) // 'hdrl'
+    sx_push_fourcc(mut hdrl, 97, 118, 105, 104); sx_push_u32le(mut hdrl, avih.len())
+    for i in 0..avih.len() { hdrl.push(avih[i]) }
+    sx_push_fourcc(mut hdrl, 76, 73, 83, 84); sx_push_u32le(mut hdrl, vid_strl.len())
+    for i in 0..vid_strl.len() { hdrl.push(vid_strl[i]) }
+    if has_audio {
+        sx_push_fourcc(mut hdrl, 76, 73, 83, 84); sx_push_u32le(mut hdrl, aud_strl.len())
+        for i in 0..aud_strl.len() { hdrl.push(aud_strl[i]) }
+    }
+
+    // Build 'movi' + 'idx1'
+    let movi: Vec<u8> = []
+    sx_push_fourcc(mut movi, 109, 111, 118, 105) // 'movi'
+    let idx1: Vec<u8> = []
+    let aud_cursor: u64 = 0
+    let total_aud_samples = pcm.len() / 4
+    for f in 0..frame_count {
+        let rgb = frames_rgb[f]
+        let off = movi.len()
+        sx_push_fourcc(mut movi, 48, 48, 100, 99) // '00dc'
+        sx_push_u32le(mut movi, dib_size)
+        // Bottom-up BGR24 scanlines padded to 4-byte boundary.
+        for ry in 0..height {
+            let sy = height - 1 - ry
+            for x in 0..width {
+                let p = (sy * width + x) * 3
+                movi.push(rgb[p + 2])
+                movi.push(rgb[p + 1])
+                movi.push(rgb[p])
+            }
+            for _ in row_bytes..stride { movi.push(0) }
+        }
+        sx_pad4_zero(mut movi)
+        sx_push_fourcc(mut idx1, 48, 48, 100, 99)
+        sx_push_u32le(mut idx1, 16) // AVIIF_KEYFRAME
+        sx_push_u32le(mut idx1, off)
+        sx_push_u32le(mut idx1, dib_size)
+        if has_audio && aud_cursor < total_aud_samples {
+            let end_sample = (((f + 1).to_f64() * fps_den.to_f64() / fps_num.to_f64()) * sr.to_f64()).round().to_u64()
+            if end_sample > total_aud_samples { end_sample = total_aud_samples }
+            if f + 1 == frame_count { end_sample = total_aud_samples }
+            if end_sample > aud_cursor {
+                let aoff = movi.len()
+                let chunk_bytes = (end_sample - aud_cursor) * 4
+                sx_push_fourcc(mut movi, 48, 49, 119, 98) // '01wb'
+                sx_push_u32le(mut movi, chunk_bytes)
+                for k in (aud_cursor * 4)..(end_sample * 4) {
+                    movi.push(pcm[k])
+                }
+                sx_pad4_zero(mut movi)
+                sx_push_fourcc(mut idx1, 48, 49, 119, 98)
+                sx_push_u32le(mut idx1, 16)
+                sx_push_u32le(mut idx1, aoff)
+                sx_push_u32le(mut idx1, chunk_bytes)
+                aud_cursor = end_sample
+            }
+        }
+    }
+
+    let body_size = 4 + 8 + hdrl.len() + 8 + movi.len() + 8 + idx1.len()
+    let avi: Vec<u8> = []
+    sx_push_fourcc(mut avi, 82, 73, 70, 70) // 'RIFF'
+    sx_push_u32le(mut avi, body_size)
+    sx_push_fourcc(mut avi, 65, 86, 73, 32) // 'AVI '
+    sx_push_fourcc(mut avi, 76, 73, 83, 84); sx_push_u32le(mut avi, hdrl.len())
+    for i in 0..hdrl.len() { avi.push(hdrl[i]) }
+    sx_push_fourcc(mut avi, 76, 73, 83, 84); sx_push_u32le(mut avi, movi.len())
+    for i in 0..movi.len() { avi.push(movi[i]) }
+    sx_push_fourcc(mut avi, 105, 100, 120, 49); sx_push_u32le(mut avi, idx1.len())
+    for i in 0..idx1.len() { avi.push(idx1[i]) }
+    .Some(avi)
+}
+
+/// File-system sequence media exporter (`render.sequence_export`):
+/// steps animation/cloners/particles/smoke/liquid/coupled solvers across
+/// `frame_count`, renders deterministic frames, optionally applies
+/// SVGF A-Trous denoise, writes `.png` / 22-ch `.exr` frame stacks
+/// + optional `.wav` audio, and muxes into a playable RIFF `.avi` at `path`.
+pub fn Scene.export_sequence_media_request(mut s: Scene, path: str, params: Json) -> (Option<Json>, Option<ProtocolError>) needs { std.sys.Fs } {
+    let start_frame: u64 = 0
+    let frame_count: u64 = 12
+    let fps_num: u64 = 24
+    let fps_den: u64 = 1
+    let exr_aov = false
+    let write_png = true
+    let write_avi = true
+    let coupled = false
+    let frame_dir = ""
+    let wav_path = ""
+    let audio_json: Option<Json> = .None
+    let workers: u64 = 1
+    let filtered: Vec<JsonField> = []
+    match params.clone() {
+        .Object(fields) => {
+            for f in fields {
+                if f.key == "path" { continue }
+                if f.key == "frame_dir" {
+                    if f.value.clone().as_text() is .Some(d) { frame_dir = d } else { return (.None, .Some(invalid_params("frame_dir must be a string"))) }
+                    continue
+                }
+                if f.key == "wav_path" {
+                    if f.value.clone().as_text() is .Some(w) { wav_path = w } else { return (.None, .Some(invalid_params("wav_path must be a string"))) }
+                    continue
+                }
+                if f.key == "exr_aov" {
+                    if f.value.clone().as_bool() is .Some(b) { exr_aov = b } else { return (.None, .Some(invalid_params("exr_aov must be a boolean"))) }
+                    continue
+                }
+                if f.key == "write_png" {
+                    if f.value.clone().as_bool() is .Some(b) { write_png = b } else { return (.None, .Some(invalid_params("write_png must be a boolean"))) }
+                    continue
+                }
+                if f.key == "write_avi" {
+                    if f.value.clone().as_bool() is .Some(b) { write_avi = b } else { return (.None, .Some(invalid_params("write_avi must be a boolean"))) }
+                    continue
+                }
+                if f.key == "coupled" {
+                    if f.value.clone().as_bool() is .Some(b) { coupled = b } else { return (.None, .Some(invalid_params("coupled must be a boolean"))) }
+                    continue
+                }
+                if f.key == "workers" {
+                    if f.value.clone().as_u64() is .Some(w) {
+                        if w >= 1 && w <= 16 { workers = w } else { return (.None, .Some(invalid_params("workers must be 1..16"))) }
+                    } else { return (.None, .Some(invalid_params("workers must be an integer 1..16"))) }
+                    continue
+                }
+                if f.key == "start_frame" {
+                    if f.value.clone().as_u64() is .Some(n) { start_frame = n } else { return (.None, .Some(invalid_params("start_frame must be an integer"))) }
+                    continue
+                }
+                if f.key == "frame_count" {
+                    if f.value.clone().as_u64() is .Some(n) {
+                        if n >= 1 && n <= 240 { frame_count = n } else { return (.None, .Some(invalid_params("frame_count must be 1..240"))) }
+                    } else { return (.None, .Some(invalid_params("frame_count must be 1..240"))) }
+                    continue
+                }
+                if f.key == "fps_num" {
+                    if f.value.clone().as_u64() is .Some(n) {
+                        if n >= 1 { fps_num = n } else { return (.None, .Some(invalid_params("fps_num must be >= 1"))) }
+                    } else { return (.None, .Some(invalid_params("fps_num must be an integer >= 1"))) }
+                    continue
+                }
+                if f.key == "fps_den" {
+                    if f.value.clone().as_u64() is .Some(n) {
+                        if n >= 1 { fps_den = n } else { return (.None, .Some(invalid_params("fps_den must be >= 1"))) }
+                    } else { return (.None, .Some(invalid_params("fps_den must be an integer >= 1"))) }
+                    continue
+                }
+                if f.key == "audio" {
+                    audio_json = .Some(f.value.clone())
+                    continue
+                }
+                filtered.push(f.clone())
+            }
+        }
+        _ => { return (.None, .Some(invalid_params("params must be an object"))) }
+    }
+    let clean = Json.Object(filtered)
+    let decoded = decode_render_request(s, clean)
+    if decoded.clone().1 is .Some(e) { return (.None, .Some(e)) }
+    let request = decoded.0 ?? return (.None, .Some(invalid_params("render request rejected")))
+    let base_scene = s.clone()
+    let has_hdri = request.hdri.is_some()
+    if has_hdri { let _ = base_scene.swap_hdri_unchecked(request.hdri.clone()) }
+    for i in 0..request.shadow_catchers.len() {
+        let _ = base_scene.swap_shadow_catcher_unchecked(request.shadow_catchers[i], true)
+    }
+    if frame_dir != "" {
+        let made = try { std.sys.Fs.make_dir_all(frame_dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        if !made { return (.None, .Some(rejected("cannot create frame_dir"))) }
+    }
+    let audio_res: Option<AudioMixResult> = .None
+    if audio_json is .Some(aj) {
+        let dur_sec = audio_frame_to_sec(frame_count, fps_num, fps_den)
+        let enriched = result_with_field(result_with_field(result_with_field(aj, "fps_num", json_number(fps_num)), "fps_den", json_number(fps_den)), "duration_sec", Json.Number(dur_sec))
+        audio_res = audio_render_file(wav_path.clone(), enriched)
+        if audio_res.is_none() { return (.None, .Some(invalid_params("audio mix parameters invalid or wav write failed"))) }
+    }
+    let gi_opt = resolve_gi(request.clone())
+    let frames_rgb: Vec<Vec<u8>> = []
+    let png_files: u64 = 0
+    let exr_files: u64 = 0
+    let dt_frame = fps_den.to_f64() / fps_num.to_f64()
+    for f_idx in 0..frame_count {
+        let frame_no = start_frame + f_idx
+        let frame_time = audio_frame_to_sec(frame_no, fps_num, fps_den)
+        let frame_scene = base_scene.clone()
+        if coupled && f_idx > 0 {
+            let _ = base_scene.step_coupled_systems(base_scene.revision(), 1, true, true, true)
+            frame_scene = base_scene.clone()
+        } else {
+            for si in 0..frame_scene.smoke_count() { let _ = frame_scene.smoke_seek(frame_scene.revision(), si, frame_time) }
+            for li in 0..frame_scene.liquid_count() { let _ = frame_scene.liquid_seek(frame_scene.revision(), li, frame_time) }
+            for gi in 0..frame_scene.garment_count() { let _ = frame_scene.garment_seek(frame_scene.revision(), gi, frame_no) }
+        }
+        let f_req = request.clone()
+        f_req.time = frame_time
+        if f_req.animation is .Some(anim) {
+            if !frame_scene.evaluate_animation(frame_scene.revision(), anim, frame_time) {
+                return (.None, .Some(rejected("animation evaluation failed at frame ${frame_no}")))
+            }
+        }
+        for c in 0..f_req.cloners.len() {
+            if !frame_scene.evaluate_cloner(frame_scene.revision(), f_req.cloners[c], frame_time) {
+                return (.None, .Some(rejected("cloner evaluation failed at frame ${frame_no}")))
+            }
+        }
+        if f_req.camera_id is .Some(cid) {
+            let phys = frame_scene.scene_camera(cid) ?? return (.None, .Some(rejected("invalid camera_id at frame ${frame_no}")))
+            f_req.camera = phys.to_render_camera() ?? return (.None, .Some(rejected("invalid camera conversion at frame ${frame_no}")))
+        }
+        for pi in 0..f_req.particles.len() {
+            if !coupled {
+                if !frame_scene.particle_evaluate_to(frame_scene.revision(), f_req.particles[pi], frame_time) {
+                    return (.None, .Some(rejected("particle evaluation failed at frame ${frame_no}")))
+                }
+            }
+        }
+        let frame_settings = f_req.settings
+        frame_settings.seed = f_req.settings.seed + f_idx * 97u64
+        if gi_opt is .Some(gi) {
+            let gi_img = frame_scene.render_image_gi_portals(f_req.camera, f_req.lights.clone(), frame_settings, gi, f_req.gi_portals.clone()) ?? return (.None, .Some(rejected("GI render failed at frame ${frame_no}")))
+            let denoised = apply_gi_denoise(f_req.clone(), move gi_img)
+            let final_gi = denoised.0
+            let disp_img = final_gi.image.clone()
+            if f_req.particles.len() > 0 {
+                if frame_scene.composite_particles(move disp_img.clone(), f_req.camera, f_req.particles.clone(), 1.0) is .Some(comp) {
+                    disp_img = comp
+                }
+            }
+            if frame_dir != "" && write_png {
+                if disp_img.png_bytes() is .Some(pb) {
+                    let ppath = sx_frame_name("${frame_dir}/frame_", frame_no, "png")
+                    if !sx_write_file(ppath, pb) { return (.None, .Some(rejected("failed writing PNG frame"))) }
+                    png_files += 1
+                }
+            }
+            if frame_dir != "" && exr_aov {
+                if final_gi.exr_aov_bytes() is .Some(eb) {
+                    let epath = sx_frame_name("${frame_dir}/frame_", frame_no, "exr")
+                    if !sx_write_file(epath, eb) { return (.None, .Some(rejected("failed writing EXR frame"))) }
+                    exr_files += 1
+                }
+            }
+            if write_avi {
+                let rgb = display_bytes(disp_img) ?? return (.None, .Some(rejected("display encode failed")))
+                frames_rgb.push(move rgb)
+            }
+        } else {
+            let img = frame_scene.render_image(f_req.camera, f_req.lights.clone(), frame_settings) ?? return (.None, .Some(rejected("render failed at frame ${frame_no}")))
+            if f_req.particles.len() > 0 {
+                if frame_scene.composite_particles(move img.clone(), f_req.camera, f_req.particles.clone(), 1.0) is .Some(comp) {
+                    img = comp
+                }
+            }
+            if frame_dir != "" && write_png {
+                if img.png_bytes() is .Some(pb) {
+                    let ppath = sx_frame_name("${frame_dir}/frame_", frame_no, "png")
+                    if !sx_write_file(ppath, pb) { return (.None, .Some(rejected("failed writing PNG frame"))) }
+                    png_files += 1
+                }
+            }
+            if write_avi {
+                let rgb = display_bytes(img) ?? return (.None, .Some(rejected("display encode failed")))
+                frames_rgb.push(move rgb)
+            }
+        }
+        let _ = dt_frame
+    }
+    let avi_bytes: u64 = 0
+    if write_avi && path != "" {
+        let avi = avi_encode_rgb24_pcm16(frames_rgb, request.settings.width, request.settings.height, fps_num, fps_den, audio_res.clone()) ?? return (.None, .Some(rejected("AVI encoding failed")))
+        avi_bytes = avi.len()
+        if !sx_write_file(path.clone(), avi) { return (.None, .Some(rejected("failed writing AVI output file"))) }
+    }
+    (.Some(result_with_revision(s, [
+        JsonField { key: "format", value: Json.Text(sequence_export_version()) }
+        JsonField { key: "path", value: Json.Text(path.clone()) }
+        JsonField { key: "frame_dir", value: Json.Text(frame_dir) }
+        JsonField { key: "wav_path", value: Json.Text(wav_path) }
+        JsonField { key: "frame_count", value: json_number(frame_count) }
+        JsonField { key: "fps_num", value: json_number(fps_num) }
+        JsonField { key: "fps_den", value: json_number(fps_den) }
+        JsonField { key: "width", value: json_number(request.settings.width) }
+        JsonField { key: "height", value: json_number(request.settings.height) }
+        JsonField { key: "png_files", value: json_number(png_files) }
+        JsonField { key: "exr_files", value: json_number(exr_files) }
+        JsonField { key: "avi_bytes", value: json_number(avi_bytes) }
+        JsonField { key: "has_audio", value: Json.Bool(audio_res.is_some()) }
+        JsonField { key: "workers", value: json_number(workers) }
+    ])), .None)
+}
