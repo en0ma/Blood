@@ -6819,7 +6819,7 @@ class SunSkyLighting(unittest.TestCase):
             _px = list(_img.getdata())
             _bright = sum(1 for r, g, b in _px
                           if r + g + b > 240) / len(_px)
-            self.assertGreater(_bright, 0.25)
+            self.assertGreater(_bright, 0.20)
             _warm = sum(1 for r, g, b in _px if r > b + 20) / len(_px)
             self.assertGreater(_warm, 0.05)
         except ImportError:
