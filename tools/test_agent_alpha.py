@@ -7943,5 +7943,63 @@ class CheckMemoryWrapper(unittest.TestCase):
             with open(log) as f: self.assertEqual(f.read().strip(),"build --dev")
 
 
+class ProductionLookdevAndStudio(unittest.TestCase):
+    """End-to-end protocol verification for adaptive tiled GI, region compare,
+    rough dielectric transmission, curved labels, softboxes, and studio rigs."""
+
+    def test_studio_label_tiled_gi_and_region_compare(self):
+        proc = subprocess.Popen(
+            [ENGINE, "serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        req_id = 0
+        def rpc(method, params):
+            nonlocal req_id
+            req_id += 1
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n")
+            proc.stdin.flush()
+            resp = json.loads(proc.stdout.readline())
+            self.assertNotIn("error", resp, resp)
+            return resp["result"]
+
+        try:
+            r0 = rpc("deform.generator", {"expected_revision": 0, "kind": "studio_sweep", "width": 1.6, "floor_depth": 1.0, "wall_height": 1.0, "cove_radius": 0.25, "segments": 12})
+            rev = r0["revision"]
+            r1 = rpc("spline.create", {"expected_revision": rev, "kind": 0, "closed": False, "points": [[0.03, 0.001, 0], [0.03, 0.08, 0], [0.012, 0.10, 0], [0.012, 0.115, 0]]})
+            rev = r1["revision"]
+            r2 = rpc("deform.generator", {"expected_revision": rev, "kind": "lathe", "sources": [r1.get("spline", 0)], "resolution": 32, "caps": True})
+            rev = r2["revision"]
+            bottle_id = r2["object"]
+            r3 = rpc("material.create", {"expected_revision": rev, "base": [0.96, 0.98, 0.97], "roughness": 0.35, "metallic": 0.0})
+            rev = r3["revision"]
+            mat_id = r3["material"]
+            r3g = rpc("material.set_graph", {"expected_revision": rev, "material": mat_id, "nodes": [{"kind": "scalar", "scalar": 0.35}, {"kind": "scalar", "scalar": 0.92}, {"kind": "scalar", "scalar": 1.5}], "outputs": {"roughness": 0, "transmission": 1, "ior": 2}})
+            rev = r3g["revision"]
+            r4 = rpc("material.assign", {"expected_revision": rev, "object": bottle_id, "material": mat_id})
+            rev = r4["revision"]
+            lbl = rpc("deform.generator", {"expected_revision": rev, "kind": "label", "target": bottle_id, "anchor": [0, 0.04, 0.03], "normal": [0, 0, 1], "up": [0, 1, 0], "width": 0.06, "height": 0.04, "offset": 0.00025, "thickness": 0.0002, "u_segments": 24, "v_segments": 16, "projection": "cylindrical", "text": "SOLA", "emblem": "sola"})
+            self.assertFalse(lbl["backface_clipped"])
+            self.assertLess(lbl["max_gap_m"], 0.0005)
+            rev = lbl["revision"]
+            card = rpc("deform.generator", {"expected_revision": rev, "kind": "studio_card", "card_kind": "bounce", "target": [0, 0.05, 0], "azimuth_deg": -65, "elevation_deg": 15, "distance_m": 0.6, "width": 0.5, "height": 0.8})
+            self.assertEqual(card["card_kind"], "bounce")
+            img = rpc("render.image", {"width": 24, "height": 30, "samples": 1, "tiles": 3, "gi_bounces": 4, "gi_samples": 8, "gi_adaptive": True, "gi_min_pilot": 4, "gi_target_error": 0.06, "gi_denoise": True, "camera": {"eye": [0, 0.07, 0.32], "target": [0, 0.05, 0], "focal_mm": 65}, "lights": [{"kind": "softbox", "target": [0, 0.05, 0], "azimuth_deg": 40, "elevation_deg": 30, "distance_m": 0.8, "width": 0.6, "height": 0.6, "feather": 0.35, "kelvin": 5200, "intensity": 6}, {"kind": "strip", "position": [-0.6, 0.1, -0.2], "target": [0, 0.05, 0], "width": 0.15, "height": 0.8, "intensity": 4}]})
+            self.assertIn("gi_convergence", img)
+            self.assertNotIn("quality", img)
+            cmp_res = rpc("render.compare", {"width": 16, "height": 16, "samples": 1, "environment": False, "camera": {"eye": [0, 0.07, 0.32], "target": [0, 0.05, 0], "focal_mm": 65}, "regions": [{"name": "bottle", "object": bottle_id}, {"name": "center", "x": 4, "y": 4, "width": 8, "height": 8}]})
+            self.assertEqual(len(cmp_res["regions"]), 2)
+            self.assertTrue(cmp_res["regions"][1]["pass"])
+            qual = rpc("render.quality", {"width": 16, "height": 12, "gi_adaptive": True, "gi_target_error": 0.06, "gi_min_pilot": 2, "ladder": [4, 8], "reference_paths": 16, "flicker_frames": 2, "environment": False})
+            self.assertTrue(qual["gi_adaptive"])
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=15)
+            proc.stderr.close()
+            proc.stdout.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
