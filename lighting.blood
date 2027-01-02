@@ -869,26 +869,51 @@ struct OpticalMedium {
     reference:f64
 }
 
-fn optical_exterior(media:Vec<OpticalMedium>, object:u64) -> f64 {
-    let count = media.len()
-    if count > 0 && media[count-1].object == object { count -= 1 }
-    if count == 0 { 1.0 } else { media[count-1].ior }
+// A single volume needs no heap-backed push/pop. Store parents only
+// when we actually enter an inclusion, in both direct and GI paths.
+struct OpticalStack {
+    active: Option<OpticalMedium>
+    parents: Vec<OpticalMedium>
 }
 
-fn optical_cross(mut media:Vec<OpticalMedium>, object:u64, t:Transmission, reference:f64, entering:bool) {
-    if entering {
-        media.push(OpticalMedium { object:object,ior:t.ior,tint:t.tint,reference:reference })
-    } else if media.len() > 0 && media[media.len()-1].object == object {
-        let _removed = try { media.pop()? } catch { std.NotFound { .. } => return }
+fn optical_exterior(media:OpticalStack, object:u64) -> f64 {
+    if media.active is .Some(top) {
+        if top.object != object { return top.ior }
+        if media.parents.len() > 0 { return media.parents[media.parents.len()-1].ior }
     }
+    1.0
+}
+
+fn optical_leave(mut media:OpticalStack) {
+    media.active = .None
+    if media.parents.len() > 0 {
+        let parent = try { media.parents.pop()? } catch { std.NotFound { .. } => return }
+        media.active = .Some(parent)
+    }
+}
+
+fn optical_cross(mut media:OpticalStack, object:u64, t:Transmission, reference:f64, entering:bool) {
+    if entering {
+        if media.active is .Some(parent) { media.parents.push(parent) }
+        media.active = .Some(OpticalMedium { object:object,ior:t.ior,tint:t.tint,reference:reference })
+    } else if media.active is .Some(top) {
+        if top.object == object { optical_leave(mut media) }
+    }
+}
+
+fn optical_sheet_filter(media:OpticalStack, throughput:Vec3) -> Vec3 {
+    let result = throughput
+    for layer in media.parents { result = multiply(result,layer.tint) }
+    if media.active is .Some(top) { result = multiply(result,top.tint) }
+    result
 }
 
 // Distinguish a nested hit from an open sheet by looking for a
 // boundary farther along the ray in the enclosing object's BLAS.
-fn optical_segment(mut media:Vec<OpticalMedium>, tree:Option<SceneAcceleration>, ray:Ray, entry:Vec3, h:SceneHit) -> Vec3 {
+fn Scene.optical_segment(s:Scene, mut media:OpticalStack, tree:Option<SceneAcceleration>, ray:Ray, entry:Vec3, h:SceneHit) -> Vec3 {
     let filter = Vec3 { x:1.0,y:1.0,z:1.0 }
-    while media.len() > 0 {
-        let top = media[media.len()-1]
+    while media.active.is_some() {
+        let top = media.active ?? break
         let enclosed = h.object == top.object
         if !enclosed {
             if tree is .Some(a) {
@@ -904,29 +929,41 @@ fn optical_segment(mut media:Vec<OpticalMedium>, tree:Option<SceneAcceleration>,
                     let p = a.placements[lo]
                     enclosed = a.accelerations[p.acceleration].trace_with_inverse(p.inverse,ray,h.hit.t,std.f64.MAX).is_some()
                 }
+            } else {
+                // Reference traversal has no placement hierarchy.
+                for face in 0..s.evaluated_face_count(top.object) {
+                    if s.world_triangle(top.object,face) is .Some(tri) {
+                        if tri.intersect(ray) is .Some(hit) {
+                            if hit.t > h.hit.t && s.alpha_visible(top.object,face,hit.u,hit.v) {
+                                enclosed = true
+                                break
+                            }
+                        }
+                    }
+                }
             }
         }
         if enclosed { return multiply(filter,dielectric_segment(top.tint,top.reference,entry,h.hit.point)) }
         filter = multiply(filter,top.tint)
-        let _removed = try { media.pop()? } catch { std.NotFound { .. } => break }
+        optical_leave(mut media)
     }
     filter
 }
 
-fn Scene.optical_sample_render(s: Scene, tables:Vec<Vec<Vec3>>, initial:Option<OpticalMedium>, start:Vec3, tree: Option<SceneAcceleration>, ray: Ray, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64, background: Vec3) -> Vec3 {
+fn Scene.optical_sample_render(s: Scene, reflect_entry:bool, tables:Vec<Vec<Vec3>>, initial:Option<OpticalMedium>, start:Vec3, tree: Option<SceneAcceleration>, ray: Ray, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64, background: Vec3) -> Vec3 {
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     let path = ray
     let throughput = Vec3 { x:1.0, y:1.0, z:1.0 }
     let result = zero
     let entry = start
-    let media:Vec<OpticalMedium> = []
-    if initial is .Some(first) { media.push(first) }
+    let media = OpticalStack { active:initial,parents:[] }
+    let split = reflect_entry
     for depth in 0..16 {
         let hit = s.trace_ray_tree(tree, path, 0.000001, std.f64.MAX)
         if hit is .Some(boundary) {
-            if media.len() > 0 { throughput = multiply(throughput,optical_segment(mut media,tree,path,entry,boundary)) }
+            if media.active.is_some() { throughput = multiply(throughput,s.optical_segment(mut media,tree,path,entry,boundary)) }
         } else {
-            for layer in media { throughput = multiply(throughput,layer.tint) }
+            throughput = optical_sheet_filter(media,throughput)
         }
         if hit.is_none() {
             let incoming = background
@@ -970,6 +1007,17 @@ fn Scene.optical_sample_render(s: Scene, tables:Vec<Vec<Vec3>>, initial:Option<O
                 next = .Some(dir)
                 weight = throughput.scale(1.0-scatter.reflectance)
                 if path.direction.dot(geometric) <= 0.0 {
+                    // A grazing fill surface can send nearly all incident
+                    // light back into the room. Follow one exterior reflection
+                    // after the primary wall. Its child cannot split again.
+                    if split && media.active.is_none() && scatter.reflectance > 0.0 {
+                        split = false
+                        let d = scatter.reflected
+                        let point = h.hit.point
+                        let reflected = Ray { origin:point.add(d.scale(render_shadow_bias(point))),direction:d }
+                        let incoming = s.optical_sample_render(false,tables,.None,point,tree,reflected,lights,strata,sky,env_enabled,env_samples,background)
+                        result = result.add(multiply(throughput,incoming).scale(scatter.reflectance))
+                    }
                     opaque = (1.0-scatter.reflectance)*(1.0-t.amount)
                     weight = weight.scale(t.amount)
                 }
@@ -1017,7 +1065,7 @@ fn Scene.glossy_radiance_render(s: Scene, tables:Vec<Vec<Vec3>>, tree: Option<Sc
     for i in 0..8 {
         if glossy_direction(incident, normal, m.roughness, i, 8) is .Some(dir) {
             if geometric.dot(dir) > 0.0 {
-                sum = sum.add(s.optical_sample_render(tables,.None,p,tree, Ray { origin: p.add(geometric.scale(bias)), direction: dir }, lights, strata, sky, env_enabled, env_samples, background))
+                sum = sum.add(s.optical_sample_render(false,tables,.None,p,tree, Ray { origin: p.add(geometric.scale(bias)), direction: dir }, lights, strata, sky, env_enabled, env_samples, background))
             }
         }
     }
@@ -1035,7 +1083,7 @@ fn Scene.transmitted_radiance_render(s: Scene, tables:Vec<Vec<Vec3>>, tree: Opti
         if s.trace_ray_tree(tree, Ray { origin: origin, direction: dir }, 0.000001, std.f64.MAX) is .Some(h) {
             if h.object != object {
                 let medium = OpticalMedium { object:object,ior:t.ior,tint:t.tint,reference:reference }
-                let incoming = s.optical_sample_render(tables,.Some(medium),entry,tree,Ray { origin:origin,direction:dir },lights,strata,sky,env_enabled,env_samples,background)
+                let incoming = s.optical_sample_render(bounce == 0,tables,.Some(medium),entry,tree,Ray { origin:origin,direction:dir },lights,strata,sky,env_enabled,env_samples,background)
                 return result.add(multiply(throughput,incoming))
             }
             throughput = multiply(throughput, dielectric_segment(t.tint, reference, entry, h.hit.point))
@@ -1046,11 +1094,11 @@ fn Scene.transmitted_radiance_render(s: Scene, tables:Vec<Vec<Vec3>>, tree: Opti
                 if dielectric_scatter(dir, refract_n, 1.0, t.ior) is .Some(scatter) {
                     let hit_bias = render_shadow_bias(h.hit.point)
                     if scatter.refracted is .Some(exit) {
-                        let incoming = s.optical_sample_render(tables,.None,p,tree, Ray { origin: h.hit.point.add(exit.scale(hit_bias)), direction: exit }, lights, strata, sky, env_enabled, env_samples, background)
+                        let incoming = s.optical_sample_render(bounce == 0,tables,.None,p,tree, Ray { origin: h.hit.point.add(exit.scale(hit_bias)), direction: exit }, lights, strata, sky, env_enabled, env_samples, background)
                         result = result.add(multiply(throughput, incoming).scale(1.0 - scatter.reflectance))
                     }
                     throughput = throughput.scale(scatter.reflectance)
-                    if scatter.reflectance <= 0.000001 { return result }
+                    if throughput.x.max(throughput.y).max(throughput.z) <= 0.000001 { return result }
                     dir = scatter.reflected
                     origin = h.hit.point.add(dir.scale(hit_bias))
                     continue
@@ -1059,7 +1107,7 @@ fn Scene.transmitted_radiance_render(s: Scene, tables:Vec<Vec<Vec3>>, tree: Opti
             return result
         }
         let eff = if bounce == 0 { multiply(throughput, t.tint) } else { throughput }
-        return result.add(multiply(eff, s.optical_sample_render(tables,.None,p,tree, Ray { origin: origin, direction: dir }, lights, strata, sky, env_enabled, env_samples, background)))
+        return result.add(multiply(eff, s.optical_sample_render(false,tables,.None,p,tree, Ray { origin: origin, direction: dir }, lights, strata, sky, env_enabled, env_samples, background)))
     }
     result
 }
