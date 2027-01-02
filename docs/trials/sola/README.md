@@ -331,3 +331,15 @@ For a GI smoke test, set width and height to 32, samples to 1,
 gi_samples and gi_bounces to 2 in the last cap request. Grid 1 traced
 1,574 rays. Grid 4 traced 8,996 rays and yielded identical PNG bytes on
 two runs. This verifies deterministic budget control, not GI convergence.
+
+### Full bottle check
+
+| Automatic | Grid 4 |
+| --- | --- |
+| ![Automatic light sampling](proof.png) | ![Fine light sampling](grid4.png) |
+
+Substitute [grid4.jsonl](grid4.jsonl) for proof.jsonl in the larger
+replay above. The requests differ only by area_grid. The cap stripe is
+less grainy. The shoulder breaks, vertical steps and dark liquid edge
+persist. The new frame took 226 seconds during concurrent tests. Use
+the paired preview timings above for the controlled speed comparison.
