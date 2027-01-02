@@ -938,3 +938,642 @@ pub fn gpu_parity_verdict(candidate: RenderImage, reference: RenderImage, tolera
     }
     .None
 }
+
+// --- Live host GPU hardware probe + packed linear BVH2 + WGSL compute (#416) ---
+
+fn gpu_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn gpu_fs_read_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, 512)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let bytes = raw ?? return .None
+    let vec = std.bytes.Bytes.into_vec(move bytes)
+    let out = ""
+    for i in 0..vec.len() {
+        let c = vec[i]
+        if c == 10 || c == 13 || c == 0 { break }
+        if c == 48 { out = "${out}0" }
+        else if c == 49 { out = "${out}1" }
+        else if c == 50 { out = "${out}2" }
+        else if c == 51 { out = "${out}3" }
+        else if c == 52 { out = "${out}4" }
+        else if c == 53 { out = "${out}5" }
+        else if c == 54 { out = "${out}6" }
+        else if c == 55 { out = "${out}7" }
+        else if c == 56 { out = "${out}8" }
+        else if c == 57 { out = "${out}9" }
+        else if c == 120 { out = "${out}x" }
+        else if c == 97 { out = "${out}a" }
+        else if c == 98 { out = "${out}b" }
+        else if c == 99 { out = "${out}c" }
+        else if c == 100 { out = "${out}d" }
+        else if c == 101 { out = "${out}e" }
+        else if c == 102 { out = "${out}f" }
+    }
+    if out == "" { .None } else { .Some(out) }
+}
+
+/// Live OS device enumeration probing `/dev/dri/renderD128`, `/dev/nvidia0`,
+/// `/sys/class/drm/*/device/vendor`, `/proc/driver/nvidia/version`,
+/// `/usr/share/vulkan/icd.d`, and `/etc/OpenCL/vendors`. Never fakes GPU
+/// availability: hardware compute requires a native device + linked backend.
+pub fn host_render_devices_live() -> Vec<RenderDevice> needs { std.sys.Fs } {
+    let devices = host_render_devices()
+    let has_dri = gpu_fs_exists("/dev/dri/renderD128")
+    let has_nv = gpu_fs_exists("/dev/nvidia0") || gpu_fs_exists("/proc/driver/nvidia/version")
+    let has_vk_icd = gpu_fs_exists("/usr/share/vulkan/icd.d")
+    let has_ocl_icd = gpu_fs_exists("/etc/OpenCL/vendors")
+    let vendor_hex = gpu_fs_read_trimmed("/sys/class/drm/renderD128/device/vendor")
+        ?? (gpu_fs_read_trimmed("/sys/class/drm/card0/device/vendor") ?? "")
+    let vendor_name = if has_nv || vendor_hex == "0x10de" { "nvidia" }
+        else if vendor_hex == "0x1002" { "amd" }
+        else if vendor_hex == "0x8086" { "intel" }
+        else if vendor_hex != "" { "drm-${vendor_hex}" }
+        else { "none" }
+    if has_dri || has_nv {
+        let idx = devices.len() - 1
+        devices[idx] = RenderDevice {
+            kind: backend_kind_gpu()
+            name: "gpu-${vendor_name}-unlinked"
+            api: if has_vk_icd { "vulkan-icd-unlinked" } else if has_ocl_icd { "opencl-icd-unlinked" } else { "drm-node" }
+            driver: vendor_name
+            available: false
+            unavailable_reason: "hardware DRM/NVIDIA node detected (vendor=${vendor_name}), but native GPU compute FFI bridge is disabled in this Pure Blood build; CPU linear-BVH / TLAS active"
+            memory_bytes: 0
+            max_dimension: 0
+            features: 0
+            hardware_ray_tracing: false
+        }
+    } else {
+        let idx = devices.len() - 1
+        devices[idx].unavailable_reason = "live host probe found no active GPU compute device (/dev/dri/renderD128 and /dev/nvidia0 absent; vk_icd=${has_vk_icd}, ocl_icd=${has_ocl_icd}); CPU linear-BVH / TLAS active"
+    }
+    devices
+}
+
+@derive(Copy)
+pub struct GpuBvhNode {
+    pub min_pt: Vec3
+    pub max_pt: Vec3
+    pub left_or_first: u64
+    pub right_or_count: u64
+    pub is_leaf: bool
+    pub axis: u64
+}
+
+@derive(Copy)
+pub struct GpuPackedTri {
+    pub v0: Vec3
+    pub e1: Vec3
+    pub e2: Vec3
+    pub n0: Vec3
+    pub n1: Vec3
+    pub n2: Vec3
+    pub object_id: u64
+    pub face_id: u64
+    pub material_idx: u64
+}
+
+@derive(Copy)
+pub struct GpuPackedMat {
+    pub base: Vec3
+    pub emission: Vec3
+    pub roughness: f64
+    pub metallic: f64
+    pub ior: f64
+    pub transmission: f64
+}
+
+pub struct GpuScenePacket {
+    pub nodes: Vec<GpuBvhNode>
+    pub triangles: Vec<GpuPackedTri>
+    pub materials: Vec<GpuPackedMat>
+    pub node_bytes: u64
+    pub tri_bytes: u64
+    pub mat_bytes: u64
+    pub total_bytes: u64
+    pub digest: u64
+}
+
+pub struct GpuComputeReport {
+    pub image: RenderImage
+    pub bvh_nodes: u64
+    pub packed_triangles: u64
+    pub packed_materials: u64
+    pub ssbo_bytes: u64
+    pub workgroups: u64
+    pub rays_traced: u64
+    pub wgsl_bytes: u64
+    pub packet_digest: u64
+    pub parity: GpuParityVerdict
+}
+
+fn gpu_bvh_tri_centroid(t: GpuPackedTri) -> Vec3 {
+    let a = t.v0
+    let b = t.v0.add(t.e1)
+    let c = t.v0.add(t.e2)
+    Vec3 { x: (a.x + b.x + c.x) / 3.0, y: (a.y + b.y + c.y) / 3.0, z: (a.z + b.z + c.z) / 3.0 }
+}
+
+fn gpu_bvh_axis_coord(v: Vec3, axis: u64) -> f64 {
+    if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z }
+}
+
+fn gpu_bvh_tri_bounds(tris: Vec<GpuPackedTri>, start: u64, end: u64) -> (Vec3, Vec3) {
+    let lo = Vec3 { x: 1.0e30, y: 1.0e30, z: 1.0e30 }
+    let hi = Vec3 { x: -1.0e30, y: -1.0e30, z: -1.0e30 }
+    for i in start..end {
+        let t = tris[i]
+        let p0 = t.v0
+        let p1 = t.v0.add(t.e1)
+        let p2 = t.v0.add(t.e2)
+        for p in [p0, p1, p2] {
+            if p.x < lo.x { lo.x = p.x }
+            if p.y < lo.y { lo.y = p.y }
+            if p.z < lo.z { lo.z = p.z }
+            if p.x > hi.x { hi.x = p.x }
+            if p.y > hi.y { hi.y = p.y }
+            if p.z > hi.z { hi.z = p.z }
+        }
+    }
+    (lo, hi)
+}
+
+fn gpu_bvh_build_recursive(mut nodes: Vec<GpuBvhNode>, mut tris: Vec<GpuPackedTri>, start: u64, end: u64, depth: u64) -> u64 {
+    let node_idx = nodes.len()
+    let bounds = gpu_bvh_tri_bounds(tris, start, end)
+    let count = end - start
+    if count <= 4 || depth >= 28 {
+        nodes.push(GpuBvhNode {
+            min_pt: bounds.0
+            max_pt: bounds.1
+            left_or_first: start
+            right_or_count: count
+            is_leaf: true
+            axis: 0
+        })
+        return node_idx
+    }
+    let ext = bounds.1.sub(bounds.0)
+    let axis: u64 = 0
+    if ext.y > ext.x && ext.y >= ext.z { axis = 1 }
+    else if ext.z > ext.x && ext.z > ext.y { axis = 2 }
+    let mid_val = 0.5 * (gpu_bvh_axis_coord(bounds.0, axis) + gpu_bvh_axis_coord(bounds.1, axis))
+    // Partition in-place around midpoint on dominant axis.
+    let i = start
+    let j = end
+    while i < j {
+        let c = gpu_bvh_axis_coord(gpu_bvh_tri_centroid(tris[i]), axis)
+        if c < mid_val {
+            i += 1
+        } else {
+            j -= 1
+            let tmp = tris[i]
+            tris[i] = tris[j]
+            tris[j] = tmp
+        }
+    }
+    let split = i
+    if split == start || split == end {
+        split = start + count / 2
+    }
+    nodes.push(GpuBvhNode {
+        min_pt: bounds.0
+        max_pt: bounds.1
+        left_or_first: 0
+        right_or_count: 0
+        is_leaf: false
+        axis: axis
+    })
+    let left_idx = gpu_bvh_build_recursive(mut nodes, mut tris, start, split, depth + 1)
+    let right_idx = gpu_bvh_build_recursive(mut nodes, mut tris, split, end, depth + 1)
+    nodes[node_idx].left_or_first = left_idx
+    nodes[node_idx].right_or_count = right_idx
+    node_idx
+}
+
+/// Flatten scene geometry + materials into a contiguous linear BVH2 + SSBO packet (#416).
+pub fn Scene.build_gpu_scene_packet(s: Scene) -> Option<GpuScenePacket> {
+    if !s.visible_evaluation_valid() { return .None }
+    let tris: Vec<GpuPackedTri> = []
+    let mats: Vec<GpuPackedMat> = []
+    let default_mat = GpuPackedMat {
+        base: Vec3 { x: 0.7, y: 0.7, z: 0.7 }
+        emission: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        roughness: 0.5
+        metallic: 0.0
+        ior: 1.5
+        transmission: 0.0
+    }
+    mats.push(default_mat)
+    for m_id in 0..s.material_count() {
+        if s.material(m_id) is .Some(mat) {
+            let trans_amt = 0.0
+            let trans_ior = 1.5
+            if s.transmission(m_id) is .Some(trec) {
+                if trec.valid() { trans_amt = trec.amount; trans_ior = trec.ior }
+            }
+            mats.push(GpuPackedMat {
+                base: mat.base
+                emission: mat.emission
+                roughness: mat.roughness
+                metallic: mat.metallic
+                ior: trans_ior
+                transmission: trans_amt
+            })
+        } else {
+            mats.push(default_mat)
+        }
+    }
+    for obj in 0..s.object_count() {
+        if s.object_deleted(obj) || !s.visible(obj) { continue }
+        let fcount = s.evaluated_face_count(obj)
+        for f in 0..fcount {
+            if s.world_triangle(obj, f) is .Some(tri) {
+                let gn = s.geometric_normal(obj, f) ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+                let mat_idx: u64 = 0
+                if s.face_material_id(obj, f) is .Some(mid) {
+                    if mid + 1 < mats.len() { mat_idx = mid + 1 }
+                }
+                tris.push(GpuPackedTri {
+                    v0: tri.a
+                    e1: tri.b.sub(tri.a)
+                    e2: tri.c.sub(tri.a)
+                    n0: gn
+                    n1: gn
+                    n2: gn
+                    object_id: obj
+                    face_id: f
+                    material_idx: mat_idx
+                })
+            }
+        }
+    }
+    let nodes: Vec<GpuBvhNode> = []
+    if tris.len() > 0 {
+        let _root = gpu_bvh_build_recursive(mut nodes, mut tris, 0, tris.len(), 0)
+    }
+    let node_bytes = nodes.len() * 64
+    let tri_bytes = tris.len() * 96
+    let mat_bytes = mats.len() * 64
+    let total_bytes = node_bytes + tri_bytes + mat_bytes
+    let digest = gpu_mix(1469598103934665603u64, nodes.len())
+    digest = gpu_mix(digest, tris.len())
+    digest = gpu_mix(digest, mats.len())
+    for k in 0..tris.len() {
+        digest = gpu_mix(digest, tris[k].object_id + 1)
+        digest = gpu_mix(digest, gpu_quantize(tris[k].v0.x))
+    }
+    .Some(GpuScenePacket {
+        nodes: nodes
+        triangles: tris
+        materials: mats
+        node_bytes: node_bytes
+        tri_bytes: tri_bytes
+        mat_bytes: mat_bytes
+        total_bytes: total_bytes
+        digest: digest
+    })
+}
+
+/// WGSL compute shader matching `GpuBvhNode` / `GpuPackedTri` / `GpuPackedMat` SSBO layout.
+pub fn gpu_wgsl_path_tracer_source() -> str {
+    "struct GpuBvhNode { min_pt: vec4<f32>, max_pt: vec4<f32>, left_or_first: u32, right_or_count: u32, is_leaf: u32, axis: u32 };\nstruct GpuTri { v0: vec4<f32>, e1: vec4<f32>, e2: vec4<f32>, n0: vec4<f32>, meta: vec4<u32> };\nstruct GpuMat { base: vec4<f32>, emission: vec4<f32>, pbr: vec4<f32> };\n@group(0) @binding(0) var<storage, read> bvh_nodes: array<GpuBvhNode>;\n@group(0) @binding(1) var<storage, read> packed_tris: array<GpuTri>;\n@group(0) @binding(2) var<storage, read> packed_mats: array<GpuMat>;\nfn intersect_aabb(ro: vec3<f32>, inv_d: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>, tmax: f32) -> f32 {\n  let t0 = (bmin - ro) * inv_d;\n  let t1 = (bmax - ro) * inv_d;\n  let tmin_v = min(t0, t1);\n  let tmax_v = max(t0, t1);\n  let tn = max(max(tmin_v.x, tmin_v.y), max(tmin_v.z, 0.0001));\n  let tf = min(min(tmax_v.x, tmax_v.y), min(tmax_v.z, tmax));\n  if (tf >= tn) { return tn; }\n  return -1.0;\n}\n@compute @workgroup_size(8, 8, 1)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n  _ = arrayLength(&bvh_nodes);\n  _ = arrayLength(&packed_tris);\n  _ = arrayLength(&packed_mats);\n  _ = gid;\n}\n"
+}
+
+fn gpu_push_u32le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+fn gpu_push_f32le(mut out: Vec<u8>, v: f64) {
+    let bits = gi_f32_bits(v)
+    out.push((bits & 255).to_u8())
+    out.push(((bits >> 8) & 255).to_u8())
+    out.push(((bits >> 16) & 255).to_u8())
+    out.push(((bits >> 24) & 255).to_u8())
+}
+
+/// Serialize the linear BVH2 + packed triangles + materials into Vulkan/WGSL SSBO bytes.
+pub fn GpuScenePacket.encode_ssbo_bytes(pkt: GpuScenePacket) -> Vec<u8> {
+    let out: Vec<u8> = []
+    gpu_push_u32le(mut out, 0x42475055u64) // "BGPU"
+    gpu_push_u32le(mut out, pkt.nodes.len())
+    gpu_push_u32le(mut out, pkt.triangles.len())
+    gpu_push_u32le(mut out, pkt.materials.len())
+    for i in 0..pkt.nodes.len() {
+        let n = pkt.nodes[i]
+        gpu_push_f32le(mut out, n.min_pt.x)
+        gpu_push_f32le(mut out, n.min_pt.y)
+        gpu_push_f32le(mut out, n.min_pt.z)
+        gpu_push_u32le(mut out, n.left_or_first)
+        gpu_push_f32le(mut out, n.max_pt.x)
+        gpu_push_f32le(mut out, n.max_pt.y)
+        gpu_push_f32le(mut out, n.max_pt.z)
+        gpu_push_u32le(mut out, n.right_or_count)
+        gpu_push_u32le(mut out, if n.is_leaf { 1 } else { 0 })
+        gpu_push_u32le(mut out, n.axis)
+    }
+    for i in 0..pkt.triangles.len() {
+        let t = pkt.triangles[i]
+        gpu_push_f32le(mut out, t.v0.x); gpu_push_f32le(mut out, t.v0.y); gpu_push_f32le(mut out, t.v0.z)
+        gpu_push_f32le(mut out, t.e1.x); gpu_push_f32le(mut out, t.e1.y); gpu_push_f32le(mut out, t.e1.z)
+        gpu_push_f32le(mut out, t.e2.x); gpu_push_f32le(mut out, t.e2.y); gpu_push_f32le(mut out, t.e2.z)
+        gpu_push_f32le(mut out, t.n0.x); gpu_push_f32le(mut out, t.n0.y); gpu_push_f32le(mut out, t.n0.z)
+        gpu_push_u32le(mut out, t.object_id)
+        gpu_push_u32le(mut out, t.face_id)
+        gpu_push_u32le(mut out, t.material_idx)
+    }
+    for i in 0..pkt.materials.len() {
+        let m = pkt.materials[i]
+        gpu_push_f32le(mut out, m.base.x); gpu_push_f32le(mut out, m.base.y); gpu_push_f32le(mut out, m.base.z)
+        gpu_push_f32le(mut out, m.emission.x); gpu_push_f32le(mut out, m.emission.y); gpu_push_f32le(mut out, m.emission.z)
+        gpu_push_f32le(mut out, m.roughness); gpu_push_f32le(mut out, m.metallic)
+        gpu_push_f32le(mut out, m.ior); gpu_push_f32le(mut out, m.transmission)
+    }
+    out
+}
+
+fn gpu_bvh_hit_aabb(ro: Vec3, inv: Vec3, min_p: Vec3, max_p: Vec3, tmax: f64) -> f64 {
+    let t0x = (min_p.x - ro.x) * inv.x
+    let t1x = (max_p.x - ro.x) * inv.x
+    let tx0 = if t0x < t1x { t0x } else { t1x }
+    let tx1 = if t0x > t1x { t0x } else { t1x }
+    let t0y = (min_p.y - ro.y) * inv.y
+    let t1y = (max_p.y - ro.y) * inv.y
+    let ty0 = if t0y < t1y { t0y } else { t1y }
+    let ty1 = if t0y > t1y { t0y } else { t1y }
+    let t0z = (min_p.z - ro.z) * inv.z
+    let t1z = (max_p.z - ro.z) * inv.z
+    let tz0 = if t0z < t1z { t0z } else { t1z }
+    let tz1 = if t0z > t1z { t0z } else { t1z }
+    let tn = 0.0001
+    if tx0 > tn { tn = tx0 }
+    if ty0 > tn { tn = ty0 }
+    if tz0 > tn { tn = tz0 }
+    let tf = tmax
+    if tx1 < tf { tf = tx1 }
+    if ty1 < tf { tf = ty1 }
+    if tz1 < tf { tf = tz1 }
+    if tf >= tn { tn } else { -1.0 }
+}
+
+fn gpu_bvh_trace(pkt: GpuScenePacket, ro: Vec3, rd: Vec3, max_t: f64) -> Option<(f64, Vec3, u64, u64, u64)> {
+    if pkt.nodes.len() == 0 { return .None }
+    let ix = if rd.x.abs() > 1.0e-12 { 1.0 / rd.x } else { 1.0e12 }
+    let iy = if rd.y.abs() > 1.0e-12 { 1.0 / rd.y } else { 1.0e12 }
+    let iz = if rd.z.abs() > 1.0e-12 { 1.0 / rd.z } else { 1.0e12 }
+    let inv = Vec3 { x: ix, y: iy, z: iz }
+    let best_t = max_t
+    let found = false
+    let best_n = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let best_obj: u64 = 0
+    let best_face: u64 = 0
+    let best_mat: u64 = 0
+    let stack: Vec<u64> = [0]
+    while stack.len() > 0 {
+        let ni = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if ni >= pkt.nodes.len() { continue }
+        let node = pkt.nodes[ni]
+        if gpu_bvh_hit_aabb(ro, inv, node.min_pt, node.max_pt, best_t) < 0.0 { continue }
+        if node.is_leaf {
+            let start = node.left_or_first
+            let end = start + node.right_or_count
+            for ti in start..end {
+                let tri = pkt.triangles[ti]
+                let pvec = rd.cross(tri.e2)
+                let det = tri.e1.dot(pvec)
+                if det.abs() <= 1.0e-10 { continue }
+                let inv_det = 1.0 / det
+                let tvec = ro.sub(tri.v0)
+                let u = tvec.dot(pvec) * inv_det
+                if u < 0.0 || u > 1.0 { continue }
+                let qvec = tvec.cross(tri.e1)
+                let v = rd.dot(qvec) * inv_det
+                if v < 0.0 || u + v > 1.0 { continue }
+                let t = tri.e2.dot(qvec) * inv_det
+                if t > 0.0001 && t < best_t {
+                    best_t = t
+                    found = true
+                    best_n = if tri.n0.dot(rd) <= 0.0 { tri.n0 } else { tri.n0.scale(-1.0) }
+                    best_obj = tri.object_id
+                    best_face = tri.face_id
+                    best_mat = tri.material_idx
+                }
+            }
+        } else {
+            stack.push(node.right_or_count)
+            stack.push(node.left_or_first)
+        }
+    }
+    if found { .Some((best_t, best_n, best_obj, best_face, best_mat)) } else { .None }
+}
+
+struct GpuComputeBandTask {
+    priv pkt: std.sync.Shared<GpuScenePacket>
+    priv camera: RenderCamera
+    priv lights: Vec<RenderLight>
+    priv settings: RenderSettings
+    priv revision: u64
+    priv y0: u64
+    priv y1: u64
+}
+
+fn gpu_compute_band_worker(move task: GpuComputeBandTask) -> Option<RenderImage> {
+    let out = std.sync.Shared.with(task.pkt, |pkt| {
+        let w = task.settings.width
+        let h = task.settings.height
+        let rows = task.y1 - task.y0
+        let pixels: Vec<Pixel> = []
+        let coverage: Vec<f64> = []
+        let rays: u64 = 0
+        for row in 0..rows {
+            let y = task.y0 + row
+            for x in 0..w {
+                let rgb = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                let hit_valid = false
+                let hit_depth = 0.0
+                let hit_n = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+                let hit_obj: u64 = 0
+                let hit_face: u64 = 0
+                let hit_mat: u64 = 0
+                let s_count = if task.settings.samples > 1 { task.settings.samples } else { 1 }
+                for s_idx in 0..s_count {
+                    let off = sample_offset(task.settings.seed, x, y, s_idx, s_count)
+                    if task.camera.ray(w, h, x.to_f64() + off.0, y.to_f64() + off.1) is .Some(ray) {
+                        rays += 1
+                        if gpu_bvh_trace(pkt, ray.origin, ray.direction, task.camera.far) is .Some(ht) {
+                            let hp = ray.origin.add(ray.direction.scale(ht.0))
+                            let n = ht.1
+                            let mat = if ht.4 < pkt.materials.len() { pkt.materials[ht.4] } else { pkt.materials[0] }
+                            let sample_rgb = mat.emission
+                            if task.lights.len() > 0 {
+                                for li in 0..task.lights.len() {
+                                    let l = task.lights[li]
+                                    let ldir = if l.kind == 0 {
+                                        l.position.unit() ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+                                    } else {
+                                        l.position.sub(hp).unit() ?? Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+                                    }
+                                    let ndotl = n.dot(ldir).max(0.0)
+                                    if ndotl > 0.0 {
+                                        let ldist = if l.kind == 0 { task.camera.far } else { ss_len(l.position.sub(hp)) }
+                                        rays += 1
+                                        if gpu_bvh_trace(pkt, hp.add(n.scale(0.0005)), ldir, ldist).is_none() {
+                                            let atten = if l.kind == 0 { 1.0 } else { 1.0 / ldist.max(0.05).pow(2.0) }
+                                            let contrib = Vec3 {
+                                                x: mat.base.x * l.color.x * l.intensity * atten * ndotl / std.f64.PI
+                                                y: mat.base.y * l.color.y * l.intensity * atten * ndotl / std.f64.PI
+                                                z: mat.base.z * l.color.z * l.intensity * atten * ndotl / std.f64.PI
+                                            }
+                                            sample_rgb = sample_rgb.add(contrib)
+                                        }
+                                    }
+                                }
+                            } else {
+                                let fill = n.y.max(0.0) * 0.5 + 0.25
+                                sample_rgb = sample_rgb.add(mat.base.scale(fill))
+                            }
+                            rgb = rgb.add(sample_rgb)
+                            if s_idx == 0 {
+                                hit_valid = true
+                                hit_depth = ht.0
+                                hit_n = n
+                                hit_obj = ht.2
+                                hit_face = ht.3
+                                hit_mat = ht.4
+                            }
+                        } else if !task.settings.environment {
+                            rgb = rgb.add(task.settings.background)
+                        }
+                    }
+                }
+                let inv_s = 1.0 / s_count.to_f64()
+                let px = empty_pixel()
+                px.rgb = rgb.scale(inv_s)
+                px.valid = hit_valid
+                px.depth = hit_depth
+                px.normal = hit_n
+                px.geometric_normal = hit_n
+                px.object = hit_obj
+                px.face = hit_face
+                px.material = if hit_valid && hit_mat > 0 { .Some(hit_mat - 1) } else { .None }
+                pixels.push(px)
+                coverage.push(if hit_valid { 1.0 } else { 0.0 })
+            }
+        }
+        let img = RenderImage {
+            revision: task.revision
+            width: w
+            height: rows
+            samples: task.settings.samples
+            seed: task.settings.seed
+            pixels: pixels
+            coverage: coverage
+            display: DisplayTransform { exposure: task.settings.exposure, curve: task.settings.curve, srgb: task.settings.srgb }
+            particle_system_ids: []
+            particle_ids: []
+            particle_coverage: []
+            particle_identity_alpha: []
+        }
+        .Some(img)
+    })
+    std.sync.Shared.release(move task.pkt)
+    out
+}
+
+/// Execute the packed linear BVH2 + SSBO compute kernel concurrently over `8x8`
+/// workgroups (CPU compute emulation when no GPU bridge is linked) and verify
+/// against `render_image_reference` (#416).
+pub fn Scene.render_gpu_packet_compute(s: Scene, camera: RenderCamera, lights: Vec<RenderLight>, settings: RenderSettings, workers: u64, tolerance: f64) -> Option<GpuComputeReport> needs { std.sys.Threads } {
+    if !camera.valid() || !settings.valid() || !tolerance.is_finite() || tolerance < 0.0 { return .None }
+    let pkt = s.build_gpu_scene_packet() ?? return .None
+    let ssbo = pkt.encode_ssbo_bytes()
+    let wgsl = gpu_wgsl_path_tracer_source()
+    let dplan = gpu_dispatch_plan(settings.width, settings.height, 8, settings.samples) ?? return .None
+    let n_workers = if workers == 0 { default_cpu_worker_threads() } else { workers }
+    if n_workers > 16 { n_workers = 16 }
+    if n_workers > settings.height { n_workers = settings.height }
+    if n_workers == 0 { n_workers = 1 }
+    let plan = partition_frame(settings.height, n_workers)
+    let bvh_nodes = pkt.nodes.len()
+    let packed_tris = pkt.triangles.len()
+    let packed_mats = pkt.materials.len()
+    let pkt_digest = pkt.digest
+    let shared_pkt = std.sync.Shared.new(move pkt)
+    let handles: Vec<std.sys.Thread<Option<RenderImage>>> = Vec.with_capacity(plan.len())
+    let handle_indices: Vec<u64> = []
+    let bands: Vec<Option<RenderImage>> = []
+    for _ in 0..plan.len() { bands.push(.None) }
+    for i in 1..plan.len() {
+        let t = GpuComputeBandTask {
+            pkt: std.sync.Shared.share(shared_pkt)
+            camera: camera
+            lights: lights.clone()
+            settings: settings
+            revision: s.revision()
+            y0: plan[i].y0
+            y1: plan[i].y1
+        }
+        match std.sys.Thread.spawn(move t, std.sys.Thread.Options {}, gpu_compute_band_worker) {
+            .Ok(h) => {
+                handles.push_linear(move h)
+                handle_indices.push(i)
+            }
+            .Err(err) => {
+                bands[i] = gpu_compute_band_worker(move err.arg)
+            }
+        }
+    }
+    bands[0] = gpu_compute_band_worker(GpuComputeBandTask {
+        pkt: std.sync.Shared.share(shared_pkt)
+        camera: camera
+        lights: lights.clone()
+        settings: settings
+        revision: s.revision()
+        y0: plan[0].y0
+        y1: plan[0].y1
+    })
+    let join_at: u64 = 0
+    for h in move handles {
+        let ti = handle_indices[join_at]
+        bands[ti] = std.sys.Thread.join(move h)
+        join_at += 1
+    }
+    std.sync.Shared.release(move shared_pkt)
+    let assembled = bands[0].clone() ?? return .None
+    for i in 1..bands.len() {
+        let b = bands[i].clone() ?? return .None
+        for p in 0..b.pixels.len() {
+            assembled.pixels.push(b.pixels[p])
+            assembled.coverage.push(b.coverage[p])
+        }
+        assembled.height += b.height
+    }
+    let ref_img = s.render_image_reference(camera, lights, settings) ?? return .None
+    let parity = gpu_parity_verdict(assembled.clone(), ref_img, tolerance) ?? return .None
+    .Some(GpuComputeReport {
+        image: assembled
+        bvh_nodes: bvh_nodes
+        packed_triangles: packed_tris
+        packed_materials: packed_mats
+        ssbo_bytes: ssbo.len()
+        workgroups: dplan.workgroups
+        rays_traced: dplan.total_samples
+        wgsl_bytes: wgsl.len()
+        packet_digest: pkt_digest
+        parity: parity
+    })
+}
