@@ -858,29 +858,75 @@ fn optical_smooth_normal(incident: Vec3, geometric: Vec3, normal: Vec3) -> Vec3 
     if incident.dot(n) * incident.dot(geometric) > 0.0 { n } else { geometric }
 }
 
-fn Scene.optical_sample_render(s: Scene, tree: Option<SceneAcceleration>, ray: Ray, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64, background: Vec3) -> Vec3 {
+// A path starts in air. Only a successful transmission changes the
+// stack. An internal reflection keeps the current medium and advances
+// the absorption origin to the reflection point.
+@derive(Copy)
+struct OpticalMedium {
+    object:u64
+    ior:f64
+    tint:Vec3
+    reference:f64
+}
+
+fn optical_exterior(media:Vec<OpticalMedium>, object:u64) -> f64 {
+    let count = media.len()
+    if count > 0 && media[count-1].object == object { count -= 1 }
+    if count == 0 { 1.0 } else { media[count-1].ior }
+}
+
+fn optical_cross(mut media:Vec<OpticalMedium>, object:u64, t:Transmission, reference:f64, entering:bool) {
+    if entering {
+        media.push(OpticalMedium { object:object,ior:t.ior,tint:t.tint,reference:reference })
+    } else if media.len() > 0 && media[media.len()-1].object == object {
+        let _removed = try { media.pop()? } catch { std.NotFound { .. } => return }
+    }
+}
+
+// Distinguish a nested hit from an open sheet by looking for a
+// boundary farther along the ray in the enclosing object's BLAS.
+fn optical_segment(mut media:Vec<OpticalMedium>, tree:Option<SceneAcceleration>, ray:Ray, entry:Vec3, h:SceneHit) -> Vec3 {
+    let filter = Vec3 { x:1.0,y:1.0,z:1.0 }
+    while media.len() > 0 {
+        let top = media[media.len()-1]
+        let enclosed = h.object == top.object
+        if !enclosed {
+            if tree is .Some(a) {
+                // Placement storage stays in object order. Only the BVH's
+                // order vector is partitioned. Invisible IDs may be absent.
+                let lo:u64 = 0
+                let hi = a.placements.len()
+                while lo < hi {
+                    let mid = lo + (hi-lo)/2
+                    if a.placements[mid].object < top.object { lo = mid+1 } else { hi = mid }
+                }
+                if lo < a.placements.len() && a.placements[lo].object == top.object {
+                    let p = a.placements[lo]
+                    enclosed = a.accelerations[p.acceleration].trace_with_inverse(p.inverse,ray,h.hit.t,std.f64.MAX).is_some()
+                }
+            }
+        }
+        if enclosed { return multiply(filter,dielectric_segment(top.tint,top.reference,entry,h.hit.point)) }
+        filter = multiply(filter,top.tint)
+        let _removed = try { media.pop()? } catch { std.NotFound { .. } => break }
+    }
+    filter
+}
+
+fn Scene.optical_sample_render(s: Scene, tables:Vec<Vec<Vec3>>, initial:Option<OpticalMedium>, start:Vec3, tree: Option<SceneAcceleration>, ray: Ray, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64, background: Vec3) -> Vec3 {
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
-    // Trace the transmitted branch through separated dielectric shells.
-    // Track one interior at a time. A different next object (or a miss)
-    // means a sheet with no exit, matching transmitted_radiance_render.
     let path = ray
     let throughput = Vec3 { x:1.0, y:1.0, z:1.0 }
     let result = zero
-    let inside: Option<u64> = .None
-    let entry = ray.origin
-    let tint = throughput
-    let reference:f64 = 1.0
-    for depth in 0..12 {
+    let entry = start
+    let media:Vec<OpticalMedium> = []
+    if initial is .Some(first) { media.push(first) }
+    for depth in 0..16 {
         let hit = s.trace_ray_tree(tree, path, 0.000001, std.f64.MAX)
-        if inside is .Some(id) {
-            let filter = tint
-            if hit is .Some(exit_hit) {
-                if exit_hit.object == id {
-                    filter = dielectric_segment(tint, reference, entry, exit_hit.hit.point)
-                }
-            }
-            throughput = multiply(throughput, filter)
-            inside = .None
+        if hit is .Some(boundary) {
+            if media.len() > 0 { throughput = multiply(throughput,optical_segment(mut media,tree,path,entry,boundary)) }
+        } else {
+            for layer in media { throughput = multiply(throughput,layer.tint) }
         }
         if hit.is_none() {
             let incoming = background
@@ -896,8 +942,8 @@ fn Scene.optical_sample_render(s: Scene, tree: Option<SceneAcceleration>, ray: R
             return result.add(multiply(throughput, incoming))
         }
         let h = hit ?? return result
-        let n = s.instance_normals(h.object,h.face) ?? return result
-        let base = n.interpolate(h.hit.u,h.hit.v) ?? return result
+        let geometric = s.geometric_normal(h.object,h.face) ?? return result
+        let base = frame_normal(s,tables,h) ?? return result
         let shading = frame_mapped_normal(s,h,base) ?? return result
         let fallback = Material { base: Vec3 { x:0.7,y:0.7,z:0.7 }, roughness:0.5, metallic:0.0, emission:zero }
         let m = s.surface_material(h.object, h.face, h.hit.u, h.hit.v, fallback)
@@ -917,25 +963,20 @@ fn Scene.optical_sample_render(s: Scene, tree: Option<SceneAcceleration>, ray: R
         let next: Option<Vec3> = .None
         let weight = throughput
         if record is .Some(t) {
-            let normal = optical_smooth_normal(path.direction,n.geometric,shade_normal)
-            let scatter = dielectric_scatter(path.direction,normal,1.0,t.ior) ?? return result
+            let normal = optical_smooth_normal(path.direction,geometric,shade_normal)
+            let scatter = dielectric_scatter(path.direction,normal,optical_exterior(media,h.object),t.ior) ?? return result
             opaque = 0.0
             if scatter.refracted is .Some(dir) {
                 next = .Some(dir)
                 weight = throughput.scale(1.0-scatter.reflectance)
-                if path.direction.dot(n.geometric) <= 0.0 {
+                if path.direction.dot(geometric) <= 0.0 {
                     opaque = (1.0-scatter.reflectance)*(1.0-t.amount)
                     weight = weight.scale(t.amount)
-                    inside = .Some(h.object)
-                    tint = t.tint
-                    reference = layers.attenuation_distance
                 }
+                optical_cross(mut media,h.object,t,layers.attenuation_distance,path.direction.dot(geometric) <= 0.0)
             } else {
                 // Total internal reflection stays inside this medium.
                 next = .Some(scatter.reflected)
-                inside = .Some(h.object)
-                tint = t.tint
-                reference = layers.attenuation_distance
             }
         }
         if opaque > 0.0 {
@@ -948,16 +989,16 @@ fn Scene.optical_sample_render(s: Scene, tree: Option<SceneAcceleration>, ray: R
             }
             let rgb = m.emission
             for i in 0..lights.len() {
-                let contrib = direct_light(s, tree, m, layers, tangent, h.object, h.hit.point, h.hit.point, n.geometric, shade_normal, view, lights[i], strata)
+                let contrib = direct_light(s, tree, m, layers, tangent, h.object, h.hit.point, h.hit.point, geometric, shade_normal, view, lights[i], strata)
                 rgb = rgb.add(contrib.0)
             }
             if env_enabled {
                 if sky is .Some(authored) {
-                    rgb = rgb.add(s.environment_diffuse_with_n(tree, authored.environment(), m, h.hit.point, n.geometric, shade_normal, env_samples))
-                } else if s.hdri_diffuse_in_place(tree, m, h.hit.point, n.geometric, shade_normal, env_samples, 0, 0) is .Some(hdri_rgb) {
+                    rgb = rgb.add(s.environment_diffuse_with_n(tree, authored.environment(), m, h.hit.point, geometric, shade_normal, env_samples))
+                } else if s.hdri_diffuse_in_place(tree, m, h.hit.point, geometric, shade_normal, env_samples, 0, 0) is .Some(hdri_rgb) {
                     rgb = rgb.add(hdri_rgb)
                 } else if tree is .Some(accel) {
-                    rgb = rgb.add(s.environment_diffuse_tlas_n(accel, m, h.hit.point, n.geometric, shade_normal, env_samples))
+                    rgb = rgb.add(s.environment_diffuse_tlas_n(accel, m, h.hit.point, geometric, shade_normal, env_samples))
                 }
             }
             result = result.add(multiply(throughput,rgb).scale(opaque))
@@ -970,20 +1011,20 @@ fn Scene.optical_sample_render(s: Scene, tree: Option<SceneAcceleration>, ray: R
     result
 }
 
-fn Scene.glossy_radiance_render(s: Scene, tree: Option<SceneAcceleration>, m: Material, p: Vec3, geometric: Vec3, normal: Vec3, incident: Vec3, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64, background: Vec3) -> Vec3 {
+fn Scene.glossy_radiance_render(s: Scene, tables:Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, m: Material, p: Vec3, geometric: Vec3, normal: Vec3, incident: Vec3, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64, background: Vec3) -> Vec3 {
     let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     let bias = render_shadow_bias(p)
     for i in 0..8 {
         if glossy_direction(incident, normal, m.roughness, i, 8) is .Some(dir) {
             if geometric.dot(dir) > 0.0 {
-                sum = sum.add(s.optical_sample_render(tree, Ray { origin: p.add(geometric.scale(bias)), direction: dir }, lights, strata, sky, env_enabled, env_samples, background))
+                sum = sum.add(s.optical_sample_render(tables,.None,p,tree, Ray { origin: p.add(geometric.scale(bias)), direction: dir }, lights, strata, sky, env_enabled, env_samples, background))
             }
         }
     }
     sum.scale(0.125)
 }
 
-fn Scene.transmitted_radiance_render(s: Scene, tree: Option<SceneAcceleration>, object: u64, p: Vec3, direction: Vec3, t: Transmission, reference: f64, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64, background: Vec3) -> Vec3 {
+fn Scene.transmitted_radiance_render(s: Scene, tables:Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, object: u64, p: Vec3, direction: Vec3, t: Transmission, reference: f64, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64, background: Vec3) -> Vec3 {
     let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     let entry = p
     let origin = p.add(direction.scale(render_shadow_bias(p)))
@@ -993,19 +1034,19 @@ fn Scene.transmitted_radiance_render(s: Scene, tree: Option<SceneAcceleration>, 
     for bounce in 0..8 {
         if s.trace_ray_tree(tree, Ray { origin: origin, direction: dir }, 0.000001, std.f64.MAX) is .Some(h) {
             if h.object != object {
-                // Single-sided sheet (no exit face on `object`): apply surface tint on first leg.
-                let eff = if bounce == 0 { multiply(throughput, t.tint) } else { throughput }
-                return result.add(multiply(eff, s.optical_sample_render(tree, Ray { origin: origin, direction: dir }, lights, strata, sky, env_enabled, env_samples, background)))
+                let medium = OpticalMedium { object:object,ior:t.ior,tint:t.tint,reference:reference }
+                let incoming = s.optical_sample_render(tables,.Some(medium),entry,tree,Ray { origin:origin,direction:dir },lights,strata,sky,env_enabled,env_samples,background)
+                return result.add(multiply(throughput,incoming))
             }
             throughput = multiply(throughput, dielectric_segment(t.tint, reference, entry, h.hit.point))
             entry = h.hit.point
-            if s.instance_normals(h.object, h.face) is .Some(n) {
-                let smooth_n = n.interpolate(h.hit.u, h.hit.v) ?? n.geometric
-                let refract_n = optical_smooth_normal(dir, n.geometric, smooth_n)
+            if s.geometric_normal(h.object,h.face) is .Some(g) {
+                let smooth_n = frame_normal(s,tables,h) ?? g
+                let refract_n = optical_smooth_normal(dir,g,smooth_n)
                 if dielectric_scatter(dir, refract_n, 1.0, t.ior) is .Some(scatter) {
                     let hit_bias = render_shadow_bias(h.hit.point)
                     if scatter.refracted is .Some(exit) {
-                        let incoming = s.optical_sample_render(tree, Ray { origin: h.hit.point.add(exit.scale(hit_bias)), direction: exit }, lights, strata, sky, env_enabled, env_samples, background)
+                        let incoming = s.optical_sample_render(tables,.None,p,tree, Ray { origin: h.hit.point.add(exit.scale(hit_bias)), direction: exit }, lights, strata, sky, env_enabled, env_samples, background)
                         result = result.add(multiply(throughput, incoming).scale(1.0 - scatter.reflectance))
                     }
                     throughput = throughput.scale(scatter.reflectance)
@@ -1018,7 +1059,7 @@ fn Scene.transmitted_radiance_render(s: Scene, tree: Option<SceneAcceleration>, 
             return result
         }
         let eff = if bounce == 0 { multiply(throughput, t.tint) } else { throughput }
-        return result.add(multiply(eff, s.optical_sample_render(tree, Ray { origin: origin, direction: dir }, lights, strata, sky, env_enabled, env_samples, background)))
+        return result.add(multiply(eff, s.optical_sample_render(tables,.None,p,tree, Ray { origin: origin, direction: dir }, lights, strata, sky, env_enabled, env_samples, background)))
     }
     result
 }
@@ -1026,18 +1067,18 @@ fn Scene.transmitted_radiance_render(s: Scene, tree: Option<SceneAcceleration>, 
 /// Production optical radiance for RenderSettings: uses full RenderLight
 /// list (including spot/area), SunSky environment, and smooth glass normals.
 pub fn Scene.optical_radiance_render(s: Scene, tree: SceneAcceleration, object: u64, m: Material, t: Transmission, p: Vec3, geometric: Vec3, normal: Vec3, incident: Vec3, opaque: Vec3, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64, background: Vec3) -> Vec3 {
-    s.optical_radiance_at_distance(.Some(tree.clone()),object,m,t,1.0,p,geometric,normal,incident,opaque,lights,strata,sky,env_enabled,env_samples,background)
+    s.optical_radiance_at_distance([],.Some(tree.clone()),object,m,t,1.0,p,geometric,normal,incident,opaque,lights,strata,sky,env_enabled,env_samples,background)
 }
 
-fn Scene.optical_radiance_at_distance(s: Scene, tree: Option<SceneAcceleration>, object: u64, m: Material, t: Transmission, reference: f64, p: Vec3, geometric: Vec3, normal: Vec3, incident: Vec3, opaque: Vec3, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64, background: Vec3) -> Vec3 {
+fn Scene.optical_radiance_at_distance(s: Scene, tables:Vec<Vec<Vec3>>, tree: Option<SceneAcceleration>, object: u64, m: Material, t: Transmission, reference: f64, p: Vec3, geometric: Vec3, normal: Vec3, incident: Vec3, opaque: Vec3, lights: Vec<RenderLight>, strata: u64, sky: Option<SunSky>, env_enabled: bool, env_samples: u64, background: Vec3) -> Vec3 {
     if !t.valid() { return opaque }
     let refract_n = optical_smooth_normal(incident, geometric, normal)
     if dielectric_scatter(incident, refract_n, 1.0, t.ior) is .Some(scatter) {
         if t.weights(scatter) is .Some(w) {
-            let reflected = s.glossy_radiance_render(tree, m, p, geometric, normal, incident, lights, strata, sky, env_enabled, env_samples, background)
+            let reflected = s.glossy_radiance_render(tables,tree, m, p, geometric, normal, incident, lights, strata, sky, env_enabled, env_samples, background)
             let rgb = opaque.scale(w.z).add(reflected.scale(w.x))
             if scatter.refracted is .Some(dir) {
-                rgb = rgb.add(s.transmitted_radiance_render(tree, object, p, dir, t, reference, lights, strata, sky, env_enabled, env_samples, background).scale(w.y))
+                rgb = rgb.add(s.transmitted_radiance_render(tables,tree, object, p, dir, t, reference, lights, strata, sky, env_enabled, env_samples, background).scale(w.y))
             }
             return rgb
         }
